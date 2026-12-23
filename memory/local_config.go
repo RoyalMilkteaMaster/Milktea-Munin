@@ -60,19 +60,13 @@ func connect(runtimeRoot, dataRoot string) error {
 	}
 	config[keyDataRoot] = location
 	config[keyMemoryEnabled] = json.RawMessage("true")
+	return writeConfig(runtimeRoot, config)
+}
+
+func writeConfig(runtimeRoot string, config map[string]json.RawMessage) error {
 	data, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
 		return err
 	}
-	// 先寫暫存檔再更名，中斷時保留原設定。
-	temp, err := os.CreateTemp(runtimeRoot, configFile+".*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(temp.Name())
-	_, err = temp.Write(append(data, '\n'))
-	if err := errors.Join(err, temp.Close()); err != nil {
-		return err
-	}
-	return os.Rename(temp.Name(), filepath.Join(runtimeRoot, configFile))
+	return writeFile(filepath.Join(runtimeRoot, configFile), append(data, '\n'))
 }

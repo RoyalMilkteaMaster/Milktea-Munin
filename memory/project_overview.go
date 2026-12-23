@@ -1,0 +1,255 @@
+package memory
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// 概覽只容納簡短交接，技術細節與正式決策留在原專案。
+const maxFieldLength = 300
+
+// 專案常見的正式文件，存在時自動列為來源。
+var projectDocuments = []string{"CONTEXT.md", "README.md", "docs/planning/requirements.md", "docs/planning/architecture.md"}
+
+// InvalidInput 表示輸入不符規則，未變更任何資料。
+type InvalidInput string
+
+func (e InvalidInput) Error() string { return string(e) }
+
+// ProjectUpdate 指定要更新的概覽內容，空字串表示不變更。
+type ProjectUpdate struct {
+	RuntimeRoot string
+	Dir         string
+	ProjectID   string // 使用者指明這是哪個既有專案
+	New         bool   // 使用者指明這是另一個新專案
+	Seen        string // 呼叫端讀到的概覽版本，改動既有內容時必填
+
+	Name, Summary, Progress string
+	State, Basis            string   // 已完成與已封存須附依據
+	Documents               []string // 專案內的相對路徑
+	Now                     time.Time
+}
+
+// UpdateProject 登記專案並更新概覽，進度有變化時另記入每日摘要。
+// 沒有任何變化時 changed 為 false，且不寫入檔案。
+func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
+	if p, err = IdentifyProject(u.RuntimeRoot, u.Dir); err != nil {
+		return nil, false, err
+	}
+	if err := u.validate(p); err != nil {
+		return p, false, err
+	}
+	if err := u.resolveProject(p); err != nil {
+		return p, false, err
+	}
+	_, dataRoot, err := openLibrary(u.RuntimeRoot)
+	if err != nil {
+		return p, false, err
+	}
+	overviews, broken, err := loadOverviews(dataRoot)
+	if err != nil {
+		return p, false, err
+	}
+	overviews = slices.DeleteFunc(overviews, func(o Overview) bool { return projectOf(o.Entry) != p.ID })
+	if len(overviews) > 1 {
+		return p, false, &NeedsConfirmation{fmt.Sprintf("專案 %s 有 %d 份概覽，請先決定保留哪一份：%s、%s",
+			p.ID, len(overviews), overviews[0].Path, overviews[1].Path)}
+	}
+	for _, path := range broken {
+		if len(overviews) == 0 && filepath.Base(path) == p.ID+".md" {
+			return p, false, &NeedsConfirmation{"既有概覽的註解無法解析，請先修正，不另建一份：" + path}
+		}
+	}
+
+	target := Overview{
+		Entry: Entry{ID: NewID("m-"), Title: p.Name, Kind: "overview", Scope: []string{scopeProject + p.ID}, Status: "active"},
+		Path:  filepath.Join(dataRoot, "project-overviews", p.ID+".md"),
+	}
+	if len(overviews) == 1 {
+		target = overviews[0]
+		p.Overview = &overviews[0]
+	} else if u.State == "" {
+		u.State = "進行中"
+	}
+	before := target.Entry
+	progressed := u.apply(p, &target.Entry)
+	rewritten := target.Title != before.Title || target.Body != before.Body || target.Status != before.Status
+	if (rewritten || p.Overview == nil) && u.Seen != before.Version() {
+		return p, false, ErrVersionChanged
+	}
+	if _, err := target.markdown(); err != nil {
+		return p, false, err
+	}
+
+	// 概覽最後才寫，前面失敗時重跑仍會補齊對照與每日摘要。
+	if err := p.rememberLocation(u.RuntimeRoot); err != nil {
+		return p, false, err
+	}
+	if !rewritten && p.Overview != nil && slices.Equal(target.Sources, before.Sources) {
+		return p, false, nil
+	}
+	if progressed {
+		base := filepath.Dir(filepath.Dir(target.Path)) // 本機限定的概覽，摘要也留在 private/
+		if err := recordDaily(base, p.ID, target.Title, u.Progress, u.Now); err != nil {
+			return p, false, err
+		}
+	}
+	if err := SaveEntry(target.Path, before.Version(), target.Entry); err != nil {
+		return p, false, err
+	}
+	p, err = IdentifyProject(u.RuntimeRoot, u.Dir)
+	return p, true, err
+}
+
+func (u *ProjectUpdate) validate(p *Project) error {
+	home, _ := os.UserHomeDir()
+	if home != "" && p.at.Git == "" && contains(p.Root, home) {
+		return InvalidInput("家目錄或其上層不是專案，登記後底下所有目錄都會被認成它。請在專案目錄執行或以 --dir 指定")
+	}
+	for _, field := range []*string{&u.Name, &u.Summary, &u.Progress, &u.Basis} {
+		*field = strings.TrimSpace(*field)
+		if strings.ContainsAny(*field, "\r\n") || utf8.RuneCountInString(*field) > maxFieldLength {
+			return InvalidInput(fmt.Sprintf("每個欄位限單行 %d 字內。細節與正式決策請寫在原專案文件，再以 --doc 指明來源", maxFieldLength))
+		}
+		for _, local := range []string{p.Root, p.at.Root, home} {
+			if len(local) > 1 && strings.Contains(*field, local) {
+				return InvalidInput("概覽會同步到其他設備，不可包含本機路徑。文件請以 --doc 加專案內相對路徑指明")
+			}
+		}
+	}
+	switch u.State {
+	case "已完成", "已封存":
+		if u.Basis == "" {
+			return InvalidInput(u.State + "須以 --basis 說明依據，閒置不算依據")
+		}
+		u.State += "（依據：" + u.Basis + "）"
+	case "", "進行中", "暫停":
+		if u.Basis != "" {
+			return InvalidInput("--basis 只用於已完成或已封存")
+		}
+	default:
+		return InvalidInput("狀態只能是進行中、暫停、已完成或已封存")
+	}
+	for _, document := range u.Documents {
+		if !isProjectDocument(p.Root, document) {
+			return InvalidInput("找不到專案內的文件，請提供相對於專案根目錄的路徑：" + document)
+		}
+	}
+	return nil
+}
+
+func isProjectDocument(root, document string) bool {
+	document = filepath.FromSlash(document)
+	path := filepath.Join(root, document)
+	info, err := os.Stat(path)
+	return filepath.IsLocal(document) && err == nil && info.Mode().IsRegular() && contains(root, path)
+}
+
+// resolveProject 依辨識結果與使用者的決定確定 p.ID，歸屬不明時不自行決定。
+func (u *ProjectUpdate) resolveProject(p *Project) error {
+	switch {
+	case u.ProjectID != "":
+		if _, err := FindProject(u.RuntimeRoot, u.ProjectID); err != nil {
+			return err
+		}
+		p.ID = u.ProjectID
+	case u.New && p.mapped && p.Overview != nil:
+		return &NeedsConfirmation{fmt.Sprintf(
+			"此位置已登記為 %s（%s），不重複建立。確定要拆成另一個專案時，先從本機設定的 %s 移除這個位置。",
+			p.Overview.Title, p.ID, keyProjectLocations)}
+	case u.New && !p.mapped:
+		p.ID = NewID("p-")
+	case p.ID != "":
+		return nil
+	case len(p.Candidates) > 0:
+		return &NeedsConfirmation{p.Question()}
+	default:
+		p.ID = NewID("p-")
+	}
+	p.Overview = nil
+	return nil
+}
+
+// Question 說明歸屬不明的原因與可能的專案。
+func (p *Project) Question() string {
+	return fmt.Sprintf("無法確定 %s 屬於哪個專案，不按資料夾名稱自行合併。可能是：\n  - %s\n"+
+		"使用者決定後執行 munin project-update，加上 --project <專案識別>（同一專案）或 --new（另一個專案）。",
+		p.Root, strings.Join(p.Candidates, "\n  - "))
+}
+
+// apply 將更新套用到條目，保留使用者手寫的其他行。progressed 表示進度與先前不同。
+func (u *ProjectUpdate) apply(p *Project, e *Entry) (progressed bool) {
+	if u.Name != "" {
+		e.Title = u.Name
+	}
+	if u.State != "" {
+		e.Status = "active"
+		if strings.HasPrefix(u.State, "已封存") {
+			e.Status = "archived"
+		}
+	}
+	e.Body = setField(e.Body, "簡介", u.Summary)
+	e.Body = setField(e.Body, "狀態", u.State)
+	body := setField(e.Body, "進度", u.Progress)
+	progressed = body != e.Body
+	e.Body = body
+
+	sources := p.evidence()
+	for _, document := range projectDocuments {
+		if isProjectDocument(p.Root, document) {
+			u.Documents = append(u.Documents, document)
+		}
+	}
+	for _, document := range u.Documents {
+		sources = append(sources, scopeProject+p.ID+"/"+filepath.ToSlash(filepath.Clean(filepath.FromSlash(document))))
+	}
+	e.Sources = slices.Clone(e.Sources)
+	for _, source := range sources {
+		if !slices.Contains(e.Sources, source) {
+			e.Sources = append(e.Sources, source)
+		}
+	}
+	return progressed
+}
+
+func setField(body, label, value string) string {
+	if value == "" {
+		return body
+	}
+	prefix := "- " + label + "："
+	lines := strings.Split(body, "\n")
+	for i, line := range lines {
+		if strings.HasPrefix(line, prefix) {
+			lines[i] = prefix + value
+			return strings.Join(lines, "\n")
+		}
+	}
+	return strings.TrimLeft(body+"\n"+prefix+value, "\n")
+}
+
+// recordDaily 將有變化的進度記入當日摘要，同日同專案合為一筆。只在確有進度時呼叫。
+func recordDaily(base, id, title, progress string, now time.Time) error {
+	path := filepath.Join(base, "daily", now.Format(time.DateOnly)+".md")
+	data, err := os.ReadFile(path)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	entry := Entry{ID: NewID("m-"), Title: title, Kind: "daily", Scope: []string{scopeProject + id}, Sources: []string{scopeProject + id}, Status: "active"}
+	for _, e := range ParseDocument(data).Entries() {
+		if e.Kind == "daily" && projectOf(e) == id {
+			entry = e
+			break
+		}
+	}
+	line := "- " + progress
+	if slices.Contains(strings.Split(entry.Body, "\n"), line) {
+		return nil
+	}
+	entry.Body += "\n" + line
+	return SaveEntry(path, entry.Version(), entry)
+}
