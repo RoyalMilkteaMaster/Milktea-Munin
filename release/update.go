@@ -3,6 +3,7 @@ package release
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -87,12 +88,14 @@ type UpdateOptions struct {
 }
 
 // record 描述一份上版備份。Files 有備份內容，Added 是新版才有的檔案。
+// Token 是本次更新的隨機識別，用於暫存檔名，藉此分辨哪些檔案由 Munin 建立、可以清除。
 type record struct {
 	From       string   `json:"from"`
 	To         string   `json:"to"`
 	InstallDir string   `json:"install_dir"`
 	Files      []string `json:"files"`
 	Added      []string `json:"added"`
+	Token      string   `json:"token"`
 }
 
 // Update 檢查、套用或回復版本。回傳的 State.Result 說明安裝狀態，err 為失敗原因。
@@ -227,7 +230,7 @@ func Update(o UpdateOptions) (State, error) {
 	if err != nil {
 		return finish(ResultDownloadFailed, err)
 	}
-	if err := apply(o.Executable, latest, files, store, install); err != nil {
+	if err := apply(o.Executable, r, files, store, install); err != nil {
 		if restoreErr := restore(store, applying, r); restoreErr != nil {
 			return restoreFailed(applying, r, errors.Join(err, restoreErr))
 		}
@@ -350,7 +353,7 @@ func reportedVersion(executable string) (string, error) {
 // backup 保存目前安裝的檔案。applying 只在備份完整後出現，存在即表示更新尚未完成。
 func backup(o UpdateOptions, version string, files map[string][]byte, store, install *os.Root) (record, error) {
 	executable := executableName(runtime.GOOS)
-	r := record{From: o.Version, To: version, InstallDir: filepath.Dir(o.Executable)}
+	r := record{From: o.Version, To: version, InstallDir: filepath.Dir(o.Executable), Token: rand.Text()}
 	names := append(listed(packageFiles), executable)
 	for _, name := range names {
 		if info, err := install.Lstat(name); err != nil || !info.Mode().IsRegular() || filepath.Base(o.Executable) != executable {
@@ -360,6 +363,9 @@ func backup(o UpdateOptions, version string, files map[string][]byte, store, ins
 	// 執行中的這份可能已被另一個程序更新，備份錯誤的版本會失去真正的上版。
 	if err := checkRuns(o.Executable, o.Version); err != nil {
 		return r, fmt.Errorf("安裝內容與執行中的版本不同，請重新執行：%w", err)
+	}
+	if last, err := loadBackup(o, store, previous); err == nil {
+		removeTemps(install, last) // Windows 上次更新時仍在執行而未能刪除的舊執行檔
 	}
 	const staging = applying + ".new"
 	if err := store.RemoveAll(staging); err != nil {
@@ -402,7 +408,7 @@ func backup(o UpdateOptions, version string, files map[string][]byte, store, ins
 }
 
 // apply 套用新版並確認可執行，成功後把備份轉為可回復的上版。
-func apply(executable, version string, files map[string][]byte, store, install *os.Root) error {
+func apply(executable string, r record, files map[string][]byte, store, install *os.Root) error {
 	var changes []change
 	for name, data := range files {
 		perm := os.FileMode(0o644)
@@ -417,10 +423,10 @@ func apply(executable, version string, files map[string][]byte, store, install *
 			obsolete = append(obsolete, name)
 		}
 	}
-	if err := applyChanges(install, changes, obsolete); err != nil {
+	if err := applyChanges(install, r.Token, changes, obsolete); err != nil {
 		return err
 	}
-	if err := checkRuns(executable, version); err != nil {
+	if err := checkRuns(executable, r.To); err != nil {
 		return err
 	}
 	if err := store.RemoveAll(previous); err != nil {
@@ -461,6 +467,7 @@ func restore(store *os.Root, saved string, r record) error {
 		return err
 	}
 	defer install.Close()
+	removeTemps(install, r)
 	var changes []change
 	for _, name := range r.Files {
 		source := saved + "/files/" + name
@@ -477,7 +484,7 @@ func restore(store *os.Root, saved string, r record) error {
 		}
 		changes = append(changes, change{name, data, info.Mode().Perm()})
 	}
-	if err := applyChanges(install, changes, r.Added); err != nil {
+	if err := applyChanges(install, r.Token, changes, r.Added); err != nil {
 		return err
 	}
 	return checkRuns(filepath.Join(r.InstallDir, executableName(runtime.GOOS)), r.From)
@@ -491,17 +498,17 @@ type change struct {
 
 // applyChanges 先寫好所有暫存檔，目錄不可寫或空間不足時不會留下新舊混雜的內容。
 // 執行檔最後才替換，中斷時較可能仍是原本可用的版本。
-func applyChanges(install *os.Root, changes []change, remove []string) error {
+func applyChanges(install *os.Root, token string, changes []change, remove []string) error {
 	executable := executableName(runtime.GOOS)
 	if i := slices.IndexFunc(changes, func(c change) bool { return c.name == executable }); i >= 0 {
 		last := changes[i]
 		changes = append(slices.Delete(changes, i, i+1), last)
 	}
 	for _, c := range changes {
-		defer install.Remove(c.name + newSuffix)
-		if err := writeNew(install, c.name, c.data, c.perm); err != nil {
+		if err := writeNew(install, c.name, token, c.data, c.perm); err != nil {
 			return err
 		}
+		defer install.Remove(newName(c.name, token))
 	}
 	for _, name := range remove {
 		if err := removeFile(install, name); err != nil {
@@ -509,7 +516,7 @@ func applyChanges(install *os.Root, changes []change, remove []string) error {
 		}
 	}
 	for _, c := range changes {
-		if err := commitNew(install, c.name); err != nil {
+		if err := commitNew(install, c.name, token); err != nil {
 			return err
 		}
 	}
@@ -532,42 +539,55 @@ func removeFile(install *os.Root, name string) error {
 
 // replaceFile 先寫暫存檔再更名，中斷時保留原檔。
 func replaceFile(root *os.Root, name string, data []byte, perm os.FileMode) error {
-	defer root.Remove(name + newSuffix)
-	if err := writeNew(root, name, data, perm); err != nil {
+	token := rand.Text()
+	if err := writeNew(root, name, token, data, perm); err != nil {
 		return err
 	}
-	return commitNew(root, name)
+	defer root.Remove(newName(name, token))
+	return commitNew(root, name, token)
 }
 
-const newSuffix = ".munin-new"
+func newName(name, token string) string { return name + "." + token + ".munin-new" }
+func oldName(name, token string) string { return name + "." + token + ".munin-old" }
 
-func writeNew(root *os.Root, name string, data []byte, perm os.FileMode) error {
+// removeTemps 清除該次更新留下的暫存檔，只刪除帶有其隨機識別的檔名。
+func removeTemps(install *os.Root, r record) {
+	for _, name := range slices.Concat(r.Files, r.Added) {
+		install.Remove(newName(name, r.Token))
+		install.Remove(oldName(name, r.Token))
+	}
+}
+
+// writeNew 建立暫存檔。檔名已存在時失敗，不覆寫，寫入失敗時只移除自己建立的檔案。
+func writeNew(root *os.Root, name, token string, data []byte, perm os.FileMode) error {
 	if err := root.MkdirAll(path.Dir(name), 0o755); err != nil {
 		return err
 	}
-	root.Remove(name + newSuffix) // 先前中斷留下的暫存檔
-	file, err := root.OpenFile(name+newSuffix, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	file, err := root.OpenFile(newName(name, token), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
 	_, err = file.Write(data)
-	return errors.Join(err, file.Chmod(perm), file.Sync(), file.Close())
+	if err := errors.Join(err, file.Chmod(perm), file.Sync(), file.Close()); err != nil {
+		root.Remove(newName(name, token))
+		return err
+	}
+	return nil
 }
 
-func commitNew(root *os.Root, name string) error {
-	err := root.Rename(name+newSuffix, name)
+func commitNew(root *os.Root, name, token string) error {
+	err := root.Rename(newName(name, token), name)
 	if err == nil || runtime.GOOS != "windows" {
 		return err
 	}
 	// Windows 不能覆寫執行中的檔案，但可以先把它改名。
-	old := name + ".old"
-	root.Remove(old)
+	old := oldName(name, token)
 	if root.Rename(name, old) != nil {
 		return err
 	}
-	if err := root.Rename(name+newSuffix, name); err != nil {
+	if err := root.Rename(newName(name, token), name); err != nil {
 		return errors.Join(err, root.Rename(old, name))
 	}
-	root.Remove(old) // 仍在執行時會失敗，下次更新再清除
+	root.Remove(old) // 仍在執行時會失敗，由下次更新的 removeTemps 清除
 	return nil
 }

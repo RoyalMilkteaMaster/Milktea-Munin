@@ -78,7 +78,10 @@ func installed(t *testing.T, version, updateSettings string) *user {
 	if err := os.Chmod(u.exe, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(u.install, "my-own-file.txt"), "使用者放在同一目錄的檔案\n")
+	// 使用者放在同一目錄的檔案，包含名稱近似暫存檔者，任何情況都不得改動。
+	for _, name := range []string{"my-own-file.txt", exeName + ".munin-new", exeName + ".old", skillFile + ".munin-new", skillFile + ".old"} {
+		write(t, filepath.Join(u.install, name), "使用者的 "+name+"\n")
+	}
 	execute(t, u.exe, home, 0, "memory-init")
 	write(t, filepath.Join(home, "agents-memory", "private", "note.md"), marker)
 	if err := os.Chmod(filepath.Join(home, "agents-memory", "private", "note.md"), 0o600); err != nil {
@@ -96,7 +99,8 @@ func installed(t *testing.T, version, updateSettings string) *user {
 func (u *user) privateData() map[string]string {
 	files := snapshot(u.t, u.home)
 	for name := range files {
-		if strings.HasPrefix(name, ".munin/update/") || strings.HasPrefix(name, "apps/munin/skills/") || name == "apps/munin/"+exeName {
+		if strings.HasPrefix(name, ".munin/update/") || strings.HasPrefix(name, "apps/munin/skills/new-skill/") ||
+			name == "apps/munin/"+skillFile || name == "apps/munin/"+exeName {
 			delete(files, name)
 		}
 	}
@@ -323,7 +327,7 @@ func TestResourcesFollowTheVersion(t *testing.T) {
 	serve(http.FileServer(http.Dir(fakeRelease(t, "v1.0.1", "echo v1.0.1\n",
 		map[string]string{"skills/new-skill/SKILL.md": "新增\n", skillFile: ""}))))
 	u.munin(0, "update", "--confirm", "v1.0.1")
-	if _, err := os.Stat(filepath.Dir(filepath.Join(u.install, skillFile))); err == nil || read(t, added) != "新增\n" {
+	if _, err := os.Stat(filepath.Join(u.install, skillFile)); err == nil || read(t, added) != "新增\n" {
 		t.Error("資源未隨新版增減")
 	}
 	// 新版無法使用時，保留的上版可以自行回復。
@@ -386,6 +390,12 @@ func TestInterruptedUpdateIsRecovered(t *testing.T) {
 	serve(http.FileServer(http.Dir(fakeRelease(t, "v1.0.1", fmt.Sprintf(brokenAfterInstall, "kill -9 $PPID"), nil))))
 	u.munin(-1, "update", "--confirm", "v1.0.1")
 	backup := filepath.Join(u.home, ".munin", "update", "applying", "files", exeName)
+	// 寫入暫存檔時中斷會留下帶有本次識別的檔案，恢復時一併清除。
+	var record struct{ Token string }
+	if err := json.Unmarshal([]byte(read(t, filepath.Join(u.home, ".munin", "update", "applying", "record.json"))), &record); err != nil || record.Token == "" {
+		t.Fatalf("備份沒有更新識別：%v", err)
+	}
+	write(t, u.exe+"."+record.Token+".munin-new", "寫到一半")
 	// 另一份安裝不代為處理，也不當成自己的更新。
 	wantContains(t, execute(t, filepath.Join(other, exeName), u.home, 1, "update"), "未變更", u.install)
 	wantContains(t, u.rescue(1, backup, "update", "--auto"), "中斷", "已恢復 v1.0.0")
