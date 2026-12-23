@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -46,13 +45,8 @@ func runRequirementBackup(args []string, stdout, stderr io.Writer) int {
 			return nil, err
 		}
 		o := environment.Options{
-			Location: memory.InitOptions{Home: home, RuntimeRoot: runtimeRoot, Confirmed: *confirm},
+			Location: memory.InitOptions{Home: home, RuntimeRoot: runtimeRoot, DataRoot: *dataRoot, Confirmed: *confirm},
 			Now:      now(), Scan: scanEnvironment, Mode: *mode, Profile: *profile,
-		}
-		if *dataRoot != "" {
-			if o.Location.DataRoot, err = filepath.Abs(*dataRoot); err != nil {
-				return nil, err
-			}
 		}
 		if *list != "" {
 			if o.UserList, err = os.ReadFile(*list); err != nil {

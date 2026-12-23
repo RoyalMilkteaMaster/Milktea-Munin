@@ -63,16 +63,17 @@ type Project struct {
 // IdentifyProject 判斷 dir 屬於哪個專案，不變更任何資料，不判斷存取授權。
 // 其他模組一律由此取得專案識別。名稱與位置都由路徑衍生，拆開後就認不出憑證，因此路徑含明確的憑證時為 *SecretError。
 func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
-	p, err := identifyProject(runtimeRoot, dir)
+	const next = "它在專案目錄的路徑中，請使用者更改目錄名稱後再執行"
+	entered, err := EnteredPath(dir, next)
 	if err != nil {
 		return nil, err
 	}
-	entered, err := filepath.Abs(dir)
+	p, err := identifyProject(runtimeRoot, entered)
 	if err != nil {
 		return nil, err
 	}
 	// 經連結或工作樹進入時，實際位置也要檢查。
-	if err := explicitSecret(strings.Join([]string{entered, p.Root, p.at.Git}, "\n"), "它在專案目錄的路徑中，請使用者更改目錄名稱後再執行"); err != nil {
+	if err := explicitSecret(strings.Join([]string{entered, p.Root, p.at.Git}, "\n"), next); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -446,7 +447,7 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 		}
 		data, err := os.ReadFile(full(file.name))
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, unreadableOverview(err)
 		}
 		doc, err := parseText(file.name, data)
 		if err != nil || doc.Broken() {
@@ -463,6 +464,11 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 		}
 	}
 	return overviews, broken, nil
+}
+
+// unreadableOverview 說明因讀取失敗而停止的原因與下一步。
+func unreadableOverview(err error) error {
+	return fmt.Errorf("無法確認這個專案是否已有概覽，未變更任何資料。請使用者檢查下列檔案或目錄的讀取權限，修正後再執行：%w", err)
 }
 
 func overviewOf(overviews []Overview, id string) *Overview {

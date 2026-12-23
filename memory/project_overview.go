@@ -44,6 +44,11 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	if err != nil {
 		return nil, false, err
 	}
+	for _, document := range u.Documents { // 整理後就認不出憑證，因此檢查原值
+		if err := explicitSecret(document, "它在文件的路徑中，請使用者更改檔案或目錄名稱後再執行"); err != nil {
+			return nil, false, err
+		}
+	}
 	if _, err := IdentifyProject(u.RuntimeRoot, u.Dir); err != nil { // 被擋下時連寫入鎖的檔案也不建立
 		return nil, false, err
 	}
@@ -170,7 +175,7 @@ func otherOverview(dataRoot, id, target string, exists bool) (string, error) {
 			continue // 失效的連結沒有內容
 		}
 		if err != nil {
-			return "", fmt.Errorf("無法確認這個專案在其他位置是否已有概覽，未變更任何資料。請使用者檢查下列檔案或目錄的讀取權限，修正後再執行：%w", err)
+			return "", unreadableOverview(err)
 		}
 		if slices.ContainsFunc(ParseDocument(data).Entries(), func(e Entry) bool { return ours(judge(file, e)) }) {
 			return path, nil

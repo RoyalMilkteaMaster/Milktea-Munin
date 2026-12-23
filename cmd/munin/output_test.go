@@ -127,6 +127,8 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 			check(failure, exitFailed, "未變更授權", "memory-access", "--limit", secret+"=read-only")
 			check(flags, exitUsage, "未顯示", "memory-access", "--limit", "account:x="+secret)
 			munin(t, exitOK, "memory-access", "--limit", "account:"+secret+"=read-write", "--confirm")
+			munin(t, exitOK, "memory-access", "--remove-ephemeral-dir", filepath.Join(home, "隨拋"), "--confirm") // 既有的項目可以移除
+			wantContains(t, munin(t, exitOK, "memory-access", "--list"), "隨拋工作目錄：無")
 
 			for name, more := range map[string][]string{"memory-read": nil, "memory-check": {"樣本"}, "memory-search": {"--deep", "--budget", "9000", "樣本"}} {
 				check(result, exitOK, "未提供", append([]string{name}, more...)...)
@@ -163,7 +165,7 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 			check(result, exitOK, "未提供|版本：", "project-show", "--project", f.idB)
 			check(next, exitNeedsConfirm, "登入密碼（"+f.idA+"）|概覽無法讀取或註解無法解析，不能排除是同一專案："+hidden+"|加上 --project", "project-show", "--dir", c)
 			check(id, exitUsage, hidden, "project-show", "--project", secret)
-			check(failure, exitFailed, "失敗", "project-show", "--dir", filepath.Join(home, "不存在"))
+			check(failure, exitFailed, "失敗", "project-show", "--dir", filepath.Join(projects, "不存在"))
 			check(flags, exitUsage, badWants, "project-show", bad)
 
 			check(result, exitOK, "無變化|概覽："+hidden, "project-update", "--dir", f.a)

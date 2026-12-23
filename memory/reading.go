@@ -156,7 +156,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 		sections := ParseDocument(data).sections
 		place := placeOf(file)
 		for _, section := range sections {
-			e := Entry{raw: section.raw, Status: place.Status, Level: place.Level, Scope: place.Scope}
+			e := Entry{raw: section.raw, Status: place.Status, Level: place.Level, Scope: place.Scope, afterPEM: section.afterPEM}
 			switch {
 			case section.broken:
 				if relevant(name, place.Scope) {
@@ -185,6 +185,8 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				continue
 			}
 			switch {
+			case e.unclear == unclearStatus && e.afterPEM: // 標題與識別也不提供
+				problem(name, "條目的狀態無法辨識，未當成有效內容")
 			case e.unclear == unclearStatus:
 				problem(name, "條目的狀態無法辨識，未當成有效內容："+cmp.Or(e.Title, e.ID))
 			case e.deep(): // 不是有效內容，種類與等級不影響現在的規則

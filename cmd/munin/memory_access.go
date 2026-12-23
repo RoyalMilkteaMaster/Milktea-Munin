@@ -60,10 +60,16 @@ func runMemoryAccess(args []string, stdout, stderr io.Writer) int {
 		changes = append(changes, func(s *memory.AccessSettings) { s.Ephemeral = level })
 		return nil
 	})
+	var refused error
 	editDir := func(ephemeral bool) func(string) error {
 		return func(value string) error {
 			if value == "" || strings.HasPrefix(value, "~") {
 				return errors.New("請提供完整路徑")
+			}
+			// 取消時不檢查，既有的目錄才移除得掉。解析參數的錯誤會引用原值而整行不顯示，因此之後才說明。
+			if _, err := memory.EnteredPath(value, "它在隨拋工作目錄的路徑中，請改用不含憑證的目錄"); ephemeral && err != nil {
+				refused = err
+				return nil
 			}
 			dir, err := filepath.Abs(value)
 			changes = append(changes, func(s *memory.AccessSettings) { s.SetEphemeralDir(dir, ephemeral) })
@@ -75,8 +81,12 @@ func runMemoryAccess(args []string, stdout, stderr io.Writer) int {
 	if err := flags.Parse(args); err != nil {
 		return exitUsage
 	}
-	if flags.NArg() > 0 || (*confirm && len(changes) == 0) {
+	if flags.NArg() > 0 || (*confirm && len(changes) == 0 && refused == nil) {
 		fmt.Fprintln(stderr, "--confirm 只能與變更授權的參數一起使用，其他參數見 munin memory-access -h")
+		return exitUsage
+	}
+	if refused != nil {
+		fmt.Fprintln(stderr, "輸入不符，未變更授權：", refused)
 		return exitUsage
 	}
 

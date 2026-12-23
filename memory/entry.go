@@ -44,8 +44,9 @@ type Entry struct {
 	extra map[string]json.RawMessage // 不認得的欄位，改寫時保留
 	raw   string
 
-	past    bool   // 位於歷史目錄，由 judge 判定
-	unclear string // judge 無法辨識的欄位
+	past     bool   // 位於歷史目錄，由 judge 判定
+	unclear  string // judge 無法辨識的欄位
+	afterPEM bool   // 位於同一檔案的私鑰起始標記之後，見 ParseDocument
 }
 
 // Version 回傳讀取當時的版本，之後修改欄位不影響結果。不是由檔案讀出的條目為空字串。
@@ -61,9 +62,10 @@ func (e Entry) Version() string {
 type Document struct{ sections []section }
 
 type section struct {
-	raw    string
-	entry  *Entry // nil 表示使用者手寫內容
-	broken bool   // 有 munin 註解但無法解析，視同手寫內容保留
+	raw      string
+	entry    *Entry // nil 表示使用者手寫內容
+	broken   bool   // 有 munin 註解但無法解析，視同手寫內容保留
+	afterPEM bool   // 位於私鑰起始標記之後
 }
 
 // ParseDocument 將檔案切成手寫內容與條目，不會失敗。
@@ -85,6 +87,16 @@ func ParseDocument(data []byte) *Document {
 		fence = nextFence(fence, line)
 	}
 	doc.add(bom + strings.Join(lines[start:], ""))
+	// 私鑰的每一行都可能以「## 」開頭，切開後就認不出來，因此起始標記之後的內容都視為同一份私鑰。
+	found := false
+	for i := range doc.sections {
+		s := &doc.sections[i]
+		s.afterPEM = found
+		if s.entry != nil {
+			s.entry.afterPEM = found
+		}
+		found = found || pemStart.MatchString(normalizeWidth(s.raw))
+	}
 	return doc
 }
 
@@ -323,6 +335,9 @@ func prepareEdit(dataRoot, path string, edit func(*Document) error) (write func(
 	if err := edit(doc); err != nil {
 		return nil, err
 	}
+	if err := checkPEM(path, ParseDocument(data), ParseDocument(doc.Bytes())); err != nil {
+		return nil, err
+	}
 	return func() error {
 		if string(doc.Bytes()) == string(data) {
 			return nil
@@ -332,6 +347,20 @@ func prepareEdit(dataRoot, path string, edit func(*Document) error) (write func(
 		}
 		return WriteFileAtomic(realPath(path), doc.Bytes()) // 保留使用者設定的符號連結
 	}, nil
+}
+
+// checkPEM 讓寫入與讀取一致。讀取不提供起始標記之後的內容，因此條目不能寫到那裡，
+// 也不能只移除標記，否則後面剩下的私鑰會變成一般的手寫內容。
+func checkPEM(path string, before, after *Document) error {
+	for _, s := range after.sections {
+		i := slices.IndexFunc(before.sections, func(old section) bool {
+			return strings.TrimRight(old.raw, blank) == strings.TrimRight(s.raw, blank)
+		})
+		if s.entry != nil && s.afterPEM && i < 0 || s.entry == nil && !s.afterPEM && i >= 0 && before.sections[i].afterPEM {
+			return fmt.Errorf("檔案內有 PEM 的起始標記，讀取不提供標記之後的內容，未變更。請使用者自行開啟檔案移除：%s", path) // 不寫出憑證的標示詞，否則整段訊息不顯示
+		}
+	}
+	return nil
 }
 
 // checkPrivatePath 要求 private/ 下的檔案從 private/ 起每一層都不是連結。

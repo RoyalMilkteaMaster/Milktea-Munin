@@ -2,6 +2,8 @@ package memory
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -43,6 +45,8 @@ const (
 // pemBlock 從 PEM 的起始標記到文字結束。正文與結尾沒有可靠的寫法，因此不找結尾標記，也不檢查後面的內容，寧可多遮。
 const pemBlock = `-----BEGIN(?s:.*)`
 
+var pemStart = regexp.MustCompile(`(?i)-----BEGIN`)
+
 const rewordAdvice = "若是憑證請移除。若只是說明文字，請拿掉標示詞後面的冒號、等號、箭頭，或「是、為、is」等連接詞，再執行一次"
 
 // mixed 是大小寫或數字與字母夾雜之處。隨機值到處都有，一般字詞很少，用來認出被「-」「_」隔開而沒有連續長字串的值。
@@ -50,27 +54,57 @@ const mixed = `(?:\d[a-z]|(?-i:[a-z][A-Z]))`
 
 // fixedCredential 是不需標示詞就能認出的格式，記憶與可攜需求共用這一份。
 // 開頭之後須有夠長的連續英數字或像隨機值，npm_config_userconfig、sk-learn-tutorials 這類由一般字詞組成的名稱不算。
-// sk- 後面只有一個 12 字母以上的字詞時分不出來，仍算憑證。glpat- 的值只有 20 字元，AIza 的值常含「-」「_」，因此條件較嚴。
-var fixedCredential = regexp.MustCompile(`(?i)` + pemBlock + `|://[^/\s@]+:[^/\s@]*@|\beyJ[\w-]{10,}\.` +
-	`|\b(?:(?:sk-|gh[pousr]_|github_pat_|glpat-|xox[abeprs]-)[\w-]*[a-z0-9]{16,}|(?:npm_|hf_|AKIA)[a-z0-9]{16,}` +
-	`|sk-[a-z0-9]{12,}(?:[^\w-]|$)|sk-[\w-]*` + mixed + `[\w-]{8,}` + mixed +
+// glpat- 的值只有 20 字元，AIza 的值常含「-」「_」，因此條件較嚴。路徑整理會把網址的「//」變成「/」，因此不限斜線數量。sk- 見 skKey。
+var fixedCredential = regexp.MustCompile(`(?i)` + pemBlock + `|:/+[^/\s@]+:[^/\s@]*@|\beyJ[\w-]{10,}\.` +
+	`|\b(?:(?:gh[pousr]_|github_pat_|glpat-|xox[abeprs]-)[\w-]*[a-z0-9]{16,}|(?:npm_|hf_|AKIA)[a-z0-9]{16,}` +
 	`|glpat-(?:[\w-]{10,}` + mixed + `|` + mixed + `[\w-]{10,})|(?-i:AIza)[\w-]{12,})` +
 	`|bearer(?:\s+|` + closing + `(?:` + assign + `|is|are|was|是|為|为)` + opening + `)(?:\S*\d|[A-Za-z0-9._~+/=-]{16,})`)
 
-// HasFixedCredential 表示文字含固定格式的憑證，不含只靠標示詞判斷的情況。
-func HasFixedCredential(text string) bool { return fixedCredential.MatchString(normalizeWidth(text)) }
+// skValue 是 sk- 開頭的值，第二組是已知前段之後的部分。ant- 後面只認 api03 這類短代號，否則值的第一段會被當成前段。
+var skValue = regexp.MustCompile(`(?i)\bsk-((?:proj-|lf-|ant-[a-z]{1,8}\d{0,2}-)?([\w-]*))`)
 
-// explicit 是一律拒絕的情況。有標示詞時，第一個群組是標示詞。
+var (
+	skShape = regexp.MustCompile(`(?i)\d|[a-z]{16}|[a-f]{8}(?:-[a-f]{4}){3}-[a-f]{12}`)
+	skMixed = regexp.MustCompile(`[a-z][A-Z]|[A-Z]{2}[a-z]`)
+)
+
+// skKey 找出第一個 sk- 開頭的金鑰。值的寫法太多，因此反過來認一般名稱：已知前段之後未滿 12 字元，或以「-」「_」分開的每一段都是未滿 16 字母的英文字詞才放行。
+// 其餘含數字、任一段達 16 字母、UUID 的排列，以及達 16 字元且有一段夾雜大小寫的，都算金鑰。
+// 只有一段的也算，它與一般長字詞分不出來，寧可多拒。
+func skKey(text string) []int {
+	for from := 0; ; {
+		m := skValue.FindStringSubmatchIndex(text[from:])
+		if m == nil {
+			return nil
+		}
+		value, rest := text[from+m[2]:from+m[3]], text[from+m[4]:from+m[5]]
+		if len(rest) >= 12 && (skShape.MatchString(value) || len(value) >= 16 && skMixed.MatchString(value) || !strings.ContainsAny(rest, "-_")) {
+			return []int{from + m[0], from + m[1]}
+		}
+		from += m[1]
+	}
+}
+
+// HasFixedCredential 表示文字含固定格式的憑證，不含只靠標示詞判斷的情況。
+func HasFixedCredential(text string) bool {
+	text = normalizeWidth(text)
+	return fixedCredential.MatchString(text) || skKey(text) != nil
+}
+
+const fixedReason = "內容符合私鑰等 PEM 區塊、存取代碼、Bearer 或含密碼網址的固定格式"
+
+// explicit 是一律拒絕的情況。find 回傳相符的位置，有標示詞時，第一個群組是標示詞。
 // 拿掉連接符號後仍會成為 Bearer 固定格式的寫法列在第一項，避免給出行不通的改寫建議。
 var explicit = []struct {
-	pattern      *regexp.Regexp
+	find         func(string) []int
 	reason, next string
 }{
-	{fixedCredential, "內容符合私鑰等 PEM 區塊、存取代碼、Bearer 或含密碼網址的固定格式", "請移除後再執行"},
-	{regexp.MustCompile(`(?i)(` + secretLabel + `)` + secretSuffix + closing + assign + opening + value),
+	{fixedCredential.FindStringSubmatchIndex, fixedReason, "請移除後再執行"},
+	{skKey, fixedReason, "請移除後再執行"},
+	{regexp.MustCompile(`(?i)(` + secretLabel + `)` + secretSuffix + closing + assign + opening + value).FindStringSubmatchIndex,
 		"%s後面以冒號、等號或箭頭指定了值", rewordAdvice},
 	// 以文字連接時，值含數字或加上引號才算明確，例如「密碼是 123」。「是否」不是指定值。
-	{regexp.MustCompile(`(?i)(` + secretLabel + `)` + secretSuffix + closing + `(?:is|are|was|是|為|为)\s*(?:["'` + "`" + `「『“‘]\S|(?:[^\s否]\S*)?\d)`),
+	{regexp.MustCompile(`(?i)(` + secretLabel + `)` + secretSuffix + closing + `(?:is|are|was|是|為|为)\s*(?:["'` + "`" + `「『“‘]\S|(?:[^\s否]\S*)?\d)`).FindStringSubmatchIndex,
 		"%s後面以「是、為、is」等連接詞接上含數字或引號的值", rewordAdvice},
 }
 
@@ -98,17 +132,30 @@ func CheckSecret(text string, notSecret bool) error {
 func explicitSecret(text, next string) *SecretError {
 	text = normalizeWidth(text)
 	for _, e := range explicit {
-		if m := e.pattern.FindStringSubmatch(text); m != nil {
+		if m := e.find(text); m != nil {
 			if next == "" {
 				next = e.next
 			}
-			if len(m) > 1 {
-				return &SecretError{fmt.Sprintf(e.reason, quoteWord(m[1])), next}
+			if len(m) > 2 {
+				return &SecretError{fmt.Sprintf(e.reason, quoteWord(text[m[2]:m[3]])), next}
 			}
 			return &SecretError{e.reason, next}
 		}
 	}
 	return nil
+}
+
+// EnteredPath 將命令收到的路徑轉為完整路徑。整理會消去「..」與它前面的目錄，之後就認不出憑證，因此先檢查原值。
+// 整理後的結果由使用它的功能再檢查一次。next 是被拒時的下一步。
+func EnteredPath(path, next string) (string, error) {
+	entered := path
+	if filepath.Clean(path) == "." { // 目前的工作目錄也是輸入
+		entered, _ = os.Getwd()
+	}
+	if err := explicitSecret(entered, next); err != nil {
+		return "", err
+	}
+	return filepath.Abs(path)
 }
 
 // Hidden 取代不能輸出的文字。
@@ -127,7 +174,7 @@ func MaskSecrets(text string) string {
 	hits := map[int]int{} // 行號對應該行最先相符的位置
 	for _, e := range explicit {
 		for from := 0; from < len(normal); {
-			at := e.pattern.FindStringIndex(normal[from:])
+			at := e.find(normal[from:])
 			if at == nil {
 				break
 			}
@@ -165,7 +212,10 @@ func (e StoredEntry) Withheld() string {
 	if err == nil {
 		err = explicitSecret(e.Path, "")
 	}
-	if err == nil {
+	switch {
+	case e.afterPEM: // 識別也在標記之後，不列出
+		return "有內容在私鑰等 PEM 的起始標記之後，任何參數都不能放行，未提供。請告知使用者自行開啟檔案移除，不要代為開啟或轉述"
+	case err == nil:
 		return ""
 	}
 	what := "有內容"

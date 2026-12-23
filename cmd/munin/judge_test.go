@@ -515,10 +515,11 @@ func TestProjectUpdateExplainsWhatItCannotConfirm(t *testing.T) {
 		"可同步的概覽與本機限定的檔案": {"private/notes.md", false, exitFailed},
 		"可同步的概覽與整個本機限定":  {"private", false, exitFailed},
 		"可同步的概覽與可同步的檔案":  {"decisions/a.md", false, exitOK},
+		"標準目錄內的其他檔案":     {"private/project-overviews/other.md", false, exitFailed}, // F12
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newReadFixture(t)
-			for _, file := range []string{"decisions/a.md", "private/notes.md"} {
+			for _, file := range []string{"decisions/a.md", "private/notes.md", "private/project-overviews/other.md"} {
 				write(t, filepath.Join(f.library, filepath.FromSlash(file)), "樣本\n")
 			}
 			version := seen(t, f.a)
@@ -537,6 +538,9 @@ func TestProjectUpdateExplainsWhatItCannotConfirm(t *testing.T) {
 				t.Skip("這個環境無法模擬沒有讀取權限")
 			}
 			out := munin(t, c.code, "project-update", "--dir", f.a, "--seen", version, "--progress", "下一步")
+			if name == "標準目錄內的其他檔案" {
+				wantContains(t, munin(t, exitFailed, "project-show", "--dir", f.a), "無法確認", "讀取權限", path)
+			}
 			os.Chmod(path, info.Mode())
 			if c.code == exitOK {
 				return

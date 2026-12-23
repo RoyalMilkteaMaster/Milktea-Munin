@@ -34,16 +34,10 @@ func runMemoryInit(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "失敗：", err)
 		return exitFailed
 	}
-	options := memory.InitOptions{Home: home, RuntimeRoot: runtimeRoot, Confirmed: *confirm}
-	if *dataRoot != "" {
-		if strings.HasPrefix(*dataRoot, "~") {
-			fmt.Fprintln(stderr, "請提供完整路徑，~ 未被展開：", *dataRoot)
-			return exitUsage
-		}
-		if options.DataRoot, err = filepath.Abs(*dataRoot); err != nil {
-			fmt.Fprintln(stderr, "失敗：", err)
-			return exitFailed
-		}
+	options := memory.InitOptions{Home: home, RuntimeRoot: runtimeRoot, DataRoot: *dataRoot, Confirmed: *confirm}
+	if strings.HasPrefix(*dataRoot, "~") {
+		fmt.Fprintln(stderr, "請提供完整路徑，~ 未被展開：", *dataRoot)
+		return exitUsage
 	}
 
 	report, err := memory.Init(options)

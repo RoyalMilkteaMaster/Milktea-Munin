@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -20,11 +21,12 @@ var fixedCredentials = []string{
 	"ghp_abcdefghijklmnop", "gho_abcdefghijklmnop", "github_pat_abcdefghijklmnop", "glpat-abcdefghijklmnop",
 	"xoxb-abcdefghijklmnop", "xoxe-abcdefghijklmnop", "sk-abcdefghijkl", "npm_abcdefghijklmnop", "hf_abcdefghijklmnop",
 	"AKIA" + "ABCDEFGHIJKLMNOP", "AIzaabcdefghijklmnop", "eyJhbGciOiJIUzI1NiJ9.e30.x",
-	"https://u:pw@example.invalid/x", "https://u:@example.invalid/x", "Bearer abc123", "Ｂearer\u200b abc123",
+	"https://u:pw@example.invalid/x", "https://u:@example.invalid/x", "https:/u:pw@example.invalid/x", "Bearer abc123", "Ｂearer\u200b abc123",
 	// 前段之後才是長字串，或值含「-」「_」而沒有連續 16 個英數字。
 	"sk-" + "a1b2c3d4e5f60718293a4b5c6d7e8f90", "sk-proj-" + "abcdefghijklmnop", "sk-proj-" + "aB3dE5f_gH7jK9m-nP2qR4s_tU6vW8x",
 	"sk-ant-api03-" + "Zx9Cv8Bn7Mq-aS6dF5gH4j_kL3qW2eR1t", "sk-or-v1-" + "0a1b2c3d4e5f60718293a4b5c6d7e8f9", "sk-aB3dE5f_gH7jK9m-nP2qR4",
 	"sk-lf-" + "0a1b2c3d-4e5f-4a7b-8c9d-0e1f2a3b4c5d", "glpat-" + "aB3dE5f_gH7jK9m-nP2q", "glpat-" + "abcdefgh_ijk-lmnop3Q", "glpat-" + "aQ-bcdefgh_ijklmnopq", "AIza" + "SyaB3dE5f_gH7jK9m-nP2qR4s_tU6vW8xY0",
+	"sk-lf-" + "bdca4512-eca1-4235-9112-bacde9754921", "sk-lf-" + "bdcaefab-ecab-cdef-abcd-bacdefabcdef", "sk-aBcDeFgH_iJkLm-NoPqRs", // 夾雜處不同、沒有數字
 	"ghs_1234567_" + "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9", "github_pat_" + "11ABCDEFG0abcdefghijkl_mnopqrstuvwxyz", "xoxb-" + "123456789012-1234567890123-aB3dE5fgH7jK9mnP2qR4sTuV",
 }
 
@@ -32,7 +34,7 @@ var fixedCredentials = []string{
 var ordinaryNames = []string{
 	"npm_config_cache", "npm_config_userconfig", "HF_HUB_ENABLE_HF_TRANSFER", "hf_home", "glpat-", "sk-learn", "https://example.invalid/a@b", "task-management-overview",
 	"sk-learn-tutorials", "sk-web-app", "sk-learn-visualization", "sk-visualization-tools", "sk-Learn-Web-App", "sk-learn_model_zoo",
-	"sk-proj-" + "management-dashboard", "sk-learn-2024-tutorials", "sk-learn-python3-notes", "sk-image-3d-viewer", "sk-MyWebApp-notes",
+	"sk-proj-" + "management-dashboard", "sk-MyWebApp-notes", "sk-learn-API-docs", "SK-123", "sk-v2", "sk-learn-v2",
 	"ghr_runner_config_file", "GHO_IMPORT_SETTINGS", "github_pat_rotation_schedule", "glpat-rotation-schedule", "xoxb-rotation-schedule",
 	"akiachak-school-site", "aizawa-lab-website",
 }
@@ -60,6 +62,116 @@ func TestFixedCredentialsAreTheSameEverywhere(t *testing.T) {
 			newMemory(t)
 			remember(t, exitOK, preference("例", text)...)
 		})
+	}
+}
+
+func checkFixed(t *testing.T, text string, want bool) {
+	t.Helper()
+	if got := memory.HasFixedCredential(text); got != want {
+		t.Errorf("%q 判定為 %v，預期 %v", text, got, want)
+	}
+}
+
+// 路徑整理會把網址的「//」變成「/」，因此含帳號密碼的網址不論有幾個斜線都算。冒號後面沒有「帳號:密碼@」的一般寫法不算。
+func TestURLCredentialsWithAnyNumberOfSlashes(t *testing.T) {
+	for _, text := range []string{
+		"https:/u:pw@example.invalid/x", "https://u:pw@example.invalid/x", "https:///u:pw@example.invalid/x", "https://////u:pw@example.invalid",
+		"https:/u:@example.invalid/x", "postgres:/u:pw@db", "/srv/https:/u:pw@example.invalid/x", "位置：https:/u:pw@example.invalid", "https：／u：pw＠example.invalid",
+	} {
+		checkFixed(t, text, true)
+	}
+	for _, text := range []string{
+		"C:/Users/name/a.txt", `C:\Users\name`, "C:/data:/data", "D:/a:b", "/usr/bin:/opt/bin:/srv/bin", "12:30", "2026-01-02T09:00:00", "key: value", "key:/value", "key:/a:b",
+		"https:/example.invalid/x", "https://example.invalid:8080/x", "https:/example.invalid/a@b", "https:/u@example.invalid/x",
+		"git@example.invalid:/srv/a.git", "git@example.invalid:team/a.git", "12:30 聯絡 a@example.invalid", "C:/a:b 聯絡 a@example.invalid",
+	} {
+		checkFixed(t, text, false)
+	}
+}
+
+// B22：sk- 與已知前段之後未滿 12 字元時放行，達 12 字元才依結構判斷，偏向拒絕。
+// 每一段都是未滿 16 字母的英文字詞才放行。除了兩張表，另由結構隨機產生樣本。
+func TestSkKeysAreJudgedByStructure(t *testing.T) {
+	check := func(text string, want bool) {
+		t.Helper()
+		checkFixed(t, text, want)
+	}
+	fronts := []string{"", "proj-", "lf-", "ant-admin-", "ant-api03-"}
+	for _, name := range []string{
+		"bdca4512-eca1-4235-9112-bacde9754921", "bdcaefab-ecab-cdef-abcd-bacdefabcdef", "BDCAEFAB-ECAB-CDEF-ABCD-BACDEFABCDEF", // UUID
+		"learn-2024-tutorials", "learn-python3-notes", "image-3d-viewer", "or-v1-abcdef", "learn-abcd_1", "1-abcdefghij", // 含數字
+		"abcdefghijklmnop", "learn-abcdefghijklmnop", "abcdefghijklmnop-learn", "learn-internationalization", // 達 16 字母
+		"aBcDeFgHiJ-kLmNoP", "learn-tutorials-aBc", "ABCdefgh_IJKlmnop", // 夾雜大小寫且達 16 字元
+		"abcdefghijkl", "a1b2c3d4e5f6", "visualization", // 只有一段
+	} {
+		for _, front := range fronts {
+			check("sk-"+front+name, true)
+		}
+	}
+	for _, name := range []string{"123", "v2", "learn-v2", "learn_v2", "a1", "a1b2c3d4e5f", "ab12-cd34-e", "aBcDeFgHiJk", "abcdefghijk", "learn", "web-app", "-", ""} { // 未滿 12 字元
+		for _, front := range fronts {
+			check("sk-"+front+name, false)
+			check("SK-"+strings.ToUpper(front+name), false)
+		}
+	}
+	for _, name := range []string{"learn-tutorials", "learn-visualization", "visualization-tools", "Learn-Web-App-Tutorials",
+		"learn-abcdefghijklmno", "learn_model_zoo", "learn-API-docs", "management-dashboard"} {
+		for _, front := range fronts[:4] { // ant-api03- 本身含數字，達 12 字元就算
+			check("sk-"+front+name, false)
+		}
+	}
+	check("sk-MyWebApp-notes", false)
+	check("sk-ant-"+"bdcaefab-ecab-cdef-abcd-bacdefabcdef", true) // 值的第一段不會被當成前段而略過
+	check("sk-ant-"+"a1b2c3d4e5f6a7-abcd", true)
+	check("task-2024-planning-notes", false) // sk- 不在字詞開頭
+	// 放行的名稱後面仍要檢查，而且只遮蔽金鑰所在的行。
+	if got, want := memory.MaskSecrets("sk-v2\n名稱：sk-"+"a1b2c3d4e5f6\nsk-learn"), "sk-v2\n名稱："+memory.Hidden+"\nsk-learn"; got != want {
+		t.Errorf("遮蔽結果為 %q，預期 %q", got, want)
+	}
+	for _, part := range []string{"aB", "ABc"} { // 夾雜處在任何位置都算，總長 16 字元起
+		for size, want := range map[int]bool{15: false, 16: true} {
+			for at := range size - len(part) + 1 {
+				check("sk-"+strings.Repeat("-", at)+part+strings.Repeat("-", size-len(part)-at), want)
+			}
+		}
+	}
+
+	rnd := rand.New(rand.NewSource(10))
+	pick := func(from string, n int) string {
+		b := make([]byte, n)
+		for i := range b {
+			b[i] = from[rnd.Intn(len(from))]
+		}
+		return string(b)
+	}
+	const lower, upper, digits = "abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789"
+	word := func() string { // 全小寫、全大寫或首字大寫
+		n := 1 + rnd.Intn(15)
+		return []string{pick(lower, n), pick(upper, n), pick(upper, 1) + pick(lower, n-1)}[rnd.Intn(3)]
+	}
+	words := func() string {
+		text := word()
+		for range 1 + rnd.Intn(4) {
+			text += pick("-_", 1) + word()
+		}
+		return text
+	}
+	insert := func(text, part string) string {
+		at := rnd.Intn(len(text) + 1)
+		return text[:at] + part + text[at:]
+	}
+	for range 5000 {
+		name := words()
+		front := fronts[rnd.Intn(4)]
+		check("sk-"+front+name, false)
+		check("sk-"+front+insert(name, pick(digits, 1)), len(name)+1 >= 12)
+		check("sk-"+name+"-"+pick(lower+upper, 16+rnd.Intn(30)), true)
+		check("sk-"+name+"_"+pick(lower, 1)+pick(upper, 1)+pick(lower, 1)+pick(upper, 11), true)
+		hex := []string{"abcdef", "ABCDEF", "abcdef0123456789"}[rnd.Intn(3)]
+		uuid := pick(hex, 8) + "-" + pick(hex, 4) + "-" + pick(hex, 4) + "-" + pick(hex, 4) + "-" + pick(hex, 12)
+		check("sk-"+uuid, true)
+		check("sk-"+name+"-"+uuid, true)
+		check("sk-"+pick(lower+upper+digits+"-_", 22+rnd.Intn(80)), true) // 一般隨機值
 	}
 }
 
@@ -287,7 +399,10 @@ func TestNoInputIsDerivedOrSavedUnchecked(t *testing.T) {
 		"project-show": nil, "project-update": nil,
 	}
 	option := regexp.MustCompile(`(?m)^  -([a-z-]+) \S`) // 沒有值的開關不列入
-	for kind, secret := range map[string]string{"私鑰": "-----BEGIN " + "PRIVATE KEY-----\nU1lOVEh/VElDVEVTVA==", "標示詞": "password=U1lOVEh/VElDVEVTVA"} {
+	for kind, secret := range map[string]string{
+		"私鑰": "-----BEGIN " + "PRIVATE KEY-----\nU1lOVEh/VElDVEVTVA==", "標示詞": "password=U1lOVEh/VElDVEVTVA",
+		"整理後消失": "-----BEGIN " + "PRIVATE KEY-----\nU1lOVEh/../VElDVEVTVA==", "整理後改變": "https://u:VElDVEVTVA@example.invalid/x",
+	} {
 		// 測試名稱會成為暫存目錄的路徑，不含憑證標示詞才不會影響結果。
 		t.Run(kind, func(t *testing.T) {
 			for name := range commands {
@@ -333,6 +448,9 @@ func TestNoInputIsDerivedOrSavedUnchecked(t *testing.T) {
 				t.Chdir(work)
 				for _, try := range tries {
 					check(append([]string{name}, try...))
+				}
+				if filepath.Clean(secret) != secret {
+					continue // 工作目錄是整理過的路徑，見 TestPathsAreCheckedAsEntered
 				}
 				t.Chdir(filepath.Join(work, secret)) // 沒有指定路徑時使用目前的工作目錄
 				check(append([]string{name}, args...))
@@ -395,6 +513,126 @@ func TestRefusedPathsExplainWhy(t *testing.T) {
 	other := newUser(t)
 	wantContains(t, memoryInit(t, exitUsage, "--data-root", filepath.Join(secret, "庫"), "--confirm"), "輸入不符", "未變更", "任何參數都不能放行")
 	wantSame(t, map[string]string{}, snapshot(t, other))
+}
+
+// B12：「..」經整理後，憑證就認不出來。所有路徑都先以收到的原值檢查，被拒時不變更任何資料。
+func TestPathsAreCheckedAsEntered(t *testing.T) {
+	const begin = "-----BEGIN " + "PRIVATE KEY-----\nU1lOVEh"
+	for kind, secret := range map[string]string{
+		"上層目錄": begin + "/../VElDVEVTVA==", "網址": "https://u:VElDVEVTVA@example.invalid/x", "單斜線的網址": "https:/u:VElDVEVTVA@example.invalid/x",
+	} {
+		t.Run(kind, func(t *testing.T) {
+			home := newUser(t)
+			t.Setenv("MUNIN_EPHEMERAL", "0")
+			work := newProject(t, t.TempDir(), "甲")
+			// 整理後的位置都存在，檢查失效時命令會成功並保存。
+			write(t, filepath.Join(work, "docs", secret), "文件\n")
+			if os.MkdirAll(filepath.Join(work, secret), 0o700) != nil || os.MkdirAll(filepath.Join(work, begin), 0o700) != nil {
+				t.Skip("檔案系統不接受這個名稱")
+			}
+			refused := func(code int, args ...string) {
+				t.Helper()
+				before := snapshot(t, home)
+				out := munin(t, code, args...)
+				wantContains(t, out, "任何參數都不能放行", "它在")
+				wantLacks(t, out, "U1lO", "VElD", "既有概覽或當日摘要")
+				wantSame(t, before, snapshot(t, home))
+			}
+			t.Chdir(work)
+			refused(exitUsage, "memory-init", "--data-root", secret, "--confirm")
+			newMachine(t)
+			t.Setenv("HOME", home)
+			refused(exitFailed, "requirement-backup", "--data-root", secret, "--confirm")
+			refused(exitFailed, "requirement-setup", "--data-root", secret, "--confirm")
+
+			memoryInit(t, exitOK)
+			for _, dir := range []string{secret, work + "/" + secret} {
+				refused(exitUsage, "project-show", "--dir", dir)
+				refused(exitUsage, "project-update", "--dir", dir)
+				refused(exitUsage, "memory-access", "--ephemeral-dir", dir, "--confirm")
+			}
+			t.Chdir(filepath.Join(work, "docs"))
+			refused(exitUsage, "project-update", "--doc", secret)
+			t.Chdir(work + "/" + secret) // 環境提供的工作目錄可能沒有整理過
+			for _, args := range [][]string{{"project-show"}, {"project-update"}, {"project-update", "--dir", "./"}, {"memory-access", "--ephemeral-dir", "."}} {
+				refused(exitUsage, args...)
+			}
+		})
+	}
+}
+
+// B12：私鑰的每一行都以「## 」開頭時會被切成不同條目。起始標記之後的內容以整個檔案判斷，都不提供。
+func TestNothingAfterThePEMMarkerIsRead(t *testing.T) {
+	const begin, ask = "-----BEGIN " + "PRIVATE KEY-----", "先向使用者說明"
+	key := begin + "\n## U1lOVEhF\n## VElDVEVT\nVEhFVElD\n## -----END PRIVATE KEY-----\n"
+	for name, start := range map[string]string{
+		"手寫標題": "## " + key, "手寫正文": "## 部署\n" + key, "條目正文": lesson(50, "red", "部署", `"global"`, key),
+		"全形": "## 部署\n" + strings.Replace(key, "-----BEGIN", "－－－－－ＢＥ\u200bＧＩＮ", 1), "檔案標題": "# 說明 " + key,
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, file := range []string{"lessons/red/x.md", "RULES.md", "private/lessons/red/x.md"} {
+				f := newReadFixture(t)
+				f.add(t, file, "## 之前的部署\n先備份\n\n"+start+
+					lesson(51, "red", "之後的部署", `"global"`, "先通知")+
+					strings.Replace(lesson(52, "red", "SURBRVJST1I", `"global"`, "狀態錯誤"), `"active"`, `"actve"`, 1))
+				before := snapshot(t, f.home)
+				for _, args := range [][]string{{"memory-read"}, {"memory-check", "部署"}, {"memory-search", "部署"},
+					{"memory-search", "U1lOVEhF"}, {"memory-search", "--deep", "VEhFVElD"}, {"memory-search", "SURBRVJST1I"}} {
+					out := munin(t, exitOK, args...)
+					wantContains(t, out, file+"：", ask)
+					wantLacks(t, out, "SURB", "U1lO", "VElD", "VEhF", "先通知", "狀態錯誤", "m-0000000000000033", "[紅燈] 之後")
+					if args[len(args)-1] == "部署" {
+						wantContains(t, out, "必讀的紅燈教訓未提供")
+					}
+				}
+				if name != "檔案標題" { // 不是二級標題，與前一段是同一筆
+					wantContains(t, munin(t, exitOK, "memory-search", "之前的部署"), "之前的部署", "先備份")
+				}
+				wantSame(t, before, snapshot(t, f.home))
+			}
+		})
+	}
+
+	t.Run("專案概覽", func(t *testing.T) {
+		f := newReadFixture(t)
+		path := filepath.Join(f.library, "project-overviews", f.idA+".md")
+		data, _ := os.ReadFile(path)
+		write(t, path, "## 筆記\n"+key+string(data))
+		before := snapshot(t, f.home)
+		for _, out := range []string{munin(t, exitOK, "project-show", "--dir", f.a), munin(t, exitFailed, "project-update", "--dir", f.a, "--seen", seen(t, f.a), "--summary", "新簡介"), munin(t, exitOK, "memory-read")} {
+			wantContains(t, out, "起始標記", f.idA)
+			wantLacks(t, out, "U1lO", "甲簡介")
+		}
+		wantSame(t, before, snapshot(t, f.home))
+	})
+
+	// 寫入與讀取一致：不回報已保存卻讀不到，也不因改寫而讓剩下的私鑰變成可以讀取。
+	t.Run("寫入", func(t *testing.T) {
+		f := newReadFixture(t)
+		f.add(t, "PREFERENCES.md", item(60, "登入", "preference", `"global"`, "active", "", begin+"\nU1lOVEhF"))
+		target := []string{"--basis", "requested", "--id", "m-000000000000003c", "--body", "改用管理員"}
+		version := func() string {
+			data, _ := os.ReadFile(filepath.Join(f.library, "PREFERENCES.md"))
+			entries := memory.ParseDocument(data).Entries()
+			return entries[len(entries)-1].Version()
+		}
+		before := snapshot(t, f.home)
+		wantContains(t, remember(t, exitFailed, preference("新的", "正文")...), "起始標記", "未變更", "PREFERENCES.md")
+		wantSame(t, before, snapshot(t, f.home))
+		last := version()
+		f.add(t, "PREFERENCES.md", "## VElDVEVT\n")
+		before = snapshot(t, f.home)
+		wantContains(t, remember(t, exitFailed, append(target, "--seen", last)...), "起始標記", "未變更")
+		wantSame(t, before, snapshot(t, f.home))
+
+		path := filepath.Join(f.library, "PREFERENCES.md")
+		data, _ := os.ReadFile(path)
+		write(t, path, strings.Replace(string(data), "## VElDVEVT\n", "", 1))
+		remember(t, exitOK, append(target, "--seen", version())...) // 沒有其他內容時，可以用新內容取代
+		remember(t, exitOK, preference("新的", "正文")...)
+		wantContains(t, munin(t, exitOK, "memory-search", "登入"), "改用管理員")
+		wantContains(t, munin(t, exitOK, "memory-search", "新的"), "正文")
+	})
 }
 
 // 手動寫進概覽或當日摘要的憑證，project-show 不顯示，project-update 不沿用也不留下部分變更。
