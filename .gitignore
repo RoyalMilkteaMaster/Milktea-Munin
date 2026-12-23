@@ -1,0 +1,35 @@
+# Private planning examples and local development records
+/docs/planning/*.local.md
+/docs/work/
+
+# User data accidentally placed inside the public checkout
+/agents-memory/
+/.munin/
+/private/
+.env
+.env.*
+!.env.example
+/.claude/settings.local.json
+*.key
+*.p12
+*.pfx
+
+# Local state, logs and caches
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.log
+/logs/
+/cache/
+/temporary/
+
+# Compiled programs and release staging
+/munin
+/munin.exe
+/bin/
+/dist/
+*.test
+coverage.out
