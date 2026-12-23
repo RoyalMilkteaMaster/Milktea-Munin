@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -387,6 +388,62 @@ func TestClaudeArgumentsCannotWidenAccess(t *testing.T) {
 	ephemeral.env = append(ephemeral.env, memory.EphemeralEnv+"=1")
 	ephemeral.run(munin, exitFailed, "memory-read")
 	refused(personal, "受限")
+}
+
+// 隨拋對話首次存取就改填識別時，仍須記在偵測到的對話，否則遺失標識後會恢復授權。
+func TestClaudeEphemeralChatIsRecordedDespiteArguments(t *testing.T) {
+	u, munin := connected(t)
+	u.remember(syntheticRule)
+	chat := func(id string, env ...string) *claudeUser {
+		c := u.inClaude("")
+		c.env = append(append(c.env, "CLAUDE_CODE_SESSION_ID="+id), env...)
+		return c
+	}
+	marked := memory.EphemeralEnv + "=1"
+	claims := [][]string{
+		{}, {"--conversation", "another"}, {"--ai", "codex"}, {"--ai", "codex", "--conversation", "another"},
+		{"--conversation", "another", "--ai", "Claude"}, {"--account", "codex/work", "--ai", "codex", "--environment", "none", "--conversation", "another"},
+	}
+	u.run(munin, exitOK, "memory-access", "--ephemeral", "isolated")
+	for i, claim := range claims {
+		id, read := "isolated-"+strconv.Itoa(i), append([]string{"memory-read"}, claim...)
+		for _, out := range []string{
+			chat(id, marked).run(munin, exitFailed, read...),
+			chat(id).run(munin, exitFailed, "memory-read"),
+			chat(id).run(munin, exitFailed, read...),
+		} {
+			if strings.Contains(out, "合成資料") {
+				t.Errorf("%v 取得記憶：%s", claim, out)
+			}
+		}
+	}
+	// 放寬設定後，記錄過的對話維持原等級，沒有記錄的對話不受影響。
+	u.run(munin, exitOK, "memory-access", "--ephemeral", "read-only", "--confirm")
+	chat("isolated-3").run(munin, exitFailed, "memory-read")
+	chat("fresh").run(munin, exitOK, "memory-read")
+
+	// 首次存取改填帳號與環境，紀錄仍包含偵測到的帳號與環境限制，之後放寬也不恢復。
+	forged := []string{"memory-read", "--ai", "codex", "--account", "codex/home", "--environment", "none", "--conversation", "another"}
+	for i, target := range []string{"account:claude/default", "environment:" + environment.Current()} {
+		id := "limited-" + strconv.Itoa(i)
+		u.run(munin, exitOK, "memory-access", "--limit", target+"=isolated")
+		chat(id, marked).run(munin, exitFailed, forged...)
+		u.run(munin, exitOK, "memory-access", "--limit", target+"=read-write", "--confirm")
+		chat(id).run(munin, exitFailed, "memory-read")
+		chat(id).run(munin, exitFailed, forged...)
+	}
+
+	// 被啟動的 AI 若限制更嚴，只影響它自己，不寫到啟動它的對話。
+	u.run(munin, exitOK, "memory-access", "--limit", "account:codex/work=isolated")
+	nested := []string{"memory-access", "--ai", "codex", "--account", "codex/work", "--conversation", "nested"}
+	wantContains(t, chat("outer", marked).run(munin, exitOK, nested...), "目前授權：isolated")
+	wantContains(t, chat("outer").run(munin, exitOK, "memory-access"), "目前授權：read-only")
+
+	// 平台沒有提供對話識別時才由參數補充。
+	u.run(munin, exitOK, "memory-access", "--ephemeral", "isolated")
+	unknown := []string{"memory-access", "--conversation", "supplied"}
+	wantContains(t, chat("", marked).run(munin, exitOK, unknown...), "目前授權：isolated")
+	wantContains(t, chat("").run(munin, exitOK, unknown...), "目前授權：isolated")
 }
 
 // 初始化、設定中心與實際授權使用同一個判斷，否則不會引導使用者接入。
