@@ -549,3 +549,61 @@ func TestFailedCheckIsRetriedSooner(t *testing.T) {
 		t.Errorf("成功檢查後一天內重複檢查：%s", out)
 	}
 }
+
+// 備份紀錄的識別缺少或無效時，不得用它推算檔名去清除或寫入。
+func TestBackupWithoutValidTokenDeletesNothing(t *testing.T) {
+	store := func(u *user, name string) string { return filepath.Join(u.home, ".munin", "update", name) }
+	for reason, token := range map[string]any{
+		"缺少":   nil,
+		"空字串":  "",
+		"可預測":  "backup",
+		"長度不足": strings.Repeat("A", 25),
+		"字元無效": strings.Repeat("a", 26),
+		"含路徑":  "/../my",
+	} {
+		t.Run(reason, func(t *testing.T) {
+			for action, run := range map[string]func(*user) string{
+				"回復": func(u *user) string { u.munin(0, "update", "--rollback"); return "v1.0.0" },
+				"中斷恢復": func(u *user) string {
+					if err := os.Rename(store(u, "previous"), store(u, "applying")); err != nil {
+						t.Fatal(err)
+					}
+					u.munin(1, "update")
+					return "v1.0.0"
+				},
+				"再次更新": func(u *user) string {
+					serve(http.FileServer(http.Dir(published(t, "v1.1.0"))))
+					u.munin(0, "update", "--confirm", "v1.1.0")
+					return "v1.1.0"
+				},
+			} {
+				u := updated(t)
+				path := filepath.Join(store(u, "previous"), "record.json")
+				var record map[string]any
+				if err := json.Unmarshal([]byte(read(t, path)), &record); err != nil {
+					t.Fatal(err)
+				}
+				record["token"] = token
+				if token == nil {
+					delete(record, "token")
+					token = ""
+				}
+				data, _ := json.Marshal(record)
+				write(t, path, string(data))
+				for _, name := range []string{exeName, skillFile} {
+					for _, suffix := range []string{".munin-new", ".munin-old"} {
+						// 含路徑的識別會指向 my.munin-new 這類同層檔案。
+						target := filepath.Join(u.install, filepath.FromSlash(name+"."+token.(string)+suffix))
+						write(t, target, "使用者的檔案\n")
+					}
+				}
+				u.private = u.privateData()
+				version := run(u)
+				u.wantVersion(version)
+				if t.Failed() {
+					t.Fatalf("%s時改動了使用者檔案", action)
+				}
+			}
+		})
+	}
+}

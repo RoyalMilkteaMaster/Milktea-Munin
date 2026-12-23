@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -44,6 +45,9 @@ const (
 	applying      = "applying" // 尚未完成的更新，內含完整備份
 	previous      = "previous" // 可回復的上一版
 )
+
+// tokenPattern 是 rand.Text 的格式：至少 26 個 base32 字元。
+var tokenPattern = regexp.MustCompile(`^[A-Z2-7]{26,}$`)
 
 var errBusy = errors.New("另一個更新正在進行")
 
@@ -451,6 +455,9 @@ func loadBackup(o UpdateOptions, store *os.Root, saved string) (record, error) {
 	}
 	if err := json.Unmarshal(data, &r); err != nil {
 		return r, err
+	}
+	if !tokenPattern.MatchString(r.Token) {
+		r.Token = rand.Text() // 無法證明哪些暫存檔由 Munin 建立，改用新識別，不清除任何既有檔案
 	}
 	current, rescue := filepath.Dir(o.Executable), filepath.Join(store.Name(), saved, "files")
 	_, missing := os.Stat(r.InstallDir)
