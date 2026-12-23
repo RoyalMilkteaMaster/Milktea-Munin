@@ -157,6 +157,30 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 			check(failure, exitUsage, "輸入不符", "project-update", "--dir", f.a, "--doc", filepath.Join(home, "x.md"))
 			check(flags, exitUsage, badWants, "project-update", bad)
 
+			note, chats := filepath.Join(home, "匯入.md"), filepath.Join(home, "對話")
+			write(t, note, "- 樣本筆記\n- 樣本 "+secret+"\n")
+			claudeChat(t, chats, 1, f.a, said{"user", "2026-01-02", "樣本對話"}, said{"user", "2026-01-02", "樣本 " + secret})
+			allowNote := []string{"memory-import-source", "--allow", "document", "--path", note}
+			check(next, exitNeedsConfirm, "由你本人授權|"+hidden, allowNote...)
+			check(result, exitOK, "已授權|"+hidden, append(allowNote, "--source-account", secret, "--confirm")...)
+			check(where, exitOK, hidden, "memory-import-source")
+			check(failure, exitUsage, "輸入不符", "memory-import-source", "--remove", secret)
+			check(flags, exitUsage, "未顯示", "memory-import-source", bad)
+			allow(t, "claude-sessions", chats)
+			check(result, exitOK, "樣本筆記|全部疑似含憑證 1 項|新增或更新 1 個對話", "memory-import")
+			check(failure, exitUsage, "輸入不符", "memory-import", "--from", secret)
+			check(flags, exitUsage, "未顯示", "memory-import", bad)
+			_, items := waiting(t)
+			applyNote := []string{"memory-import-apply", "--item", items[0][0]}
+			check(failure, exitUsage, "任何參數都不能放行", append(applyNote, asPreference("global", "樣本", secret)...)...)
+			check(id, exitUsage, "輸入不符", "memory-import-apply", "--item", secret, "--skip")
+			check(result, exitOK, "已保存", append(applyNote, asPreference("global", "匯入樣本", "匯入內容")...)...)
+			check(flags, exitUsage, "未顯示", "memory-import-apply", bad)
+			chat := regexp.MustCompile(`claude-chat:[0-9a-f]{16}`).FindString(readFile(t, filepath.Join(f.library, "history", "2026-01.md")))
+			check(result, exitOK, "樣本對話|1 則訊息疑似含憑證", "memory-history", chat)
+			check(failure, exitUsage, "輸入不符", "memory-history", secret)
+			check(flags, exitUsage, "未顯示", "memory-history", bad)
+
 			// 記憶庫不見時，錯誤訊息帶有完整路徑。
 			if err := os.Rename(f.library, f.library+"-moved"); err != nil {
 				t.Fatal(err)
@@ -166,6 +190,7 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 				append([]string{"memory-write"}, preference("甲", "乙")...),
 				{"memory-write", "--basis", "requested", "--id", cleanID, "--seen", cleanVersion, "--body", "乙"},
 				{"project-show"}, {"project-update"},
+				{"memory-import"}, append(allowNote, "--confirm"), append(applyNote, "--skip"), {"memory-history", chat},
 			} {
 				check(failure, exitFailed, hidden, args...)
 			}

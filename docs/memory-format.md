@@ -8,7 +8,7 @@
 |---|---|
 | Runtime Root | 預設為家目錄下的 `.munin/`，可用環境變數 `MUNIN_RUNTIME_ROOT` 指定完整路徑 |
 | Data Root | 記在 `.munin/config.json` 的 `data_root`，必須是完整路徑。首次使用預設為家目錄下的 `agents-memory/`，程式以 `memory.ConnectedDataRoot` 取得 |
-| `config.json` | 各模組共用的 JSON 物件，各用自己的鍵，改寫時保留不認得的鍵。`memory_enabled` 表示已啟用 Memory，`keeper` 見 [Keeper](keeper.md)，`environment` 見[可攜需求格式](environment-format.md)，`connected_accounts` 是已接入的平台設定目錄與帳號識別的對照。只有 `data_root` 時，表示其他功能使用同一位置，Memory 尚未啟用。改寫一律經過 `memory.UpdateConfig`，它會取得跨程序鎖 |
+| `config.json` | 各模組共用的 JSON 物件，各用自己的鍵，改寫時保留不認得的鍵。`memory_enabled` 表示已啟用 Memory，`keeper` 見 [Keeper](keeper.md)，`environment` 見[可攜需求格式](environment-format.md)，`connected_accounts` 是已接入的平台設定目錄與帳號識別的對照，`import_sources` 是使用者授權的匯入來源，見[匯入](memory-import.md)。只有 `data_root` 時，表示其他功能使用同一位置，Memory 尚未啟用。改寫一律經過 `memory.UpdateConfig`，它會取得跨程序鎖 |
 | 可攜工作環境需求 | Data Root 的 `environment/`，格式見[可攜需求格式](environment-format.md) |
 
 初始化只建立 `MEMORY.md`、`USER.md`、`PREFERENCES.md`、`RULES.md` 與排除 `/private/` 的 `.gitignore`。其他分類在有內容時才建立。檔案為 UTF-8，須容許使用者手動編輯及 CRLF 換行。
@@ -34,7 +34,7 @@
 | `id` | 穩定識別，`m-` 加 16 位隨機十六進位字元。改標題、正文或搬移檔案都不變 |
 | `kind` | `profile`、`preference`、`rule`、`decision`、`lesson`、`overview`、`daily`、`history` |
 | `scope` | 適用範圍陣列，須全部符合才適用。`global` 或 `project:`、`domain:`、`environment:`、`ai:` 加識別值。不寫入本機路徑 |
-| `sources` | 來源陣列，格式為 `類型:識別`，例如 `user:日期` |
+| `sources` | 來源陣列，格式為 `類型:識別`，例如 `user:日期`。匯入的來源為 `類型:雜湊@版本`，見[增量紀錄](memory-import.md#增量紀錄) |
 | `status` | `active`、`pending`（待確認）、`archived` |
 | `level`、`reason`、`time`、`exceptions` | 教訓專用。`level` 為 `red`、`orange` 或 `yellow` |
 | `replaces` | 只用於 `pending`。採用後要更新的條目識別，沒有時表示採用後成為新條目。見 [記憶寫入](memory-write.md) |

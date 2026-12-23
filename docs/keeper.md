@@ -23,7 +23,7 @@
 | `import` | `native-memory-import`、`history-index`、`progress-summary` | `1mo` | `1w` | `1d` |
 | `tidy` | `tool-inventory`、`orca-config-check`、`skills-update-check`、`memory-dedupe`†、`memory-conflicts`†、`lesson-review`†、`memory-expiry`† | `3mo` | `1mo` | `1w` |
 
-† 共用整理，只由管理電腦執行。其他工作由各設備自行處理。
+† 共用整理，只由管理電腦執行。其他工作由各設備自行處理。匯入工作的範圍見[匯入](memory-import.md#keeper)。
 
 各組可自訂間隔：正整數加 `h`、`d`、`w` 或 `mo`，最短 `1h`。月份依日曆計算，目標月份沒有該日時取最後一天。
 

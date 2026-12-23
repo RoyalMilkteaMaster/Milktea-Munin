@@ -26,7 +26,7 @@ func (f *fakeSchedule) Install(keeper.Entry) error     { f.installed = true; ret
 func (f *fakeSchedule) Remove(string) error            { f.installed = false; return nil }
 func (f *fakeSchedule) Installed(string) (bool, error) { return f.installed, nil }
 
-// settingsUser 建立隔離的使用者，排程以替代品取代。
+// settingsUser 建立隔離的使用者，排程以替代品取代，維護工作由各測試以 provideJob 登記。
 func settingsUser(t *testing.T) (home string, schedule *fakeSchedule) {
 	t.Helper()
 	home, schedule = newUser(t), &fakeSchedule{}
@@ -34,7 +34,9 @@ func settingsUser(t *testing.T) (home string, schedule *fakeSchedule) {
 	t.Chdir(home)
 	original := keeperSchedulers
 	keeperSchedulers = func() []keeper.Scheduler { return []keeper.Scheduler{schedule} }
-	t.Cleanup(func() { keeperSchedulers = original })
+	jobs := keeperJobs
+	keeperJobs = map[string]keeper.Job{}
+	t.Cleanup(func() { keeperSchedulers, keeperJobs = original, jobs })
 	return home, schedule
 }
 

@@ -1,0 +1,501 @@
+package memory
+
+import (
+	"bufio"
+	"bytes"
+	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+// sourceItem 是來源中可獨立追溯的一項：一筆原生記憶、文件的一段，或一個對話。
+type sourceItem struct {
+	id    string // 類型:雜湊，不含路徑與原文。對話依平台的對話識別，在各設備相同
+	stamp string // 對話檔案的大小。檔案只會附加，大小相同時不需重讀
+
+	title, place string // place 是所在的標題，供使用者辨識
+	text         string // 對話以外的正文
+	time         time.Time
+
+	conversation string
+	dirs         []string // 工作目錄，不明時為空
+	side         bool     // 由另一個對話派出的子代理
+	messages     []message
+}
+
+type message struct {
+	user bool
+	text string
+	time time.Time
+	pos  int64 // 在來源中的位置，只會增加，用來只處理新增的部分
+}
+
+// sourceReader 讀取一個來源。各格式只負責解析，授權、範圍與去敏由 importScan 處理。
+type sourceReader struct {
+	source ImportSource
+	tag    string
+	roots  []string               // 已登記專案的位置
+	own    func(path string) bool // 屬於 Munin 自己的資料
+	skip   func(id, stamp string) bool
+	yield  func(sourceItem)
+
+	unreadable, unknown int // 無法讀取，以及沒有可辨識內容的檔案
+}
+
+func shortHash(parts ...string) string {
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\n")))
+	return hex.EncodeToString(sum[:8])
+}
+
+// files 列出目錄內的一般檔案，不跟隨連結。
+func (r *sourceReader) files(match func(rel string) bool, read func(path, rel string)) error {
+	return filepath.WalkDir(realPath(r.source.Path), func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if path == realPath(r.source.Path) {
+				return err
+			}
+			r.unreadable++
+			return nil
+		}
+		if rel, _ := filepath.Rel(realPath(r.source.Path), path); d.Type().IsRegular() && match(filepath.ToSlash(rel)) {
+			read(path, filepath.ToSlash(rel))
+		}
+		return nil
+	})
+}
+
+func (r *sourceReader) readText(path string) (text string, modified time.Time, ok bool) {
+	if r.own(path) { // 平台的記憶檔可能是連到記憶庫的連結
+		return "", time.Time{}, false
+	}
+	info, err := os.Stat(path)
+	if err == nil && info.Mode().IsRegular() {
+		data, readErr := os.ReadFile(path)
+		if readErr == nil && utf8.Valid(data) {
+			return toLF(strings.TrimPrefix(string(data), "\ufeff")), info.ModTime(), true
+		}
+	}
+	r.unreadable++
+	return "", time.Time{}, false
+}
+
+var (
+	frontmatter    = regexp.MustCompile(`(?s)\A---\n(.*?)\n---(?:\n|\z)`)
+	originSession  = regexp.MustCompile(`(?m)^\s*originSessionId:\s*["']?([\w-]+)`)
+	frontmatterKey = regexp.MustCompile(`(?m)^(name|description):\s*["']?(.*?)["']?\s*$`)
+	siblingLink    = regexp.MustCompile(`\]\(([^)\s]+\.md)\)`)
+	pathSeparators = regexp.MustCompile(`[^A-Za-z0-9]`)
+)
+
+// readClaudeMemory 讀取 projects/<專案>/memory/。有 frontmatter 的檔案是一項，其他依段落與清單分項。
+func readClaudeMemory(r *sourceReader) error {
+	match := func(rel string) bool {
+		parts := strings.Split(rel, "/")
+		return len(parts) > 2 && parts[1] == "memory" && strings.EqualFold(filepath.Ext(rel), ".md")
+	}
+	return r.files(match, func(path, rel string) {
+		text, modified, ok := r.readText(path)
+		if !ok {
+			return
+		}
+		item := sourceItem{time: modified, dirs: r.projectOfFolder(strings.Split(rel, "/")[0])}
+		head := frontmatter.FindStringSubmatch(text)
+		if head == nil {
+			// 索引只指向同目錄的檔案，內容由那些檔案提供。
+			r.notes(item, path, text, func(note string) bool {
+				link := siblingLink.FindStringSubmatch(note)
+				if link == nil {
+					return false
+				}
+				_, err := os.Stat(filepath.Join(filepath.Dir(path), filepath.FromSlash(link[1])))
+				return err == nil
+			})
+			return
+		}
+		for _, field := range frontmatterKey.FindAllStringSubmatch(head[1], -1) {
+			item.place = cmp.Or(item.place, field[2])
+		}
+		if session := originSession.FindStringSubmatch(head[1]); session != nil {
+			item.conversation = session[1]
+		}
+		item.id, item.text = r.tag+":"+shortHash(realPath(path)), strings.Trim(text[len(head[0]):], blank)
+		r.yield(item)
+	})
+}
+
+// projectOfFolder 由已登記的專案反推平台的資料夾名稱。名稱本身無法還原路徑，不符時視為不明。
+func (r *sourceReader) projectOfFolder(folder string) []string {
+	for _, root := range r.roots {
+		if pathSeparators.ReplaceAllString(root, "-") == folder {
+			return []string{root}
+		}
+	}
+	return nil
+}
+
+// readCodexMemory 只讀整理後的 MEMORY.md，其他檔案是它的摘要或整理前的素材。
+func readCodexMemory(r *sourceReader) error {
+	path := filepath.Join(r.source.Path, "MEMORY.md")
+	if _, err := os.Stat(path); err != nil {
+		return err
+	}
+	if text, modified, ok := r.readText(path); ok {
+		r.notes(sourceItem{time: modified}, path, text, nil)
+	}
+	return nil
+}
+
+func readDocument(r *sourceReader) error {
+	info, err := os.Stat(r.source.Path)
+	if err != nil {
+		return err
+	}
+	if ext := strings.ToLower(filepath.Ext(r.source.Path)); info.IsDir() || ext != ".md" && ext != ".txt" {
+		return errors.New("指定文件須為 .md 或 .txt 檔案")
+	}
+	if text, modified, ok := r.readText(r.source.Path); ok {
+		r.notes(sourceItem{time: modified, dirs: []string{filepath.Dir(realPath(r.source.Path))}}, r.source.Path, frontmatter.ReplaceAllString(text, ""), nil)
+	}
+	return nil
+}
+
+var (
+	muninSection = regexp.MustCompile(`(?s)` + regexp.QuoteMeta(GuidanceMarker) + `.*?(?:<!-- munin:end -->|\z)`)
+	listItem     = regexp.MustCompile(`^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?`)
+	headingLine  = regexp.MustCompile(`^(#{1,6})\s+(.*?)\s*#*\s*$`)
+)
+
+// notes 將 Markdown 依標題、段落與最上層清單分項。識別含所在標題與內容，
+// 因此加入或移動其他項目不影響既有項目，相同文字在不同標題下仍是不同情境。
+func (r *sourceReader) notes(base sourceItem, path, text string, ignore func(string) bool) {
+	var headings, block []string
+	flush := func() {
+		note := strings.Trim(strings.Join(block, "\n"), blank)
+		note = note[len(listItem.FindString(note)):]
+		block = nil
+		if !strings.ContainsFunc(note, func(c rune) bool { return unicode.IsLetter(c) || unicode.IsDigit(c) }) || ignore != nil && ignore(note) {
+			return
+		}
+		item := base
+		item.place, item.text = strings.Join(slices.DeleteFunc(slices.Clone(headings), func(h string) bool { return h == "" }), " > "), note
+		item.id = r.tag + ":" + shortHash(realPath(path), item.place, gist(note))
+		r.yield(item)
+	}
+	fence := ""
+	for line := range strings.SplitSeq(muninSection.ReplaceAllString(text, ""), "\n") {
+		if fence == "" {
+			indented := strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")
+			inList := len(block) > 0 && listItem.MatchString(block[0])
+			if h := headingLine.FindStringSubmatch(line); h != nil {
+				flush()
+				for len(headings) < len(h[1]) {
+					headings = append(headings, "")
+				}
+				headings = append(headings[:len(h[1])-1], h[2])
+				continue
+			}
+			switch blankLine := strings.TrimSpace(line) == ""; {
+			case blankLine && inList: // 清單項目可包含空行後縮排的內容
+			case blankLine, listItem.MatchString(line), inList && !indented && strings.TrimSpace(block[len(block)-1]) == "":
+				flush()
+			}
+		}
+		fence = nextFence(fence, line)
+		block = append(block, line)
+	}
+	flush()
+}
+
+// gist 是比對重複內容用的文字，不分大小寫、空白與結尾標點。
+func gist(text string) string {
+	return strings.TrimRight(strings.ReplaceAll(foldText(text), " ", ""), "。.；;")
+}
+
+const uuidPattern = `[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}`
+
+var (
+	claudeSession = regexp.MustCompile(`^[^/]+/(` + uuidPattern + `)\.jsonl$`)
+	codexSession  = regexp.MustCompile(`(?:^|/)rollout-[^/]*?(` + uuidPattern + `)\.jsonl$`)
+	reminder      = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>`)
+	injected      = regexp.MustCompile(`^(?:<[A-Za-z][\w-]*[\s>]|# AGENTS\.md instructions|Caveat: The messages below)`)
+)
+
+// sessions 逐一讀取每個對話一檔的 JSONL。平台還在寫入時，最後一行可能不完整，留到下次。
+func (r *sourceReader) sessions(name *regexp.Regexp, line func(item *sourceItem, data []byte, add func(message))) error {
+	match := func(rel string) bool { return name.MatchString(rel) }
+	return r.files(match, func(path, rel string) {
+		conversation := name.FindStringSubmatch(rel)[1]
+		item := sourceItem{conversation: conversation, id: r.tag + ":" + shortHash(strings.ToLower(conversation))}
+		info, err := os.Stat(path)
+		if err != nil {
+			r.unreadable++
+			return
+		}
+		if item.stamp = strconv.FormatInt(info.Size(), 10); r.skip(item.id, item.stamp) {
+			return
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			r.unreadable++
+			return
+		}
+		defer file.Close()
+		in, pos := bufio.NewReaderSize(file, 1<<16), int64(0)
+		for {
+			data, err := in.ReadBytes('\n')
+			if err != nil {
+				if err != io.EOF {
+					r.unreadable++
+					return
+				}
+				break
+			}
+			pos += int64(len(data))
+			line(&item, data, func(m message) {
+				m.pos = pos
+				item.add(m)
+			})
+		}
+		if len(item.messages) == 0 {
+			r.unknown++
+		}
+		if !item.side {
+			r.yield(item)
+		}
+	})
+}
+
+// add 加入一則訊息，略過平台注入的內容。
+func (i *sourceItem) add(m message) {
+	m.text = strings.Trim(reminder.ReplaceAllString(toLF(m.text), ""), blank)
+	if m.text == "" || m.user && injected.MatchString(m.text) {
+		return
+	}
+	if last := len(i.messages) - 1; last >= 0 && i.messages[last].user == m.user && i.messages[last].text == m.text {
+		return // Codex 可能以兩種紀錄保存同一則
+	}
+	i.messages = append(i.messages, m)
+}
+
+func (i *sourceItem) addDir(dir string) {
+	if dir != "" && !slices.Contains(i.dirs, dir) {
+		i.dirs = append(i.dirs, dir)
+	}
+}
+
+func readClaudeSessions(r *sourceReader) error {
+	return r.sessions(claudeSession, func(item *sourceItem, data []byte, add func(message)) {
+		var line struct {
+			Type, Timestamp, CWD          string
+			Summary, AITitle, CustomTitle string
+			IsMeta, IsSidechain           bool
+			IsCompactSummary              bool
+			Message                       struct{ Content json.RawMessage }
+		}
+		if json.Unmarshal(data, &line) != nil {
+			return
+		}
+		item.addDir(line.CWD)
+		item.title = cmp.Or(line.CustomTitle, line.AITitle, item.title, line.Summary)
+		if (line.Type == "user" || line.Type == "assistant") && !line.IsMeta && !line.IsSidechain && !line.IsCompactSummary {
+			add(message{user: line.Type == "user", text: contentText(line.Message.Content), time: parseTime(line.Timestamp)})
+		}
+	})
+}
+
+func readCodexSessions(r *sourceReader) error {
+	return r.sessions(codexSession, func(item *sourceItem, data []byte, add func(message)) {
+		var line struct{ Type, Timestamp string }
+		if json.Unmarshal(data, &line) != nil {
+			return
+		}
+		var payload struct {
+			Payload struct {
+				Type, Role, CWD string
+				Message         string
+				Content, Source json.RawMessage
+			}
+		}
+		switch line.Type {
+		case "session_meta", "turn_context", "response_item", "event_msg":
+			if json.Unmarshal(data, &payload) != nil {
+				return
+			}
+		}
+		p, at := payload.Payload, parseTime(line.Timestamp)
+		item.addDir(p.CWD)
+		item.side = item.side || line.Type == "session_meta" && bytes.HasPrefix(p.Source, []byte("{"))
+		switch {
+		case line.Type == "event_msg" && p.Type == "user_message":
+			add(message{true, p.Message, at, 0})
+		case line.Type == "response_item" && p.Type == "message" && (p.Role == "user" || p.Role == "assistant"):
+			add(message{p.Role == "user", contentText(p.Content), at, 0})
+		}
+	})
+}
+
+// contentText 只取文字，不取工具輸出、思考與附件。Munin 命令的結果因此不會匯回。
+func contentText(raw json.RawMessage) string {
+	var text string
+	if json.Unmarshal(raw, &text) == nil {
+		return text
+	}
+	var blocks []struct{ Type, Text string }
+	if json.Unmarshal(raw, &blocks) != nil {
+		return ""
+	}
+	var parts []string
+	for _, b := range blocks {
+		if slices.Contains([]string{"text", "input_text", "output_text"}, b.Type) {
+			parts = append(parts, b.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
+func parseTime(text string) time.Time {
+	t, _ := time.Parse(time.RFC3339, text)
+	return t
+}
+
+// export 逐一解析匯出檔的 JSON 陣列，不把整份檔案留在記憶體。
+// shortcut: 匯出檔每次都重新解析，單檔大到執行變慢時再比照對話檔記錄大小。
+func (r *sourceReader) export(read func(raw json.RawMessage) (sourceItem, bool)) error {
+	paths := []string{r.source.Path}
+	if info, err := os.Stat(r.source.Path); err != nil {
+		return err
+	} else if info.IsDir() {
+		if paths, _ = filepath.Glob(filepath.Join(r.source.Path, "conversations*.json")); len(paths) == 0 {
+			return errors.New("目錄內沒有 conversations.json")
+		}
+	}
+	for _, path := range paths {
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		if magic, _ := bufio.NewReader(file).Peek(2); bytes.Equal(magic, []byte("PK")) {
+			return errors.New("匯出檔是 ZIP，請由使用者解壓後指定 conversations.json")
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		in := json.NewDecoder(file)
+		if start, err := in.Token(); err != nil || start != json.Delim('[') {
+			return errors.New("內容不是可辨識的匯出格式")
+		}
+		for in.More() {
+			var raw json.RawMessage
+			if err := in.Decode(&raw); err != nil {
+				return errors.New("匯出檔不完整或格式不符")
+			}
+			item, ok := read(raw)
+			if !ok || len(item.messages) == 0 {
+				r.unknown++
+				continue
+			}
+			// 位置取自訊息時間，重新匯出後仍相同。時間相同或缺少時依序遞增。
+			for i := range item.messages {
+				m := &item.messages[i]
+				if !m.time.IsZero() {
+					m.pos = m.time.UnixMilli()
+				}
+				if m.pos = max(m.pos, 1); i > 0 {
+					m.pos = max(m.pos, item.messages[i-1].pos+1)
+				}
+			}
+			item.id = r.tag + ":" + shortHash(strings.ToLower(item.conversation))
+			r.yield(item)
+		}
+	}
+	return nil
+}
+
+func readClaudeExport(r *sourceReader) error {
+	return r.export(func(raw json.RawMessage) (item sourceItem, ok bool) {
+		var chat struct {
+			UUID, Name string
+			Messages   []struct {
+				Text, Sender string
+				Content      json.RawMessage
+				Created      string `json:"created_at"`
+			} `json:"chat_messages"`
+		}
+		if json.Unmarshal(raw, &chat) != nil || chat.UUID == "" {
+			return item, false
+		}
+		item.conversation, item.title = chat.UUID, chat.Name
+		for _, m := range chat.Messages {
+			if m.Sender == "human" || m.Sender == "assistant" {
+				item.add(message{m.Sender == "human", cmp.Or(m.Text, contentText(m.Content)), parseTime(m.Created), 0})
+			}
+		}
+		return item, true
+	})
+}
+
+func readChatGPTExport(r *sourceReader) error {
+	type node struct {
+		Parent  string
+		Message *struct {
+			Author  struct{ Role string }
+			Created float64 `json:"create_time"`
+			Content struct {
+				Type  string `json:"content_type"`
+				Parts []json.RawMessage
+			}
+			Metadata struct {
+				Hidden bool `json:"is_visually_hidden_from_conversation"`
+			}
+		}
+	}
+	return r.export(func(raw json.RawMessage) (item sourceItem, ok bool) {
+		var chat struct {
+			ID, Title    string
+			Conversation string `json:"conversation_id"`
+			Current      string `json:"current_node"`
+			Mapping      map[string]node
+		}
+		if json.Unmarshal(raw, &chat) != nil || cmp.Or(chat.Conversation, chat.ID) == "" {
+			return item, false
+		}
+		item.conversation, item.title = cmp.Or(chat.Conversation, chat.ID), chat.Title
+		var branch []node // 只取目前的分支，由最後一則往回走
+		for id := chat.Current; id != "" && len(branch) <= len(chat.Mapping); id = chat.Mapping[id].Parent {
+			branch = append(branch, chat.Mapping[id])
+		}
+		for _, n := range slices.Backward(branch) {
+			m := n.Message
+			if m == nil || m.Metadata.Hidden || m.Author.Role != "user" && m.Author.Role != "assistant" || m.Content.Type != "text" && m.Content.Type != "multimodal_text" {
+				continue
+			}
+			var parts []string
+			for _, part := range m.Content.Parts {
+				var text string
+				if json.Unmarshal(part, &text) == nil {
+					parts = append(parts, text)
+				}
+			}
+			at := time.Time{}
+			if m.Created > 0 {
+				at = time.UnixMilli(int64(m.Created * 1000))
+			}
+			item.add(message{m.Author.Role == "user", strings.Join(parts, "\n"), at, 0})
+		}
+		return item, true
+	})
+}

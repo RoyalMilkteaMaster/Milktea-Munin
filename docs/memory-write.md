@@ -33,7 +33,7 @@ munin memory-policy --strategy manual     調整寫入策略，--density 調整�
 | `balanced` | 1000 字 | 另存為 `pending`，集中決定 |
 | `full` | 不限 | 另存為 `pending`，集中決定 |
 
-設定依專案、本機、全域、產品預設取值，鍵為 `write_strategy` 與 `write_density`。
+設定依專案、本機、全域、產品預設取值，鍵為 `write_strategy` 與 `write_density`。`memory_sources` 設為 `import` 時，`handoff` 與 `inferred` 一律待確認。匯入的內容另依[匯入設定](memory-import.md#設定)判斷，極簡密度下待確認的候選也會另存。
 
 ## 結果
 

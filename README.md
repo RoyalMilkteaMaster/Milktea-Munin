@@ -95,6 +95,10 @@ CLAUDE_CONFIG_DIR=<另一個設定目錄> ~/.munin/app/munin claude-install --co
 
 命令許可、限制、移除方式與實測範圍見 [ai-platforms/claude/README.md](ai-platforms/claude/README.md)。
 
+## 匯入既有記憶
+
+可以請 AI「把原生記憶匯入 Munin」。每個來源都由你逐一授權，預設只為過去的對話建立索引，需要時才讀取原文。支援的來源都依公開格式實作，尚未以真實資料驗證。
+
 ## 資料與隱私
 
 | 位置 | 內容 |
