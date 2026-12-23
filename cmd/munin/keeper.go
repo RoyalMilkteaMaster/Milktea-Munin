@@ -15,6 +15,9 @@ import (
 // keeperJobs 由各執行模組在自己的檔案以 init() 登記，工作名稱見 keeper.Tasks。
 var keeperJobs = map[string]keeper.Job{}
 
+// keeperSchedulers 供測試替換系統排程。
+var keeperSchedulers = keeper.SystemSchedulers
+
 func init() {
 	commands["keeper-run"] = command{"由排程喚醒，處理到期且有變動的維護工作", runKeeperRun}
 	commands["keeper-status"] = command{"查看 Keeper 的設定、排程與各項工作狀態", runKeeperStatus}
@@ -39,7 +42,7 @@ func newKeeper(runtimeRoot string) (*keeper.Keeper, error) {
 		return nil, err
 	}
 	return &keeper.Keeper{
-		RuntimeRoot: runtimeRoot, Program: program, Schedulers: keeper.SystemSchedulers(), Jobs: keeperJobs, Now: time.Now,
+		RuntimeRoot: runtimeRoot, Program: program, Schedulers: keeperSchedulers(), Jobs: keeperJobs, Now: time.Now,
 	}, nil
 }
 

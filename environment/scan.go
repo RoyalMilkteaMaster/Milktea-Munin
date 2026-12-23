@@ -230,18 +230,12 @@ type exitError struct{ code int }
 func (e *exitError) Error() string { return fmt.Sprintf("查詢失敗，結束碼 %d", e.code) }
 
 func powershell(script string) ([]byte, error) {
-	name := "powershell.exe"
-	if _, err := exec.LookPath(name); err != nil {
-		name = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" // WSL 可設定不帶入 Windows 的 PATH
-	}
-	path, err := exec.LookPath(name)
-	if err != nil {
-		return nil, errAbsent
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	command := exec.CommandContext(ctx, path, "-NoProfile", "-NonInteractive", "-Command",
-		`$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; Set-Location $env:SystemRoot; `+script)
+	command, err := powershellCommand(ctx, script)
+	if err != nil {
+		return nil, err
+	}
 	command.WaitDelay = time.Second
 	out, err := command.Output()
 	var exit *exec.ExitError
@@ -254,6 +248,19 @@ func powershell(script string) ([]byte, error) {
 		err = &exitError{exit.ExitCode()}
 	}
 	return bytes.TrimPrefix(out, []byte("\ufeff")), err
+}
+
+func powershellCommand(ctx context.Context, script string) (*exec.Cmd, error) {
+	name := "powershell.exe"
+	if _, err := exec.LookPath(name); err != nil {
+		name = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" // WSL 可設定不帶入 Windows 的 PATH
+	}
+	path, err := exec.LookPath(name)
+	if err != nil {
+		return nil, errAbsent
+	}
+	return exec.CommandContext(ctx, path, "-NoProfile", "-NonInteractive", "-Command",
+		`$ErrorActionPreference = 'Stop'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; Set-Location $env:SystemRoot; `+script), nil
 }
 
 // mountedPath 把 Windows 路徑轉成 WSL 路徑。

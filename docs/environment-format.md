@@ -9,7 +9,8 @@
 | 共用需求 | `<Data Root>/environment/common/requirements.yaml` | 可同步 |
 | 個別清單 | `<Data Root>/environment/profiles/<名稱>.yaml`，有差異時才建立 | 可同步 |
 | 本機基準 | `<Runtime Root>/environment/baseline.json`，含日期、已安裝版本、位置與各來源盤點結果 | 只留本機 |
-| 清單選擇 | `<Runtime Root>/config.json` 的 `environment` 鍵，例如 `{"mode":"layered","profile":"laptop"}`。有此鍵表示已使用過環境備份 | 只留本機 |
+| 清單選擇 | `<Runtime Root>/config.json` 的 `environment` 鍵，例如 `{"mode":"layered","profile":"laptop"}`。有此鍵表示已使用過環境備份或建置 | 只留本機 |
+| 建置紀錄 | `<Runtime Root>/environment/setup.json`，含上次未勾選、本人回報已完成與失敗的項目。是否已安裝一律以重新盤點為準 | 只留本機 |
 
 ## 需求檔案
 
@@ -81,6 +82,42 @@ keep: [npm:synthetic-tool]              # 本機已移除或改變，但需求�
 - 各環境的來源不同，或只有部分適用環境的來源改變時，必須指明 `source`。要分別保存，第二筆使用自己的 `id`，並把原識別放入 `aliases`。
 - 同一項可以同時列在 `items` 與 `keep`：依 `items` 修改需求，不採用本機的變動。
 - 沒有寫到的待決項目維持待決，下次會再列出。任何一項不合格時全部不套用。
+
+## 建置與確認檔
+
+`munin requirement-setup` 比對需求與這台電腦，不變更資料。使用者確認後以 `--apply` 套用確認檔，用後刪除。
+
+```yaml
+install: [npm:synthetic-tool]            # 這次要安裝或設定的項目
+done: ["user:Synthetic Portal"]          # 本人已處理，但盤點無法確認。之後列入 install 即取消
+restore: [memory, keeper]                # 要接回的功能
+keeper: {frequency: balanced, agent: codex, scheduler: orca, workspace: synthetic}   # 可省略
+```
+
+只執行 `install` 明列的項目。有清單沒有的識別、不認得的欄位或沒有啟用紀錄的功能時，全部不執行。
+
+| 需求 | 處理 |
+|---|---|
+| `required`、`recommended` 的選用 | 預設勾選，上次未勾選者除外 |
+| 其他選用 | 不預選 |
+| `project`、`ignored` | 延後、不安裝 |
+| 版本過舊，且由同一來源安裝 | 列為更新。版本過新、版本不明或由其他方式安裝時由本人處理 |
+| Git 偏好 | 未設定時寫入。已有不同的值時不預選，勾選才改寫 |
+| `apt`、`snap` | 需要管理員授權，只列出指令，由本人執行 |
+| MCP、Skill、外掛、WSL 發行版、ORCA 設定、官方網址 | 沒有可靠的自動方式，列為人工處理 |
+
+- 可自動安裝的來源為 `winget`、`npm`、`pip`、`uv`、`cargo`、`flatpak`、`brew`、`cask`、`pipx`。程式不代為同意授權條款。
+- `winget`、`brew`、`cask`、`flatpak` 只能安裝最新版，版本條件含上限或指定版本時由本人處理。
+- `=1.2` 涵蓋 `1.2.x`。比對只看開頭的數字，不分辨預覽版。
+- 安裝後會重新盤點，仍不符合需求就列為失敗。
+- Claude Code、Codex 與 GitHub CLI 以官方指令查詢及執行登入（`--login <識別>`），憑證由官方工具保存。其他 AI 工具的登入狀態由本人確認。
+
+原先啟用的功能依下列紀錄判斷。這台電腦已停用的功能不接回：
+
+| 功能 | 紀錄 |
+|---|---|
+| Memory | 本機的 `memory_enabled`，或 Data Root 有 `MEMORY.md` |
+| Keeper | 本機的 `keeper` 設定，或 Data Root 有 `keeper.json`。未指定管理電腦時沒有可攜紀錄，會列為缺口 |
 
 ## 盤點來源
 
