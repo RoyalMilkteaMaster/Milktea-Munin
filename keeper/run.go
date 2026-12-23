@@ -203,6 +203,10 @@ func (k *Keeper) run(ctx context.Context, scheduler string) (report Report, prob
 	if err != nil {
 		return report, nil, err
 	}
+	// 啟用後才接入記憶庫時，在這裡補上紀錄。
+	if err := k.recordEnabled(status.Device.ID, settings); err != nil {
+		problems = append(problems, "啟用紀錄："+errorKind(err))
+	}
 	for _, t := range status.Tasks {
 		// 時鐘曾被往回調時，未來的紀錄不能擋住工作。
 		clockMovedBack := t.LastRun.After(now) || t.AIRequested.After(now)

@@ -144,6 +144,9 @@ func (k *Keeper) Apply(s Settings) (warnings []string, err error) {
 			warnings = append(warnings, fmt.Sprintf("%s 的排程項目未能移除，喚醒後不會執行任何工作：%v", other.Name(), err))
 		}
 	}
+	if err := k.recordEnabled(device.ID, s); err != nil {
+		warnings = append(warnings, fmt.Sprintf("設定已套用，但未能更新記憶庫中的啟用紀錄，換機時可能無法正確判斷是否接回：%v", err))
+	}
 	return warnings, nil
 }
 

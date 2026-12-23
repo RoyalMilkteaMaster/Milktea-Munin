@@ -22,6 +22,7 @@ var ErrIncompatible = errors.New("安裝工具回報與這台電腦不相容")
 const (
 	installTimeout = 30 * time.Minute
 	statusTimeout  = 30 * time.Second
+	checkTimeout   = time.Minute
 )
 
 // RunCommand 在指定環境執行指令。在 WSL 中經由 PowerShell 操作 Windows。不使用 sudo，也不代為同意授權條款。
@@ -130,7 +131,7 @@ func installCommand(environment, target, version string, upgrade bool) (command 
 		// 運算子後的空格讓參數在 Windows 會被加上引號，否則 npm 的批次檔會把 > 當成重新導向。
 		separator := "@"
 		for _, c := range constraints {
-			name += separator + c.op + " " + c.version
+			name += separator + c.op + " " + c.exact()
 			separator = " "
 		}
 		return []string{"npm", "install", "-g", name}, ""
@@ -152,8 +153,12 @@ func installCommand(environment, target, version string, upgrade bool) (command 
 		return []string{"uv", "tool", "install", python()}, ""
 	case "cargo":
 		command = []string{"cargo", "install", name}
-		if version != "" {
-			command = append(command, "--version", version)
+		var parts []string
+		for _, c := range constraints {
+			parts = append(parts, c.op+c.exact())
+		}
+		if parts != nil {
+			command = append(command, "--version", strings.Join(parts, ","))
 		}
 		return command, ""
 	case "winget":
@@ -162,7 +167,40 @@ func installCommand(environment, target, version string, upgrade bool) (command 
 	return nil, "沒有自動安裝方式"
 }
 
+// checkCommand 是確認前可執行的唯讀查詢，用來驗證來源有這個套件。
+// hardware 為 true 表示查詢也會依這台電腦的處理器架構判斷。pip、pipx、uv、cargo 沒有可靠的唯讀查詢。
+func checkCommand(target string, install []string) (command []string, hardware bool) {
+	source, name, _ := strings.Cut(target, ":")
+	switch source {
+	case "npm":
+		return append(slices.Clone(install), "--dry-run"), true
+	case "apt":
+		return []string{"apt-get", "install", "-s", name}, true
+	case "flatpak":
+		return []string{"flatpak", "remote-info", "--user", "flathub", name}, true
+	case "snap":
+		return []string{"snap", "info", name}, false
+	case "brew":
+		return []string{"brew", "info", "--formula", name}, false
+	case "cask":
+		return []string{"brew", "info", "--cask", name}, false
+	case "winget":
+		return []string{"winget", "show", "--id", name, "--exact", "--disable-interactivity"}, false
+	}
+	return nil, false
+}
+
 type clause struct{ op, version string }
+
+var shortVersion = regexp.MustCompile(`^\d+(\.\d+)?$`)
+
+// exact 補足三段。npm 與 cargo 會把 <=1.2 解讀成包含 1.2.9，與 checkVersion 不同。
+func (c clause) exact() string {
+	if c.op != "<=" && c.op != ">" || !shortVersion.MatchString(c.version) {
+		return c.version
+	}
+	return c.version + strings.Repeat(".0", 2-strings.Count(c.version, "."))
+}
 
 var clausePattern = regexp.MustCompile(`(>=|<=|>|<|=)\s*([\w.+-]+)`)
 

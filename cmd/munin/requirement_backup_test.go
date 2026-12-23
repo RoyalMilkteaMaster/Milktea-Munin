@@ -36,7 +36,7 @@ func (m *machine) use() {
 	now = func() time.Time { return time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC) }
 	scanEnvironment = func() environment.Inventory {
 		inventory := environment.Inventory{Items: slices.Clone(m.items)}
-		for _, source := range []string{"apt", "npm", "command", "git-config", "claude-mcp", "winget", "windows-app"} {
+		for _, source := range []string{"apt", "npm", "pip", "command", "git-config", "claude-mcp", "winget", "windows-app"} {
 			env, status := "wsl", environment.Scanned
 			if strings.HasPrefix(source, "win") {
 				env = "windows"

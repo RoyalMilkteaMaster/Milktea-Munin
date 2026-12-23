@@ -167,10 +167,7 @@ func previousFeatures(dataRoot, runtimeRoot string) ([]feature, error) {
 	if err := memory.ReadConfigKey(runtimeRoot, "keeper", &saved); err != nil {
 		return nil, err
 	}
-	used, err = exists("keeper.json")
 	switch {
-	case err != nil:
-		return nil, err
 	case saved != nil && !saved.Enabled:
 		s.detail = disabled
 	case saved != nil:
@@ -184,11 +181,15 @@ func previousFeatures(dataRoot, runtimeRoot string) ([]feature, error) {
 		}
 		s.settings, s.active, s.restore = *saved, status.Installed, !status.Installed
 		s.detail = map[bool]string{true: "排程已登記，不重複建立", false: "已啟用，但未確認排程存在，依原設定重新登記"}[status.Installed]
-	case used:
-		s.settings.Enabled, s.restore = true, true
-		s.detail = "私人資料中有管理電腦紀錄，建立這台電腦的排程。原頻率與 AI 未同步，未指定時使用平衡頻率且不呼叫 AI"
 	default:
-		s.detail = "私人資料中沒有啟用紀錄，不啟用。單獨使用 Keeper 時不會留下紀錄，需要時以 munin-settings 啟用"
+		s.detail = "私人資料中沒有設備啟用 Keeper 的紀錄，不啟用"
+		previous, err := keeper.EnabledElsewhere(dataRoot)
+		if err != nil {
+			s.detail = "無法判斷原先是否啟用：" + err.Error()
+		} else if previous != nil {
+			s.settings, s.restore = *previous, true
+			s.detail = fmt.Sprintf("其他設備已啟用，建立這台電腦的排程。頻率 %s，AI %s", previous.Frequency, orNone(previous.Agent))
+		}
 	}
 	return []feature{m, s}, nil
 }
@@ -314,6 +315,9 @@ func printSetupReport(w io.Writer, r *environment.SetupReport, features []featur
 	section("必要", missing(environment.Required, false), choice)
 	section("推薦選用", missing(environment.Optional, true), choice)
 	section("其他選用", missing(environment.Optional, false), choice)
+	if !applied {
+		section("硬體相容性未能事先確認，安裝時才由工具回報", func(s environment.Step) bool { return s.Unverified }, environment.Step.Name)
+	}
 	for _, group := range []struct{ state, title string }{
 		{environment.Installed, "本次完成"},
 		{environment.Satisfied, "已符合，未重裝"},
@@ -354,28 +358,31 @@ func printSetupReport(w io.Writer, r *environment.SetupReport, features []featur
 
 // printDefaultConfirmation 輸出符合預設勾選的確認檔，使用者可增減後套用。
 func printDefaultConfirmation(w io.Writer, r *environment.SetupReport, features []feature) {
-	var install, restore []string
-	for _, s := range r.Steps {
-		if id := fmt.Sprintf("%q", s.Requirement.ID); s.State == environment.Missing && s.Selected && !slices.Contains(install, id) {
-			install = append(install, id)
+	fmt.Fprintln(w, "確認檔（預設勾選，由使用者增減並確認後才能套用）：")
+	list := func(indent, name string, items []string) {
+		if len(items) == 0 {
+			fmt.Fprintf(w, "%s%s: []\n", indent, name)
+			return
 		}
+		fmt.Fprintf(w, "%s%s:\n%s  - %s\n", indent, name, indent, strings.Join(items, "\n"+indent+"  - "))
 	}
+	fmt.Fprintln(w, "install:")
+	for _, e := range r.Environments {
+		var install []string
+		for _, s := range r.Steps {
+			if s.State == environment.Missing && s.Selected && s.Environment == e {
+				install = append(install, fmt.Sprintf("%q", s.Requirement.ID))
+			}
+		}
+		list("  ", e, install)
+	}
+	var restore []string
 	for _, f := range features {
 		if f.restore {
 			restore = append(restore, f.name)
 		}
 	}
-	fmt.Fprintln(w, "確認檔（預設勾選，由使用者增減並確認後才能套用）：")
-	for _, list := range []struct {
-		name  string
-		items []string
-	}{{"install", install}, {"restore", restore}} {
-		if len(list.items) == 0 {
-			fmt.Fprintf(w, "%s: []\n", list.name)
-			continue
-		}
-		fmt.Fprintf(w, "%s:\n  - %s\n", list.name, strings.Join(list.items, "\n  - "))
-	}
+	list("", "restore", restore)
 }
 
 func plainArgument(arg string) bool {

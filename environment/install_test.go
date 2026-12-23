@@ -35,6 +35,23 @@ func TestCheckVersion(t *testing.T) {
 	}
 }
 
+// B4：交給各工具的條件與 checkVersion 的解讀一致，段數不足時不包含後續修訂版。
+func TestInstallConditionsMatchCheckVersion(t *testing.T) {
+	for target, want := range map[string]string{
+		"npm:x":   "npm install -g x@> 1.0.0 <= 1.2.0",
+		"cargo:x": "cargo install x --version >1.0.0,<=1.2.0",
+		"pip:x":   "pip3 install --user x>1,<=1.2",
+	} {
+		command, problem := installCommand("wsl", target, ">1,<=1.2", false)
+		if got := strings.Join(command, " "); got != want || problem != "" {
+			t.Errorf("%s：%s %s", target, got, problem)
+		}
+	}
+	if ok, _, _ := checkVersion("1.2.9", "<=1.2"); ok {
+		t.Error("1.2.9 不應符合 <=1.2")
+	}
+}
+
 // 正式執行接縫只對合成的程式執行，驗證參數、工作目錄與結果分類。
 func TestRunCommand(t *testing.T) {
 	if runtime.GOOS != "linux" {

@@ -130,6 +130,19 @@ var (
 		`(token|password|passwd|secret|api[_-]?key)["']?\s*[=:]\s*\S{6,}`)
 )
 
+// shownID 避免把識別中的憑證印到畫面。
+func shownID(id string) string {
+	if credential.MatchString(id) {
+		return "（識別已隱藏）"
+	}
+	return id
+}
+
+// texts 是所有會寫入或顯示的內容。
+func (r Requirement) texts() []string {
+	return slices.Concat([]string{r.ID, r.Source, r.Name, r.Kind, r.Purpose, r.Value, r.Version}, r.Environments, r.Aliases, slices.Collect(maps.Values(r.Values)))
+}
+
 // check 在寫入可同步的檔案前驗證一筆需求。
 func (r Requirement) check() error {
 	var problems []string
@@ -151,12 +164,10 @@ func (r Requirement) check() error {
 		add(!slices.Contains(environments, e), "environments 只能是 "+strings.Join(environments, "、"))
 	}
 	add(r.Version != "" && !versionPattern.MatchString(r.Version), "version 必須是條件，例如 >=1.2 或 >=1.2,<2")
-	texts := append([]string{r.ID, r.Source, r.Name, r.Purpose, r.Value}, r.Aliases...)
-	for e, value := range r.Values {
+	for e := range r.Values {
 		add(!slices.Contains(environments, e) || !r.AppliesTo(e), "values 的環境必須列在 environments")
-		texts = append(texts, value)
 	}
-	for _, text := range texts {
+	for _, text := range r.texts() {
 		add(machinePath.MatchString(text), "含本機路徑，不可寫入可攜需求")
 		add(credential.MatchString(text), "疑似含憑證，不可寫入可攜需求")
 	}
@@ -164,11 +175,7 @@ func (r Requirement) check() error {
 		return nil
 	}
 	slices.Sort(problems)
-	id := r.ID
-	if credential.MatchString(id) {
-		id = "（識別已隱藏）"
-	}
-	return fmt.Errorf("%s：%s", id, strings.Join(slices.Compact(problems), "；"))
+	return fmt.Errorf("%s：%s", shownID(r.ID), strings.Join(slices.Compact(problems), "；"))
 }
 
 // Settings 是這台電腦的清單選擇，存在 config.json 的 environment 鍵。
@@ -277,10 +284,10 @@ func loadDocument(path string) (*document, error) {
 	seen := map[string]bool{}
 	for _, r := range content.Items {
 		if r.ID == "" || seen[r.ID] {
-			return fail(fmt.Sprintf("id 空白或重複：%q", r.ID))
+			return fail(fmt.Sprintf("id 空白或重複：%q", shownID(r.ID)))
 		}
 		if !slices.Contains(categories, r.Category) {
-			return fail(r.ID + " 的 category 無效")
+			return fail(shownID(r.ID) + " 的 category 無效")
 		}
 		seen[r.ID] = true
 	}

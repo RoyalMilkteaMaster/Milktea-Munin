@@ -781,3 +781,49 @@ func TestAgentCanReadAndReport(t *testing.T) {
 		t.Errorf("唯讀環境無法查詢：%v", err)
 	}
 }
+
+// 啟用紀錄隨記憶庫帶走，只含可攜設定。啟用後才接入記憶庫時由喚醒補上，停用時移除。
+func TestEnabledStateIsPortable(t *testing.T) {
+	library := t.TempDir()
+	c := newComputer(t)
+	c.useAI("")
+	c.apply(Settings{Enabled: true, Agent: "codex", Scheduler: "crontab", Workspace: "synthetic", Frequency: "low"})
+	c.connect(library, false)
+	if s, err := EnabledElsewhere(library); s != nil || err != nil {
+		t.Fatalf("尚未記錄：%v %v", s, err)
+	}
+	c.wake()
+	s, err := EnabledElsewhere(library)
+	if err != nil || s == nil || !s.Enabled || s.Frequency != "low" || s.Agent != "codex" {
+		t.Fatalf("%+v %v", s, err)
+	}
+	if all := strings.Join(list(t, library), "\n"); strings.Contains(all, "crontab") || strings.Contains(all, "synthetic") || strings.Contains(all, "agent_path") {
+		t.Errorf("含本機設定：%s", all)
+	}
+
+	other := newComputer(t)
+	other.connect(library, false)
+	other.apply(Settings{Enabled: true, Frequency: "active"})
+	must(t, other.SetManager())
+	first := filepath.Join(library, "keeper-devices", "d-0000000000000000.json") // 排在所有設備之前
+	must(t, os.WriteFile(first, []byte(`{"enabled":true,"frequency":"low"}`), 0o600))
+	if s, err := EnabledElsewhere(library); err != nil || s.Frequency != "active" {
+		t.Errorf("應採用管理電腦的設定：%+v %v", s, err)
+	}
+	must(t, os.Remove(first))
+	other.apply(Settings{})
+	c.apply(Settings{})
+	if s, err := EnabledElsewhere(library); s != nil || err != nil {
+		t.Errorf("全部停用後不應有紀錄：%+v %v", s, err)
+	}
+
+	// 記憶庫暫時不存在時告知，不另建一份。
+	missing := filepath.Join(t.TempDir(), "missing")
+	c.connect(missing, false)
+	if warnings, err := c.Apply(Settings{Enabled: true}); err != nil || len(warnings) != 1 {
+		t.Errorf("應告知未能記錄：%v %v", warnings, err)
+	}
+	if _, err := os.Stat(missing); err == nil {
+		t.Error("不應建立記憶庫")
+	}
+}
