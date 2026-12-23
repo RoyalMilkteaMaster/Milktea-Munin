@@ -38,6 +38,7 @@ type Entry struct {
 	Reason     string   `json:"reason,omitempty"`
 	Time       string   `json:"time,omitempty"`
 	Exceptions []string `json:"exceptions,omitempty"`
+	Replaces   string   `json:"replaces,omitempty"` // 待確認條目採用後要更新的條目識別
 
 	extra map[string]json.RawMessage // 不認得的欄位，改寫時保留
 	raw   string
@@ -102,7 +103,7 @@ func parseEntry(raw, heading, comment string) *Entry {
 	if !closed || json.Unmarshal([]byte(content), e) != nil || e.ID == "" || json.Unmarshal([]byte(content), &e.extra) != nil {
 		return nil
 	}
-	for _, key := range []string{"id", "kind", "scope", "sources", "status", "level", "reason", "time", "exceptions"} {
+	for _, key := range []string{"id", "kind", "scope", "sources", "status", "level", "reason", "time", "exceptions", "replaces"} {
 		delete(e.extra, key)
 	}
 	_, body, _ := strings.Cut(raw, comment)
@@ -204,6 +205,11 @@ func (d *Document) Put(e Entry) error {
 	return nil
 }
 
+// Remove 移除指定識別的條目，沒有時不變更。
+func (d *Document) Remove(id string) {
+	d.sections = slices.DeleteFunc(d.sections, func(s section) bool { return s.entry != nil && s.entry.ID == id })
+}
+
 // markdown 產生條目文字，並確認重新讀取後仍是同一筆且不影響後面的內容。
 func (e Entry) markdown() (string, error) {
 	if e.Scope == nil {
@@ -254,6 +260,22 @@ func lockLibrary(runtimeRoot string) (unlock func(), err error) {
 }
 
 func saveEntry(dataRoot, path, seen string, e Entry) error {
+	return editDocument(dataRoot, path, func(doc *Document) error {
+		current := ""
+		for _, existing := range doc.Entries() {
+			if existing.ID == e.ID {
+				current = existing.Version()
+			}
+		}
+		if current != seen {
+			return ErrVersionChanged
+		}
+		return doc.Put(e)
+	})
+}
+
+// editDocument 重新讀取並改寫一個檔案，須持有記憶庫鎖。內容相同時不寫入。
+func editDocument(dataRoot, path string, edit func(*Document) error) error {
 	if err := checkPrivatePath(dataRoot, path); err != nil {
 		return err
 	}
@@ -262,17 +284,11 @@ func saveEntry(dataRoot, path, seen string, e Entry) error {
 		return err
 	}
 	doc := ParseDocument(data)
-	current := ""
-	for _, existing := range doc.Entries() {
-		if existing.ID == e.ID {
-			current = existing.Version()
-		}
-	}
-	if current != seen {
-		return ErrVersionChanged
-	}
-	if err := doc.Put(e); err != nil {
+	if err := edit(doc); err != nil {
 		return err
+	}
+	if string(doc.Bytes()) == string(data) {
+		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err

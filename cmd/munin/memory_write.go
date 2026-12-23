@@ -1,0 +1,220 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+
+	"milktea-munin/memory"
+)
+
+func init() {
+	commands["memory-write"] = command{"記住或更正一筆記憶，不覆蓋未看過的修改", runMemoryWrite}
+	commands["memory-pending"] = command{"列出待確認的記憶，由使用者決定採用或捨棄", runMemoryPending}
+	commands["memory-policy"] = command{"查看或調整記憶的寫入策略與保存密度", runMemoryPolicy}
+}
+
+func runMemoryWrite(args []string, stdout, stderr io.Writer) int {
+	r := memory.WriteRequest{Now: now()}
+	flags := flag.NewFlagSet("memory-write", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	context := contextFlags(flags)
+	list := func(target *[]string) func(string) error {
+		return func(value string) error {
+			*target = append(*target, value)
+			return nil
+		}
+	}
+	flags.StringVar((*string)(&r.Basis), "basis", "", "寫入`依據`：requested（使用者明確要求）、confirmed（使用者已確認）、handoff（必要交接）或 inferred（推測）")
+	flags.BoolVar(&r.Confirmed, "confirm", false, "使用者本人已確認這份內容")
+	flags.StringVar(&r.Entry.ID, "id", "", "要更正的條目識別，省略時為新增")
+	flags.StringVar(&r.Seen, "seen", "", "更正時所見的版本")
+	flags.StringVar(&r.Entry.Kind, "kind", "", "profile、preference、rule、decision、lesson 或 daily。重大禁止請用 lesson 加上 --level red")
+	flags.StringVar(&r.Entry.Title, "title", "", "主題，單行")
+	flags.StringVar(&r.Entry.Body, "body", "", "正文")
+	flags.Func("scope", "適用`範圍`，global 或 project:、domain:、environment:、ai: 加識別，須全部符合，可重複", list(&r.Entry.Scope))
+	flags.Func("source", "`類型:識別` 格式的來源，可重複", list(&r.Entry.Sources))
+	flags.StringVar(&r.Entry.Level, "level", "", "教訓等級：red、orange 或 yellow")
+	flags.StringVar(&r.Entry.Reason, "reason", "", "教訓的原因")
+	flags.StringVar(&r.Entry.Time, "time", "", "教訓的日期，預設為今天")
+	flags.Func("exception", "教訓的`例外`，可重複，更正時取代原有例外", list(&r.Entry.Exceptions))
+	flags.BoolVar(&r.Private, "private", false, "只留在這台電腦，不同步")
+	if err := flags.Parse(args); err != nil {
+		return exitUsage
+	}
+	if flags.NArg() > 0 {
+		fmt.Fprintln(stderr, "用法：munin memory-write --basis <依據> --kind <種類> --scope <範圍> --title <主題> --body <正文>\n"+
+			"更正：munin memory-write --basis <依據> --id <識別> --seen <版本> [要變更的欄位]")
+		return exitUsage
+	}
+	r.Context = *context
+	var err error
+	if _, r.RuntimeRoot, err = localRoots(); err != nil {
+		return writeFailure(err, stdout, stderr)
+	}
+	result, err := memory.Remember(r)
+	if err != nil {
+		return writeFailure(err, stdout, stderr)
+	}
+	code := printWriteResult(stdout, result)
+	if result.State == memory.Saved {
+		if r.Basis == memory.Requested {
+			fmt.Fprintln(stdout, "已保存，可回覆使用者")
+		} else {
+			fmt.Fprintln(stdout, "例行保存，不需另行通知")
+		}
+	}
+	return code
+}
+
+func runMemoryPending(args []string, stdout, stderr io.Writer) int {
+	d := memory.Decision{Now: now()}
+	flags := flag.NewFlagSet("memory-pending", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	context := contextFlags(flags)
+	flags.StringVar(&d.ID, "id", "", "待確認內容的識別")
+	flags.StringVar(&d.Seen, "seen", "", "待確認內容的版本")
+	flags.StringVar(&d.Current, "current", "", "採用時，所見現值的版本")
+	flags.BoolVar(&d.Accept, "accept", false, "使用者本人決定採用")
+	discard := flags.Bool("discard", false, "使用者本人決定捨棄")
+	if err := flags.Parse(args); err != nil {
+		return exitUsage
+	}
+	deciding := d.ID != "" || d.Seen != "" || d.Current != "" || d.Accept || *discard
+	if flags.NArg() > 0 || deciding && (d.ID == "" || d.Seen == "" || d.Accept == *discard) {
+		fmt.Fprintln(stderr, "用法：munin memory-pending [--id <識別> --seen <版本> (--accept [--current <現值版本>] | --discard)]")
+		return exitUsage
+	}
+	d.Context = *context
+	var err error
+	if _, d.RuntimeRoot, err = localRoots(); err != nil {
+		return writeFailure(err, stdout, stderr)
+	}
+	if deciding {
+		result, err := memory.Decide(d)
+		if err != nil {
+			return writeFailure(err, stdout, stderr)
+		}
+		return printWriteResult(stdout, result)
+	}
+	pending, err := memory.Pending(d.RuntimeRoot, d.Context)
+	if err != nil {
+		return writeFailure(err, stdout, stderr)
+	}
+	fmt.Fprintf(stdout, "待確認：%d 項\n", len(pending))
+	for _, p := range pending {
+		printBothSides(stdout, p.Current, &p.Proposal)
+	}
+	return exitOK
+}
+
+func runMemoryPolicy(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("memory-policy", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	context := contextFlags(flags)
+	strategy := flags.String("strategy", "", "mixed（預設）、manual（只保存明確要求）或 auto（規則內自動）")
+	density := flags.String("density", "", "minimal（預設）、balanced 或 full")
+	layer := flags.String("layer", string(memory.GlobalPreference), "套用層級：project、local 或 global")
+	if err := flags.Parse(args); err != nil {
+		return exitUsage
+	}
+	if flags.NArg() > 0 {
+		fmt.Fprintln(stderr, "用法：munin memory-policy [--strategy <策略>] [--density <密度>] [--layer <層級>]")
+		return exitUsage
+	}
+	_, runtimeRoot, err := localRoots()
+	if err != nil {
+		return writeFailure(err, stdout, stderr)
+	}
+	access, err := memory.OpenAccess(runtimeRoot, *context)
+	if err == nil && (*strategy != "" || *density != "") {
+		err = access.SetWritePolicy(memory.PreferenceLayer(*layer), *strategy, *density)
+	}
+	if err != nil {
+		return writeFailure(err, stdout, stderr)
+	}
+	policy, err := access.WritePolicy()
+	if err != nil {
+		return writeFailure(err, stdout, stderr)
+	}
+	fmt.Fprintf(stdout, "目前生效的寫入策略：%s（%s）\n目前生效的保存密度：%s（%s）\n", policy.Strategy, policy.StrategyLayer, policy.Density, policy.DensityLayer)
+	return exitOK
+}
+
+func writeFailure(err error, stdout, stderr io.Writer) int {
+	var restricted *memory.Restricted
+	var invalid memory.InvalidInput
+	switch {
+	case errors.As(err, &restricted):
+		fmt.Fprintln(stdout, err)
+	case errors.As(err, &invalid):
+		fmt.Fprintln(stderr, "輸入不符：", err)
+	default:
+		fmt.Fprintln(stderr, "失敗：", err)
+	}
+	fmt.Fprintln(stdout, "本機：未保存，既有內容未變更\n遠端：本次未執行同步")
+	if errors.As(err, &invalid) {
+		return exitUsage
+	}
+	return exitFailed
+}
+
+func printWriteResult(w io.Writer, r *memory.WriteResult) int {
+	code := exitOK
+	switch r.State {
+	case memory.Saved:
+		fmt.Fprintf(w, "本機：已保存（%s）\n", r.Current.Path)
+	case memory.Discarded:
+		fmt.Fprintln(w, "本機：已捨棄待確認內容，有效內容未變更")
+	case memory.Unchanged:
+		fmt.Fprintf(w, "本機：無變化，沒有另外寫入（%s）\n", r.Current.Path)
+	case memory.Undecided:
+		code = exitNeedsConfirm
+		fmt.Fprintf(w, "待確認：%s\n", r.Reason)
+		if r.Proposal.ID == "" {
+			fmt.Fprintln(w, "本機：未保存，既有內容未變更")
+		} else {
+			fmt.Fprintln(w, "本機：既有內容未變更，新內容已另存為待確認")
+		}
+	}
+	fmt.Fprintf(w, "遠端：%s\n", r.Remote)
+	for _, note := range r.Notes {
+		fmt.Fprintf(w, "注意：%s\n", note)
+	}
+	if r.State == memory.Undecided {
+		printBothSides(w, r.Current, r.Proposal)
+	} else if r.Current != nil {
+		printEntry(w, "有效內容", r.Current)
+	}
+	return code
+}
+
+// printBothSides 列出雙方內容，並指出使用者決定後要執行的命令。
+func printBothSides(w io.Writer, current, proposal *memory.StoredEntry) {
+	if current != nil {
+		printEntry(w, "現值", current)
+	}
+	printEntry(w, "待確認內容", proposal)
+	if proposal.ID == "" {
+		fmt.Fprintln(w, "使用者確認後，以相同參數加上 --confirm 執行。")
+		return
+	}
+	base := fmt.Sprintf("munin memory-pending --id %s --seen %s", proposal.ID, proposal.Version())
+	accept := base + " --accept"
+	if current != nil {
+		accept += " --current " + current.Version()
+	}
+	fmt.Fprintf(w, "使用者決定後執行其中一項，並加上這次對話的存取情境參數：\n  採用：%s\n  捨棄：%s --discard\n", accept, base)
+}
+
+func printEntry(w io.Writer, label string, e *memory.StoredEntry) {
+	fmt.Fprintf(w, "%s：%s（%s）\n", label, e.Title, e.Path)
+	if e.ID != "" {
+		fmt.Fprintf(w, "識別：%s\n版本：%s\n", e.ID, e.Version())
+	}
+	if e.Level != "" {
+		fmt.Fprintf(w, "等級：%s，原因：%s，例外：%s\n", e.Level, e.Reason, listOrNone(e.Exceptions))
+	}
+	fmt.Fprintf(w, "%s\n", e.Body)
+}

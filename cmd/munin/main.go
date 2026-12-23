@@ -14,7 +14,7 @@ const (
 	exitOK           = 0
 	exitFailed       = 1
 	exitUsage        = 2
-	exitNeedsConfirm = 3 // 未變更任何資料，等待使用者決定
+	exitNeedsConfirm = 3 // 既有內容未變更，等待使用者決定
 )
 
 type command struct {
