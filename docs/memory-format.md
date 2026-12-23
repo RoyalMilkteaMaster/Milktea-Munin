@@ -35,7 +35,7 @@
 | `kind` | `profile`、`preference`、`rule`、`decision`、`lesson`、`overview`、`daily`、`history` |
 | `scope` | 適用範圍陣列，須全部符合才適用。`global` 或 `project:`、`domain:`、`environment:`、`ai:` 加識別值。不寫入本機路徑 |
 | `sources` | 來源陣列，格式為 `類型:識別`，例如 `user:日期`。匯入的來源為 `類型:雜湊@版本`，見[增量紀錄](memory-import.md#增量紀錄) |
-| `status` | `active`、`pending`（待確認）、`archived` |
+| `status` | `active`、`pending`（待確認）、`archived`，封存與遺忘見 [memory-lifecycle.md](memory-lifecycle.md) |
 | `level`、`reason`、`time`、`exceptions` | 教訓專用。`level` 為 `red`、`orange` 或 `yellow` |
 | `replaces` | 只用於 `pending`。採用後要更新的條目識別，沒有時表示採用後成為新條目。見 [記憶寫入](memory-write.md) |
 

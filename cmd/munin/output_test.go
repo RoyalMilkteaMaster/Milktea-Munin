@@ -181,6 +181,38 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 			check(failure, exitUsage, "輸入不符", "memory-history", secret)
 			check(flags, exitUsage, "未顯示", "memory-history", bad)
 
+			// 一筆的檔名含憑證，另一筆的正文含憑證。
+			at := func(id string) []string {
+				for _, name := range names(snapshot(t, f.library)) {
+					if strings.HasSuffix(name, ".md") {
+						for _, e := range memory.ParseDocument([]byte(readFile(t, filepath.Join(f.library, name)))).Entries() {
+							if e.ID == id {
+								return []string{"--id", id, "--seen", e.Version()}
+							}
+						}
+					}
+				}
+				t.Fatal("找不到 " + id)
+				return nil
+			}
+			const named, unsafe = "m-0000000000000016", "m-0000000000000020"
+			check(result, exitOK, "已封存（"+hidden, append([]string{"memory-archive"}, at(named)...)...)
+			check(result, exitOK, "已恢復使用（"+hidden, append([]string{"memory-archive", "--undo"}, at(named)...)...)
+			check(failure, exitUsage, "任何參數都不能放行", append([]string{"memory-archive"}, at(unsafe)...)...)
+			check(result, exitOK, "已停止使用（"+hidden, append([]string{"memory-forget"}, at(named)...)...)
+			check(next, exitNeedsConfirm, "遺忘後無法復原", append([]string{"memory-forget"}, at(unsafe)...)...)
+			check(result, exitOK, "可復原：1 筆|"+hidden, "memory-restore")
+			check(next, exitNeedsConfirm, "對象："+hidden+"|隔離中的復原內容："+hidden+"|範圍代碼：", "memory-purge", "--id", named)
+			check(result, exitOK, "已清除", "memory-purge", "--id", named, "--confirm", field(t, munin(t, exitNeedsConfirm, "memory-purge", "--id", named), "範圍代碼："))
+			for _, name := range []string{"memory-archive", "memory-forget", "memory-restore", "memory-purge"} {
+				more := []string{"--id", secret}
+				if name == "memory-archive" || name == "memory-forget" {
+					more = append(more, "--seen", "x")
+				}
+				check(failure, exitUsage, "任何參數都不能放行", append([]string{name}, more...)...)
+				check(flags, exitUsage, "未顯示", name, bad)
+			}
+
 			// 記憶庫不見時，錯誤訊息帶有完整路徑。
 			if err := os.Rename(f.library, f.library+"-moved"); err != nil {
 				t.Fatal(err)
@@ -191,6 +223,8 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 				{"memory-write", "--basis", "requested", "--id", cleanID, "--seen", cleanVersion, "--body", "乙"},
 				{"project-show"}, {"project-update"},
 				{"memory-import"}, append(allowNote, "--confirm"), append(applyNote, "--skip"), {"memory-history", chat},
+				{"memory-archive", "--id", cleanID, "--seen", cleanVersion}, {"memory-forget", "--id", cleanID, "--seen", cleanVersion},
+				{"memory-restore"}, {"memory-restore", "--id", cleanID}, {"memory-purge", "--id", cleanID},
 			} {
 				check(failure, exitFailed, hidden, args...)
 			}

@@ -130,14 +130,17 @@ func (w *writer) currentOf(proposal StoredEntry) *StoredEntry {
 
 // remove 移除一筆待確認條目，已不存在時不變更。
 func (w *writer) remove(e *StoredEntry) error {
-	_, err := w.edit(e.Path, func(doc *Document) error {
-		for _, existing := range doc.Entries() {
-			if existing.ID == e.ID && existing.Version() != e.Version() {
-				return ErrVersionChanged
-			}
-		}
-		doc.Remove(e.ID)
-		return nil
-	}, "")
+	_, err := w.edit(e.Path, func(doc *Document) error { return removeSeen(doc, *e) }, "")
 	return err
+}
+
+// removeSeen 移除條目，讀取後又有改動時不變更。
+func removeSeen(doc *Document, e StoredEntry) error {
+	for _, existing := range doc.Entries() {
+		if existing.ID == e.ID && existing.Version() != e.Version() {
+			return ErrVersionChanged
+		}
+	}
+	doc.Remove(e.ID)
+	return nil
 }

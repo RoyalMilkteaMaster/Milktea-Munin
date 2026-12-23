@@ -716,6 +716,12 @@ func (s *importScan) commit() error {
 		return err
 	}
 	defer unlock()
+	record, err := loadImportRecord(s.RuntimeRoot)
+	if err != nil {
+		return err
+	}
+	// 讀取來源期間遺忘或排除的對話，不再寫回索引。
+	s.chats = slices.DeleteFunc(s.chats, func(c indexedChat) bool { return record[c.item.id].Excluded })
 	if err := s.writeIndex(w); err != nil {
 		return err
 	}

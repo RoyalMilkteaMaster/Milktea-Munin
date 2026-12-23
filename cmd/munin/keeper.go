@@ -74,6 +74,7 @@ func runKeeperRun(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "失敗：", err)
 		return exitFailed
 	}
+	removeExpired(k.RuntimeRoot, stderr)
 	report, err := k.Run(context.Background(), *scheduler)
 	if err != nil {
 		fmt.Fprintf(stderr, "部分維護工作未完成（%v），請執行 munin keeper-status 查看\n", err)

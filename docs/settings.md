@@ -36,7 +36,7 @@ munin settings --set write_density=balanced --layer local # 可重複 --set，�
 | `write_density` | `minimal`、`balanced`、`full` | `memory-write` 命令 |
 | `history_import` | `index`、`off`、`full`† | [匯入](memory-import.md#設定)、`history-index` 工作 |
 | `conflict_handling` | `evidence`、`ask`、`newest` | [匯入](memory-import.md#設定) |
-| `forget_action` | `forget`、`archive` | `memory-forget` 命令 |
+| `forget_action` | `forget`、`archive` | [`memory-forget`](memory-lifecycle.md#遺忘) 命令 |
 | `sync_storage`‡ | `git`†、`local` | `git-sync` 工作 |
 | `sync_content`‡ | `standard`†、`memory-only`、`with-history`† | `git-sync` 工作 |
 | `sync_timing`‡ | `auto`、`manual` | `git-sync` 工作 |
@@ -44,7 +44,7 @@ munin settings --set write_density=balanced --layer local # 可重複 --set，�
 
 † 會擴大處理或同步範圍，從其他值改成它時須確認。‡ 作用於整個記憶庫，不能依專案設定。
 
-採用者尚未登記命令或 Keeper 工作時，設定中心顯示「功能尚未提供」，登記後自動改變。徹底刪除每次另外確認，不能設為預設。
+採用者尚未登記命令或 Keeper 工作時，設定中心顯示「功能尚未提供」，登記後自動改變。[徹底刪除](memory-lifecycle.md#徹底刪除)每次另外確認，不能設為預設。
 
 ## 通知
 

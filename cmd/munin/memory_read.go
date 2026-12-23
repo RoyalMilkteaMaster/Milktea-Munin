@@ -79,6 +79,7 @@ func runMemoryRead(name string, stage memory.ReadStage, args []string, stdout, s
 	_, runtimeRoot, err := localRoots()
 	var result *memory.ReadResult
 	if err == nil {
+		removeExpired(runtimeRoot, stderr)
 		request.RuntimeRoot = runtimeRoot
 		result, err = memory.ReadMemory(request)
 	}
