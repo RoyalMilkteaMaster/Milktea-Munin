@@ -895,7 +895,12 @@ func TestNothingAfterThePEMMarkerIsRead(t *testing.T) {
 		path := filepath.Join(f.library, "PREFERENCES.md")
 		data, _ := os.ReadFile(path)
 		write(t, path, strings.Replace(string(data), "## VElDVEVT\n", "", 1))
-		remember(t, exitOK, append(target, "--seen", version())...) // 沒有其他內容時，可以用新內容取代
+		before = snapshot(t, f.home)
+		wantContains(t, remember(t, exitFailed, append(target, "--seen", version())...), "起始標記", "未變更") // 後面有沒有其他內容，結果都相同
+		wantSame(t, before, snapshot(t, f.home))
+
+		write(t, path, item(60, "登入", "preference", `"global"`, "active", "", "舊值")) // 使用者移除整段後恢復正常
+		remember(t, exitOK, append(target, "--seen", version())...)
 		remember(t, exitOK, preference("新的", "正文")...)
 		wantContains(t, munin(t, exitOK, "memory-search", "登入"), "改用管理員")
 		wantContains(t, munin(t, exitOK, "memory-search", "新的"), "正文")
@@ -1076,8 +1081,13 @@ func TestMaskedContentIsNeverReused(t *testing.T) {
 		for _, mask := range places {
 			f := start(t)
 			f.add(t, "PREFERENCES.md", current+mask(item(0x41, "登入", "preference", `"global"`, "pending", replaces, "新值")))
+			path := filepath.Join(f.library, "PREFERENCES.md")
+			data, _ := os.ReadFile(path)
+			_, hidden, _ := strings.Cut(string(data), "舊值") // 現值以後的全部原文
 			munin(t, exitOK, "memory-write", "--basis", "requested", "--id", visible, "--seen", f.version(visible), "--body", "新值")
-			f.version(masked) // 仍在檔案中，否則測試在此失敗
+			if data, _ := os.ReadFile(path); !strings.Contains(hidden, masked) || !strings.HasSuffix(string(data), "\n新值"+hidden) {
+				t.Errorf("被遮蔽的原文改變：\n%s\n----\n%s", hidden, data)
+			}
 		}
 	})
 	// 標記在條目的正文時，移除標記會讓後面的內容變成可以讀取。
@@ -1213,9 +1223,11 @@ func TestMaskedFilesAreReportedByLocation(t *testing.T) {
 			}
 		}
 	}
-	// 可以讀取的概覽後面還有被遮蔽的內容時，概覽照常使用與更新。
+	// 可以讀取的概覽後面還有被遮蔽的內容時，概覽照常顯示，移除整段以後才能更新。
 	write(t, path, string(data)+"\n## 筆記\n"+begin+"\n## U1lO\n")
 	wantContains(t, munin(t, exitOK, "project-show"), "甲簡介", "版本：")
+	wantContains(t, munin(t, exitFailed, "project-update", "--seen", seen(t, f.a), "--summary", "新簡介"), "起始標記", "未變更")
+	write(t, path, string(data))
 	munin(t, exitOK, "project-update", "--seen", seen(t, f.a), "--summary", "新簡介")
 	wantContains(t, munin(t, exitOK, "project-show"), "新簡介")
 
@@ -1229,7 +1241,7 @@ func TestMaskedFilesAreReportedByLocation(t *testing.T) {
 	wantLacks(t, out, ask)
 	write(t, filepath.Join(library, "rules", "b.md"), masked("rule", `"unknown:bb"`, "active"))
 	out = munin(t, exitOK, "memory-search", "甲")
-	wantContains(t, out, "2 筆因專案或適用範圍無法辨識", ask)
+	wantContains(t, out, "1 筆因專案或適用範圍無法辨識", ask) // 標記之後有幾筆不影響
 	wantLacks(t, out, "b.md", "unknown:bb")
 }
 
@@ -1293,12 +1305,12 @@ func TestMaskedContentNeverAffectsTheResult(t *testing.T) {
 		{"新增：另一個保存位置", nil, "private/preferences/old.md", fixed(pref(0x41, "登入", `"global"`, "active", "", "舊值")), add(), exitOK},
 		{"新增：同名的手寫內容", nil, "PREFERENCES.md", fixed("## 登入\n手寫的內容\n"), add(), exitFailed},
 		{"新增：相同的候選", map[string]string{"PREFERENCES.md": current}, "preferences/old.md", fixed(pref(0x41, "登入", `"global"`, "pending", replaces, "新值")), add(), exitNeedsConfirm},
-		{"更正：改成同主題的標題", map[string]string{"PREFERENCES.md": current}, "preferences/old.md", fixed(pref(0x41, "新標題", `"global"`, "active", "", "舊值")), correct("--title", "新標題"), exitOK},
+		{"更正：改成同主題的標題", map[string]string{"PREFERENCES.md": current}, "preferences/old.md", fixed(pref(0x41, "新標題", `"global"`, "active", "", "舊值")), correct("--title", "新標題"), exitFailed},
 		{"更正：相同的候選", map[string]string{"PREFERENCES.md": current}, "PREFERENCES.md", fixed(pref(0x41, "登入", `"global"`, "pending", replaces, "新值")), correct("--body", "新值"), exitOK},
 		{"更正：指定識別", nil, "preferences/old.md", fixed(same), args("memory-write", "--basis", "requested", "--id", masked, "--seen", sameVersion, "--body", "其他"), exitFailed},
 		{"更正：識別重複", map[string]string{"PREFERENCES.md": current}, "preferences/old.md", fixed(pref(0x40, "登入", `"global"`, "active", "", "舊值")), correct("--body", "新值"), exitOK},
 		{"候選：列出同主題的現值", map[string]string{"PREFERENCES.md": proposal}, "preferences/old.md", fixed(same), args("memory-pending"), exitOK},
-		{"候選：採用時的同主題現值", map[string]string{"PREFERENCES.md": proposal}, "preferences/old.md", fixed(same), decide(proposal, "--accept"), exitOK},
+		{"候選：採用時的同主題現值", map[string]string{"PREFERENCES.md": proposal}, "preferences/old.md", fixed(same), decide(proposal, "--accept"), exitFailed},
 		{"候選：列出指定的現值", map[string]string{"PREFERENCES.md": replacing}, "preferences/old.md", fixed(same), args("memory-pending"), exitOK},
 		{"候選：採用時的指定現值", map[string]string{"PREFERENCES.md": replacing}, "preferences/old.md", fixed(same), decide(replacing, "--accept"), exitFailed},
 		{"候選：捨棄", map[string]string{"PREFERENCES.md": replacing}, "preferences/old.md", fixed(same), decide(replacing, "--discard"), exitOK},
@@ -1318,7 +1330,7 @@ func TestMaskedContentNeverAffectsTheResult(t *testing.T) {
 		}, exitFailed},
 		{"專案：其他位置的概覽", nil, "private/notes.md", func(f readFixture) string {
 			return item(0x41, "甲", "overview", inA(f), "active", "", "- 簡介：甲")
-		}, update("--summary", "新簡介"), exitOK},
+		}, update("--summary", "新簡介"), exitFailed},
 		{"讀取：本機限定優先", map[string]string{"preferences/x.md": current}, "private/preferences/old.md", fixed(same), args("memory-read"), exitOK},
 		{"讀取：查找時本機限定優先", map[string]string{"preferences/x.md": current}, "private/preferences/old.md", fixed(same), args("memory-search", "登入"), exitOK},
 		{"讀取：狀態與種類", nil, "lessons/red/old.md", fixed(lesson(0x41, "yellow", "登入", `"global"`, "新值")), args("memory-read"), exitOK},
@@ -1362,7 +1374,7 @@ func TestMaskedContentNeverAffectsTheResult(t *testing.T) {
 		args func(readFixture) []string
 		code int
 	}{
-		"當日摘要的進度重複": {"daily/2026-01-05.md", update("--progress", "合成進度"), exitUsage},
+		"當日摘要的進度重複": {"daily/2026-01-05.md", update("--progress", "合成進度"), exitFailed},
 		"查找關鍵詞":     {"PREFERENCES.md", args("memory-search", "合成進度"), exitOK},
 		"查找手寫內容":    {"notes.md", args("memory-search", "合成進度"), exitOK},
 	} {

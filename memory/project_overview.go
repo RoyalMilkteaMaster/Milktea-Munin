@@ -109,9 +109,15 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 			return p, false, &NeedsConfirmation{"這個專案已有概覽，但不是 project-overviews/ 或 private/project-overviews/ 內 <專案識別>.md 的有效條目，請先修正，不另建一份：" + path}
 		}
 	}
-	// 更新只取代概覽的部分內容，因此標記在概覽內時，也可能留下標記之後的內容。
-	if target.afterPEM || hasPEM(target.raw) {
-		return p, false, maskedError(target.Path)
+	// 沒有變更或重複的更新也要檢查，否則結果會透露標記之後的內容。沒有給進度時不會寫入當日摘要。
+	if err := checkMasked(target.Path); err != nil {
+		return p, false, err
+	}
+	daily := dailyPath(dataRoot, target.Path, u.Now)
+	if _, err := fileAt(dataRoot, daily); err == nil && u.Progress != "" {
+		if err := checkMasked(daily); err != nil {
+			return p, false, err
+		}
 	}
 	before := target.Entry
 	progressed := u.apply(p, &target.Entry)
@@ -127,7 +133,7 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 
 	saveDaily := func() error { return nil }
 	if progressed {
-		if saveDaily, err = prepareDaily(dataRoot, target.Path, p.ID, target.Title, u.Progress, u.Now); err != nil {
+		if saveDaily, err = prepareDaily(dataRoot, daily, p.ID, target.Title, u.Progress); err != nil {
 			return p, false, err
 		}
 	}
@@ -152,6 +158,8 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 // otherOverview 以讀取的列舉與判定，找出這個專案在 target 以外的概覽，沒有時為空字串。
 // 它可能是本機限定的，忽略它會讓進度進入可同步的位置。手寫、損壞或不能讀取的檔案由位置判定。
 // exists 表示 target 已有概覽，這時只找保存範圍不同的，同一範圍的舊副本不影響進度留在哪裡。
+// 檔案含 PEM 的起始標記時不能確認標記之後是否就有這樣的概覽，因此為錯誤。target 已有概覽時，只看可能放概覽的位置，
+// 其他種類的記憶與其他專案的概覽檔案不影響。
 func otherOverview(dataRoot, id, target string, exists bool) (string, error) {
 	current, err := fileAt(dataRoot, target)
 	if err != nil {
@@ -165,11 +173,21 @@ func otherOverview(dataRoot, id, target string, exists bool) (string, error) {
 		files = append(files, markdown{name, name})
 	}
 	for _, file := range files {
-		if file.real == current.real || exists && local(file) == local(current) {
+		place := placeOf(file)
+		inside := place.Kind == "overview" && !namedForProject(file.name) // 同一範圍也會讀到，見 loadOverviews
+		if file.real == current.real || exists && local(file) == local(current) && !inside {
 			continue
 		}
 		path := filepath.Join(dataRoot, filepath.FromSlash(file.name))
-		if ours(placeOf(file)) {
+		if !slices.Contains(blocked, file.name) && (!exists || inside || place.Kind == "" || place.Kind == "index") {
+			if err := checkMasked(path); err != nil {
+				return "", err
+			}
+		}
+		if exists && local(file) == local(current) {
+			continue
+		}
+		if ours(place) {
 			return path, nil
 		}
 		if slices.Contains(blocked, file.name) {
@@ -250,13 +268,16 @@ func (u *ProjectUpdate) resolveProject(p *Project) error {
 		}
 		p.ID = u.ProjectID
 	case u.New && p.mapped && p.Overview != nil:
+		if p.Overview.afterPEM || hasPEM(p.Overview.raw) { // 沒有可以確認的內容，看不到不表示沒有登記
+			return maskedError(p.Overview.Path)
+		}
 		// 重跑同一命令不應多建專案，附上現有概覽的版本才視為要拆開。
 		if u.Seen != p.Overview.Version() {
 			return &NeedsConfirmation{fmt.Sprintf("此位置已登記為 %s，不重複建立。確定要拆成另一個專案時，加上 --new --seen %s",
 				p.Overview.label(), p.Overview.Version())}
 		}
 		u.Seen = ""
-		p.ID = NewID("p-")
+		p.ID, p.mapped = NewID("p-"), false
 	case u.New && !p.mapped:
 		p.ID = NewID("p-")
 	case p.ID != "":
@@ -327,14 +348,18 @@ func setField(body, label, value string) string {
 	return strings.TrimLeft(body+"\n"+prefix+value, "\n")
 }
 
-// prepareDaily 將有變化的進度併入當日摘要，同日同專案合為一筆。只在確有進度時呼叫。
-// 通過全部檢查才回傳寫入動作，見 prepareEntry。
-func prepareDaily(dataRoot, overview, id, title, progress string, now time.Time) (save func() error, err error) {
+// dailyPath 是當日摘要的位置，本機限定的概覽，摘要也留在本機。
+func dailyPath(dataRoot, overview string, now time.Time) string {
 	base := dataRoot
 	if private := filepath.Join(dataRoot, "private"); contains(private, overview) {
-		base = private // 本機限定的概覽，摘要也留在本機
+		base = private
 	}
-	path := filepath.Join(base, "daily", now.Format(time.DateOnly)+".md")
+	return filepath.Join(base, "daily", now.Format(time.DateOnly)+".md")
+}
+
+// prepareDaily 將有變化的進度併入當日摘要，同日同專案合為一筆。只在確有進度時呼叫。
+// 通過全部檢查才回傳寫入動作，見 prepareEntry。
+func prepareDaily(dataRoot, path, id, title, progress string) (save func() error, err error) {
 	entry := Entry{ID: NewID("m-"), Title: title, Kind: "daily", Scope: []string{scopeProject + id}, Sources: []string{scopeProject + id}, Status: "active"}
 	file, err := fileAt(dataRoot, path)
 	if err != nil {

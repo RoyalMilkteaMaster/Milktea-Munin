@@ -56,6 +56,15 @@ func placeOf(file markdown) Entry {
 	return place
 }
 
+// maskedOwners 是標記所在與之後各筆的範圍，以及由位置決定的種類與狀態。內容沒有讀取，只供核對授權。
+func maskedOwners(file markdown, hidden section) []Entry {
+	var owners []Entry
+	for _, scope := range hidden.owners {
+		owners = append(owners, judge(file, Entry{Scope: scope, Status: "active"}))
+	}
+	return owners
+}
+
 // deep 是退出日常查找、需要主動追溯的內容，寫入時也不當成現值。
 func (e Entry) deep() bool { return e.Status != "active" || e.Kind == "history" || e.past }
 

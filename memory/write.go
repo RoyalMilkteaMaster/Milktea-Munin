@@ -83,7 +83,7 @@ type writer struct {
 	access    *Access
 	entries   []StoredEntry
 	broken    []string
-	masked    []Resource // 有內容在 PEM 起始標記之後的位置，見 loadEntries
+	masked    []StoredEntry // 有內容在 PEM 起始標記之後的位置，見 loadEntries
 	notSecret bool
 }
 
@@ -208,6 +208,9 @@ func (w *writer) correct(r WriteRequest, policy WritePolicy, words string) (*Wri
 	if err := r.checkKept(target, words); err != nil {
 		return nil, err
 	}
+	if hasPEM(target.raw) { // 新內容取代不了標記之後的部分
+		return nil, maskedError(target.Path)
+	}
 	if r.Private && !w.isPrivate(target.Path) {
 		return nil, InvalidInput("更正不會搬移條目。這筆位於可同步的位置，不能以 --private 改為本機限定")
 	}
@@ -247,7 +250,11 @@ func (r *WriteRequest) checkKept(target *StoredEntry, words string) error {
 	}
 	text := kept.plain() + "\n" + string(extra)
 	name := "既有內容（識別 " + r.Entry.ID + "）"
-	if err := explicitSecret(text, "這是"+name+"，請使用者開啟檔案移除，或在更正時以新內容取代含憑證的欄位"); err != nil {
+	advice := "請使用者開啟檔案移除，或在更正時以新內容取代含憑證的欄位"
+	if hasPEM(text) {
+		advice = maskedAdvice
+	}
+	if err := explicitSecret(text, "這是"+name+"，"+advice); err != nil {
 		return err
 	}
 	existing := SecretWords(text)
@@ -309,9 +316,9 @@ func openWriter(runtimeRoot string, c Context) (w *writer, unlock func(), err er
 
 // loadEntries 讀取記憶庫的所有條目，broken 是未能讀取或含有無法解析註解的檔案。
 // 列舉的檔案與每一筆的判定都與 ReadMemory 相同，否則會以對話讀不到的內容當成現值。
-// PEM 起始標記之後的內容沒有載入，masked 只有位置與範圍，供核對授權後告知使用者。
+// PEM 起始標記之後的內容沒有載入，masked 只有位置、由位置決定的種類，以及供核對授權的範圍。
 // shortcut: 每次寫入都讀取整個記憶庫，條目多到寫入變慢時再加上可重建的索引。
-func loadEntries(dataRoot string) (entries []StoredEntry, broken []string, masked []Resource, err error) {
+func loadEntries(dataRoot string) (entries []StoredEntry, broken []string, masked []StoredEntry, err error) {
 	files, unreadable, broken := markdownFiles(dataRoot)
 	for _, name := range unreadable {
 		// 失效的連結沒有內容。其他情況可能藏有同主題的現值，不能繼續。
@@ -356,10 +363,12 @@ func loadEntries(dataRoot string) (entries []StoredEntry, broken []string, maske
 			}
 			entries = append(entries, StoredEntry{e, filepath.FromSlash(path)})
 		}
-		for _, s := range doc.sections[len(doc.readable()):] {
+		if hidden := doc.masked(); hidden != nil {
 			for _, f := range names[real] {
-				if e := judge(f, Entry{Scope: s.scope, Status: "active"}); !e.deep() {
-					masked = append(masked, Resource{Path: filepath.FromSlash(path), Scope: e.Scope})
+				for _, e := range maskedOwners(f, *hidden) {
+					if !e.deep() {
+						masked = append(masked, StoredEntry{e, filepath.FromSlash(path)})
+					}
 				}
 			}
 		}
@@ -367,15 +376,22 @@ func loadEntries(dataRoot string) (entries []StoredEntry, broken []string, maske
 	return entries, broken, masked, nil
 }
 
-// maskedFiles 列出目前對話可讀，但有內容在 PEM 起始標記之後的檔案。
-func (w *writer) maskedFiles() []string {
+// maskedFiles 列出目前對話可讀，但有內容在 PEM 起始標記之後的檔案。match 為 nil 時不限位置。
+func (w *writer) maskedFiles(match func(StoredEntry) bool) []string {
 	var files []string
-	for _, r := range w.masked {
-		if !slices.Contains(files, r.Path) && w.access.Check(Read, r) == nil {
-			files = append(files, r.Path)
+	for _, e := range w.masked {
+		if !slices.Contains(files, e.Path) && (match == nil || match(e)) && w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
+			files = append(files, e.Path)
 		}
 	}
 	return files
+}
+
+// maskedTopic 列出標記之後可能有 next 同主題現值的檔案。無法得知內容，因此以位置的種類判斷，沒有特定種類的位置也算。
+func (w *writer) maskedTopic(next StoredEntry, private bool) []string {
+	return w.maskedFiles(func(e StoredEntry) bool {
+		return w.isPrivate(e.Path) == private && (e.Kind == "" || e.Kind == "index" || e.Kind == next.Kind && e.day() == next.day())
+	})
 }
 
 // byID 找出使用中的條目。
@@ -390,7 +406,7 @@ func (w *writer) byID(id string) (*StoredEntry, error) {
 		}
 		found = &w.entries[i]
 	}
-	files := w.maskedFiles()
+	files := w.maskedFiles(nil)
 	switch {
 	case found == nil && len(files) > 0:
 		return nil, fmt.Errorf("找不到指定的識別，它可能在標記之後。%w", maskedError(strings.Join(files, "、")))
@@ -478,9 +494,9 @@ func sameContent(a, b Entry) bool {
 
 func (w *writer) handwritten(path, title string) bool {
 	data, err := os.ReadFile(filepath.Join(w.dataRoot, path))
-	return err == nil && slices.ContainsFunc(ParseDocument(data).readable(), func(s section) bool {
+	return err == nil && slices.ContainsFunc(ParseDocument(data).sections, func(s section) bool {
 		heading, _, _ := strings.Cut(strings.TrimPrefix(s.raw, "\ufeff"), "\n")
-		return s.entry == nil && isHeading(heading) && sameText(heading[2:], title)
+		return s.entry == nil && !s.hidden && isHeading(heading) && sameText(heading[2:], title)
 	})
 }
 
@@ -552,6 +568,9 @@ func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResul
 				if other := w.find(next, path, private, sameTopic); other != nil {
 					return nil, InvalidInput(fmt.Sprintf("新標題與另一筆有效內容同主題：%s（%s）。請更正那一筆，或使用不同標題", other.ID, other.Path))
 				}
+				if files := w.maskedTopic(StoredEntry{next, path}, private); len(files) > 0 {
+					return nil, fmt.Errorf("不能確認新標題是否與另一筆有效內容同主題。%w", maskedError(strings.Join(files, "、")))
+				}
 			}
 		}
 	}
@@ -614,8 +633,8 @@ func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResul
 		}
 	}
 	result.Notes = append(result.Notes, w.otherPlace(next, path)...)
-	if files := w.maskedFiles(); len(files) > 0 {
-		result.Notes = append(result.Notes, "下列檔案在 PEM 的起始標記之後還有內容，無法確認其中是否已有相同或衝突的記憶。請使用者自行開啟檔案移除："+strings.Join(files, "、"))
+	if files := w.maskedFiles(nil); len(files) > 0 {
+		result.Notes = append(result.Notes, "下列檔案有 PEM 的起始標記，無法確認標記之後是否已有相同或衝突的記憶。"+maskedAdvice+"："+strings.Join(files, "、"))
 	}
 	return result, nil
 }

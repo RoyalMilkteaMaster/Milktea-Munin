@@ -31,11 +31,12 @@ func Pending(runtimeRoot string, c Context) ([]PendingEntry, error) {
 	}
 	var pending []PendingEntry
 	for _, e := range w.entries {
-		if e.Status == "pending" && w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
+		// 正文含標記的候選不能採用也不能捨棄，由所在的檔案代表。
+		if e.Status == "pending" && !hasPEM(e.raw) && w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
 			pending = append(pending, PendingEntry{e, w.currentOf(e)})
 		}
 	}
-	for _, path := range w.maskedFiles() {
+	for _, path := range w.maskedFiles(nil) {
 		pending = append(pending, PendingEntry{Proposal: maskedIn(path)})
 	}
 	return pending, nil
@@ -54,16 +55,15 @@ type Decision struct {
 
 const acceptNext = "這是待確認內容，請使用者開啟檔案移除後重新列出，或捨棄這一項"
 
-// CheckAccept 拒絕採用會用到 PEM 起始標記之後內容的候選，列出候選時也以此決定是否提供採用命令。
-// 現值的正文含標記時可以採用，因為新內容會取代它。
+// CheckAccept 拒絕採用會用到或影響 PEM 起始標記之後內容的候選，列出候選時也以此決定是否提供採用命令。
 func CheckAccept(current, proposal *StoredEntry) error {
+	if hasPEM(proposal.raw) {
+		return explicitSecret(proposal.raw, "這是待確認內容，"+maskedAdvice)
+	}
 	for _, e := range []*StoredEntry{proposal, current} {
-		if e != nil && e.afterPEM {
+		if e != nil && (e.afterPEM || hasPEM(e.raw)) {
 			return maskedError(e.Path)
 		}
-	}
-	if hasPEM(proposal.raw) {
-		return explicitSecret(proposal.raw, acceptNext)
 	}
 	return nil
 }
@@ -95,9 +95,12 @@ func Decide(d Decision) (*WriteResult, error) {
 		currentVersion = current.Version()
 	}
 	if d.Accept {
-		if err := CheckAccept(current, proposal); err != nil {
-			return nil, err
-		}
+		err = CheckAccept(current, proposal)
+	} else if hasPEM(proposal.raw) {
+		err = maskedError(proposal.Path)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if d.Seen != proposal.Version() || d.Accept && d.Current != currentVersion {
 		return &WriteResult{State: Undecided, Reason: "內容與所見的版本不同，尚未執行決定", Current: current, Proposal: proposal, Remote: w.remote(proposal.Path, false)}, nil
@@ -141,19 +144,29 @@ func Decide(d Decision) (*WriteResult, error) {
 }
 
 // currentOf 找出採用後會更新的現值。候選保存之後才出現的同主題內容也算。
-// 指定的現值不在，而有檔案含起始標記之後的內容時，它可能就在其中，因此只回傳位置，見 CheckAccept。
+// 找不到現值，而有檔案含起始標記時，它可能就在標記之後，因此只回傳位置，見 CheckAccept。
 func (w *writer) currentOf(proposal StoredEntry) *StoredEntry {
+	masked := func(files []string) *StoredEntry {
+		if len(files) == 0 {
+			return nil
+		}
+		e := maskedIn(strings.Join(files, "、"))
+		return &e
+	}
 	if proposal.Replaces == "" {
-		return w.find(proposal.Entry, proposal.Path, w.isPrivate(proposal.Path), sameTopic)
+		private := w.isPrivate(proposal.Path)
+		if e := w.find(proposal.Entry, proposal.Path, private, sameTopic); e != nil {
+			return e
+		}
+		return masked(w.maskedTopic(proposal, private))
 	}
 	i := slices.IndexFunc(w.entries, func(e StoredEntry) bool {
 		return e.ID == proposal.Replaces && !e.deep() && e.Kind == proposal.Kind && sameScope(e.Entry, proposal.Entry)
 	})
-	if files := w.maskedFiles(); i < 0 && len(files) > 0 {
-		e := maskedIn(strings.Join(files, "、"))
-		return &e
+	if i < 0 {
+		return masked(w.maskedFiles(nil))
 	}
-	if i < 0 || w.access.Check(Read, Resource{Path: w.entries[i].Path, Scope: w.entries[i].Scope}) != nil {
+	if w.access.Check(Read, Resource{Path: w.entries[i].Path, Scope: w.entries[i].Scope}) != nil {
 		return nil
 	}
 	return &w.entries[i]

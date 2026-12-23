@@ -124,7 +124,7 @@ func identifyProject(runtimeRoot, dir string) (*Project, error) {
 	var matches []string
 	for _, o := range overviews {
 		if o.afterPEM {
-			p.Candidates = append(p.Candidates, "概覽在檔案內 PEM 的起始標記之後，不能排除是同一專案，請使用者自行開啟檔案移除："+o.Path)
+			p.Candidates = append(p.Candidates, "檔案內有 PEM 的起始標記，不能排除標記之後是同一專案。"+maskedAdvice+"："+o.Path)
 			continue
 		}
 		id := projectOf(o.Entry)
@@ -468,7 +468,7 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 				overviews = append(overviews, Overview{e, full(file.name)})
 			}
 		}
-		if len(overviews) == count && doc.masked() { // 檔案內已有可讀的概覽時，不當成同一專案的第二份
+		if doc.masked() != nil && (len(overviews) == count || !namedForProject(file.name)) { // 檔名是專案識別而已有可讀的概覽時，後面的內容屬於同一專案
 			e := placeOf(file)
 			e.afterPEM = true
 			overviews = append(overviews, Overview{e, full(file.name)})
@@ -476,6 +476,9 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 	}
 	return overviews, broken, nil
 }
+
+// namedForProject 表示概覽檔案以專案識別為檔名，見 NewID。
+func namedForProject(name string) bool { return strings.HasPrefix(path.Base(name), "p-") }
 
 // unreadableOverview 說明因讀取失敗而停止的原因與下一步。
 func unreadableOverview(err error) error {

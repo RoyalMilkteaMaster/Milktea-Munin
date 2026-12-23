@@ -156,17 +156,23 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 		sections := ParseDocument(data).sections
 		place := placeOf(file)
 		for _, section := range sections {
-			if section.afterPEM { // 沒有種類與等級可以判斷，因此視為可能是必讀的紅燈
-				e := judge(file, Entry{Scope: section.scope, Status: "active"})
-				switch fits := match(e.Scope, q.Context, q.Domains); {
-				case e.deep() && !q.Deep || !relevant(name, e.Scope):
+			if section.hidden { // 沒有種類與等級可以判斷，因此視為可能是必讀的紅燈。不論後面有什麼，每個檔案只列一次
+				fits := matchNo
+				for _, e := range maskedOwners(file, section) {
+					if access.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: e.Scope}) == nil {
+						fits = max(fits, match(ownerScope(e.Scope), q.Context, nil))
+					}
+				}
+				deep := place.deep()
+				switch {
+				case deep && !q.Deep || fits == matchNo:
+					continue
 				case fits == matchHidden:
 					withheld++
-					r.RulesMissing = r.RulesMissing || !e.deep()
 				default:
 					r.addGap(name, "可能有必讀的紅燈教訓未提供，"+maskedReason)
-					r.RulesMissing = r.RulesMissing || !e.deep()
 				}
+				r.RulesMissing = r.RulesMissing || !deep
 				continue
 			}
 			e := Entry{raw: section.raw, Status: place.Status, Level: place.Level, Scope: place.Scope}
@@ -180,7 +186,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				e = *section.entry
 			default:
 				depth := 0
-				depth, e.Title, e.Body = handwritten(untilPEM(section.raw))
+				depth, e.Title, e.Body = handwritten(section.raw)
 				// 只有檔案標題時沒有內容，但整個教訓檔只有一行標題時，標題就是教訓。
 				if e.Body == "" && (e.Title == "" || depth == 1 && (place.Kind != "lesson" || len(sections) > 1)) {
 					continue
@@ -424,6 +430,11 @@ func match(scope []string, c Context, domains []string) int {
 		result = min(result, one)
 	}
 	return result
+}
+
+// ownerScope 只留下專案與無法辨識的範圍，用來核對能否告知檔案位置。其他範圍不構成授權，計入時會透露標記之後的內容。
+func ownerScope(scope []string) []string {
+	return slices.DeleteFunc(slices.Clone(scope), func(tag string) bool { return match([]string{tag}, Context{}, nil) != matchHidden })
 }
 
 func foldTag(s string) string { return strings.ToLower(strings.TrimSpace(s)) }

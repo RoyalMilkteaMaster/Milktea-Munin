@@ -46,7 +46,7 @@ type Entry struct {
 
 	past     bool   // 位於歷史目錄，由 judge 判定
 	unclear  string // judge 無法辨識的欄位
-	afterPEM bool   // 代表一個檔案中起始標記之後的內容，只有位置，見 maskedIn
+	afterPEM bool   // 代表一個檔案中起始標記之後的內容，只有位置與範圍，見 maskedIn
 }
 
 // Version 回傳讀取當時的版本，之後修改欄位不影響結果。不是由檔案讀出的條目為空字串。
@@ -62,18 +62,47 @@ func (e Entry) Version() string {
 type Document struct{ sections []section }
 
 type section struct {
-	raw      string
-	entry    *Entry   // nil 表示使用者手寫內容，或在起始標記之後
-	broken   bool     // 有 munin 註解但無法解析，視同手寫內容保留
-	afterPEM bool     // 位於私鑰起始標記之後，標記在條目的標題或註解時也算
-	scope    []string // 起始標記之後的條目只留下範圍，供核對授權，不輸出也不比對內容
+	raw    string
+	entry  *Entry     // nil 表示使用者手寫內容
+	broken bool       // 有 munin 註解但無法解析，視同手寫內容保留
+	hidden bool       // 第一個 PEM 起始標記之後的全部原文，只為了保留檔案而留著，不解析也不輸出
+	owners [][]string // hidden 用，標記所在與之後各筆的範圍，nil 表示由位置決定。只供核對能否告知檔案位置
 }
 
 // ParseDocument 將檔案切成手寫內容與條目，不會失敗。
-// 起始標記之後的條目在這裡就移除，之後的比對、去重與輸出都拿不到，只有原文為了保留檔案而留著。
+// 檔案含 PEM 的起始標記時只解析到標記為止，之後的比對、去重與輸出都拿不到後面的內容，結果也就與它無關。
+// 標記在標題或註解時還不能確定是哪一種內容，整段都算在標記之後。
 func ParseDocument(data []byte) *Document {
-	doc := &Document{}
 	text := string(data)
+	end := findPEM(text)
+	if end < 0 {
+		return parseSections(text)
+	}
+	hidden, at := section{raw: text[end:], hidden: true}, 0
+	for _, s := range parseSections(text).sections {
+		if at += len(s.raw); at < end {
+			continue
+		}
+		var scope []string
+		if s.entry != nil {
+			scope = s.entry.Scope
+		}
+		hidden.owners = append(hidden.owners, scope)
+	}
+	doc := parseSections(text[:end])
+	last := len(doc.sections) - 1
+	raw := doc.sections[last].raw
+	lines := strings.SplitAfter(raw, "\n")
+	if comment := commentAfter(lines, 0); isHeading(lines[0]) && (hasPEM(lines[0]) || strings.HasPrefix(comment, commentStart) && hasPEM(comment)) {
+		hidden.raw = raw + hidden.raw
+		doc.sections = doc.sections[:last]
+	}
+	doc.sections = append(doc.sections, hidden)
+	return doc
+}
+
+func parseSections(text string) *Document {
+	doc := &Document{}
 	bom := ""
 	if strings.HasPrefix(text, "\ufeff") {
 		bom, text = text[:3], text[3:]
@@ -89,16 +118,6 @@ func ParseDocument(data []byte) *Document {
 		fence = nextFence(fence, line)
 	}
 	doc.add(bom + strings.Join(lines[start:], ""))
-	// 私鑰的每一行都可能以「## 」開頭，切開後就認不出來，因此起始標記之後的內容都視為同一份私鑰。
-	found := false
-	for i := range doc.sections {
-		s := &doc.sections[i]
-		found = found || s.afterPEM
-		if s.afterPEM = found; found && s.entry != nil {
-			s.scope, s.entry = s.entry.Scope, nil
-		}
-		found = found || hasPEM(s.raw)
-	}
 	return doc
 }
 
@@ -111,8 +130,6 @@ func (d *Document) add(raw string) {
 	if comment := commentAfter(lines, 0); isHeading(lines[0]) && strings.HasPrefix(comment, commentStart) {
 		s.entry = parseEntry(raw, lines[0], comment)
 		s.broken = s.entry == nil
-		head, _, _ := strings.Cut(raw, comment)
-		s.afterPEM = hasPEM(head + comment)
 	}
 	d.sections = append(d.sections, s)
 }
@@ -127,7 +144,7 @@ func parseEntry(raw, heading, comment string) *Entry {
 		delete(e.extra, key)
 	}
 	_, body, _ := strings.Cut(raw, comment)
-	e.Body = strings.Trim(toLF(untilPEM(body)), blank)
+	e.Body = strings.Trim(toLF(body), blank)
 	return e
 }
 
@@ -164,16 +181,24 @@ func nextFence(open, line string) string {
 
 func toLF(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
 
-// readable 是起始標記之前的段落。
-func (d *Document) readable() []section {
-	if i := slices.IndexFunc(d.sections, func(s section) bool { return s.afterPEM }); i >= 0 {
-		return d.sections[:i]
+// masked 是起始標記之後的內容，檔案沒有標記時為 nil。
+func (d *Document) masked() *section {
+	if i := slices.IndexFunc(d.sections, func(s section) bool { return s.hidden }); i >= 0 {
+		return &d.sections[i]
 	}
-	return d.sections
+	return nil
 }
 
-// masked 表示檔案有起始標記之後的內容。
-func (d *Document) masked() bool { return len(d.readable()) < len(d.sections) }
+// protected 是含起始標記的段落到檔案結尾的原文，沒有標記時為空字串。
+func (d *Document) protected() string {
+	var out strings.Builder
+	for _, s := range d.sections {
+		if s.hidden || out.Len() > 0 || hasPEM(s.raw) {
+			out.WriteString(s.raw)
+		}
+	}
+	return out.String()
+}
 
 // Entries 依檔案順序回傳所有條目的副本，不含起始標記之後的內容。
 func (d *Document) Entries() []Entry {
@@ -216,7 +241,7 @@ func (d *Document) Put(e Entry) error {
 	}
 	whole := string(d.Bytes())
 	newline := "\n"
-	if strings.Contains(whole, "\r\n") {
+	if slices.ContainsFunc(d.sections, func(s section) bool { return !s.hidden && strings.Contains(s.raw, "\r\n") }) {
 		newline = "\r\n"
 	}
 	text = strings.ReplaceAll(text, "\n", newline)
@@ -350,8 +375,9 @@ func prepareEdit(dataRoot, path string, edit func(*Document) error) (write func(
 	if err := edit(doc); err != nil {
 		return nil, err
 	}
-	if err := checkPEM(path, ParseDocument(data), ParseDocument(doc.Bytes())); err != nil {
-		return nil, err
+	// 讀取不提供起始標記之後的內容，因此條目不能寫到那裡，標記也不能移除、取代或搬移，否則後面的內容會變成可以讀取。
+	if ParseDocument(data).protected() != ParseDocument(doc.Bytes()).protected() {
+		return nil, maskedError(path)
 	}
 	return func() error {
 		if string(doc.Bytes()) == string(data) {
@@ -367,21 +393,15 @@ func prepareEdit(dataRoot, path string, edit func(*Document) error) (write func(
 // maskedIn 代表檔案中起始標記之後的內容。內容不能讀取，因此只有位置。
 func maskedIn(path string) StoredEntry { return StoredEntry{Entry{afterPEM: true}, path} }
 
-// maskedError 表示寫入會用到起始標記之後的內容。不寫出憑證的標示詞，否則整段訊息不顯示。
+// maskedError 表示寫入會用到或影響起始標記之後的內容。
 func maskedError(path string) error {
-	return fmt.Errorf("檔案內有 PEM 的起始標記，讀取不提供標記之後的內容，未變更。請使用者自行開啟檔案移除：%s", path)
+	return fmt.Errorf("檔案內有 PEM 的起始標記，讀取不提供標記之後的內容，未變更。%s：%s", maskedAdvice, path)
 }
 
-// checkPEM 讓寫入與讀取一致。讀取不提供起始標記之後的內容，因此條目不能寫到那裡，
-// 也不能移除標記而留下後面的內容，否則它們會變成可以讀取。
-func checkPEM(path string, before, after *Document) error {
-	for _, s := range after.sections {
-		i := slices.IndexFunc(before.sections, func(old section) bool {
-			return strings.TrimRight(old.raw, blank) == strings.TrimRight(s.raw, blank)
-		})
-		if s.afterPEM && i < 0 || !s.afterPEM && i >= 0 && before.sections[i].afterPEM {
-			return maskedError(path)
-		}
+// checkMasked 拒絕含起始標記的檔案。讀不到的檔案由之後的步驟回報。
+func checkMasked(path string) error {
+	if data, err := os.ReadFile(path); err == nil && hasPEM(string(data)) {
+		return maskedError(path)
 	}
 	return nil
 }

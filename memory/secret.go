@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -44,114 +45,214 @@ const (
 	value   = `[^\s"'` + "`" + `*_~\\()\[\]<>「」『』【】“”‘’|,，.。;；、-]`
 )
 
-// pemBlock 從 PEM 的起始標記到文字結束。正文與結尾沒有可靠的寫法，因此不找結尾標記，也不檢查後面的內容，寧可多遮。
-const pemBlock = `-----BEGIN(?s:.*)`
-
+// pemStart 是 PEM 的起始標記。正文與結尾沒有可靠的寫法，因此不找結尾標記，也不檢查後面的內容，寧可多遮。
 var pemStart = regexp.MustCompile(`(?i)-----BEGIN`)
 
 func hasPEM(text string) bool { return pemStart.MatchString(normalizeWidth(text)) }
 
-// untilPEM 保留到起始標記所在的那一行。標記留著，內容才仍會被判為含憑證。
-func untilPEM(text string) string {
-	end := 0
-	for line := range strings.Lines(text) {
-		if end += len(line); hasPEM(line) {
-			break
-		}
+// findPEM 回傳第一個起始標記的結尾在原文中的位置，沒有時為 -1。
+func findPEM(text string) int {
+	at := pemStart.FindStringIndex(normalizeWidth(text))
+	if at == nil {
+		return -1
 	}
-	return text[:end]
+	width := 0
+	for i, c := range text {
+		if width == at[1] {
+			return i
+		}
+		width += len(normalizeWidth(string(c)))
+	}
+	return len(text)
 }
 
-const maskedReason = "有內容在私鑰等 PEM 的起始標記之後，任何參數都不能放行，未提供。請告知使用者自行開啟檔案移除，不要代為開啟或轉述"
+const (
+	maskedReason = "有內容在私鑰等 PEM 的起始標記之後，任何參數都不能放行，未提供。請告知使用者自行開啟檔案移除整段私鑰，不要只刪除標記那一行，也不要代為開啟或轉述"
+	// maskedAdvice 不寫出憑證的標示詞，否則整段訊息不顯示。
+	maskedAdvice = "請使用者自行開啟檔案移除整個 PEM 區塊，不要只刪除標記那一行，否則後面的內容會變成可以讀取"
+)
 
 const rewordAdvice = "若是憑證請移除。若只是說明文字，請拿掉標示詞後面的冒號、等號、箭頭，或「是、為、is」等連接詞，再執行一次"
 
-// mark 是一個標點或包裝字元。固定格式的開頭與值可以分別被任何標點包住，因此以 Unicode 類別忽略，不列舉。
-// markGap 是開頭與值之間可以忽略的標點，兩邊都有標點時中間也可以有空白。
-const (
-	mark    = `[\p{P}\p{S}]`
-	markGap = `(?:` + mark + `*|` + mark + `+\s+` + mark + `+)`
-)
-
-// bearerGap 是 Bearer 與值之間可以忽略的部分：空白與兩側的標點、指定值的符號與連接詞，或只有標點。
-// 只隔一個用來連接名稱或並列的標點時不算，例如 bearer_v2、Bearer/OAuth2。空白後面單獨的「-」是清單項目，也不算。
-const bearerGap = `(?:` + mark + `*(?:[^\P{P}-]|[\s\p{S}])*(?:\s` + mark + `*|(?:` + assign + `|is|are|was|是|為|为)(?:\s|` + mark + `)*)` +
-	`|[^\P{P}\p{Pc}\p{Pd}/.,;?#&@、。]|\p{S}|` + mark + `{2,})`
-
-// mixed 是大小寫或數字與字母夾雜之處。隨機值到處都有，一般字詞很少，用來認出被「-」「_」隔開而沒有連續長字串的值。
-const mixed = `(?:\d[a-z]|(?-i:[a-z][A-Z]))`
-
-// fixedCredential 是不需標示詞就能認出的格式，記憶與可攜需求共用這一份。
-// 開頭之後須有夠長的連續英數字或像隨機值，npm_config_userconfig、sk-learn-tutorials 這類由一般字詞組成的名稱不算。
-// glpat- 的值只有 20 字元，AIza 的值常含「-」「_」，因此條件較嚴。路徑整理會把網址的「//」變成「/」，因此不限斜線數量。sk- 見 skKey。
-// 開頭前面不能是英數字。「_」可能是 Markdown 標記，\b 會把它當成同一個字詞，因此另外列出。
-var fixedCredential = regexp.MustCompile(`(?i)` + pemBlock + `|:/+[^/\s@]+:[^/\s@]*@|(?:\b|_)(?:eyJ` + markGap + `[\w-]{10,}\.` +
-	`|(?:gh[pousr]_|github_pat_|glpat-|xox[abeprs]-)` + markGap + `[\w-]*[a-z0-9]{16,}|(?:npm_|hf_|AKIA)` + markGap + `[a-z0-9]{16,}` +
-	`|glpat-` + markGap + `(?:[\w-]{10,}` + mixed + `|` + mixed + `[\w-]{10,})|(?-i:AIza)` + markGap + `[\w-]{12,})` +
-	`|bearer` + bearerGap + `(?:\S*\d|[A-Za-z0-9._~+/=-]{16,})`)
-
-// skValue 是 sk- 開頭的值，依序為前面的「_」、標點、已知前段、標點與之後的部分。ant- 後面只認 api03 這類短代號，否則值的第一段會被當成前段。
-// 標點的規則同 markGap，但緊接著的「-」「_」是值的一部分。
-var skValue = regexp.MustCompile(`(?i)(?:\b|(_+))sk-` + skGap + `(proj-|lf-|ant-[a-z]{1,8}\d{0,2}-)?` + skGap + `([\w-]*)`)
-
-const skGap = `(` + mark + `+\s+` + mark + `+|(?:[^\P{P}_-]|\p{S})*)`
-
+// 固定格式是不需標示詞就能認出的憑證，記憶與可攜需求共用這一份。結果須與包裝無關：開頭之前、開頭與值之間、
+// 值之後的標點、符號與空白都不影響判斷。因此先找出開頭，略過後面所有的包裝字元，再看值是否符合，不描述包裝可以怎麼寫。
 var (
+	// wholeCredential 是整段才能辨識的格式。路徑整理會把網址的「//」變成「/」，因此不限斜線數量。
+	wholeCredential = regexp.MustCompile(`(?is)-----BEGIN.*|:/+[^/\s@]+:[^/\s@]*@`)
+	// credentialStart 的群組依序為 sk-、GitHub 與 Slack、glpat-、緊接長字串的、JWT、Google 與 Bearer。
+	credentialStart = regexp.MustCompile(`(?i)(sk-)|(gh[pousr]_|github_pat_|xox[abeprs]-)|(glpat-)|(npm_|hf_|AKIA)|(eyJ)|((?-i:AIza))|(bearer)`)
+	wordRun         = regexp.MustCompile(`(?i)^[\w-]*`)
+
+	// 值的條件。須有夠長的連續英數字或像隨機值，npm_config_userconfig 這類由一般字詞組成的名稱不算。
+	// glpat- 的值只有 20 字元，因此另以大小寫或數字與字母夾雜之處認出，隨機值到處都有，一般字詞很少。
+	longRun    = regexp.MustCompile(`(?i)[a-z0-9]{16}`)
+	longFront  = regexp.MustCompile(`(?i)^[a-z0-9]{16}`)
+	mixedEnd   = regexp.MustCompile(`(?i)[\w-]{10}(?:\d[a-z]|(?-i:[a-z][A-Z]))`)
+	mixedFront = regexp.MustCompile(`(?i)^(?:\d[a-z]|(?-i:[a-z][A-Z]))[\w-]{10}`)
+	jwtHeader  = regexp.MustCompile(`(?i)[\w-]{10}\.`)
+	googleKey  = regexp.MustCompile(`(?i)[\w-]{12}`)
+	bearerRun  = regexp.MustCompile(`(?i)[a-z0-9._~+/=-]{16}`)
+
+	// skFront 是已知前段。ant- 後面只認 api03 這類短代號，否則值的第一段會被當成前段。
+	skFront = regexp.MustCompile(`(?i)^(?:proj-|lf-|ant-[a-z]{1,8}\d{0,2}-)`)
 	skShape = regexp.MustCompile(`(?i)\d|[a-z]{16}|[a-f]{8}(?:-[a-f]{4}){3}-[a-f]{12}`)
 	skMixed = regexp.MustCompile(`[a-z][A-Z]|[A-Z]{2}[a-z]`)
+
+	bearerName = regexp.MustCompile(`^[\p{Pc}\p{Pd}/.,;?#&@、。]?`) // 連接名稱或並列的標點，例如 bearer_v2、Bearer/OAuth2
+	bearerSet  = regexp.MustCompile(`[:=→⇒➜]|->`)                 // 指定值的符號
+	bearerIs   = regexp.MustCompile(`(?i)^(?:is|are|was|是|為|为)`)
 )
 
-// skKey 找出第一個 sk- 開頭的金鑰。值的寫法太多，因此反過來認一般名稱：已知前段之後未滿 12 字元，或以「-」「_」分開的每一段都是未滿 16 字母的英文字詞才放行。
-// 其餘含數字、任一段達 16 字母、UUID 的排列，以及達 16 字元且有一段夾雜大小寫的，都算金鑰。
-// 只有一段的也算，它與一般長字詞分不出來，寧可多拒。
-func skKey(text string) []int {
-	for from := 0; ; {
-		m := skValue.FindStringSubmatchIndex(text[from:])
-		if m == nil {
-			return nil
+// wrapping 是不影響判斷的字元。「-」「_」也可能屬於值，因此各條件從值以前的包裝開始比對，兩種解讀都涵蓋。
+func wrapping(c rune) bool { return unicode.IsPunct(c) || unicode.IsSymbol(c) || unicode.IsSpace(c) }
+
+// eachFixed 依序回報 text 中固定格式的憑證，直到 found 回傳 false。text 須經過 normalizeWidth。
+// 整段才能辨識的格式回報整段。其他從開頭到值的第一個字元，值不含換行，因此涵蓋它經過的每一行。
+func eachFixed(text string, found func(begin, end int) bool) {
+	for _, m := range wholeCredential.FindAllStringIndex(text, -1) {
+		if !found(m[0], m[1]) {
+			return
 		}
-		rest := text[from+m[10] : from+m[11]]
-		if m[2] >= 0 { // 前後成對的「_」是 Markdown 標記，不算值的一部分
-			rest = strings.TrimSuffix(rest, text[from+m[2]:from+m[3]])
+	}
+	skip := func(from int) int { return len(text) - len(strings.TrimLeftFunc(text[from:], wrapping)) }
+	// 同一段連續字元內可能有很多開頭，記住這一段的範圍與已確定不符的條件，才不會重複檢查。
+	runFrom, runEnd := 0, 0
+	run := func(at int) int {
+		if at < runFrom || at >= runEnd {
+			runFrom, runEnd = at, at+len(wordRun.FindString(text[at:]))
 		}
-		value := rest
-		if m[6] >= 0 {
-			value = text[from+m[6]:from+m[7]] + rest
+		return runEnd
+	}
+	failed := map[*regexp.Regexp][2]int{}
+	has := func(rule *regexp.Regexp, from, end int) bool {
+		if f, ok := failed[rule]; ok && f[0] <= from && f[1] == end {
+			return false
 		}
-		single := strings.Trim(rest, "-_") // 不成對的標記也不分段
-		if len(rest) >= 12 && (skShape.MatchString(value) || len(value) >= 16 && skMixed.MatchString(value)) ||
-			len(single) >= 12 && !strings.ContainsAny(single, "-_") {
-			return []int{from + m[0], from + m[1]}
+		if rule.MatchString(text[from:end]) {
+			return true
 		}
-		if m[4] < m[5] || m[8] < m[9] { // 隔著標點的也可能是另一個金鑰，從它重新判斷
-			from += m[10]
-		} else {
-			from += m[1]
+		failed[rule] = [2]int{from, end}
+		return false
+	}
+	// skKey 判斷 sk- 與已知前段 front 之後的值。值的寫法太多，因此反過來認一般名稱：未滿 12 字元，或以「-」「_」分開的每一段都是未滿 16 字母的英文字詞才放行。
+	// 其餘含數字、任一段達 16 字母、UUID 的排列，以及達 16 字元且有一段夾雜大小寫的，都算金鑰。只有一段的也算，它與一般長字詞分不出來，寧可多拒。
+	// marks 是 sk- 前面的「_」數量，值的結尾也恰好有這麼多時是成對的 Markdown 標記，不算值的一部分。
+	skKey := func(front string, from, end, marks int) bool {
+		if value := text[from:end]; marks > 0 && len(value)-len(strings.TrimRight(value, "_")) == marks {
+			end -= marks
+		}
+		head := front + text[from:min(end, from+32)] // UUID 的第一段可能被當成前段
+		if end-from >= 12 && (skShape.MatchString(head) || has(skShape, from, end) ||
+			len(front)+end-from >= 16 && (skMixed.MatchString(head) || has(skMixed, from, end))) {
+			return true
+		}
+		single := strings.Trim(text[from:end], "-_")
+		return len(single) >= 12 && !strings.ContainsAny(single, "-_")
+	}
+	sk := func(begin, from int) (at int, ok bool) {
+		marks := begin - len(strings.TrimRight(text[:begin], "_"))
+		joined := func(from, at int) int { return from + len(strings.TrimRight(text[from:at], "-_")) } // 緊鄰值的「-」「_」算進長度
+		at = skip(from)
+		front := skFront.FindString(text[at:])
+		if front == "" {
+			return at, skKey("", joined(from, at), run(at), marks)
+		}
+		next := at + len(front)
+		value := skip(next)
+		if skKey(front, joined(next, value), run(value), marks) {
+			return value, true
+		}
+		return at, joined(from, at) < at && skKey("", joined(from, at), run(at), marks) ||
+			(value > next || run(value) == value) && skKey("", at, next-1, 0) // 前段後面沒有緊接著值，結尾的「-」可能是包裝
+	}
+	tokenEnd, lastDigit := 0, -1
+	bearer := func(from int) (at int, ok bool) {
+		// valid 判斷在 from 到 at 之間開始的值，只比對到 end。
+		valid := func(from, at, end int) bool {
+			if from < end {
+				if m := bearerRun.FindStringIndex(text[from:end]); m != nil && from+m[0] <= at {
+					return true
+				}
+			}
+			if at >= tokenEnd {
+				tokenEnd, lastDigit = len(text), -1
+				if i := strings.IndexAny(text[at:], " \n"); i >= 0 {
+					tokenEnd = at + i
+				}
+				if i := strings.LastIndexAny(text[at:tokenEnd], "0123456789"); i >= 0 {
+					lastDigit = at + i
+				}
+			}
+			return at < end && lastDigit >= at
+		}
+		near := func(at int) int { return min(len(text), at+64) } // 長度只看 16 字元
+		at = skip(from)
+		gap, end := text[from:at], near(at)
+		line := strings.LastIndexByte(gap, '\n')
+		listed := line >= 0 && strings.HasPrefix(strings.TrimLeft(gap[line+1:], " "), "- ") && !bearerSet.MatchString(gap[:line])
+		if listed { // 後面是獨立的清單項目
+			end = from + line
+		}
+		if name := bearerName.FindString(gap); name != gap { // 沒有分隔，或只隔一個連接的標點時是名稱
+			_, size := utf8.DecodeRuneInString(gap[len(name):])
+			if valid(from+len(name)+size, at, end) {
+				return at, true
+			}
+		}
+		if is := bearerIs.FindString(text[at:]); is != "" && !listed {
+			value := skip(at + len(is))
+			return value, valid(at+len(is), value, near(value))
+		}
+		return at, false
+	}
+	for _, m := range credentialStart.FindAllStringSubmatchIndex(text, -1) {
+		begin, from := m[0], m[1]
+		if c, _ := utf8.DecodeLastRuneInString(text[:begin]); m[14] < 0 && c < utf8.RuneSelf && (unicode.IsLetter(c) || unicode.IsDigit(c)) {
+			continue // 連在英文字母或數字後面的不是開頭
+		}
+		at := skip(from)
+		end, ok := run(at), false
+		switch {
+		case m[2] >= 0:
+			at, ok = sk(begin, from)
+		case m[4] >= 0:
+			ok = has(longRun, from, end)
+		case m[6] >= 0:
+			ok = has(longRun, from, end) || has(mixedEnd, from, end) || mixedFront.MatchString(text[at:end])
+		case m[8] >= 0:
+			ok = longFront.MatchString(text[at:end])
+		case m[10] >= 0:
+			ok = has(jwtHeader, from, min(len(text), end+1))
+		case m[12] >= 0:
+			ok = has(googleKey, from, end)
+		default:
+			at, ok = bearer(from)
+		}
+		if ok && !found(begin, at+1) {
+			return
 		}
 	}
 }
 
 // HasFixedCredential 表示文字含固定格式的憑證，不含只靠標示詞判斷的情況。
-func HasFixedCredential(text string) bool {
-	text = normalizeWidth(text)
-	return fixedCredential.MatchString(text) || skKey(text) != nil
+func HasFixedCredential(text string) (has bool) {
+	eachFixed(normalizeWidth(text), func(int, int) bool { has = true; return false })
+	return has
 }
 
-const fixedReason = "內容符合私鑰等 PEM 區塊、存取代碼、Bearer 或含密碼網址的固定格式"
+const (
+	fixedReason = "內容符合私鑰等 PEM 區塊、存取代碼、Bearer 或含密碼網址的固定格式"
+	fixedAdvice = "請移除後再執行。若只是說明文字，請改寫，例如寫成「Bearer 驗證方式 RFC6750」，在 Bearer 與含數字的字詞之間加上其他字詞"
+)
 
-// explicit 是一律拒絕的情況。find 回傳相符的位置，有標示詞時，第一個群組是標示詞。
-// 拿掉連接符號後仍會成為 Bearer 固定格式的寫法列在第一項，避免給出行不通的改寫建議。
-var explicit = []struct {
-	find         func(string) []int
-	reason, next string
+// labelled 是由標示詞認出、一律拒絕的情況，第一個群組是標示詞。固定格式見 eachFixed。
+var labelled = []struct {
+	*regexp.Regexp
+	reason string
 }{
-	{fixedCredential.FindStringSubmatchIndex, fixedReason, "請移除後再執行"},
-	{skKey, fixedReason, "請移除後再執行"},
-	{regexp.MustCompile(`(?i)(` + secretLabel + `)` + secretSuffix + closing + assign + opening + value).FindStringSubmatchIndex,
-		"%s後面以冒號、等號或箭頭指定了值", rewordAdvice},
+	{regexp.MustCompile(`(?i)(` + secretLabel + `)` + secretSuffix + closing + assign + opening + value), "%s後面以冒號、等號或箭頭指定了值"},
 	// 以文字連接時，值含數字或加上引號才算明確，例如「密碼是 123」。「是否」不是指定值。
-	{regexp.MustCompile(`(?i)(` + secretLabel + `)` + secretSuffix + closing + `(?:is|are|was|是|為|为)\s*(?:["'` + "`" + `「『“‘]\S|(?:[^\s否]\S*)?\d)`).FindStringSubmatchIndex,
-		"%s後面以「是、為、is」等連接詞接上含數字或引號的值", rewordAdvice},
+	{regexp.MustCompile(`(?i)(` + secretLabel + `)` + secretSuffix + closing + `(?:is|are|was|是|為|为)\s*(?:["'` + "`" + `「『“‘]\S|(?:[^\s否]\S*)?\d)`), "%s後面以「是、為、is」等連接詞接上含數字或引號的值"},
 }
 
 // mentions 是待確認的情況，標示詞在其中一個群組。後兩項常有其他意義，指定值時才算。
@@ -175,17 +276,15 @@ func CheckSecret(text string, notSecret bool) error {
 }
 
 // explicitSecret 只檢查一律拒絕的情況。next 是下一步，空字串表示採用該情況的一般建議。
+// 拿掉連接符號後仍會成為 Bearer 固定格式的寫法先檢查，避免給出行不通的改寫建議。
 func explicitSecret(text, next string) *SecretError {
+	if HasFixedCredential(text) {
+		return &SecretError{fixedReason, cmp.Or(next, fixedAdvice)}
+	}
 	text = normalizeWidth(text)
-	for _, e := range explicit {
-		if m := e.find(text); m != nil {
-			if next == "" {
-				next = e.next
-			}
-			if len(m) > 2 {
-				return &SecretError{fmt.Sprintf(e.reason, quoteWord(text[m[2]:m[3]])), next}
-			}
-			return &SecretError{e.reason, next}
+	for _, e := range labelled {
+		if m := e.FindStringSubmatch(text); m != nil {
+			return &SecretError{fmt.Sprintf(e.reason, quoteWord(m[1])), cmp.Or(next, rewordAdvice)}
 		}
 	}
 	return nil
@@ -282,21 +381,25 @@ func MaskSecrets(text string) string {
 		line, _, _ = strings.Cut(normal[i:], "\n")
 	}
 	hits := map[int]int{} // 行號對應該行最先相符的位置
-	for _, e := range explicit {
+	hide := func(begin, end int) bool {
+		for i := sort.SearchInts(starts, begin+1) - 1; i < len(starts) && starts[i] < end; i++ {
+			column := max(0, begin-starts[i])
+			if old, ok := hits[i]; !ok || column < old {
+				hits[i] = column
+			}
+		}
+		return true
+	}
+	eachFixed(normal, hide)
+	for _, e := range labelled {
 		for from := 0; from < len(normal); {
-			at := e.find(normal[from:])
+			at := e.FindStringIndex(normal[from:])
 			if at == nil {
 				break
 			}
-			begin, end := from+at[0], from+at[1]
-			for i := sort.SearchInts(starts, begin+1) - 1; i < len(starts) && starts[i] < end; i++ {
-				column := max(0, begin-starts[i])
-				if old, ok := hits[i]; !ok || column < old {
-					hits[i] = column
-				}
-			}
-			_, size := utf8.DecodeRuneInString(normal[begin:])
-			from = begin + size // 相符的範圍內可能還有另一個標示詞，值在更後面
+			hide(from+at[0], from+at[1])
+			_, size := utf8.DecodeRuneInString(normal[from+at[0]:])
+			from += at[0] + size // 相符的範圍內可能還有另一個標示詞，值在更後面
 		}
 	}
 	lines := strings.Split(text, "\n")
@@ -332,7 +435,11 @@ func (e StoredEntry) Withheld() string {
 	if e.ID != "" && explicitSecret(e.ID, "") == nil {
 		what = "條目 " + e.ID + " "
 	}
-	return what + "含明確的憑證，任何參數都不能放行，未提供：" + err.Reason + "。請告知使用者自行開啟檔案移除，不要代為開啟或轉述"
+	remove := "移除"
+	if hasPEM(e.plain()) {
+		remove = "移除整段私鑰，不要只刪除標記那一行"
+	}
+	return what + "含明確的憑證，任何參數都不能放行，未提供：" + err.Reason + "。請告知使用者自行開啟檔案" + remove + "，不要代為開啟或轉述"
 }
 
 // SecretWords 列出觸發待確認的標示詞，沒有時為空字串。
