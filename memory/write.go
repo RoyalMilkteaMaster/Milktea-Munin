@@ -104,15 +104,9 @@ func Remember(r WriteRequest) (*WriteResult, error) {
 func (w *writer) add(r WriteRequest, policy WritePolicy) (*WriteResult, error) {
 	next := r.Entry
 	next.ID, next.Status, next.Replaces, next.raw = NewID("m-"), "active", "", ""
-	next.Sources = mergeSources(next.Sources, r.defaultSource())
-	if next.Kind == "lesson" && next.Time == "" {
-		next.Time = r.Now.Format(time.DateOnly)
-	}
+	next.Exceptions = withoutBlank(next.Exceptions)
 	path := entryPath(next, r.Private, r.Now)
 	if err := w.checkWrite(path, next, nil); err != nil {
-		return nil, err
-	}
-	if err := w.checkContent(r, next, path); err != nil {
 		return nil, err
 	}
 	for _, tag := range next.Scope {
@@ -123,40 +117,56 @@ func (w *writer) add(r WriteRequest, policy WritePolicy) (*WriteResult, error) {
 		}
 	}
 
-	if same := w.find(next, path, sameValue); same != nil {
-		return w.unchanged(same), nil
+	// 先看同範圍的現值，沒有時才看較廣的範圍。較廣的現值互相不同時，無法確定哪一筆適用，仍另外保存。
+	topic := w.find(next, path, r.Private, sameTopic)
+	same := topic
+	if topic == nil && w.find(next, path, r.Private, func(e, next Entry) bool { return covers(e, next) && !sameValue(e, next) }) == nil {
+		same = w.find(next, path, r.Private, covers)
 	}
-	var notes []string
-	if r.Private && w.find(next, entryPath(next, false, r.Now), sameValue) != nil {
-		notes = []string{"相同內容另存在可同步的位置，那一份與 Git 歷史、其他設備的副本不會因此移除"}
+	if same != nil && sameValue(same.Entry, next) {
+		result := w.unchanged(same)
+		result.Notes = w.otherPlace(next, path)
+		if missing := missingSources(same.Sources, next.Sources); len(missing) > 0 {
+			result.Notes = append(result.Notes, "內容相同，這次的來源沒有加入："+strings.Join(missing, "、")+"。需要時以 --id 更正加入")
+		}
+		return result, nil
 	}
-	var result *WriteResult
-	var err error
-	similar := w.find(next, path, sameBody)
+
+	next.Sources = mergeSources(next.Sources, r.defaultSource())
+	if next.Kind == "lesson" && next.Time == "" {
+		next.Time = r.Now.Format(time.DateOnly)
+	}
 	question := policy.question(r, nil, next)
-	if topic := w.find(next, path, sameTopic); topic != nil {
+	if topic != nil {
 		// 呼叫端沒有看過既有內容，不自行判定為更正。
 		if err := w.checkWrite(topic.Path, next, topic); err != nil {
 			return nil, err
 		}
-		result, err = w.undecided(joinReasons("同主題已有內容，未覆蓋", question), next, topic, topic.Path, keepConflict(r, policy))
-	} else if question != "" {
-		result, err = w.undecided(question, next, nil, path, policy.Density != DensityMinimal)
-	} else if similar != nil && !r.Confirmed {
-		result, err = w.undecided("已有正文相同但標題不同的一筆。同一件事不必再存，確定是另一件事才另外保存", next, nil, path, false)
-		if err == nil {
-			result.Current = similar
+		return w.undecided(joinReasons("同主題已有內容，未覆蓋", question), next, topic, topic.Path, keepConflict(r, policy))
+	}
+	if question != "" {
+		return w.undecided(question, next, nil, path, policy.Density != DensityMinimal)
+	}
+	if !r.Confirmed {
+		// 這些情況沒有要取代的現值，只列出供使用者判斷，不另存候選。
+		ask := func(reason string, current *StoredEntry) (*WriteResult, error) {
+			result, err := w.undecided(reason, next, nil, path, false)
+			if err == nil {
+				result.Current = current
+			}
+			return result, err
 		}
-	} else if !r.Confirmed && w.handwritten(path, next.Title) {
-		result, err = w.undecided("檔案中已有同名的手寫內容，Munin 不會改寫它，請確認是否另外保存", next, nil, path, false)
-	} else {
-		result, err = w.save(next, nil, path)
+		if other := w.find(next, path, !r.Private, sameTopic); other != nil && !sameValue(other.Entry, next) {
+			return ask("另一個保存位置已有同主題的不同內容。要改變現值請更正那一筆，確定兩者並存才另外保存", other)
+		}
+		if similar := w.find(next, path, r.Private, func(e, next Entry) bool { return e.Body == next.Body && narrower(next.Scope, e.Scope) }); similar != nil && !sameText(similar.Title, next.Title) {
+			return ask("已有正文相同但標題不同的一筆。同一件事不必再存，確定是另一件事才另外保存", similar)
+		}
+		if w.handwritten(path, next.Title) {
+			return ask("檔案中已有同名的手寫內容，Munin 不會改寫它，請確認是否另外保存", nil)
+		}
 	}
-	if err != nil {
-		return nil, err
-	}
-	result.Notes = notes
-	return result, nil
+	return w.save(next, nil, path)
 }
 
 func (w *writer) correct(r WriteRequest, policy WritePolicy) (*WriteResult, error) {
@@ -174,17 +184,12 @@ func (w *writer) correct(r WriteRequest, policy WritePolicy) (*WriteResult, erro
 	if r.Private && !w.isPrivate(target.Path) {
 		return nil, InvalidInput("更正不會搬移條目。這筆位於可同步的位置，不能以 --private 改為本機限定")
 	}
-	if err := w.checkContent(r, next, target.Path); err != nil {
-		return nil, err
-	}
-	if sameContent(target.Entry, next) && len(next.Sources) == len(target.Sources) {
-		return w.unchanged(target), nil
-	}
-	question := ""
 	if !sameContent(target.Entry, next) {
 		next.Sources = mergeSources(next.Sources, r.defaultSource())
-		question = policy.question(r, target, next)
+	} else if len(next.Sources) == len(target.Sources) {
+		return w.unchanged(target), nil
 	}
+	question := policy.question(r, target, next)
 	if r.Seen != target.Version() {
 		return w.undecided(joinReasons("既有內容與所見的版本不同，未覆蓋", question), next, target, target.Path, keepConflict(r, policy))
 	}
@@ -214,10 +219,13 @@ func openWriter(runtimeRoot string, c Context) (w *writer, unlock func(), err er
 	if unlock, err = lockLibrary(runtimeRoot); err != nil {
 		return nil, nil, err
 	}
-	// 等待鎖的期間授權可能已收緊，取得鎖後才核對。
+	// 等待鎖的期間授權或接入的記憶庫可能已改變，取得鎖後才核對。
 	w = &writer{dataRoot: dataRoot}
 	if w.access, err = OpenAccess(runtimeRoot, c); err == nil {
 		err = w.access.Check(Write, Resource{Path: LocalState})
+	}
+	if err == nil && w.access.dataRoot != dataRoot {
+		err = &Restricted{"接入的記憶庫已改變，請重新執行"}
 	}
 	if err == nil {
 		w.entries, w.broken, err = loadEntries(dataRoot)
@@ -229,7 +237,7 @@ func openWriter(runtimeRoot string, c Context) (w *writer, unlock func(), err er
 	return w, unlock, nil
 }
 
-// loadEntries 讀取記憶庫的所有條目，broken 是含有無法解析註解的檔案。
+// loadEntries 讀取記憶庫的所有條目，broken 是含有無法解析註解，或經連結指向記憶庫以外而未讀取的檔案。
 // shortcut: 每次寫入都讀取整個記憶庫，條目多到寫入變慢時再加上可重建的索引。
 func loadEntries(dataRoot string) (entries []StoredEntry, broken []string, err error) {
 	root := realPath(dataRoot) // WalkDir 不進入本身是連結的起點
@@ -248,11 +256,15 @@ func loadEntries(dataRoot string) (entries []StoredEntry, broken []string, err e
 			return nil // 失效的連結、連到目錄的連結，或已由另一個路徑讀過
 		}
 		seen[real] = true
-		data, err := os.ReadFile(path)
+		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
 		}
-		rel, err := filepath.Rel(root, path)
+		if !contains(root, real) {
+			broken = append(broken, rel)
+			return nil
+		}
+		data, err := os.ReadFile(real) // 讀取核對過的實際位置
 		if err != nil {
 			return err
 		}
@@ -282,18 +294,18 @@ func (w *writer) byID(id string) (*StoredEntry, error) {
 	}
 	switch {
 	case found == nil && len(w.broken) > 0:
-		return nil, InvalidInput(fmt.Sprintf("找不到條目 %s。下列檔案含無法解析的註解，請先檢查：%s", id, strings.Join(w.broken, "、")))
+		return nil, InvalidInput(fmt.Sprintf("找不到條目 %s。下列檔案含無法解析的註解，或指向記憶庫以外，請先檢查：%s", id, strings.Join(w.broken, "、")))
 	case found == nil:
 		return nil, InvalidInput(fmt.Sprintf("找不到條目 %s，可能已被移除。要重新保存請省略識別", id))
 	}
 	return found, nil
 }
 
-// find 在相同種類、相同保存範圍（可同步或本機限定）且可讀的使用中條目裡找第一筆相符的。每日摘要只比對同一天。
-func (w *writer) find(next Entry, path string, match func(existing, next Entry) bool) *StoredEntry {
+// find 在可同步或本機限定的可讀有效條目裡，找第一筆相符的其他條目。path 是 next 的位置。
+func (w *writer) find(next Entry, path string, private bool, match func(existing, next Entry) bool) *StoredEntry {
 	for i, e := range w.entries {
-		if e.Status == "active" && e.Kind == next.Kind && w.isPrivate(e.Path) == w.isPrivate(path) &&
-			(e.Kind != "daily" || e.Path == path) && match(e.Entry, next) &&
+		if e.Status == "active" && e.Kind == next.Kind && e.ID != next.ID && w.isPrivate(e.Path) == private &&
+			sameDay(e, path) && match(e.Entry, next) &&
 			w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
 			return &w.entries[i]
 		}
@@ -301,13 +313,22 @@ func (w *writer) find(next Entry, path string, match func(existing, next Entry) 
 	return nil
 }
 
-// sameValue 表示既有條目已涵蓋新內容，範圍可以更廣。
-func sameValue(e, next Entry) bool {
-	return sameText(e.Title, next.Title) && sameBody(e, next) && e.Level == next.Level && slices.Equal(e.Exceptions, next.Exceptions)
+// sameDay 讓每日摘要只與同一天的檔案比對，其他種類不受限制。
+func sameDay(e StoredEntry, path string) bool {
+	return e.Kind != "daily" || filepath.Base(e.Path) == filepath.Base(path)
 }
 
-func sameBody(e, next Entry) bool {
-	return sameText(e.Body, next.Body) && narrower(next.Scope, e.Scope)
+// sameValue 表示使用者看得到的內容相同。呼叫端沒有指明日期時不比對日期。
+func sameValue(e, next Entry) bool {
+	if next.Time == "" {
+		next.Time = e.Time
+	}
+	return sameContent(e, next)
+}
+
+// covers 表示 e 是同一主題，且範圍與 next 相同或更廣。
+func covers(e, next Entry) bool {
+	return sameText(e.Title, next.Title) && narrower(next.Scope, e.Scope)
 }
 
 func sameTopic(e, next Entry) bool {
@@ -350,6 +371,9 @@ func (w *writer) unchanged(current *StoredEntry) *WriteResult {
 
 // undecided 保留有效內容。keep 表示另存待確認條目，內容相同的候選只留一筆。
 func (w *writer) undecided(reason string, next Entry, target *StoredEntry, path string, keep bool) (*WriteResult, error) {
+	if err := w.checkContent(next, path); err != nil {
+		return nil, err
+	}
 	next.ID, next.Status, next.Replaces, next.raw = "", "pending", "", ""
 	if target != nil {
 		next.Replaces = target.ID
@@ -360,7 +384,7 @@ func (w *writer) undecided(reason string, next Entry, target *StoredEntry, path 
 	}
 	for i, e := range w.entries {
 		if e.Status == "pending" && e.Kind == next.Kind && e.Replaces == next.Replaces && sameTopic(e.Entry, next) && sameContent(e.Entry, next) &&
-			w.isPrivate(e.Path) == w.isPrivate(path) {
+			len(missingSources(e.Sources, next.Sources)) == 0 && sameDay(e, path) && w.isPrivate(e.Path) == w.isPrivate(path) {
 			result.Proposal = &w.entries[i]
 			return result, nil
 		}
@@ -382,8 +406,11 @@ func (w *writer) destination(next Entry, target *StoredEntry, now time.Time) str
 	return entryPath(next, w.isPrivate(target.Path), now)
 }
 
-// save 寫入有效內容，並移除內容相同而已不需決定的候選。
+// save 寫入有效內容，並移除已不需決定的相同候選。跨檔搬移完成前不動候選，失敗時才能完整還原。
 func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResult, error) {
+	if err := w.checkContent(next, path); err != nil {
+		return nil, err
+	}
 	seen, moved := "", false
 	if target != nil {
 		seen = target.Version()
@@ -391,40 +418,88 @@ func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResul
 		if err := w.checkWrite(path, next, target); err != nil {
 			return nil, err
 		}
-	}
-	replace := func(seen string, change func(*Document) error) func(*Document) error {
-		return func(doc *Document) error {
-			current := ""
-			for _, e := range doc.Entries() {
-				if e.ID == next.ID {
-					current = e.Version()
-				} else if e.Status == "pending" && e.Kind == next.Kind && sameContent(e, next) && sameTopic(e, next) &&
-					(e.Replaces == next.ID || e.Replaces == "") {
-					doc.Remove(e.ID)
+		if !sameText(target.Title, next.Title) {
+			for _, private := range []bool{false, true} {
+				if other := w.find(next, path, private, sameTopic); other != nil {
+					return nil, InvalidInput(fmt.Sprintf("新標題與另一筆有效內容同主題：%s（%s）。請更正那一筆，或使用不同標題", other.ID, other.Path))
 				}
 			}
-			if current != seen {
-				return ErrVersionChanged
-			}
-			return change(doc)
 		}
 	}
-	remove := func(doc *Document) error { doc.Remove(next.ID); return nil }
-	expected := seen
-	if moved {
-		expected = ""
+	expect := func(doc *Document, version string) error {
+		for _, e := range doc.Entries() {
+			if e.ID == next.ID {
+				if e.Version() != version {
+					return ErrVersionChanged
+				}
+				return nil
+			}
+		}
+		if version != "" {
+			return ErrVersionChanged
+		}
+		return nil
 	}
-	stored, err := w.edit(path, replace(expected, func(doc *Document) error { return doc.Put(next) }), next.ID)
+	settle := func(doc *Document) error {
+		for _, e := range doc.Entries() {
+			if e.Status == "pending" && e.ID != next.ID && e.Kind == next.Kind && sameContent(e, next) && sameTopic(e, next) &&
+				(e.Replaces == "" || e.Replaces == next.ID && len(missingSources(next.Sources, e.Sources)) == 0) {
+				doc.Remove(e.ID)
+			}
+		}
+		return nil
+	}
+	remove := func(doc *Document) error { doc.Remove(next.ID); return nil }
+
+	stored, err := w.edit(path, func(doc *Document) error {
+		version := seen
+		if moved {
+			version = ""
+		}
+		if err := expect(doc, version); err != nil {
+			return err
+		}
+		if !moved {
+			settle(doc)
+		}
+		return doc.Put(next)
+	}, next.ID)
 	if err != nil {
 		return nil, err
 	}
+	result := &WriteResult{State: Saved, Current: stored, Remote: w.remote(path, true)}
 	if moved {
-		if _, err := w.edit(target.Path, replace(seen, remove), ""); err != nil {
+		_, err := w.edit(target.Path, func(doc *Document) error {
+			if err := expect(doc, seen); err != nil {
+				return err
+			}
+			settle(doc)
+			return remove(doc)
+		}, "")
+		if err != nil {
 			_, undo := w.edit(path, remove, "") // 不留下兩筆相同識別
 			return nil, errors.Join(err, undo)
 		}
+		if _, err := w.edit(path, settle, ""); err != nil {
+			result.Notes = append(result.Notes, "已保存，但內容相同的待確認項未能移除，請稍後捨棄")
+		}
 	}
-	return &WriteResult{State: Saved, Current: stored, Remote: w.remote(path, true)}, nil
+	result.Notes = append(result.Notes, w.otherPlace(next, path)...)
+	return result, nil
+}
+
+// otherPlace 說明可同步與本機限定兩處都有同主題內容的情況。
+func (w *writer) otherPlace(next Entry, path string) []string {
+	other := w.find(next, path, !w.isPrivate(path), sameTopic)
+	switch {
+	case other == nil:
+		return nil
+	case !sameValue(other.Entry, next):
+		return []string{"另一個保存位置仍有同主題的不同內容（" + other.Path + "）。本機限定的內容在這台電腦優先，其他設備使用可同步的內容"}
+	case w.isPrivate(path):
+		return []string{"相同內容另存在可同步的位置（" + other.Path + "），那一份與 Git 歷史、其他設備的副本不會因此移除"}
+	}
+	return []string{"相同內容也保存在本機限定的位置（" + other.Path + "）"}
 }
 
 // edit 改寫一個檔案，回傳寫入後識別為 id 的條目。
@@ -577,7 +652,7 @@ func (r *WriteRequest) applyTo(target Entry) (Entry, error) {
 		}
 	}
 	if len(e.Exceptions) > 0 {
-		next.Exceptions = e.Exceptions
+		next.Exceptions = withoutBlank(e.Exceptions) // 只給空白表示清空
 	}
 	next.Sources = mergeSources(target.Sources, e.Sources...)
 	return next, nil
@@ -591,6 +666,22 @@ func (r *WriteRequest) defaultSource() string {
 	return kind + r.Now.Format(time.DateOnly)
 }
 
+func withoutBlank(list []string) (kept []string) {
+	for _, item := range list {
+		if item = strings.TrimSpace(item); item != "" {
+			kept = append(kept, item)
+		}
+	}
+	return kept
+}
+
+// missingSources 列出 have 沒有的來源。只記錄日期的預設來源不影響判斷。
+func missingSources(have, want []string) []string {
+	return slices.DeleteFunc(slices.Clone(want), func(s string) bool {
+		return slices.Contains(have, s) || strings.HasPrefix(s, "user:") || strings.HasPrefix(s, "assistant:")
+	})
+}
+
 func mergeSources(existing []string, added ...string) []string {
 	merged := slices.Clone(existing)
 	for _, source := range added {
@@ -601,26 +692,39 @@ func mergeSources(existing []string, added ...string) []string {
 	return merged
 }
 
-// secretPattern 只攔截明確的憑證格式。
-// shortcut: 無法辨識沒有固定格式的憑證，匯入功能需要更完整的去敏時再擴充。
-var secretPattern = regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(gh[pousr]_|github_pat_|sk-|xox[abprs]-|AKIA|AIza)[A-Za-z0-9_-]{12,}|(?i)(password|passwd|密碼|secret|token|api[_ -]?key)\s*[=:：]\s*[!-~]{8,}`)
+// 明確標示的憑證。password 類有 4 個字元就算，避免漏掉短密碼。
+// shortcut: 只辨識有標示或固定格式的憑證，匯入功能需要更完整的去敏時再擴充。
+var secretPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`),
+	regexp.MustCompile(`\b(gh[pousr]_|github_pat_|sk-|xox[abprs]-|AKIA|AIza)[A-Za-z0-9_-]{12,}|\beyJ[A-Za-z0-9_-]{10,}\.`),
+	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/-]{16,}|://[^/\s:@]+:[^/\s@]+@`),
+	regexp.MustCompile(`(?i)(password|passwd|passphrase|pwd|密碼|驗證碼)["'` + "`" + `*\s]*[=:：][\s"'` + "`" + `*「]*[!-~]{4,}`),
+	regexp.MustCompile(`(?i)(secret|token|api[_ -]?key|金鑰)["'` + "`" + `*\s]*[=:：][\s"'` + "`" + `*「]*[!-~]{8,}`),
+}
 
-// checkContent 拒絕會破壞檔案結構的內容與憑證，並避免把這台電腦的路徑寫進可同步的檔案。
-// 後兩項只檢查這次提供的內容，不妨礙使用者更正既有條目。
-func (w *writer) checkContent(r WriteRequest, next Entry, path string) error {
-	if _, err := next.markdown(); err != nil {
+// spokenPassword 是以文字連接的密碼，值含數字才算，避免誤擋一般說明。
+var spokenPassword = regexp.MustCompile(`(?i)(?:password|passwd|passphrase|pwd|密碼|驗證碼)\s*(?:is|是|為)[\s"'` + "`" + `*「]*([!-~]{4,})`)
+
+func hasSecret(text string) bool {
+	return slices.ContainsFunc(secretPatterns, func(p *regexp.Regexp) bool { return p.MatchString(text) }) ||
+		slices.ContainsFunc(spokenPassword.FindAllStringSubmatch(text, -1), func(m []string) bool { return strings.ContainsAny(m[1], "0123456789") })
+}
+
+// checkContent 是保存任何內容前的共同檢查，候選與手動改過的候選也要經過。
+// 拒絕會破壞檔案結構的內容與憑證，並避免把這台電腦的路徑寫進可同步的檔案。
+func (w *writer) checkContent(e Entry, path string) error {
+	if _, err := e.markdown(); err != nil {
 		return InvalidInput(err.Error())
 	}
-	e := r.Entry
 	text := strings.Join(slices.Concat([]string{e.Title, e.Body, e.Reason}, e.Exceptions, e.Sources, e.Scope), "\n")
-	if secretPattern.MatchString(text) {
+	if hasSecret(text) {
 		return InvalidInput("內容疑似含密碼、金鑰或存取代碼，這類資料不保存為記憶")
 	}
 	if w.isPrivate(path) {
 		return nil
 	}
 	home, _ := os.UserHomeDir()
-	for _, local := range []string{home, w.dataRoot, r.Context.Dir} {
+	for _, local := range []string{home, w.dataRoot, w.access.context.Dir} {
 		// 最上層目錄（例如 /tmp）不足以識別這台電腦。
 		if local != "" && filepath.Dir(filepath.Dir(local)) != filepath.Dir(local) && strings.Contains(text, local) {
 			return InvalidInput("可同步的記憶不可包含本機路徑。請改用專案內相對路徑，或以 --private 保存為本機限定")

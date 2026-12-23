@@ -442,3 +442,286 @@ func TestFailedMoveIsUndone(t *testing.T) {
 		t.Errorf("失敗後應保留原內容：%+v", got)
 	}
 }
+
+// --- Review r1 的回歸測試 ---
+
+// 依序保存兩筆，第二筆須為指定範圍。
+func scopedPreference(scope, title, body string, more ...string) []string {
+	return append([]string{"--basis", "requested", "--kind", "preference", "--scope", scope, "--title", title, "--body", body}, more...)
+}
+
+func bodies(entries []memory.Entry) []string {
+	var list []string
+	for _, e := range entries {
+		list = append(list, e.Body)
+	}
+	slices.Sort(list)
+	return list
+}
+
+// F1、B06：較廣範圍的同值內容不能遮蔽同範圍的現值。
+func TestWiderDuplicateDoesNotHideNarrowerValue(t *testing.T) {
+	library := newMemory(t)
+	remember(t, exitOK, scopedPreference("global", "回覆語言", "中文")...)
+	wantContains(t, remember(t, exitOK, scopedPreference("domain:docs", "回覆語言", "中文")...), "本機：無變化")
+	remember(t, exitOK, scopedPreference("domain:email", "回覆語言", "英文")...)
+	out := remember(t, exitNeedsConfirm, scopedPreference("domain:email", "回覆語言", "中文")...)
+	wantContains(t, out, "同主題已有內容", "英文", "中文")
+	decide(t, exitOK, out, "採用")
+	if got := bodies(stored(t, library, "active")); !slices.Equal(got, []string{"中文", "中文"}) {
+		t.Errorf("採用後不應留下舊值：%v", got)
+	}
+	// 更窄的範圍若另有不同的較廣現值，也不能只憑全域相同就略過。
+	remember(t, exitOK, scopedPreference("domain:chat", "回覆語言", "日文")...)
+	wantContains(t, remember(t, exitOK, scopedPreference("domain:chat", "回覆語言", "中文", "--scope", "ai:codex")...), "本機：已保存")
+}
+
+// F2：可見內容不同就不是重複，沒有加入的來源要告知。
+func TestUnchangedMeansVisiblyIdentical(t *testing.T) {
+	library := newMemory(t)
+	lesson := func(reason string, more ...string) []string {
+		return append([]string{"--basis", "requested", "--kind", "lesson", "--scope", "global", "--title", "備份", "--body", "先備份。", "--level", "yellow", "--reason", reason}, more...)
+	}
+	remember(t, exitOK, lesson("舊原因")...)
+	onDay(t, "2026-01-06") // 沒有指明日期時，預設日期不同不算變更
+	wantContains(t, remember(t, exitOK, lesson("舊原因")...), "本機：無變化")
+	wantContains(t, remember(t, exitOK, lesson("舊原因", "--source", "chat:s1")...), "本機：無變化", "注意：", "chat:s1")
+	wantContains(t, remember(t, exitNeedsConfirm, lesson("新原因")...), "舊原因", "新原因")
+	remember(t, exitNeedsConfirm, lesson("舊原因", "--time", "2025-12-01")...)
+	remember(t, exitOK, preference("分支前綴", "Feature/")...)
+	wantContains(t, remember(t, exitNeedsConfirm, preference("分支前綴", "feature/")...), "Feature/", "feature/")
+	if got := len(stored(t, library, "pending")); got != 3 {
+		t.Errorf("三次衝突都應保留新內容，實際 %d", got)
+	}
+}
+
+// F3：可同步與本機限定的同主題矛盾值，不能不提示就並存。
+func TestPrivateAndSharedValuesDoNotSilentlyDisagree(t *testing.T) {
+	for _, first := range [][]string{nil, {"--private"}} {
+		second := []string{"--private"}
+		if first != nil {
+			second = nil
+		}
+		library := newMemory(t)
+		remember(t, exitOK, preference("縮排", "兩格", first...)...)
+		before := snapshot(t, library)
+		wantContains(t, remember(t, exitNeedsConfirm, preference("縮排", "四格", second...)...), "另一個保存位置", "兩格", "四格")
+		wantSame(t, before, snapshot(t, library))
+		wantContains(t, remember(t, exitOK, preference("縮排", "四格", append(second, "--confirm")...)...), "本機：已保存", "注意：", "本機限定的內容在這台電腦優先")
+		wantContains(t, remember(t, exitOK, preference("縮排", "兩格", first...)...), "本機：無變化", "本機限定的內容在這台電腦優先")
+		private := second != nil
+		shared, _ := os.ReadFile(filepath.Join(library, "PREFERENCES.md"))
+		if private == strings.Contains(string(shared), "四格") {
+			t.Errorf("內容寫到錯誤的位置：\n%s", shared)
+		}
+	}
+}
+
+// F4、B05：改標題或採用候選都不能產生兩筆同主題的有效內容。
+func TestRenameOntoExistingTopicIsRefused(t *testing.T) {
+	library := newMemory(t)
+	remember(t, exitOK, preference("甲", "值甲")...)
+	remember(t, exitOK, preference("乙", "值乙")...)
+	e := stored(t, library, "active")[1]
+	before := snapshot(t, library)
+	for _, more := range [][]string{nil, {"--confirm"}} {
+		out := remember(t, exitUsage, append([]string{"--basis", "requested", "--id", e.ID, "--seen", e.Version(), "--title", "甲"}, more...)...)
+		wantContains(t, out, "同主題", stored(t, library, "active")[0].ID)
+	}
+	wantSame(t, before, snapshot(t, library))
+	remember(t, exitOK, "--basis", "requested", "--id", e.ID, "--seen", e.Version(), "--title", "丙")
+
+	out := remember(t, exitNeedsConfirm, "--basis", "requested", "--id", e.ID, "--seen", "stale", "--title", "甲")
+	before = snapshot(t, library)
+	decide(t, exitUsage, out, "採用")
+	wantSame(t, before, snapshot(t, library))
+}
+
+// F5：空白例外表示清空，不存入空字串。
+func TestBlankExceptionClearsExceptions(t *testing.T) {
+	library := newMemory(t)
+	remember(t, exitOK, "--basis", "requested", "--kind", "lesson", "--scope", "global", "--title", "部署", "--body", "先通知。", "--level", "yellow", "--reason", "合成", "--exception", "週末", "--exception", " ")
+	e := only(t, stored(t, library, "active"))
+	if !slices.Equal(e.Exceptions, []string{"週末"}) {
+		t.Errorf("不應存入空白例外：%q", e.Exceptions)
+	}
+	remember(t, exitOK, "--basis", "requested", "--id", e.ID, "--seen", e.Version(), "--exception", "")
+	if e = only(t, stored(t, library, "active")); len(e.Exceptions) != 0 {
+		t.Errorf("例外應已清空：%q", e.Exceptions)
+	}
+}
+
+// B01：跨檔搬移失敗時，目的檔原有的候選也要保留。
+func TestFailedMoveKeepsProposals(t *testing.T) {
+	library := newMemory(t)
+	munin(t, exitOK, "memory-policy", "--density", "balanced")
+	lesson := []string{"--basis", "requested", "--kind", "lesson", "--scope", "global", "--title", "檢查", "--body", "先備份。", "--reason", "合成原因", "--level"}
+	remember(t, exitNeedsConfirm, append(lesson, "red")...)
+	path := filepath.Join(library, "lessons", "red", "global.md")
+	data, _ := os.ReadFile(path)
+	write(t, path, string(data))
+	remember(t, exitOK, append(lesson, "yellow")...)
+	e, proposal := only(t, stored(t, library, "active")), only(t, stored(t, library, "pending"))
+	yellow := filepath.Join(library, "lessons", "yellow")
+	if err := os.Chmod(yellow, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(yellow, 0o700) })
+	if f, err := os.Create(filepath.Join(yellow, "probe")); err == nil {
+		f.Close()
+		t.Skip("目前帳號不受目錄權限限制")
+	}
+	raise := []string{"--basis", "requested", "--id", e.ID, "--seen", e.Version(), "--level", "red", "--confirm"}
+	remember(t, exitFailed, raise...)
+	if a, p := only(t, stored(t, library, "active")), only(t, stored(t, library, "pending")); a.Version() != e.Version() || p.Version() != proposal.Version() {
+		t.Errorf("失敗後雙方都應保留：%+v\n%+v", a, p)
+	}
+	// 排除問題後重試成功，已有結論的候選才移除。
+	os.Chmod(yellow, 0o700)
+	remember(t, exitOK, raise...)
+	if a := only(t, stored(t, library, "active")); a.Level != "red" || len(stored(t, library, "pending")) != 0 {
+		t.Errorf("重試結果不符：%+v", a)
+	}
+}
+
+// B02：庫內連結不能帶入記憶庫以外的內容。
+func TestLinkedFilesOutsideLibraryAreNotRead(t *testing.T) {
+	library := newMemory(t)
+	munin(t, exitOK, "memory-policy", "--density", "balanced")
+	remember(t, exitNeedsConfirm, "--basis", "inferred", "--kind", "decision", "--scope", "global", "--title", "庫外", "--body", "outside-data")
+	pending := only(t, stored(t, library, "pending"))
+	inside, outside := filepath.Join(library, "decisions", "global.md"), filepath.Join(t.TempDir(), "outside.md")
+	if err := os.Rename(inside, outside); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(library, "alias.md")); err != nil {
+		t.Skip("無法建立符號連結")
+	}
+	out := munin(t, exitOK, "memory-pending")
+	if strings.Contains(out, "outside-data") || !strings.Contains(out, "待確認：0 項") {
+		t.Errorf("讀到記憶庫以外的內容：\n%s", out)
+	}
+	out = munin(t, exitUsage, "memory-pending", "--id", pending.ID, "--seen", pending.Version(), "--accept")
+	wantContains(t, out, "找不到條目", "alias.md")
+
+	// 指向庫內的連結仍可使用，且同一檔案只讀一次。
+	remember(t, exitOK, preference("甲", "值甲")...)
+	real := filepath.Join(library, "preferences", "main.md")
+	os.MkdirAll(filepath.Dir(real), 0o700)
+	os.Rename(filepath.Join(library, "PREFERENCES.md"), real)
+	os.Symlink(real, filepath.Join(library, "PREFERENCES.md"))
+	wantContains(t, remember(t, exitOK, preference("甲", "值甲")...), "本機：無變化")
+}
+
+// B03：明確標示的密碼不論長短都拒絕，採用候選時也要檢查。
+func TestLabelledCredentialsAreNeverSaved(t *testing.T) {
+	library := newMemory(t)
+	before := snapshot(t, library)
+	for _, body := range []string{
+		"密碼：123456", "密碼是 123456", "password is a1bc", "密碼：「1234」", "password: hunter", "PASSWORD = 'abc123'", `{"password": "abc12"}`, "驗證碼：482913",
+		"DB_PASSWORD=abcd", "api key: abcdefgh1234", "Authorization: Bearer abcdefghijklmnop1234", "https://user:pass@example.invalid/x",
+	} {
+		wantContains(t, remember(t, exitUsage, preference("登入", body)...), "疑似含密碼")
+	}
+	wantSame(t, before, snapshot(t, library))
+	for i, body := range []string{"密碼一律存在密碼管理員", "密碼管理員：Bitwarden", "每次補讀 token: 約 500", "password is stored in the vault", "密碼至少 12 碼"} {
+		remember(t, exitOK, preference(fmt.Sprintf("一般說明 %d", i), body)...)
+	}
+
+	munin(t, exitOK, "memory-policy", "--density", "balanced")
+	remember(t, exitNeedsConfirm, "--basis", "inferred", "--kind", "preference", "--scope", "global", "--title", "候選", "--body", "合成候選")
+	path := filepath.Join(library, "PREFERENCES.md")
+	data, _ := os.ReadFile(path)
+	write(t, path, strings.Replace(string(data), "合成候選", "password: synthetic-secret", 1))
+	before = snapshot(t, library)
+	list := munin(t, exitOK, "memory-pending")
+	wantContains(t, decide(t, exitUsage, list, "採用"), "疑似含密碼")
+	wantSame(t, before, snapshot(t, library))
+	decide(t, exitOK, list, "捨棄")
+}
+
+// B04：只追加來源也是變更，須依策略與紅燈規則確認。
+func TestSourceOnlyChangeFollowsPolicy(t *testing.T) {
+	library := newMemory(t)
+	remember(t, exitOK, "--basis", "requested", "--confirm", "--kind", "lesson", "--scope", "global", "--title", "禁止", "--body", "先備份。", "--level", "red", "--reason", "合成")
+	remember(t, exitOK, preference("甲", "值甲")...)
+	red := only(t, slices.DeleteFunc(stored(t, library, "active"), func(e memory.Entry) bool { return e.Kind != "lesson" }))
+	normal := only(t, slices.DeleteFunc(stored(t, library, "active"), func(e memory.Entry) bool { return e.Kind == "lesson" }))
+	munin(t, exitOK, "memory-policy", "--strategy", "manual")
+	before := snapshot(t, library)
+	source := func(e memory.Entry, basis string, more ...string) []string {
+		return append([]string{"--basis", basis, "--id", e.ID, "--seen", e.Version(), "--source", "chat:unverified"}, more...)
+	}
+	remember(t, exitNeedsConfirm, source(red, "inferred")...)
+	remember(t, exitNeedsConfirm, source(red, "requested")...)
+	remember(t, exitNeedsConfirm, source(normal, "confirmed")...)
+	wantSame(t, before, snapshot(t, library))
+	remember(t, exitOK, source(normal, "requested")...)
+	remember(t, exitOK, source(red, "requested", "--confirm")...)
+
+	// 只有來源不同的候選也要保留到決定為止。
+	munin(t, exitOK, "memory-policy", "--density", "balanced")
+	normal = only(t, slices.DeleteFunc(stored(t, library, "active"), func(e memory.Entry) bool { return e.Kind == "lesson" }))
+	add := func(source string) string {
+		return remember(t, exitNeedsConfirm, "--basis", "confirmed", "--id", normal.ID, "--seen", normal.Version(), "--source", source)
+	}
+	out := add("chat:one")
+	add("chat:two")
+	if got := len(stored(t, library, "pending")); got != 2 {
+		t.Errorf("來源不同的候選應分別保留，實際 %d", got)
+	}
+	decide(t, exitOK, out, "採用")
+	if pending := only(t, stored(t, library, "pending")); !slices.Contains(pending.Sources, "chat:two") {
+		t.Errorf("尚未決定的來源遺失：%+v", pending)
+	}
+}
+
+// B07：專案進度只併入同範圍的有效摘要。
+func TestProjectProgressIsNotAddedToOtherDailyEntries(t *testing.T) {
+	library := newMemory(t)
+	project := newProject(t, filepath.Join(filepath.Dir(library), "甲"), "甲")
+	id := idIn(t, munin(t, exitOK, "project-update", "--dir", project))
+	munin(t, exitOK, "memory-policy", "--density", "balanced")
+	draft := remember(t, exitNeedsConfirm, "--basis", "inferred", "--kind", "daily", "--scope", "project:"+id, "--title", "草稿", "--body", "draft")
+	remember(t, exitOK, "--basis", "handoff", "--kind", "daily", "--scope", "project:"+id, "--scope", "domain:docs", "--title", "文件", "--body", "docs")
+	munin(t, exitOK, "project-update", "--dir", project, "--progress", "done", "--seen", seen(t, project))
+	if p := only(t, stored(t, library, "pending")); p.Body != "draft" {
+		t.Errorf("進度被加到候選：%+v", p)
+	}
+	decide(t, exitOK, draft, "捨棄")
+	var daily []memory.Entry
+	for _, e := range stored(t, library, "active") {
+		if e.Kind == "daily" {
+			daily = append(daily, e)
+		}
+	}
+	if got := bodies(daily); !slices.Equal(got, []string{"- done", "docs"}) {
+		t.Errorf("捨棄候選後進度應完整保留：%q", got)
+	}
+}
+
+// B08：每日摘要候選只與同一天的候選去重。
+func TestDailyProposalsAreKeptPerDay(t *testing.T) {
+	library := newMemory(t)
+	munin(t, exitOK, "memory-policy", "--density", "balanced")
+	draft := []string{"--basis", "inferred", "--kind", "daily", "--scope", "global", "--title", "草稿", "--body", "同一句"}
+	remember(t, exitNeedsConfirm, draft...)
+	onDay(t, "2026-01-06")
+	wantContains(t, remember(t, exitNeedsConfirm, draft...), filepath.Join("daily", "2026-01-06.md"))
+	remember(t, exitNeedsConfirm, draft...)
+	files := snapshot(t, library)
+	if len(stored(t, library, "pending")) != 2 || files["daily/2026-01-05.md"] == "" || files["daily/2026-01-06.md"] == "" {
+		t.Errorf("兩天應各有一筆候選：%v", names(files))
+	}
+}
+
+// 只記錄記憶庫位置、尚未啟用 Memory 時，記憶功能不可用。
+func TestWritesNeedMemoryEnabled(t *testing.T) {
+	library := newMemory(t)
+	write(t, filepath.Join(filepath.Dir(library), ".munin", "config.json"), fmt.Sprintf(`{"data_root": %q}`, library))
+	before := snapshot(t, library)
+	wantContains(t, remember(t, exitFailed, preference("甲", "值甲")...), "尚未啟用 Memory", "本機：未保存")
+	wantContains(t, munin(t, exitFailed, "memory-pending"), "尚未啟用 Memory")
+	wantContains(t, munin(t, exitFailed, "memory-policy", "--strategy", "auto"), "尚未啟用 Memory")
+	wantSame(t, before, snapshot(t, library))
+}

@@ -32,6 +32,9 @@ type WritePolicy struct {
 
 // WritePolicy 取得目前對話適用的設定。設定值無效時回報錯誤，不改用預設。
 func (a *Access) WritePolicy() (p WritePolicy, err error) {
+	if _, _, err := openLibrary(a.runtimeRoot); err != nil {
+		return p, err // 未啟用 Memory 時不得當成可用
+	}
 	if p.Strategy, p.StrategyLayer, err = a.Preference(keyWriteStrategy, StrategyMixed); err != nil {
 		return p, err
 	}
@@ -44,6 +47,9 @@ func (a *Access) WritePolicy() (p WritePolicy, err error) {
 // SetWritePolicy 設定指定層級的寫入策略與保存密度，空字串表示不變更。
 func (a *Access) SetWritePolicy(layer PreferenceLayer, strategy, density string) error {
 	if err := validPolicy(strategy, density); err != nil {
+		return err
+	}
+	if _, _, err := openLibrary(a.runtimeRoot); err != nil {
 		return err
 	}
 	for key, value := range map[string]string{keyWriteStrategy: strategy, keyWriteDensity: density} {

@@ -177,6 +177,14 @@ func openLibrary(runtimeRoot string) (config map[string]json.RawMessage, dataRoo
 	if dataRoot == "" {
 		return nil, "", errors.New("尚未接入記憶庫，請先執行 munin memory-init")
 	}
+	// Requirement 可只記錄位置而不啟用 Memory。
+	var enabled bool
+	if err := ReadConfigKey(runtimeRoot, keyMemoryEnabled, &enabled); err != nil {
+		return nil, "", err
+	}
+	if !enabled {
+		return nil, "", errors.New("尚未啟用 Memory，請先執行 munin memory-init")
+	}
 	if info, err := os.Stat(dataRoot); err != nil || !info.IsDir() {
 		return nil, "", fmt.Errorf("記憶庫 %s 目前無法讀取", dataRoot)
 	}

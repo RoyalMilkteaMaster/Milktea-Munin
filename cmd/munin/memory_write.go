@@ -38,7 +38,7 @@ func runMemoryWrite(args []string, stdout, stderr io.Writer) int {
 	flags.StringVar(&r.Entry.Level, "level", "", "教訓等級：red、orange 或 yellow")
 	flags.StringVar(&r.Entry.Reason, "reason", "", "教訓的原因")
 	flags.StringVar(&r.Entry.Time, "time", "", "教訓的日期，預設為今天")
-	flags.Func("exception", "教訓的`例外`，可重複，更正時取代原有例外", list(&r.Entry.Exceptions))
+	flags.Func("exception", "教訓的`例外`，可重複，更正時取代原有例外，空字串表示清空", list(&r.Entry.Exceptions))
 	flags.BoolVar(&r.Private, "private", false, "只留在這台電腦，不同步")
 	if err := flags.Parse(args); err != nil {
 		return exitUsage

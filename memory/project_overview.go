@@ -265,7 +265,7 @@ func recordDaily(dataRoot, overview, id, title, progress string, now time.Time) 
 	}
 	entry := Entry{ID: NewID("m-"), Title: title, Kind: "daily", Scope: []string{scopeProject + id}, Sources: []string{scopeProject + id}, Status: "active"}
 	for _, e := range ParseDocument(data).Entries() {
-		if e.Kind == "daily" && projectOf(e) == id {
+		if e.Kind == "daily" && e.Status == "active" && len(e.Scope) == 1 && projectOf(e) == id {
 			entry = e
 			break
 		}

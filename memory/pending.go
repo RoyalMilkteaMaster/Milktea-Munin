@@ -98,7 +98,7 @@ func Decide(d Decision) (*WriteResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	// 內容相同的候選通常已隨 save 移除，這裡處理被搬到其他檔案的情況。
+	// 內容相同的候選通常已隨 save 移除，這裡處理留在其他檔案的情況。
 	if err := w.remove(proposal); err != nil {
 		result.Notes = append(result.Notes, "已採用，但待確認項未能移除，請稍後捨棄")
 	}
@@ -108,7 +108,7 @@ func Decide(d Decision) (*WriteResult, error) {
 // currentOf 找出採用後會更新的現值。候選保存之後才出現的同主題內容也算。
 func (w *writer) currentOf(proposal StoredEntry) *StoredEntry {
 	if proposal.Replaces == "" {
-		return w.find(proposal.Entry, proposal.Path, sameTopic)
+		return w.find(proposal.Entry, proposal.Path, w.isPrivate(proposal.Path), sameTopic)
 	}
 	i := slices.IndexFunc(w.entries, func(e StoredEntry) bool {
 		return e.ID == proposal.Replaces && e.Status == "active" && e.Kind == proposal.Kind && sameScope(e.Entry, proposal.Entry)
