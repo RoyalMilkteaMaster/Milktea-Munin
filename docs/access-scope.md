@@ -28,7 +28,7 @@ Munin 只管理經由 Munin 的存取，無法阻止有檔案權限的程式直�
 |---|---|---|
 | `access_limits` | `account:`、`ai:`、`environment:`、`project:` 加識別值，對應 `isolated`、`read-only` 或 `read-write` | 未列出的對象可讀寫 |
 | `ephemeral_access` | 隨拋聊天的等級 | `read-only` |
-| `ephemeral_dirs` | 隨拋聊天的工作目錄 | 無 |
+| `ephemeral_dirs` | 隨拋聊天的工作目錄。每個指定過的路徑都保留，取消時移除指向同一位置的所有路徑 | 無 |
 
 多項限制同時符合時取最嚴的一項。對象不分大小寫與前後空白，寫法不同仍是同一項。限制作用於該對象的對話，也作用於 `scope` 標有該對象的條目，因此隔離一個專案後，其他專案與 Keeper 都不能取用它的內容。
 

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"milktea-munin/memory"
 )
@@ -191,5 +192,58 @@ func TestConcurrentPreferencesAreKept(t *testing.T) {
 		if _, layer, err := a.Preference(fmt.Sprint("key", i), ""); err != nil || layer != layers[i%3] {
 			t.Errorf("key%d 遺失：%s，%v", i, layer, err)
 		}
+	}
+}
+
+// 等待鎖的期間位置或授權可能改變，取得鎖後要以當下狀態重新核對。
+func TestPreferenceIsRecheckedAfterWaiting(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		layer  memory.PreferenceLayer
+		lock   string
+		change func(t *testing.T, root, data, outside string)
+	}{
+		{"連結改指庫外", memory.GlobalPreference, "settings.json.lock", func(t *testing.T, _, data, outside string) {
+			symlink(t, outside, filepath.Join(data, "settings.json"))
+		}},
+		{"共用偏好的授權收緊", memory.ProjectPreference, "settings.json.lock", func(t *testing.T, root, _, _ string) {
+			configure(t, root, limit("project:p-a", memory.ReadOnly))
+		}},
+		{"本機偏好的授權收緊", memory.LocalPreference, "config.json.lock", func(t *testing.T, root, _, _ string) {
+			// 鎖由測試持有，直接改檔模擬前一個程序的寫入。
+			if err := os.WriteFile(filepath.Join(root, "config.json"), []byte(`{"access_limits": {"project:p-a": "isolated"}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root, data := library(t)
+			outside := filepath.Join(t.TempDir(), "other.json")
+			if err := os.WriteFile(outside, []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			a := open(t, root, work)
+			unlock, err := memory.Lock(filepath.Join(root, c.lock))
+			if err != nil {
+				t.Fatal(err)
+			}
+			result := make(chan error, 1)
+			go func() { result <- a.SetPreference(c.layer, "density", "full") }()
+			time.Sleep(100 * time.Millisecond) // 讓寫入先通過初次核對並開始等待
+			c.change(t, root, data, outside)
+			unlock()
+			var restricted *memory.Restricted
+			if err := <-result; !errors.As(err, &restricted) {
+				t.Errorf("應以取得鎖後的狀態拒絕：%v", err)
+			}
+			if got, _ := os.ReadFile(outside); string(got) != "{}" {
+				t.Errorf("庫外檔案被改寫：%s", got)
+			}
+			for _, path := range []string{filepath.Join(root, "config.json"), filepath.Join(data, "settings.json")} {
+				if got, _ := os.ReadFile(path); strings.Contains(string(got), "full") {
+					t.Errorf("%s 被改寫：%s", path, got)
+				}
+			}
+		})
 	}
 }

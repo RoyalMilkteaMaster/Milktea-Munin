@@ -131,3 +131,23 @@ func TestEquivalentTargetsAreTheSameLimit(t *testing.T) {
 	memoryAccess(t, exitOK, "--remove-ephemeral-dir", scratch, "--confirm")
 	wantContains(t, memoryAccess(t, exitOK, "--list"), "隨拋工作目錄：無")
 }
+
+// 使用者明確指定的每個路徑都要保留，連結之後移動也不影響其他路徑。
+func TestEphemeralDirsSurviveMovedLinks(t *testing.T) {
+	home := newUser(t)
+	memoryInit(t, exitOK)
+	scratch, alias := t.TempDir(), filepath.Join(home, "alias")
+	if err := os.Symlink(scratch, alias); err != nil {
+		t.Skip("無法建立符號連結")
+	}
+	memoryAccess(t, exitOK, "--ephemeral", "isolated", "--ephemeral-dir", alias, "--ephemeral-dir", scratch, "--ephemeral-dir", scratch)
+	if out := memoryAccess(t, exitOK, "--list"); strings.Count(out, scratch) != 1 {
+		t.Errorf("應保留明確指定的路徑，且相同路徑只列一次：\n%s", out)
+	}
+	t.Chdir(scratch)
+	wantContains(t, memoryAccess(t, exitOK), "目前授權：isolated")
+	if err := os.Rename(alias, alias+"-moved"); err != nil {
+		t.Fatal(err)
+	}
+	wantContains(t, memoryAccess(t, exitOK), "目前授權：isolated")
+}

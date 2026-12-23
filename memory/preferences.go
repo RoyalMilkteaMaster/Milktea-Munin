@@ -63,6 +63,14 @@ func (a *Access) SetPreference(layer PreferenceLayer, key, value string) error {
 		return err
 	}
 	edit := func(file map[string]json.RawMessage) error {
+		// 等待鎖的期間授權可能已收緊，以目前設定重新核對。
+		current, err := OpenAccess(a.runtimeRoot, a.context)
+		if err != nil {
+			return err
+		}
+		if err := current.checkPreference(Write, layer); err != nil {
+			return err
+		}
 		values, save, err := a.preferences(file, layer)
 		if err != nil {
 			return err
@@ -84,7 +92,16 @@ func (a *Access) SetPreference(layer PreferenceLayer, key, value string) error {
 		return err
 	}
 	defer unlock()
-	file, err := a.readPreferenceFile(layer)
+	// 只解析一次實際位置，核對、讀取與寫入都用它。寫到連結本身會讓 private/ 內的內容變成可同步的一般檔案。
+	target := realPath(filepath.Join(a.dataRoot, settingsFile))
+	inLibrary, err := filepath.Rel(realPath(a.dataRoot), target)
+	if err != nil {
+		return err
+	}
+	if err := a.checkPath(Write, inLibrary); err != nil {
+		return err
+	}
+	file, err := readSettings(target)
 	if err != nil {
 		return err
 	}
@@ -95,8 +112,7 @@ func (a *Access) SetPreference(layer PreferenceLayer, key, value string) error {
 	if err != nil {
 		return err
 	}
-	// 寫到連結的實際位置，否則 private/ 內的內容會變成可同步的一般檔案。
-	return WriteFileAtomic(realPath(filepath.Join(a.dataRoot, settingsFile)), append(data, '\n'))
+	return WriteFileAtomic(target, append(data, '\n'))
 }
 
 var errNoProject = errors.New("目前對話沒有可辨識的專案，無法設定專案偏好")
@@ -121,7 +137,10 @@ func (a *Access) readPreferenceFile(layer PreferenceLayer) (map[string]json.RawM
 	if layer == LocalPreference {
 		return readConfig(a.runtimeRoot)
 	}
-	path := filepath.Join(a.dataRoot, settingsFile)
+	return readSettings(filepath.Join(a.dataRoot, settingsFile))
+}
+
+func readSettings(path string) (map[string]json.RawMessage, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return map[string]json.RawMessage{}, nil

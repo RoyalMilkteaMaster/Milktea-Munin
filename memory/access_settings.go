@@ -96,12 +96,11 @@ func (s *AccessSettings) SetLimit(target string, level Level) {
 	}
 }
 
-// SetEphemeralDir 指定或取消隨拋工作目錄，以實際位置比對。
+// SetEphemeralDir 指定或取消隨拋工作目錄。連結之後可能移動，因此保留每個指定過的路徑，取消時才以實際位置比對。
 func (s *AccessSettings) SetEphemeralDir(dir string, ephemeral bool) {
-	same := func(d string) bool { return foldedPath(d) == foldedPath(dir) }
 	if !ephemeral {
-		s.EphemeralDirs = slices.DeleteFunc(s.EphemeralDirs, same)
-	} else if !slices.ContainsFunc(s.EphemeralDirs, same) {
+		s.EphemeralDirs = slices.DeleteFunc(s.EphemeralDirs, func(d string) bool { return foldedPath(d) == foldedPath(dir) })
+	} else if !slices.Contains(s.EphemeralDirs, dir) {
 		s.EphemeralDirs = append(s.EphemeralDirs, dir)
 	}
 }
