@@ -3,10 +3,17 @@ package memory
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+)
+
+const (
+	keyAccessLimits    = "access_limits"
+	keyEphemeralAccess = "ephemeral_access"
+	keyEphemeralDirs   = "ephemeral_dirs"
 )
 
 // limitKinds 是可設限的對象，寫法與條目的 scope 相同。
@@ -21,48 +28,82 @@ type AccessSettings struct {
 
 // ReadAccessSettings 讀取授權設定。內容無效時回報錯誤，不退回較寬的預設。
 func ReadAccessSettings(runtimeRoot string) (AccessSettings, error) {
-	s := AccessSettings{Limits: map[string]Level{}, Ephemeral: ReadOnly}
 	config, err := readConfig(runtimeRoot)
 	if err != nil {
-		return s, err
+		return AccessSettings{}, err
 	}
+	return decodeAccessSettings(config)
+}
+
+func decodeAccessSettings(config map[string]json.RawMessage) (AccessSettings, error) {
+	s := AccessSettings{Ephemeral: ReadOnly}
+	var limits map[string]Level
 	for key, target := range map[string]any{
-		keyAccessLimits: &s.Limits, keyEphemeralAccess: &s.Ephemeral, keyEphemeralDirs: &s.EphemeralDirs,
+		keyAccessLimits: &limits, keyEphemeralAccess: &s.Ephemeral, keyEphemeralDirs: &s.EphemeralDirs,
 	} {
 		if err := decodeKey(config, key, target); err != nil {
 			return s, err
 		}
 	}
+	// 手動編輯可能留下同一對象的不同寫法，合併後取最嚴的一項。
+	s.Limits = map[string]Level{}
+	for target, level := range limits {
+		target = canonicalTag(target)
+		if existing, ok := s.Limits[target]; ok {
+			level = min(level, existing)
+		}
+		s.Limits[target] = level
+	}
 	return s, s.validate()
 }
 
-// SaveAccessSettings 保存授權設定。放寬任何限制前須由使用者本人確認。
-func SaveAccessSettings(runtimeRoot string, s AccessSettings, confirmed bool) error {
-	if err := s.validate(); err != nil {
-		return err
-	}
-	current, err := ReadAccessSettings(runtimeRoot)
-	if err != nil {
-		return err
-	}
-	if !confirmed && s.widens(current) {
-		return &NeedsConfirmation{"這項變更會放寬記憶的存取範圍，是否由你本人確認？"}
-	}
-	config, err := readConfig(runtimeRoot)
-	if err != nil {
-		return err
-	}
-	for key, value := range map[string]any{
-		keyAccessLimits: s.Limits, keyEphemeralAccess: s.Ephemeral, keyEphemeralDirs: s.EphemeralDirs,
-	} {
-		if config[key], err = json.Marshal(value); err != nil {
-			return err
-		}
-	}
+// UpdateAccessSettings 在跨程序鎖內讀取、修改並保存授權設定。放寬任何限制前須由使用者本人確認。
+func UpdateAccessSettings(runtimeRoot string, confirmed bool, change func(*AccessSettings)) error {
 	if err := os.MkdirAll(runtimeRoot, 0o700); err != nil {
 		return err
 	}
-	return writeJSON(filepath.Join(runtimeRoot, configFile), config)
+	return UpdateConfig(runtimeRoot, func(config map[string]json.RawMessage) error {
+		current, err := decodeAccessSettings(config)
+		if err != nil {
+			return err
+		}
+		s := current
+		s.Limits, s.EphemeralDirs = maps.Clone(current.Limits), slices.Clone(current.EphemeralDirs)
+		change(&s)
+		if err := s.validate(); err != nil {
+			return err
+		}
+		if !confirmed && s.widens(current) {
+			return &NeedsConfirmation{"這項變更會放寬記憶的存取範圍，是否由你本人確認？"}
+		}
+		for key, value := range map[string]any{
+			keyAccessLimits: s.Limits, keyEphemeralAccess: s.Ephemeral, keyEphemeralDirs: s.EphemeralDirs,
+		} {
+			if config[key], err = json.Marshal(value); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// SetLimit 設定或解除一個對象的限制，寫法不同的同一對象視為同一項。
+func (s *AccessSettings) SetLimit(target string, level Level) {
+	if level == ReadWrite {
+		delete(s.Limits, canonicalTag(target))
+	} else {
+		s.Limits[canonicalTag(target)] = level
+	}
+}
+
+// SetEphemeralDir 指定或取消隨拋工作目錄，以實際位置比對。
+func (s *AccessSettings) SetEphemeralDir(dir string, ephemeral bool) {
+	same := func(d string) bool { return foldedPath(d) == foldedPath(dir) }
+	if !ephemeral {
+		s.EphemeralDirs = slices.DeleteFunc(s.EphemeralDirs, same)
+	} else if !slices.ContainsFunc(s.EphemeralDirs, same) {
+		s.EphemeralDirs = append(s.EphemeralDirs, dir)
+	}
 }
 
 func (s AccessSettings) validate() error {
@@ -106,4 +147,21 @@ func (s AccessSettings) limitOf(kind, id string) Level {
 func splitTag(tag string) (kind, id string) {
 	kind, id, _ = strings.Cut(strings.ToLower(tag), ":")
 	return strings.TrimSpace(kind), strings.TrimSpace(id)
+}
+
+func canonicalTag(tag string) string {
+	kind, id := splitTag(tag)
+	return kind + ":" + id
+}
+
+// foldedPath 不分大小寫，避免在 Windows 與 macOS 以不同寫法漏判。
+func foldedPath(path string) string { return strings.ToLower(realPath(path)) }
+
+func decodeKey(file map[string]json.RawMessage, key string, target any) error {
+	if raw := file[key]; raw != nil {
+		if err := json.Unmarshal(raw, target); err != nil {
+			return fmt.Errorf("設定的 %s 無效：%w", key, err)
+		}
+	}
+	return nil
 }

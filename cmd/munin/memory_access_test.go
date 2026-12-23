@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -77,4 +80,54 @@ func TestEphemeralChatFromCommandLine(t *testing.T) {
 	if out := memoryAccess(t, exitOK, "--list"); strings.Contains(out, scratch) {
 		t.Errorf("隨拋工作目錄未移除：\n%s", out)
 	}
+}
+
+// 兩個程序同時收緊授權時，回報成功的限制都要保留。
+func TestConcurrentLimitsAreKept(t *testing.T) {
+	newUser(t)
+	memoryInit(t, exitOK)
+	var wait sync.WaitGroup
+	for i := range 20 {
+		wait.Go(func() {
+			var out bytes.Buffer
+			if code := run([]string{"memory-access", "--limit", fmt.Sprintf("project:p-%d=isolated", i)}, &out, &out); code != exitOK {
+				t.Errorf("結束碼 %d：%s", code, out.String())
+			}
+		})
+	}
+	wait.Wait()
+	list := memoryAccess(t, exitOK, "--list")
+	for i := range 20 {
+		wantContains(t, list, fmt.Sprintf("project:p-%d=isolated\n", i))
+	}
+}
+
+func TestEquivalentTargetsAreTheSameLimit(t *testing.T) {
+	home := newUser(t)
+	t.Setenv("MUNIN_EPHEMERAL", "0")
+	memoryInit(t, exitOK)
+	chat := []string{"--ai", "codex", "--account", "codex/work", "--project", "p-a", "--environment", "wsl"}
+	memoryAccess(t, exitOK, "--limit", "Project: P-A=isolated")
+	memoryAccess(t, exitOK, "--limit", "project:p-a=read-write", "--confirm")
+	if out := memoryAccess(t, exitOK, "--list"); strings.Contains(strings.ToLower(out), "p-a") {
+		t.Errorf("解除後仍有等價的限制：\n%s", out)
+	}
+	wantContains(t, memoryAccess(t, exitOK, chat...), "目前授權：read-write")
+
+	// 手動編輯留下的等價寫法取最嚴，也能一次解除。
+	write(t, filepath.Join(home, ".munin", "config.json"), `{"access_limits": {"Project:P-A": "read-only", "project:p-a": "isolated"}}`)
+	wantContains(t, memoryAccess(t, exitOK, chat...), "目前授權：isolated")
+	wantContains(t, memoryAccess(t, exitNeedsConfirm, "--limit", "PROJECT:p-a=read-only"), "尚未變更任何資料")
+	memoryAccess(t, exitOK, "--limit", "PROJECT:p-a=read-write", "--confirm")
+	wantContains(t, memoryAccess(t, exitOK, chat...), "目前授權：read-write")
+
+	// 隨拋工作目錄以實際位置比對，經連結加入後可用原路徑移除。
+	scratch, link := t.TempDir(), filepath.Join(home, "link")
+	if err := os.Symlink(scratch, link); err != nil {
+		t.Skip("無法建立符號連結")
+	}
+	memoryAccess(t, exitOK, "--ephemeral-dir", link)
+	memoryAccess(t, exitOK, "--ephemeral-dir", scratch)
+	memoryAccess(t, exitOK, "--remove-ephemeral-dir", scratch, "--confirm")
+	wantContains(t, memoryAccess(t, exitOK, "--list"), "隨拋工作目錄：無")
 }

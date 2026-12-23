@@ -2,9 +2,11 @@ package memory_test
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"milktea-munin/memory"
@@ -128,5 +130,66 @@ func TestLocalPreferenceWithoutLibrary(t *testing.T) {
 	want(t, a, shared, false, false, false)
 	if err := a.SetPreference(memory.GlobalPreference, "density", "full"); err == nil {
 		t.Error("尚未接入記憶庫時不應保存全域偏好")
+	}
+}
+
+// 修改偏好時不能把 private/ 中的內容複製到可同步的位置。
+func TestPreferencesFollowLinkedFile(t *testing.T) {
+	root, data := library(t)
+	target := filepath.Join(data, "private", "prefs.json")
+	if err := os.Mkdir(filepath.Dir(target), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(target, []byte(`{"preferences": {"key": "local-only"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(data, "settings.json")
+	symlink(t, filepath.Join("private", "prefs.json"), link)
+
+	a := open(t, root, work)
+	setPreference(t, a, memory.GlobalPreference, "full")
+	wantPreference(t, a, "full", memory.GlobalPreference)
+	if info, err := os.Lstat(link); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Errorf("連結被一般檔案取代：%v", err)
+	}
+	if a.Check(memory.Sync, memory.Resource{Path: "settings.json"}) == nil {
+		t.Error("偏好檔實際位於 private/，不應可同步")
+	}
+	if got, _ := os.ReadFile(target); !strings.Contains(string(got), "local-only") || !strings.Contains(string(got), "full") {
+		t.Errorf("實際位置的內容不正確：%s", got)
+	}
+}
+
+func TestRestrictedChatCannotChangeLocalPreferences(t *testing.T) {
+	root, _ := library(t)
+	setPreference(t, open(t, root, work), memory.LocalPreference, "balanced")
+	for _, level := range []memory.Level{memory.ReadOnly, memory.Isolated} {
+		configure(t, root, limit("account:claude/personal", level))
+		var restricted *memory.Restricted
+		if err := open(t, root, personal).SetPreference(memory.LocalPreference, "density", "full"); !errors.As(err, &restricted) {
+			t.Errorf("%s 對話改寫了本機偏好：%v", level, err)
+		}
+	}
+	wantPreference(t, open(t, root, work), "balanced", memory.LocalPreference)
+	wantPreference(t, open(t, root, personal), "minimal", memory.ProductDefault)
+}
+
+func TestConcurrentPreferencesAreKept(t *testing.T) {
+	root, _ := library(t)
+	a := open(t, root, work)
+	layers := []memory.PreferenceLayer{memory.ProjectPreference, memory.LocalPreference, memory.GlobalPreference}
+	var wait sync.WaitGroup
+	for i := range 30 {
+		wait.Go(func() {
+			if err := a.SetPreference(layers[i%3], fmt.Sprint("key", i), "x"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wait.Wait()
+	for i := range 30 {
+		if _, layer, err := a.Preference(fmt.Sprint("key", i), ""); err != nil || layer != layers[i%3] {
+			t.Errorf("key%d 遺失：%s，%v", i, layer, err)
+		}
 	}
 }

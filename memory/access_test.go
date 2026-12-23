@@ -28,18 +28,13 @@ func library(t *testing.T) (runtimeRoot, dataRoot string) {
 
 func configure(t *testing.T, runtimeRoot string, change func(*memory.AccessSettings)) {
 	t.Helper()
-	settings, err := memory.ReadAccessSettings(runtimeRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	change(&settings)
-	if err := memory.SaveAccessSettings(runtimeRoot, settings, true); err != nil {
+	if err := memory.UpdateAccessSettings(runtimeRoot, true, change); err != nil {
 		t.Fatal(err)
 	}
 }
 
 func limit(target string, level memory.Level) func(*memory.AccessSettings) {
-	return func(s *memory.AccessSettings) { s.Limits[target] = level }
+	return func(s *memory.AccessSettings) { s.SetLimit(target, level) }
 }
 
 func open(t *testing.T, runtimeRoot string, c memory.Context) *memory.Access {
@@ -170,19 +165,15 @@ func TestAccessSettingsFailClosed(t *testing.T) {
 	}
 
 	// 收緊立即生效，放寬須由使用者確認。
-	settings, _ := memory.ReadAccessSettings(root)
-	settings.Limits["account:codex/work"] = memory.ReadOnly
-	if err := memory.SaveAccessSettings(root, settings, false); err != nil {
+	if err := memory.UpdateAccessSettings(root, false, limit("account:codex/work", memory.ReadOnly)); err != nil {
 		t.Fatal(err)
 	}
-	delete(settings.Limits, "account:codex/work")
 	var question *memory.NeedsConfirmation
-	if err := memory.SaveAccessSettings(root, settings, false); !errors.As(err, &question) {
+	if err := memory.UpdateAccessSettings(root, false, limit("account:codex/work", memory.ReadWrite)); !errors.As(err, &question) {
 		t.Errorf("放寬限制應先確認：%v", err)
 	}
 	want(t, open(t, root, work), shared, true, false, false)
-	settings.Limits["acount:x"] = memory.Isolated
-	if err := memory.SaveAccessSettings(root, settings, true); err == nil {
+	if err := memory.UpdateAccessSettings(root, true, limit("acount:x", memory.Isolated)); err == nil {
 		t.Error("不認得的限制對象應拒絕保存")
 	}
 }
@@ -403,4 +394,59 @@ func TestDerivedContentKeepsSourceLimits(t *testing.T) {
 	chat.Ephemeral = ""
 	summary := derived("daily/2026-01-06.md", projectA, memory.Resource{Scope: projectA, Origins: []memory.Context{chat}})
 	want(t, open(t, root, keeper), summary, true, false, false)
+}
+
+// 紀錄的是實際生效的等級，包含當時的帳號與專案限制。
+func TestEphemeralChatRecordsEffectiveLevel(t *testing.T) {
+	root, _ := library(t)
+	configure(t, root, ephemeral(memory.ReadWrite))
+	keeper := memory.Context{AI: memory.None, Account: memory.None, Project: memory.None, Environment: "wsl", Ephemeral: "0"}
+	imported := func(chat memory.Context) memory.Resource {
+		chat.Ephemeral = "" // 原生紀錄通常不含標識
+		return memory.Resource{Path: "history/2026-01.md", Scope: []string{"global"}, Origins: []memory.Context{chat}}
+	}
+
+	first, later := work, work
+	first.Conversation, first.Ephemeral = "limited-from-start", "1"
+	later.Conversation, later.Ephemeral = "limited-later", "1"
+	open(t, root, later)
+	want(t, open(t, root, keeper), imported(later), true, true, true)
+
+	configure(t, root, limit("project:p-a", memory.ReadOnly))
+	open(t, root, first)
+	later.Ephemeral = "" // 已記錄的對話遺失標識後仍要補記
+	open(t, root, later)
+	configure(t, root, func(s *memory.AccessSettings) { delete(s.Limits, "project:p-a") })
+	want(t, open(t, root, keeper), imported(first), true, false, false)
+	want(t, open(t, root, keeper), imported(later), true, false, false)
+}
+
+func TestLocalOnlyWritesCannotBeRedirected(t *testing.T) {
+	global := []string{"global"}
+	source := memory.Resource{Path: "private/source.md", Scope: global}
+
+	root, data := library(t)
+	if err := os.MkdirAll(filepath.Join(data, "private"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	symlink(t, filepath.Join("..", "daily", "nonexistent.md"), filepath.Join(data, "private", "x.md"))
+	symlink(t, "missing", filepath.Join(data, "private", "dir"))
+	symlink(t, filepath.Join("private", "nonexistent.md"), filepath.Join(data, "alias.md"))
+	symlink(t, "loop.md", filepath.Join(data, "loop.md"))
+	a := open(t, root, work)
+	want(t, a, derived("private/x.md", global, source), true, false, false)
+	want(t, a, derived("private/dir/note.md", global, source), true, false, false)
+	want(t, a, memory.Resource{Path: "alias.md", Scope: global}, true, false, false)
+	want(t, a, memory.Resource{Path: "loop.md", Scope: global}, true, false, false)
+	want(t, a, derived("private/new/note.md", global, source), true, true, false)
+
+	// private/ 本身被導向庫內或庫外的其他位置。
+	for _, target := range []string{"daily", t.TempDir()} {
+		root, data = library(t)
+		if err := os.Mkdir(filepath.Join(data, "daily"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		symlink(t, target, filepath.Join(data, "private"))
+		want(t, open(t, root, work), derived("private/note.md", global, source), true, false, false)
+	}
 }

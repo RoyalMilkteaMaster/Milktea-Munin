@@ -44,18 +44,12 @@ func runMemoryAccess(args []string, stdout, stderr io.Writer) int {
 		if i < 0 {
 			return errors.New("格式為 對象=等級")
 		}
-		target := strings.TrimSpace(value[:i])
+		target := value[:i]
 		var level memory.Level
 		if err := level.UnmarshalText([]byte(value[i+1:])); err != nil {
 			return err
 		}
-		changes = append(changes, func(s *memory.AccessSettings) {
-			if level == memory.ReadWrite {
-				delete(s.Limits, target)
-			} else {
-				s.Limits[target] = level
-			}
-		})
+		changes = append(changes, func(s *memory.AccessSettings) { s.SetLimit(target, level) })
 		return nil
 	})
 	flags.Func("ephemeral", "隨拋聊天的`等級`", func(value string) error {
@@ -66,23 +60,18 @@ func runMemoryAccess(args []string, stdout, stderr io.Writer) int {
 		changes = append(changes, func(s *memory.AccessSettings) { s.Ephemeral = level })
 		return nil
 	})
-	editDir := func(edit func(dirs []string, dir string) []string) func(string) error {
+	editDir := func(ephemeral bool) func(string) error {
 		return func(value string) error {
 			if value == "" || strings.HasPrefix(value, "~") {
 				return errors.New("請提供完整路徑")
 			}
 			dir, err := filepath.Abs(value)
-			changes = append(changes, func(s *memory.AccessSettings) { s.EphemeralDirs = edit(s.EphemeralDirs, dir) })
+			changes = append(changes, func(s *memory.AccessSettings) { s.SetEphemeralDir(dir, ephemeral) })
 			return err
 		}
 	}
-	without := func(dirs []string, dir string) []string {
-		return slices.DeleteFunc(slices.Clone(dirs), func(d string) bool { return d == dir })
-	}
-	flags.Func("ephemeral-dir", "把`目錄`內的對話都視為隨拋聊天，可重複", editDir(func(dirs []string, dir string) []string {
-		return append(without(dirs, dir), dir)
-	}))
-	flags.Func("remove-ephemeral-dir", "不再把`目錄`視為隨拋聊天", editDir(without))
+	flags.Func("ephemeral-dir", "把`目錄`內的對話都視為隨拋聊天，可重複", editDir(true))
+	flags.Func("remove-ephemeral-dir", "不再把`目錄`視為隨拋聊天", editDir(false))
 	if err := flags.Parse(args); err != nil {
 		return exitUsage
 	}
@@ -123,13 +112,11 @@ func runMemoryAccess(args []string, stdout, stderr io.Writer) int {
 }
 
 func changeAccess(runtimeRoot string, changes []func(*memory.AccessSettings), confirmed bool, stdout, stderr io.Writer) int {
-	settings, err := memory.ReadAccessSettings(runtimeRoot)
-	if err == nil {
+	err := memory.UpdateAccessSettings(runtimeRoot, confirmed, func(s *memory.AccessSettings) {
 		for _, change := range changes {
-			change(&settings)
+			change(s)
 		}
-		err = memory.SaveAccessSettings(runtimeRoot, settings, confirmed)
-	}
+	})
 	var question *memory.NeedsConfirmation
 	if errors.As(err, &question) {
 		fmt.Fprintf(stdout, "需要確認，尚未變更任何資料\n%s\n本人確認後以相同參數加上 --confirm 執行。\n", question.Question)

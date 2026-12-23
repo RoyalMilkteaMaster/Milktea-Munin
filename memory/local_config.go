@@ -5,25 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 )
 
 // 本機設定 config.json 由各模組共用，各自使用自己的鍵。
 const (
-	configFile         = "config.json"
-	keyDataRoot        = "data_root"
-	keyMemoryEnabled   = "memory_enabled"
-	keyAccessLimits    = "access_limits"
-	keyEphemeralAccess = "ephemeral_access"
-	keyEphemeralDirs   = "ephemeral_dirs"
+	configFile       = "config.json"
+	keyDataRoot      = "data_root"
+	keyMemoryEnabled = "memory_enabled"
 )
 
 func readConfig(runtimeRoot string) (map[string]json.RawMessage, error) {
-	return readJSON(filepath.Join(runtimeRoot, configFile))
-}
-
-func readJSON(path string) (map[string]json.RawMessage, error) {
+	path := filepath.Join(runtimeRoot, configFile)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return map[string]json.RawMessage{}, nil
@@ -31,11 +26,11 @@ func readJSON(path string) (map[string]json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	var content map[string]json.RawMessage
-	if err := json.Unmarshal(data, &content); err != nil || content == nil {
-		return nil, fmt.Errorf("設定 %s 無法解析，未變更：%v", path, err)
+	var config map[string]json.RawMessage
+	if err := json.Unmarshal(data, &config); err != nil || config == nil {
+		return nil, fmt.Errorf("本機設定 %s 無法解析，未變更：%v", path, err)
 	}
-	return content, nil
+	return config, nil
 }
 
 // ConnectedDataRoot 回傳本機已接入的記憶庫位置，尚未接入時為空字串。
@@ -51,36 +46,62 @@ func ConnectedDataRoot(runtimeRoot string) (string, error) {
 	return dataRoot, nil
 }
 
-// connect 記錄記憶庫位置並啟用 Memory，保留其他模組的設定。
-func connect(runtimeRoot, dataRoot string) error {
+// ReadConfigKey 將本機設定中的一個鍵讀入 into，沒有該鍵時不變更 into。
+func ReadConfigKey(runtimeRoot, key string, into any) error {
+	config, err := readConfig(runtimeRoot)
+	if err != nil || config[key] == nil {
+		return err
+	}
+	if err := json.Unmarshal(config[key], into); err != nil {
+		return fmt.Errorf("本機設定的 %s 無效：%w", key, err)
+	}
+	return nil
+}
+
+// UpdateConfig 在跨程序鎖內改寫本機設定，update 只改自己的鍵，其他模組的鍵會保留。
+func UpdateConfig(runtimeRoot string, update func(config map[string]json.RawMessage) error) error {
+	path := filepath.Join(runtimeRoot, configFile)
+	unlock, err := Lock(path + ".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	config, err := readConfig(runtimeRoot)
 	if err != nil {
 		return err
 	}
-	location, err := json.Marshal(dataRoot)
-	if err != nil {
+	before := maps.Clone(config)
+	if err := update(config); err != nil {
 		return err
 	}
-	if string(config[keyDataRoot]) == string(location) && string(config[keyMemoryEnabled]) == "true" {
+	if maps.EqualFunc(before, config, func(a, b json.RawMessage) bool { return string(a) == string(b) }) {
 		return nil
 	}
-	config[keyDataRoot] = location
-	config[keyMemoryEnabled] = json.RawMessage("true")
-	return writeJSON(filepath.Join(runtimeRoot, configFile), config)
-}
-
-// writeJSON 先寫暫存檔再更名，中斷時保留原內容。
-func writeJSON(path string, content map[string]json.RawMessage) error {
-	data, err := json.MarshalIndent(content, "", "  ")
+	data, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
 		return err
 	}
+	return WriteFileAtomic(path, append(data, '\n'))
+}
+
+// connect 記錄記憶庫位置並啟用 Memory，保留其他模組的設定。
+func connect(runtimeRoot, dataRoot string) error {
+	return UpdateConfig(runtimeRoot, func(config map[string]json.RawMessage) error {
+		location, err := json.Marshal(dataRoot)
+		config[keyDataRoot] = location
+		config[keyMemoryEnabled] = json.RawMessage("true")
+		return err
+	})
+}
+
+// WriteFileAtomic 先寫暫存檔再更名，中斷時保留原檔案。
+func WriteFileAtomic(path string, data []byte) error {
 	temp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(temp.Name())
-	_, err = temp.Write(append(data, '\n'))
+	_, err = temp.Write(data)
 	if err := errors.Join(err, temp.Close()); err != nil {
 		return err
 	}

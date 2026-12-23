@@ -98,9 +98,11 @@ func OpenAccess(runtimeRoot string, c Context) (*Access, error) {
 		return nil, err
 	}
 	a := &Access{context: c, settings: settings, runtimeRoot: runtimeRoot, dataRoot: dataRoot}
+	a.Level = a.contextLevel(c, settings.Ephemeral)
 	ephemeral := a.isEphemeral(c)
+	_, recorded := a.recordedLevel(c.Conversation)
 	switch {
-	case ephemeral && c.Conversation != "":
+	case recorded, ephemeral && c.Conversation != "":
 		if err := a.recordChat(c.Conversation); err != nil {
 			return nil, fmt.Errorf("無法記錄隨拋對話，稍後匯入將無從辨識，已停止存取：%w", err)
 		}
@@ -109,7 +111,6 @@ func OpenAccess(runtimeRoot string, c Context) (*Access, error) {
 	case strings.TrimSpace(c.Ephemeral) == "":
 		a.Gaps = append(a.Gaps, "環境未提供隨拋標識，無法確認是否為隨拋聊天，依一般對話處理")
 	}
-	a.Level = a.contextLevel(c, settings.Ephemeral)
 	for _, d := range c.dimensions() {
 		if d.id == "" && settings.limitOf(d.kind, "") < ReadWrite {
 			a.Gaps = append(a.Gaps, "無法辨識"+d.name+"，已套用這類限制中最嚴的一項")
@@ -156,10 +157,8 @@ func (a *Access) isEphemeral(c Context) bool {
 	if !filepath.IsAbs(c.Dir) {
 		return marker == ""
 	}
-	// 不分大小寫，避免在 Windows 與 macOS 以不同寫法漏判。
-	lower := func(path string) string { return strings.ToLower(realPath(path)) }
 	return slices.ContainsFunc(a.settings.EphemeralDirs, func(dir string) bool {
-		return contains(lower(dir), lower(c.Dir))
+		return contains(foldedPath(dir), foldedPath(c.Dir))
 	})
 }
 
@@ -169,8 +168,9 @@ func (a *Access) chatFile(conversation string, level Level) string {
 	return filepath.Join(a.runtimeRoot, "ephemeral-chats", fmt.Sprintf("%x.%s", sha256.Sum256([]byte(conversation)), level))
 }
 
+// recordChat 記下目前實際生效的等級，已包含帳號、專案等限制。
 func (a *Access) recordChat(conversation string) error {
-	path := a.chatFile(conversation, a.settings.Ephemeral)
+	path := a.chatFile(conversation, a.Level)
 	if _, err := os.Stat(path); err == nil {
 		return nil
 	}
@@ -277,6 +277,8 @@ func (a *Access) checkPath(op Operation, path string) error {
 		return &Restricted{"內容不在已接入的記憶庫內"}
 	case op == Read:
 		return nil
+	case a.brokenLink(path):
+		return &Restricted{"位置含無法解析的符號連結"}
 	case namedPrivate(path) && (op == Sync || !a.storedLocally(path)):
 		return &Restricted{"本機限定內容只能留在 private/，不同步"}
 	case !namedPrivate(path) && !contains(a.dataRoot, filepath.Join(a.dataRoot, path)):
@@ -294,10 +296,23 @@ func (a *Access) isLocal(r Resource) bool {
 		slices.ContainsFunc(r.From, a.isLocal)
 }
 
-// storedLocally 確認位置實際由 Git 排除。寫法須與 .gitignore 的 /private/ 完全相同。
+// storedLocally 確認位置實際由 Git 排除。寫法須與 .gitignore 的 /private/ 完全相同，private/ 本身也不可是連結。
 func (a *Access) storedLocally(path string) bool {
+	private := filepath.Join(a.dataRoot, "private")
 	return path == LocalState || topFolder(path) == "private" &&
-		contains(filepath.Join(a.dataRoot, "private"), filepath.Join(a.dataRoot, path))
+		realPath(private) == filepath.Join(realPath(a.dataRoot), "private") &&
+		contains(private, filepath.Join(a.dataRoot, path))
+}
+
+// brokenLink 找出目標不存在或循環的連結。realPath 無法得知它們指向何處，寫入時卻可能落在別處。
+func (a *Access) brokenLink(path string) bool {
+	for full := filepath.Join(a.dataRoot, path); full != filepath.Dir(full); full = filepath.Dir(full) {
+		if _, err := os.Lstat(full); err == nil {
+			_, err = filepath.EvalSymlinks(full)
+			return err != nil
+		}
+	}
+	return false
 }
 
 // namedPrivate 從寬認定，Windows 會忽略大小寫與結尾的點和空白。
