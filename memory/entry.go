@@ -280,16 +280,30 @@ func saveEntry(dataRoot, path, seen string, e Entry) error {
 	return WriteFileAtomic(realPath(path), doc.Bytes()) // 保留使用者設定的符號連結
 }
 
-// checkPrivatePath 確認 private/ 下的檔案解析符號連結後，仍在不同步的位置。
+// checkPrivatePath 要求 private/ 下的檔案從 private/ 起每一層都不是連結。
+// 不推論連結去向：連結可經任意層繞回同步範圍，private 本身是連結時 .gitignore 的 /private/ 也不適用。
 func checkPrivatePath(dataRoot, path string) error {
-	private := filepath.Join(dataRoot, "private")
-	rel, err := filepath.Rel(private, path)
-	if err != nil || !filepath.IsLocal(rel) {
+	rel, err := filepath.Rel(dataRoot, path)
+	if err != nil {
+		return err
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	if !strings.EqualFold(parts[0], "private") { // Windows 與 macOS 預設不分大小寫
 		return nil
 	}
-	redirected := contains(dataRoot, private) && realPath(private) != filepath.Join(realPath(dataRoot), "private")
-	if redirected || !contains(private, path) {
-		return fmt.Errorf("%s 經符號連結指向 private/ 以外的位置，本機限定內容可能被同步，未寫入", path)
+	at := dataRoot
+	for _, part := range parts {
+		at = filepath.Join(at, part)
+		info, err := os.Lstat(at)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return fmt.Errorf("%s 是連結或特殊檔案，本機限定內容可能因此被同步，未寫入。private/ 內請使用真正的目錄與檔案", at)
+		}
 	}
 	return nil
 }

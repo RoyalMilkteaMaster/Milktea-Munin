@@ -475,12 +475,18 @@ func TestLinkedPathIsNotWrittenToOverview(t *testing.T) {
 	}
 }
 
-// private/ 內的符號連結不能把本機限定內容帶到會同步的位置。
+// private/ 的符號連結不論層數與去向，都不能把本機限定內容帶到會同步的位置。
 func TestPrivateContentDoesNotFollowLinksOutOfPrivate(t *testing.T) {
-	for name, link := range map[string][2]string{
-		"每日摘要": {"private/daily", "../daily"},
-		"概覽檔案": {"private/project-overviews/ID.md", "../../notes.md"},
-		"整個目錄": {"private", "notes"},
+	// 每組連結由最終目的地往回建立，路徑以記憶庫為準。
+	for name, links := range map[string][][2]string{
+		"每日摘要":        {{"private/daily", "../daily"}},
+		"概覽檔案":        {{"private/project-overviews/ID.md", "../../notes.md"}},
+		"整個目錄":        {{"private", "notes"}},
+		"上層再連回":       {{"../daily", "agents-memory/daily"}, {"private", ".."}},
+		"庫外多層再連回":     {{"../c/daily", "../agents-memory/daily"}, {"../b", "c"}, {"../a", "b"}, {"private", "../a"}},
+		"摘要經多層連結":     {{"../b", "agents-memory/daily"}, {"private/a", "../../b"}, {"private/daily", "a"}},
+		"private 內互連": {{"private/daily", "other"}},
+		"目的地為記憶庫外":    {{"private/daily", "../../outside"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			home := newUser(t)
@@ -488,17 +494,19 @@ func TestPrivateContentDoesNotFollowLinksOutOfPrivate(t *testing.T) {
 			repo := newRepo(t, filepath.Join(home, "app"), "甲", "")
 			id := idIn(t, munin(t, exitOK, "project-update", "--dir", repo, "--summary", "合成簡介"))
 			library := filepath.Join(home, "agents-memory")
-			from := filepath.Join(library, strings.ReplaceAll(link[0], "ID", id))
-			to := filepath.Join(filepath.Dir(from), filepath.FromSlash(link[1]))
 			overview := filepath.Join(library, "private", "project-overviews", id+".md")
-			if strings.HasSuffix(to, ".md") {
-				write(t, to, "")
-			} else {
-				os.MkdirAll(to, 0o700)
-			}
-			os.MkdirAll(filepath.Dir(from), 0o700)
-			if err := os.Symlink(link[1], from); err != nil {
-				t.Skip(err)
+			for _, link := range links {
+				from := filepath.Join(library, strings.ReplaceAll(link[0], "ID", id))
+				to := filepath.Join(filepath.Dir(from), filepath.FromSlash(link[1]))
+				if strings.HasSuffix(to, ".md") {
+					write(t, to, "")
+				} else {
+					os.MkdirAll(to, 0o700)
+				}
+				os.MkdirAll(filepath.Dir(from), 0o700)
+				if err := os.Symlink(link[1], from); err != nil {
+					t.Skip(err)
+				}
 			}
 			os.MkdirAll(filepath.Dir(overview), 0o700)
 			data, _ := os.ReadFile(filepath.Join(library, "project-overviews", id+".md"))
@@ -509,7 +517,7 @@ func TestPrivateContentDoesNotFollowLinksOutOfPrivate(t *testing.T) {
 
 			version := seen(t, repo)
 			munin(t, exitFailed, "project-update", "--dir", repo, "--progress", "只留本機", "--seen", version)
-			filepath.WalkDir(library, func(path string, d os.DirEntry, _ error) error {
+			filepath.WalkDir(home, func(path string, d os.DirEntry, _ error) error {
 				if data, _ := os.ReadFile(path); strings.Contains(string(data), "只留本機") {
 					t.Errorf("越界後仍寫入 %s", path)
 				}
