@@ -15,8 +15,23 @@ const handEdited = "# 我的筆記\r\n手寫前言\r\n\r\n" +
 	"## 回覆語言\r\n<!-- munin {\"id\":\"m-5f0c2a9e71b34d68\",\"kind\":\"preference\",\"scope\":[\"global\"],\"sources\":[\"user:2026-01-05\"],\"status\":\"active\",\"future\":{\"a\":\"<b>\"}} -->\r\n使用繁體中文回覆。\r\n\r\n" +
 	"## 範例\r\n<!-- munin {\"id\":\"m-91d7e3b05ac2486f\",\"kind\":\"rule\",\"scope\":[\"global\"],\"sources\":[],\"status\":\"active\"} -->\r\n```sh\r\n## 程式碼中的註解\r\n```\r\n結尾"
 
+func newLibrary(t *testing.T) (runtimeRoot, library string) {
+	t.Helper()
+	home := t.TempDir()
+	for _, name := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
+		t.Setenv(name, "")
+	}
+	runtimeRoot = filepath.Join(home, ".munin")
+	report, err := memory.Init(memory.InitOptions{Home: home, RuntimeRoot: runtimeRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return runtimeRoot, report.DataRoot
+}
+
 func TestEntriesKeepHandwrittenContentAndUnknownFields(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "PREFERENCES.md")
+	runtimeRoot, library := newLibrary(t)
+	path := filepath.Join(library, "notes.md")
 	if err := os.WriteFile(path, []byte(handEdited), 0o640); err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +49,7 @@ func TestEntriesKeepHandwrittenContentAndUnknownFields(t *testing.T) {
 
 	seen := entries[0].Version()
 	entries[0].Body = "使用英文回覆。"
-	if err := memory.SaveEntry(path, seen, entries[0]); err != nil {
+	if err := memory.SaveEntry(runtimeRoot, path, seen, entries[0]); err != nil {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(path)
@@ -50,7 +65,7 @@ func TestEntriesKeepHandwrittenContentAndUnknownFields(t *testing.T) {
 	}
 
 	// 以舊版本再寫一次，不得覆蓋。
-	if err := memory.SaveEntry(path, seen, entries[0]); !errors.Is(err, memory.ErrVersionChanged) {
+	if err := memory.SaveEntry(runtimeRoot, path, seen, entries[0]); !errors.Is(err, memory.ErrVersionChanged) {
 		t.Errorf("舊版本寫入應被拒絕，實際 %v", err)
 	}
 	if now, _ := os.ReadFile(path); string(now) != got {
@@ -74,11 +89,12 @@ func TestVersionIgnoresNewlineStyleButNotManualEdits(t *testing.T) {
 }
 
 func TestSaveEntryRejectsContentThatWouldSwallowNeighbours(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "rules", "a.md")
+	runtimeRoot, library := newLibrary(t)
+	path := filepath.Join(library, "notes", "a.md")
 	entry := memory.Entry{Title: "合成", ID: "m-0000000000000001", Kind: "rule", Scope: []string{"global"}, Status: "active"}
 	for _, body := range []string{"一\n## 二", "```\n未關閉"} {
 		entry.Body = body
-		if err := memory.SaveEntry(path, "", entry); err == nil {
+		if err := memory.SaveEntry(runtimeRoot, path, "", entry); err == nil {
 			t.Errorf("應拒絕 %q", body)
 		}
 	}
@@ -87,7 +103,7 @@ func TestSaveEntryRejectsContentThatWouldSwallowNeighbours(t *testing.T) {
 	}
 	entry.Body = "含 --> 的正文\n### 小標題"
 	entry.Reason = "含 --> 的原因"
-	if err := memory.SaveEntry(path, "", entry); err != nil {
+	if err := memory.SaveEntry(runtimeRoot, path, "", entry); err != nil {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(path)
@@ -98,20 +114,21 @@ func TestSaveEntryRejectsContentThatWouldSwallowNeighbours(t *testing.T) {
 }
 
 func TestNewEntryIsAppendedAfterUnterminatedText(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "a.md")
+	runtimeRoot, library := newLibrary(t)
+	path := filepath.Join(library, "a.md")
 	const existing = "\ufeff## 手寫\r\n沒有結尾換行"
 	if err := os.WriteFile(path, []byte(existing), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	entry := memory.Entry{Title: "新增", ID: "m-0000000000000001", Kind: "rule", Scope: []string{"global"}, Status: "active", Body: "正文"}
-	if err := memory.SaveEntry(path, "", entry); err != nil {
+	if err := memory.SaveEntry(runtimeRoot, path, "", entry); err != nil {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(path)
 	if !strings.HasPrefix(string(data), existing+"\r\n\r\n## 新增\r\n") || !strings.HasSuffix(string(data), "\r\n正文\r\n") {
 		t.Errorf("新增位置或換行錯誤：%q", data)
 	}
-	if err := memory.SaveEntry(path, "", entry); !errors.Is(err, memory.ErrVersionChanged) {
+	if err := memory.SaveEntry(runtimeRoot, path, "", entry); !errors.Is(err, memory.ErrVersionChanged) {
 		t.Errorf("同一識別重複新增應被拒絕，實際 %v", err)
 	}
 }

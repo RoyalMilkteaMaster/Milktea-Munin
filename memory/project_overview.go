@@ -38,6 +38,15 @@ type ProjectUpdate struct {
 // UpdateProject 登記專案並更新概覽，進度有變化時另記入每日摘要。
 // 沒有任何變化時 changed 為 false，且不寫入檔案。
 func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
+	_, dataRoot, err := openLibrary(u.RuntimeRoot)
+	if err != nil {
+		return nil, false, err
+	}
+	unlock, err := lockLibrary(u.RuntimeRoot)
+	if err != nil {
+		return nil, false, err
+	}
+	defer unlock()
 	if p, err = IdentifyProject(u.RuntimeRoot, u.Dir); err != nil {
 		return nil, false, err
 	}
@@ -45,10 +54,6 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 		return p, false, err
 	}
 	if err := u.resolveProject(p); err != nil {
-		return p, false, err
-	}
-	_, dataRoot, err := openLibrary(u.RuntimeRoot)
-	if err != nil {
 		return p, false, err
 	}
 	overviews, broken, err := loadOverviews(dataRoot)
@@ -78,11 +83,15 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	}
 	before := target.Entry
 	progressed := u.apply(p, &target.Entry)
-	rewritten := target.Title != before.Title || target.Body != before.Body || target.Status != before.Status
-	if (rewritten || p.Overview == nil) && u.Seen != before.Version() {
+	changed = target.Title != before.Title || target.Body != before.Body || target.Status != before.Status ||
+		!slices.Equal(target.Sources, before.Sources)
+	if (changed || p.Overview == nil) && u.Seen != before.Version() {
 		return p, false, ErrVersionChanged
 	}
 	if _, err := target.markdown(); err != nil {
+		return p, false, err
+	}
+	if err := checkPrivatePath(dataRoot, target.Path); err != nil {
 		return p, false, err
 	}
 
@@ -90,16 +99,15 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	if err := p.rememberLocation(u.RuntimeRoot); err != nil {
 		return p, false, err
 	}
-	if !rewritten && p.Overview != nil && slices.Equal(target.Sources, before.Sources) {
+	if !changed && p.Overview != nil {
 		return p, false, nil
 	}
 	if progressed {
-		base := filepath.Dir(filepath.Dir(target.Path)) // 本機限定的概覽，摘要也留在 private/
-		if err := recordDaily(base, p.ID, target.Title, u.Progress, u.Now); err != nil {
+		if err := recordDaily(dataRoot, target.Path, p.ID, target.Title, u.Progress, u.Now); err != nil {
 			return p, false, err
 		}
 	}
-	if err := SaveEntry(target.Path, before.Version(), target.Entry); err != nil {
+	if err := saveEntry(dataRoot, target.Path, before.Version(), target.Entry); err != nil {
 		return p, false, err
 	}
 	p, err = IdentifyProject(u.RuntimeRoot, u.Dir)
@@ -108,6 +116,14 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 
 func (u *ProjectUpdate) validate(p *Project) error {
 	home, _ := os.UserHomeDir()
+	// 經符號連結進入時，連結本身的路徑也不可寫入概覽。
+	entered, err := filepath.Abs(u.Dir)
+	if err != nil {
+		return err
+	}
+	for parent := filepath.Dir(entered); parent != entered && contains(p.Root, parent); parent = filepath.Dir(entered) {
+		entered = parent
+	}
 	if home != "" && p.at.Git == "" && contains(p.Root, home) {
 		return InvalidInput("家目錄或其上層不是專案，登記後底下所有目錄都會被認成它。請在專案目錄執行或以 --dir 指定")
 	}
@@ -116,7 +132,7 @@ func (u *ProjectUpdate) validate(p *Project) error {
 		if strings.ContainsAny(*field, "\r\n") || utf8.RuneCountInString(*field) > maxFieldLength {
 			return InvalidInput(fmt.Sprintf("每個欄位限單行 %d 字內。細節與正式決策請寫在原專案文件，再以 --doc 指明來源", maxFieldLength))
 		}
-		for _, local := range []string{p.Root, p.at.Root, home} {
+		for _, local := range []string{p.Root, p.at.Root, entered, home} {
 			if len(local) > 1 && strings.Contains(*field, local) {
 				return InvalidInput("概覽會同步到其他設備，不可包含本機路徑。文件請以 --doc 加專案內相對路徑指明")
 			}
@@ -159,9 +175,13 @@ func (u *ProjectUpdate) resolveProject(p *Project) error {
 		}
 		p.ID = u.ProjectID
 	case u.New && p.mapped && p.Overview != nil:
-		return &NeedsConfirmation{fmt.Sprintf(
-			"此位置已登記為 %s（%s），不重複建立。確定要拆成另一個專案時，先從本機設定的 %s 移除這個位置。",
-			p.Overview.Title, p.ID, keyProjectLocations)}
+		// 重跑同一命令不應多建專案，附上現有概覽的版本才視為要拆開。
+		if u.Seen != p.Overview.Version() {
+			return &NeedsConfirmation{fmt.Sprintf("此位置已登記為 %s（%s），不重複建立。確定要拆成另一個專案時，加上 --new --seen %s",
+				p.Overview.Title, p.ID, p.Overview.Version())}
+		}
+		u.Seen = ""
+		p.ID = NewID("p-")
 	case u.New && !p.mapped:
 		p.ID = NewID("p-")
 	case p.ID != "":
@@ -233,7 +253,11 @@ func setField(body, label, value string) string {
 }
 
 // recordDaily 將有變化的進度記入當日摘要，同日同專案合為一筆。只在確有進度時呼叫。
-func recordDaily(base, id, title, progress string, now time.Time) error {
+func recordDaily(dataRoot, overview, id, title, progress string, now time.Time) error {
+	base := dataRoot
+	if private := filepath.Join(dataRoot, "private"); contains(private, overview) {
+		base = private // 本機限定的概覽，摘要也留在本機
+	}
 	path := filepath.Join(base, "daily", now.Format(time.DateOnly)+".md")
 	data, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
@@ -251,5 +275,5 @@ func recordDaily(base, id, title, progress string, now time.Time) error {
 		return nil
 	}
 	entry.Body += "\n" + line
-	return SaveEntry(path, entry.Version(), entry)
+	return saveEntry(dataRoot, path, entry.Version(), entry)
 }

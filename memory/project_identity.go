@@ -93,12 +93,18 @@ func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
 	for _, o := range overviews {
 		id := projectOf(o.Entry)
 		reason := ""
-		switch compareEvidence(o.Sources, current) {
+		evidence := compareEvidence(o.Sources, current)
+		if evidence == evidenceSameRoot && hasMovedAway(locations, id) {
+			evidence = evidenceSame
+		}
+		switch evidence {
 		case evidenceSame:
 			if !slices.Contains(matches, id) {
 				matches = append(matches, id)
 			}
 			reason = "Git 紀錄相符"
+		case evidenceSameRoot:
+			reason = "Git 根提交相同，但雙方都沒有遠端，可能是同一專案，也可能是由同一範本開始的另一個專案"
 		case evidencePartial:
 			reason = "Git 紀錄只有部分相符，可能是由它分出的另一個專案"
 		case evidenceMissing:
@@ -190,23 +196,16 @@ func projectLocations(config map[string]json.RawMessage) ([]location, error) {
 
 // rememberLocation 記錄目前位置屬於 p.ID，取代同一位置的舊紀錄。
 func (p *Project) rememberLocation(runtimeRoot string) error {
-	config, err := readConfig(runtimeRoot)
-	if err != nil {
-		return err
-	}
-	locations, err := projectLocations(config)
-	if err != nil {
-		return err
-	}
 	p.at.Project = p.ID
-	if slices.Contains(locations, p.at) {
-		return nil
-	}
-	locations = append(slices.DeleteFunc(locations, p.at.matches), p.at)
-	if config[keyProjectLocations], err = json.Marshal(locations); err != nil {
+	return UpdateConfig(runtimeRoot, func(config map[string]json.RawMessage) error {
+		locations, err := projectLocations(config)
+		if err != nil || slices.Contains(locations, p.at) {
+			return err
+		}
+		locations = append(slices.DeleteFunc(locations, p.at.matches), p.at)
+		config[keyProjectLocations], err = json.Marshal(locations)
 		return err
-	}
-	return writeConfig(runtimeRoot, config)
+	})
 }
 
 func (l location) matches(other location) bool {
@@ -218,6 +217,12 @@ func hasLocalRoot(locations []location, id string) bool {
 		_, err := os.Stat(l.Root)
 		return l.Project == id && err == nil
 	})
+}
+
+// hasMovedAway 表示本機登記過這個專案，但原位置已全部不存在。
+func hasMovedAway(locations []location, id string) bool {
+	known := slices.ContainsFunc(locations, func(l location) bool { return l.Project == id })
+	return known && !hasLocalRoot(locations, id)
 }
 
 // findRoot 往上找最近的 Git 工作樹或已登記的目錄，都沒有時以 dir 本身為專案。
@@ -330,8 +335,12 @@ func (p *Project) agreesWith(sources []string) bool {
 	if p.at.Git == "" {
 		return false
 	}
-	if overlaps(stored, p.remoteEvidence()) {
+	current := p.remoteEvidence()
+	if overlaps(stored, current) {
 		return true
+	}
+	if len(current) > 0 && len(withPrefix(stored, sourceGitRemote)) > 0 {
+		return false // 遠端不同，根提交相同也可能是由同一範本分出的專案
 	}
 	return slices.ContainsFunc(stored, func(source string) bool {
 		commit, ok := strings.CutPrefix(source, sourceGitRoot)
@@ -346,6 +355,7 @@ func (p *Project) agreesWith(sources []string) bool {
 const (
 	evidenceMissing   = iota // 沒有可互相比對的紀錄
 	evidenceSame             // 可視為同一專案
+	evidenceSameRoot         // 只有根提交相同，且雙方都沒有遠端
 	evidencePartial          // 互相矛盾或不足，需要確認
 	evidenceDifferent        // 確定不同
 )
@@ -359,7 +369,7 @@ func compareEvidence(a, b []string) int {
 	case sameRemote && (sameRoot || !comparableRoots):
 		return evidenceSame
 	case sameRoot && len(remotesA) == 0 && len(remotesB) == 0:
-		return evidenceSame
+		return evidenceSameRoot
 	case sameRoot || sameRemote:
 		return evidencePartial
 	case comparableRoots || len(remotesA) > 0 && len(remotesB) > 0:

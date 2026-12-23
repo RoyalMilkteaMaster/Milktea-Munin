@@ -232,10 +232,31 @@ func (e Entry) markdown() (string, error) {
 	return text, nil
 }
 
-// SaveEntry 將一筆條目寫入檔案，檔案不存在時建立。
+// SaveEntry 在記憶庫鎖內將一筆條目寫入檔案，檔案不存在時建立。path 須在已接入的記憶庫內。
 // seen 是呼叫端讀到的版本，新增條目時為空字串，與現況不符時回傳 ErrVersionChanged。
-// shortcut: 比對與更名之間沒有跨程序鎖，多個程序會同時寫入同一檔案時再加。
-func SaveEntry(path, seen string, e Entry) error {
+func SaveEntry(runtimeRoot, path, seen string, e Entry) error {
+	_, dataRoot, err := openLibrary(runtimeRoot)
+	if err != nil {
+		return err
+	}
+	unlock, err := lockLibrary(runtimeRoot)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return saveEntry(dataRoot, path, seen, e)
+}
+
+// lockLibrary 取得記憶庫的跨程序寫入鎖，持有者內部改用 saveEntry。需要同時改設定時，先取得本鎖。
+// shortcut: 只協調使用同一個 Runtime Root 的程序，不同 Runtime Root 共用實體記憶庫時由 Ticket 08 的單一執行者處理。
+func lockLibrary(runtimeRoot string) (unlock func(), err error) {
+	return Lock(filepath.Join(runtimeRoot, "library.lock"))
+}
+
+func saveEntry(dataRoot, path, seen string, e Entry) error {
+	if err := checkPrivatePath(dataRoot, path); err != nil {
+		return err
+	}
 	data, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
@@ -256,25 +277,21 @@ func SaveEntry(path, seen string, e Entry) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	return writeFile(path, doc.Bytes())
+	return WriteFileAtomic(realPath(path), doc.Bytes()) // 保留使用者設定的符號連結
 }
 
-// writeFile 先寫暫存檔再更名，中斷時保留原內容。
-func writeFile(path string, data []byte) error {
-	path = realPath(path) // 保留使用者設定的符號連結
-	temp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
-	if err != nil {
-		return err
+// checkPrivatePath 確認 private/ 下的檔案解析符號連結後，仍在不同步的位置。
+func checkPrivatePath(dataRoot, path string) error {
+	private := filepath.Join(dataRoot, "private")
+	rel, err := filepath.Rel(private, path)
+	if err != nil || !filepath.IsLocal(rel) {
+		return nil
 	}
-	defer os.Remove(temp.Name())
-	_, err = temp.Write(data)
-	if info, statErr := os.Stat(path); statErr == nil {
-		err = errors.Join(err, os.Chmod(temp.Name(), info.Mode().Perm()))
+	redirected := contains(dataRoot, private) && realPath(private) != filepath.Join(realPath(dataRoot), "private")
+	if redirected || !contains(private, path) {
+		return fmt.Errorf("%s 經符號連結指向 private/ 以外的位置，本機限定內容可能被同步，未寫入", path)
 	}
-	if err := errors.Join(err, temp.Close()); err != nil {
-		return err
-	}
-	return os.Rename(temp.Name(), path)
+	return nil
 }
 
 // NewID 產生穩定識別，前綴 m- 用於條目，p- 用於專案。

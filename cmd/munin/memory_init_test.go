@@ -122,7 +122,7 @@ func TestCleanUsersGetSeparateLibraries(t *testing.T) {
 	if len(entries) != 2 {
 		t.Errorf("家目錄出現預期外的項目：%v", entries)
 	}
-	if got := names(snapshot(t, filepath.Join(alice, ".munin"))); !slices.Equal(got, []string{"config.json"}) {
+	if got := names(snapshot(t, filepath.Join(alice, ".munin"))); !slices.Equal(got, []string{"config.json", "config.json.lock"}) {
 		t.Errorf("本機狀態應只有設定檔，實際為 %v", got)
 	}
 
@@ -168,7 +168,7 @@ func TestExistingLibraryIsConfirmedThenOnlyCompleted(t *testing.T) {
 	}
 	for name := range after {
 		_, existed := before[name]
-		if !existed && !slices.Contains([]string{"agents-memory/RULES.md", "agents-memory/USER.md", ".munin/", ".munin/config.json"}, name) {
+		if !existed && !slices.Contains([]string{"agents-memory/RULES.md", "agents-memory/USER.md", ".munin/", ".munin/config.json", ".munin/config.json.lock"}, name) {
 			t.Errorf("建立了預期外的 %s", name)
 		}
 	}

@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -166,6 +168,10 @@ func TestProjectIsRecognisedAcrossPathsWorktreesAndMachines(t *testing.T) {
 			gitIn(t, other, "clone", "-q", moved, clone)
 			if url != "" {
 				gitIn(t, clone, "remote", "set-url", "origin", "git@git.example.invalid:team/app.git")
+			} else {
+				// 只有根提交相同，每台電腦由使用者確認一次，之後自動辨識。
+				wantContains(t, munin(t, exitNeedsConfirm, "project-show", "--dir", clone), id)
+				munin(t, exitOK, "project-update", "--dir", clone, "--project", id)
 			}
 			same(clone)
 		})
@@ -342,9 +348,10 @@ func TestProjectCommandsNeedAConnectedLibrary(t *testing.T) {
 func TestHomeIsNotAProject(t *testing.T) {
 	home := newUser(t)
 	memoryInit(t, exitOK)
-	before := snapshot(t, home)
+	library := filepath.Join(home, "agents-memory")
+	before := snapshot(t, library)
 	munin(t, exitUsage, "project-update", "--dir", home, "--summary", "合成")
-	wantSame(t, before, snapshot(t, home))
+	wantSame(t, before, snapshot(t, library))
 }
 
 // 註解被手動改壞的概覽可能就是同一專案，不自動另立，也不覆寫。
@@ -363,4 +370,198 @@ func TestUnreadableOverviewIsReportedNotReplaced(t *testing.T) {
 	wantContains(t, munin(t, exitNeedsConfirm, "project-update", "--dir", clone, "--summary", "新簡介"), path)
 	wantContains(t, munin(t, exitNeedsConfirm, "project-update", "--dir", repo, "--summary", "新簡介"), path)
 	wantSame(t, before, snapshot(t, home))
+}
+
+// copyDir 模擬使用者直接複製專案資料夾。
+func copyDir(t *testing.T, from, to string) string {
+	t.Helper()
+	if err := os.CopyFS(to, os.DirFS(from)); err != nil {
+		t.Fatal(err)
+	}
+	return to
+}
+
+func commitContext(t *testing.T, repo, label string) {
+	t.Helper()
+	write(t, filepath.Join(repo, "CONTEXT.md"), label+" 的術語\n")
+	gitIn(t, repo, "commit", "-qam", label)
+}
+
+// 同一範本、都沒有遠端的兩個專案，根提交相同不足以證明是同一專案。
+func TestTemplateCopiesWithoutRemoteAreNotMerged(t *testing.T) {
+	home := newUser(t)
+	memoryInit(t, exitOK)
+	template := newRepo(t, filepath.Join(home, "template"), "範本", "")
+	a := copyDir(t, template, filepath.Join(home, "甲"))
+	b := copyDir(t, template, filepath.Join(home, "乙"))
+	commitContext(t, a, "甲")
+	commitContext(t, b, "乙")
+	id := idIn(t, munin(t, exitOK, "project-update", "--dir", a, "--summary", "甲簡介", "--progress", "甲進度"))
+
+	before := snapshot(t, home)
+	wantContains(t, munin(t, exitNeedsConfirm, "project-show", "--dir", b), id)
+	munin(t, exitNeedsConfirm, "project-update", "--dir", b)
+	munin(t, exitNeedsConfirm, "project-update", "--dir", b, "--progress", "乙進度", "--seen", seen(t, a))
+	wantSame(t, before, snapshot(t, home))
+	if idIn(t, munin(t, exitOK, "project-update", "--dir", b, "--new", "--progress", "乙進度")) == id {
+		t.Error("另立的專案沿用了舊識別")
+	}
+	wantContains(t, munin(t, exitOK, "project-show", "--project", id), filepath.Join(a, "CONTEXT.md"), "甲進度")
+}
+
+// 另一台電腦只有同範本的乙，沒有甲的位置紀錄可供佐證。
+func TestTemplateCopyOnAnotherMachineIsNotMerged(t *testing.T) {
+	home := newUser(t)
+	memoryInit(t, exitOK)
+	a := newRepo(t, filepath.Join(home, "甲"), "範本", "")
+	id := idIn(t, munin(t, exitOK, "project-update", "--dir", a, "--summary", "甲簡介"))
+	b := copyDir(t, a, filepath.Join(t.TempDir(), "乙"))
+	commitContext(t, b, "乙")
+
+	other := newUser(t)
+	library := copyDir(t, filepath.Join(home, "agents-memory"), filepath.Join(other, "agents-memory"))
+	memoryInit(t, exitOK, "--data-root", library, "--confirm")
+	wantContains(t, munin(t, exitNeedsConfirm, "project-show", "--dir", b), id)
+}
+
+// 原路徑換成同範本、遠端不同的專案。
+func TestReplacedPathWithAnotherRemoteNeedsConfirmation(t *testing.T) {
+	home := newUser(t)
+	memoryInit(t, exitOK)
+	repo := newRepo(t, filepath.Join(home, "app"), "甲", "https://git.example.invalid/team/a.git")
+	id := idIn(t, munin(t, exitOK, "project-update", "--dir", repo, "--summary", "甲簡介"))
+	version := seen(t, repo)
+	gitIn(t, repo, "remote", "set-url", "origin", "https://git.example.invalid/team/b.git")
+
+	before := snapshot(t, home)
+	wantContains(t, munin(t, exitNeedsConfirm, "project-show", "--dir", repo), id)
+	munin(t, exitNeedsConfirm, "project-update", "--dir", repo)
+	munin(t, exitNeedsConfirm, "project-update", "--dir", repo, "--progress", "乙進度", "--seen", version)
+	wantSame(t, before, snapshot(t, home))
+
+	// 其實是同一專案更換遠端時，確認一次即可。
+	munin(t, exitOK, "project-update", "--dir", repo, "--project", id, "--seen", version)
+	wantContains(t, munin(t, exitOK, "project-show", "--dir", repo), id, "甲簡介")
+}
+
+// 誤登記後可直接拆開，不需手動編輯設定。重跑 --new 不會多建一個。
+func TestWronglyLinkedProjectCanBeSplit(t *testing.T) {
+	home := newUser(t)
+	memoryInit(t, exitOK)
+	a := newProject(t, filepath.Join(home, "甲"), "甲")
+	b := newProject(t, filepath.Join(home, "乙"), "乙")
+	id := idIn(t, munin(t, exitOK, "project-update", "--dir", a, "--summary", "甲簡介"))
+	munin(t, exitOK, "project-update", "--dir", b, "--project", id)
+
+	munin(t, exitNeedsConfirm, "project-update", "--dir", b, "--new")
+	split := []string{"project-update", "--dir", b, "--new", "--summary", "乙簡介", "--seen", seen(t, b)}
+	if idIn(t, munin(t, exitOK, split...)) == id {
+		t.Error("沒有拆成另一個專案")
+	}
+	munin(t, exitNeedsConfirm, split...)
+	wantContains(t, munin(t, exitOK, "project-show", "--dir", a), id, "甲簡介")
+}
+
+func TestLinkedPathIsNotWrittenToOverview(t *testing.T) {
+	home := newUser(t)
+	memoryInit(t, exitOK)
+	repo := newRepo(t, filepath.Join(home, "app"), "甲", "")
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(repo, link); err != nil {
+		t.Skip(err)
+	}
+	for _, dir := range []string{link, filepath.Join(link, "docs")} {
+		munin(t, exitUsage, "project-update", "--dir", dir, "--summary", "位於 "+link)
+	}
+}
+
+// private/ 內的符號連結不能把本機限定內容帶到會同步的位置。
+func TestPrivateContentDoesNotFollowLinksOutOfPrivate(t *testing.T) {
+	for name, link := range map[string][2]string{
+		"每日摘要": {"private/daily", "../daily"},
+		"概覽檔案": {"private/project-overviews/ID.md", "../../notes.md"},
+		"整個目錄": {"private", "notes"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := newUser(t)
+			memoryInit(t, exitOK)
+			repo := newRepo(t, filepath.Join(home, "app"), "甲", "")
+			id := idIn(t, munin(t, exitOK, "project-update", "--dir", repo, "--summary", "合成簡介"))
+			library := filepath.Join(home, "agents-memory")
+			from := filepath.Join(library, strings.ReplaceAll(link[0], "ID", id))
+			to := filepath.Join(filepath.Dir(from), filepath.FromSlash(link[1]))
+			overview := filepath.Join(library, "private", "project-overviews", id+".md")
+			if strings.HasSuffix(to, ".md") {
+				write(t, to, "")
+			} else {
+				os.MkdirAll(to, 0o700)
+			}
+			os.MkdirAll(filepath.Dir(from), 0o700)
+			if err := os.Symlink(link[1], from); err != nil {
+				t.Skip(err)
+			}
+			os.MkdirAll(filepath.Dir(overview), 0o700)
+			data, _ := os.ReadFile(filepath.Join(library, "project-overviews", id+".md"))
+			os.RemoveAll(filepath.Join(library, "project-overviews"))
+			if err := os.WriteFile(overview, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			version := seen(t, repo)
+			munin(t, exitFailed, "project-update", "--dir", repo, "--progress", "只留本機", "--seen", version)
+			filepath.WalkDir(library, func(path string, d os.DirEntry, _ error) error {
+				if data, _ := os.ReadFile(path); strings.Contains(string(data), "只留本機") {
+					t.Errorf("越界後仍寫入 %s", path)
+				}
+				return nil
+			})
+		})
+	}
+}
+
+func TestConcurrentProjectUpdatesAreAllKept(t *testing.T) {
+	home := newUser(t)
+	memoryInit(t, exitOK)
+	onDay(t, "2026-01-05")
+	const count = 12
+	var commands [count][]string
+	for i := range commands {
+		label := fmt.Sprintf("repo%02d", i)
+		repo := newRepo(t, filepath.Join(home, label), label, "")
+		munin(t, exitOK, "project-update", "--dir", repo)
+		commands[i] = []string{"project-update", "--dir", repo, "--progress", label + "-done", "--seen", seen(t, repo)}
+	}
+	var wait sync.WaitGroup
+	for _, args := range commands {
+		wait.Go(func() {
+			var out bytes.Buffer
+			if code := run(args, &out, &out); code != exitOK {
+				t.Errorf("結束碼 %d：%s", code, out.String())
+			}
+		})
+	}
+	wait.Wait()
+	daily, _ := os.ReadFile(filepath.Join(home, "agents-memory", "daily", "2026-01-05.md"))
+	for i := range count {
+		if want := fmt.Sprintf("- repo%02d-done", i); !strings.Contains(string(daily), want) {
+			t.Errorf("每日摘要遺失 %s", want)
+		}
+	}
+}
+
+func TestSourceOnlyUpdateChecksSeenVersion(t *testing.T) {
+	home := newUser(t)
+	memoryInit(t, exitOK)
+	repo := newProject(t, filepath.Join(home, "app"), "甲")
+	write(t, filepath.Join(repo, "example.md"), "合成\n")
+	write(t, filepath.Join(repo, "other.md"), "合成\n")
+	munin(t, exitOK, "project-update", "--dir", repo)
+	old := seen(t, repo)
+	munin(t, exitOK, "project-update", "--dir", repo, "--doc", "example.md", "--seen", old)
+
+	before := snapshot(t, home)
+	munin(t, exitNeedsConfirm, "project-update", "--dir", repo, "--doc", "other.md", "--seen", old)
+	munin(t, exitNeedsConfirm, "project-update", "--dir", repo, "--doc", "other.md")
+	wantSame(t, before, snapshot(t, home))
+	munin(t, exitOK, "project-update", "--dir", repo, "--doc", "other.md", "--seen", seen(t, repo))
 }
