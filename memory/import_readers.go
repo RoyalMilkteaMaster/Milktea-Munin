@@ -30,8 +30,11 @@ type sourceItem struct {
 	time         time.Time
 	mark         string // 標題或正文有遮蔽時，原文以金鑰計算的摘要。遮蔽後的文字相同也能分辨
 	path         string
-	line         int           // 正文開始的行，不分行時為 0
-	hidden       []hiddenLines // 整份檔案中遮蔽的位置
+	line         int          // 正文開始的行，不分行時為 0
+	lines        []int        // 屬於這一項的行，包含所在的標題
+	hidden       []hideReason // 整份檔案各行遮蔽的原因，同一個檔案的項目共用
+	secret       []string     // 遮蔽前的原文，只用來判斷名稱是否引用了它
+	partial      bool         // 對話有一部分不在授權範圍內
 
 	conversation string
 	dirs         []string // 工作目錄，不明時為空
@@ -65,6 +68,7 @@ type message struct {
 
 	at     int        // 供使用者尋找原處：對話檔的行號，或匯出檔中的第幾則
 	hidden hideReason // 有內容遮蔽的原因
+	after  bool       // 先前已有遮蔽的內容，這一則可能引用它
 }
 
 // sourceReader 讀取一個來源。各格式只負責解析，授權、範圍與去敏由 importScan 處理。
@@ -163,16 +167,20 @@ func readClaudeMemory(r *sourceReader) error {
 			})
 			return
 		}
-		if names := namesOf(path, head); len(names) > 1 {
-			item.place = plainText(names[1])
-		}
 		if session := originSession.FindStringSubmatch(head); session != nil {
 			item.conversation = session[1]
 		}
 		item.id = r.tag + ":" + shortHash(realPath(path))
-		shown, masked, hidden := redactFile(path, text)
-		item.text, item.hidden = masked, hidden
-		if item.text = strings.Trim(item.text, blank); item.text != "" {
+		shown, masked := item.redactFile(text)
+		if names := namesOf(path, head); len(names) > 1 {
+			if item.place = plainText(names[1]); item.quotes(item.place) {
+				item.place = Hidden
+			}
+		}
+		for n := range item.hidden {
+			item.lines = append(item.lines, n+1)
+		}
+		if item.text = strings.Trim(masked, blank); item.text != "" {
 			if strings.Contains(item.text, Hidden) {
 				item.mark = r.mark(shown)
 			}
@@ -193,13 +201,20 @@ func namesOf(path, head string) []string {
 }
 
 // redactFile 去除 frontmatter 與 Munin 的指引區段，並遮蔽整份檔案。兩者的行數都與原文相同。
-func redactFile(path, text string) (shown, masked string, hidden []hiddenLines) {
+func (i *sourceItem) redactFile(text string) (shown, masked string) {
 	head := frontmatter.FindString(text)
 	var r redactor
-	r.hideAll(namesOf(path, head)...)
+	r.hideAll(namesOf(i.path, head)...)
 	shown = muninSection.ReplaceAllStringFunc(blankOut(head)+text[len(head):], blankOut)
-	masked, reasons := r.clean(text, shown)
-	return shown, masked, hiddenRuns(shown, reasons)
+	masked, i.hidden = r.clean(text, shown)
+	for n, line := range strings.Split(shown, "\n") {
+		if i.hidden[n] != (hideReason{}) {
+			i.secret = append(i.secret, line)
+		} else if strings.TrimSpace(line) == "" {
+			i.hidden[n].kind = blankLine
+		}
+	}
+	return shown, masked
 }
 
 // projectOfFolder 由已登記的專案反推平台的資料夾名稱。名稱本身無法還原路徑，不符時視為不明。
@@ -248,18 +263,19 @@ var (
 // 因此加入或移動其他項目不影響既有項目，相同文字在不同標題下仍是不同情境。
 func (r *sourceReader) notes(base sourceItem, text string, ignore func(string) bool) {
 	var headings, block, rawHeadings, rawBlock []string // raw 是遮蔽前的原文，只用來計算 mark
-	shown, masked, hidden := redactFile(base.path, text)
+	var headingLines, blockLines []int
+	shown, masked := base.redactFile(text)
 	raw := strings.Split(shown, "\n")
-	base.hidden = hidden
 	flush := func() {
 		note := strings.Trim(strings.Join(block, "\n"), blank)
 		note = note[len(listItem.FindString(note)):]
-		original := strings.Join(rawBlock, "\n")
-		block, rawBlock = nil, nil
+		original, lines := strings.Join(rawBlock, "\n"), blockLines
+		block, rawBlock, blockLines = nil, nil, nil
 		if !visible(note) && !strings.Contains(note, Hidden) || visible(note) && ignore != nil && ignore(note) {
 			return
 		}
 		item := base
+		item.lines = append(lines, headingLines...)
 		item.place, item.text = strings.Join(slices.DeleteFunc(slices.Clone(headings), func(h string) bool { return h == "" }), " > "), note
 		id := []string{realPath(base.path), item.place, gist(note)}
 		if strings.Contains(item.place+"\n"+note, Hidden) {
@@ -277,9 +293,10 @@ func (r *sourceReader) notes(base sourceItem, text string, ignore func(string) b
 			if h := headingLine.FindStringSubmatch(line); h != nil {
 				flush()
 				for len(headings) < len(h[1]) {
-					headings, rawHeadings = append(headings, ""), append(rawHeadings, "")
+					headings, rawHeadings, headingLines = append(headings, ""), append(rawHeadings, ""), append(headingLines, 0)
 				}
 				headings, rawHeadings = append(headings[:len(h[1])-1], h[2]), append(rawHeadings[:len(h[1])-1], strings.TrimSpace(raw[n]))
+				headingLines = append(headingLines[:len(h[1])-1], n+1)
 				continue
 			}
 			switch blankLine := strings.TrimSpace(line) == ""; {
@@ -292,7 +309,7 @@ func (r *sourceReader) notes(base sourceItem, text string, ignore func(string) b
 		if len(block) == 0 {
 			base.line = n + 1
 		}
-		block, rawBlock = append(block, line), append(rawBlock, raw[n])
+		block, rawBlock, blockLines = append(block, line), append(rawBlock, raw[n]), append(blockLines, n+1)
 	}
 	flush()
 }
@@ -376,7 +393,10 @@ func (i *sourceItem) add(m message) {
 	i.previous = same
 	i.keeper = i.keeper || m.user && strings.HasPrefix(text, KeeperPrompt)
 	m.own = fromMunin(plainText(text))
-	text, m.hidden = i.redact.say(m.user, m.at, raw, shown)
+	m.after = i.redact.asked || i.redact.sealed
+	if text, m.hidden = i.redact.say(m.user, m.at, raw, shown); m.hidden != (hideReason{}) {
+		i.secret = append(i.secret, shown)
+	}
 	parts := split(strings.Trim(text, blank))
 	end := m.pos
 	for at, part := range parts {
@@ -422,17 +442,17 @@ func (i *sourceItem) setTitle(title string) {
 	}
 }
 
-// settle 核對標題與內容。標題提到標示詞時遮蔽整個對話，與檔名相同。內容提到標示詞時，標題也可能引用了值。
+// settle 核對標題與內容。標題提到標示詞時遮蔽整個對話，與檔名相同。標題取自內容，有任何遮蔽時就可能引用了值，不再使用。
 // 平台可能在對話開始後才寫入標題，因此最後才處理。
 func (i *sourceItem) settle() {
-	if i.redact.asked && answers(i.title) {
+	if i.named {
+		i.secret = append(i.secret, i.title)
+		for at := range i.messages {
+			i.messages[at].text, i.messages[at].hidden = Hidden, hideReason{kind: hiddenTitle}
+		}
+	}
+	if i.redact.sealed || len(i.secret) > 0 {
 		i.title = ""
-	}
-	if !i.named {
-		return
-	}
-	for at := range i.messages {
-		i.messages[at].text, i.messages[at].hidden = Hidden, hideReason{kind: hiddenTitle}
 	}
 }
 

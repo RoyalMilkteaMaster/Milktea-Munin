@@ -1362,6 +1362,186 @@ func TestHiddenPlacesCanAlwaysBeFound(t *testing.T) {
 	}
 }
 
+// B10：來源中的標題、說明、檔名與對話識別都可能引用被遮蔽的值，值不含數字時也一樣。
+// 每一種輸出與保存的內容都不能出現它，仍要指得出原處。
+func TestNamesDoNotQuoteHiddenValues(t *testing.T) {
+	const value = "ExampleOnlyAlpha"
+	export := func(id, title string, more ...string) func(*testing.T, importFixture) {
+		return func(t *testing.T, f importFixture) {
+			messages := []any{map[string]string{"sender": "assistant", "text": "## 密碼是什麼？", "created_at": "2025-12-30T12:00:00Z"},
+				map[string]string{"sender": "human", "text": value, "created_at": "2026-01-01T12:00:00Z"}}
+			for i, text := range more {
+				messages = append(messages, map[string]string{"sender": []string{"assistant", "human"}[i%2], "text": text, "created_at": "2026-01-02T12:00:00Z"})
+			}
+			write(t, f.path("claude.json"), jsonLine([]any{map[string]any{"uuid": id, "name": title, "chat_messages": messages}}))
+			allow(t, "claude-export", f.path("claude.json"))
+		}
+	}
+	note := func(folder, name, head string) func(*testing.T, importFixture) {
+		return func(t *testing.T, f importFixture) {
+			root := f.path(".claude", "projects")
+			write(t, filepath.Join(root, folder, "memory", "a.md"), "先備份\n")
+			write(t, filepath.Join(root, folder, "memory", name), head+"先備份\n\n密碼\n\n"+value+"\n")
+			allow(t, "claude-memory", root)
+		}
+	}
+	for name, c := range map[string]struct {
+		set  func(*testing.T, importFixture)
+		want []string
+	}{
+		"對話標題":     {export("cross", "設定 "+value), []string{"claude.json，對話 cross\n  第 1 則（2025-12-30，AI），提到「密碼」\n  第 2 則（2026-01-01，使用者），在第 1 則提到「密碼」之後\n"}},
+		"換了寫法的標題":  {export("cross", "設定 example-only alpha"), []string{"對話 cross\n"}},
+		"對話識別":     {export(value, ""), []string{"claude.json，對話 claude-chat:"}},
+		"後續訊息當成標題": {export("cross", "", "好的", "就用這一組"), []string{"對話 cross\n"}},
+		"檔名":       {note("x", value+".md", ""), []string{"同一層依名稱排序的第 1 個", "/x/memory/（名稱未顯示）\n  第 3 行，提到「密碼」\n"}},
+		"檔名含有值":    {note("x", "old"+value+"2.md", ""), []string{"/x/memory/（名稱未顯示）\n"}},
+		"資料夾":      {note("work-"+value, "n.md", ""), []string{"同一層依名稱排序的第 1 個", "/（名稱未顯示）/memory/n.md\n  第 3 行"}},
+		"說明":       {note("x", "n.md", "---\ndescription: 登入 "+value+"\n---\n"), []string{"/x/memory/n.md\n  第 6 行，提到「密碼」\n"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newImport(t)
+			prefer(t, "history_import=full")
+			c.set(t, f)
+			check := func(out string) {
+				t.Helper()
+				wantLacks(t, strings.ToLower(out), strings.ToLower(value), "example-only")
+			}
+			out := munin(t, exitOK, "memory-import", "--hidden")
+			wantContains(t, out, append(c.want, "未提供：")...)
+			check(out)
+			out, items := waiting(t)
+			check(out)
+			for _, item := range items {
+				if id, _, _ := strings.Cut(item[0], "@"); strings.HasPrefix(id, "claude-chat") {
+					check(munin(t, exitOK, "memory-history", id))
+				}
+			}
+			for name, content := range snapshot(t, f.library) {
+				check(name + content)
+				wantLacks(t, content, "就用這一組") // 標示詞之後的訊息可能引用值，不當成索引標題
+			}
+		})
+	}
+	t.Run("索引建立後才遮蔽", func(t *testing.T) {
+		f := newImport(t)
+		root := f.path(".claude", "projects")
+		path := claudeChat(t, root, 1, f.a, said{"user", "2026-01-02", "開始"})
+		write(t, path, readFile(t, path)+jsonLine(map[string]any{"type": "ai-title", "aiTitle": "設定 " + value}))
+		allow(t, "claude-sessions", root)
+		index := func() string {
+			munin(t, exitOK, "memory-import")
+			return readFile(t, filepath.Join(f.library, "history", "2026-01.md"))
+		}
+		wantContains(t, index(), "## 設定 "+value)
+		write(t, path, readFile(t, path)+claudeLines(f.a, said{"assistant", "2026-01-02", "密碼是什麼？"}, said{"user", "2026-01-02", value}))
+		wantLacks(t, index(), value)
+	})
+	t.Run("無關的名稱保留", func(t *testing.T) {
+		f := newImport(t)
+		prefer(t, "history_import=full")
+		note("x", "deploy.md", "---\ndescription: 部署流程\n---\n")(t, f)
+		out, _ := waiting(t)
+		wantContains(t, out, "，部署流程，", "/x/memory/deploy.md")
+	})
+}
+
+// B11：已排除的項目，連同它的遮蔽位置、標示詞與它造成的原因，都不再由同一份文件的其他項目帶出。
+func TestExcludedItemsHideTheirHiddenPlaces(t *testing.T) {
+	hidden := func(t *testing.T) string { return munin(t, exitOK, "memory-import", "--hidden", "--from", "document") }
+	exclude := func(t *testing.T, text string) {
+		t.Helper()
+		out, items := waiting(t)
+		for i, part := range strings.Split(out, "\n代號：")[1:] {
+			if strings.Contains(part, text+"\n") {
+				apply(t, exitOK, items[i], "--exclude")
+				return
+			}
+		}
+		t.Fatalf("沒有「%s」：\n%s", text, out)
+	}
+	t.Run("位置與原因", func(t *testing.T) {
+		f := newImport(t)
+		f.document(t, "n.md", "2026-01-02", "# 備忘\n- 先備份\n  密碼：DemoOne\n- 部署\n- 另外一筆\n- 版本 1.27\n")
+		wantContains(t, hidden(t), "未提供：3 處", "第 3 行，提到「密碼」\n  第 4 行，在第 3 行提到「密碼」之後\n  第 6 行，在第 3 行提到「密碼」之後\n")
+		exclude(t, "先備份")
+		out := hidden(t)
+		wantContains(t, out, "未提供：2 處", "  第 4 行，已排除的內容提到標示詞\n  第 6 行，已排除的內容提到標示詞\n")
+		wantLacks(t, out, "第 3 行", "密碼", "DemoOne")
+		out, _ = waiting(t)
+		wantContains(t, out, "未提供：2 處")
+	})
+	t.Run("只剩已排除的項目", func(t *testing.T) {
+		f := newImport(t)
+		f.document(t, "n.md", "2026-01-02", "- 先備份\n  密碼：DemoOne\n\n# 沒有內容的標題 1\n")
+		exclude(t, "先備份")
+		wantContains(t, hidden(t), "未提供：0 處")
+	})
+	t.Run("標題", func(t *testing.T) {
+		f := newImport(t)
+		f.document(t, "n.md", "2026-01-02", "留意 Token\n\n說明\n\n其他\n\n# 甲 v1\n- 第一筆\n- 第二筆\n\n# 乙 v2\n- 第三筆\n")
+		exclude(t, "第一筆")
+		wantContains(t, hidden(t), "第 7 行，在第 1 行提到「Token」之後") // 還有其他項目使用這個標題
+		exclude(t, "第二筆")
+		out := hidden(t)
+		wantContains(t, out, "第 11 行，在第 1 行提到「Token」之後")
+		wantLacks(t, out, "第 7 行")
+	})
+	t.Run("相鄰的行", func(t *testing.T) {
+		f := newImport(t)
+		f.document(t, "n.md", "2026-01-02", "留意 Token\n\n說明\n\n其他\n\n- 值 1\n- 值 2\n  第二筆\n- 值 3\n")
+		wantContains(t, hidden(t), "第 7 至 8 行")
+		exclude(t, "第二筆")
+		out := hidden(t)
+		wantContains(t, out, "  第 7 行，", "  第 10 行，")
+		wantLacks(t, out, "第 8 行", "至")
+	})
+	t.Run("私鑰標記", func(t *testing.T) {
+		f := newImport(t)
+		f.document(t, "n.md", "2026-01-02", "- 第一筆\n  -----BEGIN "+"PRIVATE KEY-----\n- 其他\n")
+		wantContains(t, hidden(t), "PEM")
+		exclude(t, "第一筆")
+		out := hidden(t)
+		wantContains(t, out, "第 3 行，已排除的內容提到標示詞")
+		wantLacks(t, out, "PEM", "第 2 行")
+	})
+	t.Run("對話", func(t *testing.T) {
+		f := newImport(t)
+		prefer(t, "history_import=full")
+		root := f.path(".claude", "projects")
+		for n := range 2 {
+			claudeChat(t, root, n, f.a, said{"user", "2026-01-02", fmt.Sprint("開始", n)}, said{"user", "2026-01-02", "密碼是什麼？"})
+		}
+		allow(t, "claude-sessions", root)
+		_, items := wantWaiting(t, 2)
+		apply(t, exitOK, items[0], "--exclude")
+		out := munin(t, exitOK, "memory-import", "--hidden")
+		wantContains(t, out, "未提供：1 處", conversation(1))
+		wantLacks(t, out, conversation(0))
+		wantContains(t, munin(t, exitOK, "memory-import"), "未提供：1 處")
+	})
+}
+
+// B11：原因來自授權日期以外的部分時，不說明那裡有什麼。
+func TestReasonsDoNotDescribeUnauthorizedParts(t *testing.T) {
+	marker := "-----BEGIN " + "PRIVATE KEY-----"
+	for name, first := range map[string]string{"標示詞": "密碼是什麼？", "私鑰標記": marker, "標題": "先備份"} {
+		t.Run(name, func(t *testing.T) {
+			f := newImport(t)
+			title := ""
+			if name == "標題" {
+				title = "密碼討論"
+			}
+			write(t, f.path("claude.json"), jsonLine([]any{map[string]any{"uuid": "c-1", "name": title, "chat_messages": []any{
+				map[string]string{"sender": "assistant", "text": first, "created_at": "2025-12-30T12:00:00Z"},
+				map[string]string{"sender": "human", "text": "回答", "created_at": "2026-01-01T12:00:00Z"}}}}))
+			allow(t, "claude-export", f.path("claude.json"), "--since", "2026-01-01")
+			out := munin(t, exitOK, "memory-import", "--hidden")
+			wantContains(t, out, "未提供：1 處", "第 2 則（2026-01-01，使用者），")
+			wantLacks(t, out, "第 1 則", "密碼", "PEM", "對話的標題", "2025-12-30")
+		})
+	}
+}
+
 // B02：等待寫入期間撤回授權或改變設定時，不寫入也不提供內容。
 func TestRevokingWhileImportWaitsStopsIt(t *testing.T) {
 	for _, change := range []string{"撤回來源", "縮小範圍", "關閉歷史", "隔離專案"} {

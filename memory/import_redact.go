@@ -18,6 +18,7 @@ type redactor struct {
 	asked  bool       // 已出現標示詞
 	named  string     // sealed 是因為檔名等名稱時，其中的標示詞
 	last   hideReason // 最近一次出現標示詞的位置，供說明原因
+	marker int        // 私鑰起始標記的位置，0 表示在沒有讀取的部分
 
 	open, answered, asker bool // 對話中提到標示詞的一方在等待回答、對方已開始回答，以及是不是使用者提到的
 }
@@ -83,8 +84,12 @@ func (r *redactor) mask(raw, shown string, at int, all bool) (text string, menti
 		end = 0
 	}
 	for _, text := range []string{normalizeWidth(raw), normalizeWidth(plainText(raw))} {
-		if at := pemStart.FindStringIndex(text); at != nil {
-			end, r.sealed = min(end, strings.Count(text[:at[0]], "\n")), true
+		if found := pemStart.FindStringIndex(text); found != nil {
+			line := strings.Count(text[:found[0]], "\n")
+			if !r.sealed {
+				r.marker = cmp.Or(at, line+1)
+			}
+			end, r.sealed = min(end, line), true
 		}
 	}
 
@@ -129,7 +134,7 @@ func (r *redactor) mask(raw, shown string, at int, all bool) (text string, menti
 		case i >= end && r.named != "":
 			reason = hideReason{kind: hiddenName, word: r.named}
 		case i >= end:
-			reason = hideReason{kind: hiddenMarker}
+			reason = hideReason{kind: hiddenMarker, at: r.marker}
 		case words[i] == "" && (HasFixedCredential(line) || HasFixedCredential(original[i])), reason == hideReason{}:
 			reason = hideReason{kind: hiddenFormat}
 		}

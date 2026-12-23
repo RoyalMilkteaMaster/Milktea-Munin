@@ -140,8 +140,9 @@ type importScan struct {
 
 	report  *ImportReport
 	seen    map[string]bool
-	located map[string]bool // 已列出遮蔽位置的檔案
-	skipped map[string]bool // 沒有改變而不重讀的對話
+	files   map[string]*hiddenFile // 有遮蔽內容的檔案
+	paths   []string               // files 的順序
+	skipped map[string]bool        // 沒有改變而不重讀的對話
 	changes map[string]importedItem
 	groups  map[string]int
 	newest  map[string]chatCopy // 各對話最新的一份，同一個對話可能由多個來源提供
@@ -190,7 +191,7 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 		r.Context.Project = identify(r.RuntimeRoot, r.Context.Dir)
 	}
 	s := &importScan{ImportRequest: r, dataRoot: dataRoot, report: &ImportReport{}, projects: map[string]string{}, accounts: map[string]string{},
-		seen: map[string]bool{}, located: map[string]bool{}, skipped: map[string]bool{}, changes: map[string]importedItem{}, groups: map[string]int{}, newest: map[string]chatCopy{}}
+		seen: map[string]bool{}, files: map[string]*hiddenFile{}, skipped: map[string]bool{}, changes: map[string]importedItem{}, groups: map[string]int{}, newest: map[string]chatCopy{}}
 	if s.access, err = OpenAccess(r.RuntimeRoot, r.Context); err != nil {
 		return nil, err
 	}
@@ -300,6 +301,7 @@ func Import(r ImportRequest) (*ImportReport, error) {
 			return nil, err
 		}
 	}
+	s.locateLines()
 	for _, id := range s.order {
 		if err := s.considerChat(s.newest[id]); err != nil {
 			return nil, err
@@ -496,6 +498,9 @@ func (s *importScan) projectAt(dir string) string {
 
 // consider 依序檢查範圍、授權、設定、回流、敏感資料與重複，剩下的才成為待分類項目。
 func (s *importScan) consider(src ImportSource, item sourceItem) error {
+	if s.record[item.id].Excluded && !importFormats[src.Format].chats {
+		s.file(src, item).add(item.lines, false)
+	}
 	if s.seen[item.id] || s.record[item.id].Excluded || slices.ContainsFunc(s.Context.chain(), func(c Context) bool {
 		return c.Conversation != "" && c.Conversation == item.conversation
 	}) {
@@ -533,7 +538,7 @@ func (s *importScan) inRange(src ImportSource, item *sourceItem, o origin) bool 
 	}
 	total := len(item.messages)
 	if item.messages = slices.DeleteFunc(item.messages, func(m message) bool { return !src.covers(m.time) }); len(item.messages) < total {
-		item.title = "" // 平台的標題可能取自未授權的部分
+		item.title, item.partial = "", true // 平台的標題可能取自未授權的部分
 	}
 	return len(item.messages) == 0 && !s.filtered() || slices.ContainsFunc(item.messages, func(m message) bool { return s.covers(m.time) })
 }
@@ -551,7 +556,7 @@ func (s *importScan) considerNote(src ImportSource, item sourceItem, o origin) e
 	if use, err := s.setting(keyMemorySources, o); err != nil || use == SourcesDaily {
 		return err
 	}
-	s.locate(src, item)
+	s.file(src, item).add(item.lines, true)
 	version := item.version()
 	known, recorded := s.record[item.id]
 	if seen := known.Seen; seen == version || !recorded && s.taken[item.id] == version {
@@ -580,7 +585,8 @@ func (s *importScan) considerNote(src ImportSource, item sourceItem, o origin) e
 	ref := item.id + "@" + version
 	var at []string
 	if strings.Contains(item.place+item.text, Hidden) {
-		at = []string{s.placeOf(src, item)}
+		place, _ := hiddenPlace(src, item)
+		at = []string{place}
 		if item.line > 0 {
 			at[0] += fmt.Sprintf(" 第 %d 行", item.line)
 		}
@@ -609,7 +615,7 @@ func (s *importScan) considerChat(c chatCopy) error {
 	}
 	old := item.end() < position(known.Indexed) // 較舊的副本，索引已涵蓋更新的內容
 	if !item.keeper {
-		if hidden := s.locate(src, item); !old {
+		if hidden := s.locateMessages(src, item); !old {
 			known.Hidden = hidden
 		}
 	}
@@ -858,7 +864,10 @@ func (s *importScan) writeIndex(w *writer) error {
 				e := Entry{ID: NewID("m-"), Title: c.title(w), Kind: "history", Sources: []string{c.item.id}, Status: "active"}
 				for _, existing := range doc.Entries() {
 					if slices.Contains(existing.Sources, c.item.id) {
-						e = existing
+						title := e.Title
+						if e = existing; c.item.quotes(e.Title) { // 建立索引之後才被遮蔽的內容
+							e.Title = title
+						}
 					}
 				}
 				messages := slices.DeleteFunc(slices.Clone(c.item.messages), func(m message) bool { return m.own })
@@ -885,10 +894,11 @@ func (s *importScan) writeIndex(w *writer) error {
 }
 
 // title 取平台的標題或第一則使用者訊息的開頭。含疑似憑證或本機路徑時改用日期。
+// 出現遮蔽的內容之後，訊息可能引用它，因此不使用。
 func (c indexedChat) title(w *writer) string {
 	text := safeTitle(c.item.title)
 	for _, m := range c.item.messages {
-		if text == "" && m.user && !m.own && visible(m.text) {
+		if text == "" && m.user && !m.own && !m.after && visible(m.text) {
 			text = m.text
 		}
 	}
