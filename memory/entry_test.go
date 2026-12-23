@@ -1,0 +1,134 @@
+package memory_test
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"milktea-munin/memory"
+)
+
+const handEdited = "# 我的筆記\r\n手寫前言\r\n\r\n" +
+	"## 手寫段落\r\n沒有註解，不得變更。\r\n\r\n" +
+	"## 回覆語言\r\n<!-- munin {\"id\":\"m-5f0c2a9e71b34d68\",\"kind\":\"preference\",\"scope\":[\"global\"],\"sources\":[\"user:2026-01-05\"],\"status\":\"active\",\"future\":{\"a\":\"<b>\"}} -->\r\n使用繁體中文回覆。\r\n\r\n" +
+	"## 範例\r\n<!-- munin {\"id\":\"m-91d7e3b05ac2486f\",\"kind\":\"rule\",\"scope\":[\"global\"],\"sources\":[],\"status\":\"active\"} -->\r\n```sh\r\n## 程式碼中的註解\r\n```\r\n結尾"
+
+func newLibrary(t *testing.T) (runtimeRoot, library string) {
+	t.Helper()
+	home := t.TempDir()
+	for _, name := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
+		t.Setenv(name, "")
+	}
+	runtimeRoot = filepath.Join(home, ".munin")
+	report, err := memory.Init(memory.InitOptions{Home: home, RuntimeRoot: runtimeRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return runtimeRoot, report.DataRoot
+}
+
+func TestEntriesKeepHandwrittenContentAndUnknownFields(t *testing.T) {
+	runtimeRoot, library := newLibrary(t)
+	path := filepath.Join(library, "notes.md")
+	if err := os.WriteFile(path, []byte(handEdited), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	doc := memory.ParseDocument([]byte(handEdited))
+	if string(doc.Bytes()) != handEdited {
+		t.Fatal("未修改的文件應逐位元組相同")
+	}
+	entries := doc.Entries()
+	if len(entries) != 2 {
+		t.Fatalf("應有兩筆條目，實際 %d", len(entries))
+	}
+	if want := "```sh\n## 程式碼中的註解\n```\n結尾"; entries[1].Body != want {
+		t.Errorf("程式碼區塊內的 ## 不是新條目：%q", entries[1].Body)
+	}
+
+	seen := entries[0].Version()
+	entries[0].Body = "使用英文回覆。"
+	if err := memory.SaveEntry(runtimeRoot, path, seen, entries[0]); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	got := string(data)
+	before, rest, _ := strings.Cut(handEdited, "## 回覆語言")
+	_, after, _ := strings.Cut(rest, "使用繁體中文回覆。")
+	if !strings.HasPrefix(got, before) || !strings.HasSuffix(got, "使用英文回覆。"+after) {
+		t.Errorf("其他內容或換行被改動：\n%q", got)
+	}
+	reread := memory.ParseDocument(data).Entries()[0]
+	if reread.ID != "m-5f0c2a9e71b34d68" || !strings.Contains(got, `"future":{"a":"\u003cb\u003e"}`) {
+		t.Errorf("識別或不認得的欄位未保留：\n%s", got)
+	}
+
+	// 以舊版本再寫一次，不得覆蓋。
+	if err := memory.SaveEntry(runtimeRoot, path, seen, entries[0]); !errors.Is(err, memory.ErrVersionChanged) {
+		t.Errorf("舊版本寫入應被拒絕，實際 %v", err)
+	}
+	if now, _ := os.ReadFile(path); string(now) != got {
+		t.Error("被拒絕的寫入改變了檔案")
+	}
+}
+
+// 版本依 docs/memory-format.md：LF、去除結尾空白後的 SHA-256。預期值由 sha256sum 獨立算出。
+func TestVersionIgnoresNewlineStyleButNotManualEdits(t *testing.T) {
+	const text = "## 標題\n<!-- munin {\"id\":\"m-0000000000000001\",\"kind\":\"rule\",\"scope\":[\"global\"],\"sources\":[],\"status\":\"active\"} -->\n正文"
+	version := func(s string) string { return memory.ParseDocument([]byte(s)).Entries()[0].Version() }
+	const want = "0434f0898ef1f17a9dd0fb343676887a24afcecbe22d380c53b88ae2ff694bb8"
+	for _, same := range []string{text, text + "\n\n", strings.ReplaceAll(text, "\n", "\r\n"), text + "\n\n## 下一段\n"} {
+		if got := version(same); got != want {
+			t.Errorf("版本 %s，預期 %s：%q", got, want, same)
+		}
+	}
+	if version(text+"改") == want || version("## 新"+text[len("## "):]) == want {
+		t.Error("手動修改後版本應改變")
+	}
+}
+
+func TestSaveEntryRejectsContentThatWouldSwallowNeighbours(t *testing.T) {
+	runtimeRoot, library := newLibrary(t)
+	path := filepath.Join(library, "notes", "a.md")
+	entry := memory.Entry{Title: "合成", ID: "m-0000000000000001", Kind: "rule", Scope: []string{"global"}, Status: "active"}
+	for _, body := range []string{"一\n## 二", "```\n未關閉"} {
+		entry.Body = body
+		if err := memory.SaveEntry(runtimeRoot, path, "", entry); err == nil {
+			t.Errorf("應拒絕 %q", body)
+		}
+	}
+	if _, err := os.Stat(path); err == nil {
+		t.Error("被拒絕時不應建立檔案")
+	}
+	entry.Body = "含 --> 的正文\n### 小標題"
+	entry.Reason = "含 --> 的原因"
+	if err := memory.SaveEntry(runtimeRoot, path, "", entry); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	got := memory.ParseDocument(data).Entries()
+	if len(got) != 1 || got[0].Reason != entry.Reason || got[0].Body != entry.Body {
+		t.Errorf("存取後不一致：%+v", got)
+	}
+}
+
+func TestNewEntryIsAppendedAfterUnterminatedText(t *testing.T) {
+	runtimeRoot, library := newLibrary(t)
+	path := filepath.Join(library, "a.md")
+	const existing = "\ufeff## 手寫\r\n沒有結尾換行"
+	if err := os.WriteFile(path, []byte(existing), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entry := memory.Entry{Title: "新增", ID: "m-0000000000000001", Kind: "rule", Scope: []string{"global"}, Status: "active", Body: "正文"}
+	if err := memory.SaveEntry(runtimeRoot, path, "", entry); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	if !strings.HasPrefix(string(data), existing+"\r\n\r\n## 新增\r\n") || !strings.HasSuffix(string(data), "\r\n正文\r\n") {
+		t.Errorf("新增位置或換行錯誤：%q", data)
+	}
+	if err := memory.SaveEntry(runtimeRoot, path, "", entry); !errors.Is(err, memory.ErrVersionChanged) {
+		t.Errorf("同一識別重複新增應被拒絕，實際 %v", err)
+	}
+}

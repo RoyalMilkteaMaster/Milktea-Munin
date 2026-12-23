@@ -6,8 +6,8 @@
 
 | 項目 | 規則 |
 |---|---|
-| Runtime Root | 預設為家目錄下的 `.munin/`，可用環境變數 `MUNIN_RUNTIME_ROOT` 指定 |
-| Data Root | 記在 `.munin/config.json` 的 `data_root`。首次使用預設為家目錄下的 `agents-memory/`，程式以 `memory.ConnectedDataRoot` 取得 |
+| Runtime Root | 預設為家目錄下的 `.munin/`，可用環境變數 `MUNIN_RUNTIME_ROOT` 指定完整路徑 |
+| Data Root | 記在 `.munin/config.json` 的 `data_root`，必須是完整路徑。首次使用預設為家目錄下的 `agents-memory/`，程式以 `memory.ConnectedDataRoot` 取得 |
 | `config.json` | 各模組共用的 JSON 物件，各用自己的鍵，改寫時保留不認得的鍵。`memory_enabled` 表示已啟用 Memory，`keeper` 見 [Keeper](keeper.md)。改寫一律經過 `memory.UpdateConfig`，它會取得跨程序鎖 |
 
 初始化只建立 `MEMORY.md`、`USER.md`、`PREFERENCES.md`、`RULES.md` 與排除 `/private/` 的 `.gitignore`。其他分類在有內容時才建立。檔案為 UTF-8，須容許使用者手動編輯及 CRLF 換行。
@@ -39,6 +39,29 @@
 - JSON 由 Go `encoding/json` 產生，會跳脫 `>`，內容不會提早結束註解。讀取時忽略不認得的欄位，改寫時保留。
 - 沒有註解的二級標題與其他文字是使用者手寫內容。讀取時可用，沒有穩定識別，任何模組都不得覆寫或刪除。
 - 本機限定由位置決定，放在 `private/` 下。
+
+程式以 `memory.ParseDocument` 讀取、`memory.SaveEntry` 寫入條目。後者比對所見版本，不符時回傳 `ErrVersionChanged` 且不變更檔案。寫入在 Runtime Root 的 `library.lock` 跨程序鎖內進行。`private/` 本身及其下的路徑不可是連結，否則拒絕寫入。
+
+## 專案識別與概覽
+
+專案識別為 `p-` 加 16 位隨機十六進位字元，與資料夾名稱、路徑無關。各模組以 `memory.IdentifyProject` 由目錄取得，它只辨識歸屬，不判斷授權。
+
+| 位置 | 內容 |
+|---|---|
+| `project-overviews/<專案識別>.md` | 一筆 `overview` 條目，正文只有簡介、狀態與進度各一行。使用者可移到 `private/project-overviews/` 改為本機限定，後續更新與每日摘要都留在 `private/` |
+| `daily/<日期>.md` | 進度有變化時才寫入，同日同專案合為一筆 `daily` 條目 |
+| `config.json` 的 `project_locations` | 本機路徑、Git 目錄與專案識別的對照，不進記憶庫 |
+
+| 來源 | 意義 |
+|---|---|
+| `project:<專案識別>/<相對路徑>` | 該專案內的文件。相對路徑以專案根目錄為準，一律用 `/` |
+| `git-root:<提交>` | 根提交，供跨路徑與設備辨識 |
+| `git-remote:<雜湊>` | 去除憑證後的遠端位址雜湊，不含可讀網址 |
+
+- 依序比對本機對照與 Git 紀錄。同一儲存庫的工作樹屬於同一專案。
+- 遠端不同、只有名稱相同，或原路徑已換成其他 Git 專案時，歸屬不明，由使用者決定。
+- 只有根提交相同且雙方都沒有遠端時，無法與同範本的另一個專案區分。本機登記的原位置已不存在才視為搬移並自動接回，其他情況由使用者在每台電腦確認一次。
+- 專案閒置不改變狀態，也不刪除任何資料。
 
 ## 平台指引區段
 
