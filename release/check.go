@@ -108,15 +108,15 @@ func textProblem(data []byte, markers []string) string {
 	return contentProblem(data, markers)
 }
 
-// CheckSource 檢查會公開的原始碼，回傳檢查的檔案數與問題。
+// CheckSource 檢查會公開的原始碼，回傳檢查的檔案與問題。
 // root 是 Git 工作目錄時檢查待提交清單，否則（例如解壓的 ZIP）檢查目錄內所有檔案。
-func CheckSource(root string, markers []string) (count int, problems []string, err error) {
+func CheckSource(root string, markers []string) (names, problems []string, err error) {
 	names, staged, err := sourceList(root)
 	if err != nil {
-		return 0, nil, err
+		return nil, nil, err
 	}
 	if len(names) == 0 {
-		return 0, nil, fmt.Errorf("%s 沒有可檢查的檔案", root)
+		return nil, nil, fmt.Errorf("%s 沒有可檢查的檔案", root)
 	}
 	approved := listed(sourcePaths)
 	for _, name := range names {
@@ -126,11 +126,16 @@ func CheckSource(root string, markers []string) (count int, problems []string, e
 		}) {
 			problem = "不在核准的公開位置（release/source-paths.txt）"
 		}
+		if problem == "" && slices.ContainsFunc(markers, func(marker string) bool {
+			return marker != "" && strings.Contains(name, marker)
+		}) {
+			problem = "檔名含指定的私人標記"
+		}
 		if problem == "" && slices.Contains(staged, name) {
 			// 已暫存的版本會被提交，與工作目錄不同時兩者都要檢查。
 			data, err := gitOutput(root, "show", ":"+name)
 			if err != nil {
-				return 0, nil, err
+				return nil, nil, err
 			}
 			problem = textProblem(data, markers)
 		}
@@ -140,13 +145,13 @@ func CheckSource(root string, markers []string) (count int, problems []string, e
 			switch {
 			case errors.Is(err, fs.ErrNotExist) && slices.Contains(staged, name):
 			case err != nil:
-				return 0, nil, err
+				return nil, nil, err
 			case !info.Mode().IsRegular():
 				problem = "不是一般檔案"
 			default:
 				data, err := os.ReadFile(full)
 				if err != nil {
-					return 0, nil, err
+					return nil, nil, err
 				}
 				problem = textProblem(data, markers)
 			}
@@ -155,7 +160,7 @@ func CheckSource(root string, markers []string) (count int, problems []string, e
 			problems = append(problems, name+"："+problem)
 		}
 	}
-	return len(names), problems, nil
+	return names, problems, nil
 }
 
 // sourceList 回傳會公開的檔案，staged 是暫存內容與工作目錄不同的部分。
@@ -289,6 +294,16 @@ func CheckPackage(file string, markers []string) (names, problems []string, err 
 		}
 		if problem != "" {
 			problems = append(problems, name+"："+problem)
+		}
+	}
+	if len(problems) == 0 {
+		// 逐位元組重建比對，擋下 ZIP 註解、額外欄位與前後夾帶的資料。
+		rebuilt, err := pack(files, executable)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !bytes.Equal(rebuilt, data) {
+			problems = append(problems, "封裝與 release-build 的輸出不同，可能含註解或額外資料（須使用建置時的 Go 版本檢查）")
 		}
 	}
 	return names, problems, nil

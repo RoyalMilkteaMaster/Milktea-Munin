@@ -35,16 +35,16 @@ func runReleaseCheckSource(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "用法：munin release-check-source [--marker <文字>] <原始碼目錄>")
 		return exitUsage
 	}
-	count, problems, err := release.CheckSource(flags.Arg(0), *markers)
+	names, problems, err := release.CheckSource(flags.Arg(0), *markers)
 	if err != nil {
 		fmt.Fprintln(stderr, "檢查未完成：", err)
 		return exitFailed
 	}
 	if len(problems) > 0 {
-		fmt.Fprintf(stdout, "未通過，共 %d 個檔案，%d 個問題：\n  %s\n", count, len(problems), strings.Join(problems, "\n  "))
+		fmt.Fprintf(stdout, "未通過，共 %d 個檔案，%d 個問題：\n  %s\n", len(names), len(problems), strings.Join(problems, "\n  "))
 		return exitFailed
 	}
-	fmt.Fprintf(stdout, "通過，共 %d 個檔案。未檢查過去的 Git 歷史。\n", count)
+	fmt.Fprintf(stdout, "通過，共 %d 個檔案。未檢查過去的 Git 歷史。\n", len(names))
 	return exitOK
 }
 
@@ -84,14 +84,15 @@ func runReleaseBuild(args []string, stdout, stderr io.Writer) int {
 	number := flags.String("version", "", "版本，格式為 vX.Y.Z")
 	source := flags.String("source", "", "寫入執行檔的版本來源網址")
 	platforms := flags.String("platform", "", "以逗號分隔的 系統/架構，例如 linux/amd64,windows/amd64")
+	markers := markerFlag(flags)
 	if err := flags.Parse(args); err != nil {
 		return exitUsage
 	}
 	if flags.NArg() > 0 || *number == "" || *source == "" || *platforms == "" {
-		fmt.Fprintln(stderr, "用法：munin release-build --version <vX.Y.Z> --source <網址> --platform <系統/架構,...> [--root <目錄>] [--out <目錄>]")
+		fmt.Fprintln(stderr, "用法：munin release-build --version <vX.Y.Z> --source <網址> --platform <系統/架構,...> [--root <目錄>] [--out <目錄>] [--marker <文字>]")
 		return exitUsage
 	}
-	target, err := release.Build(*root, *out, *number, *source, strings.Split(*platforms, ","))
+	target, err := release.Build(*root, *out, *number, *source, strings.Split(*platforms, ","), *markers)
 	if err != nil {
 		fmt.Fprintln(stderr, "未建立發行包：", err)
 		return exitFailed

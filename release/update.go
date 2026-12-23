@@ -9,10 +9,10 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"maps"
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -32,13 +32,16 @@ const (
 	ResultCheckFailed    = "check_failed"    // 無法檢查，未變更
 	ResultDownloadFailed = "download_failed" // 新版無法取得或使用，未變更
 	ResultRestored       = "restored"        // 套用失敗或中斷，已恢復上版
-	ResultRestoreFailed  = "restore_failed"  // 套用失敗，上版仍保留但未能放回
+	ResultRestoreFailed  = "restore_failed"  // 上版仍保留但未能放回
 	ResultRolledBack     = "rolled_back"     // 使用者回復上版
 )
 
 const (
 	checkInterval = 24 * time.Hour
+	retryInterval = time.Hour // 上次無法檢查（例如離線）時提早重試
 	recordFile    = "record.json"
+	applying      = "applying" // 尚未完成的更新，內含完整備份
+	previous      = "previous" // 可回復的上一版
 )
 
 var errBusy = errors.New("另一個更新正在進行")
@@ -46,8 +49,8 @@ var errBusy = errors.New("另一個更新正在進行")
 // State 是 .munin/update/state.json 的內容，供設定中心與 Keeper 顯示版本狀態。
 type State struct {
 	CheckedAt time.Time `json:"checked_at"`
-	Current   string    `json:"current"`
-	Latest    string    `json:"latest"` // 最近一次成功檢查取得的版本
+	Current   string    `json:"current"` // 安裝位置實際的版本，無法執行時為空
+	Latest    string    `json:"latest"`  // 最近一次成功檢查取得的版本
 	Result    string    `json:"result"`
 	Skipped   string    `json:"skipped"` // 套用失敗或使用者回復過的版本，不再自動套用
 }
@@ -109,10 +112,8 @@ func Update(o UpdateOptions) (State, error) {
 	}
 
 	dir := filepath.Join(o.RuntimeRoot, "update")
-	applying, previous := filepath.Join(dir, "applying"), filepath.Join(dir, "previous")
-	_, err := os.Lstat(applying)
-	interrupted := err == nil
-	if o.Auto && config.Mode == "manual" && !interrupted {
+	_, err := os.Lstat(filepath.Join(dir, applying))
+	if o.Auto && config.Mode == "manual" && err != nil {
 		return State{}, nil
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -126,6 +127,11 @@ func Update(o UpdateOptions) (State, error) {
 		return State{}, err
 	}
 	defer unlock()
+	store, err := os.OpenRoot(dir)
+	if err != nil {
+		return State{}, err
+	}
+	defer store.Close()
 
 	state, err := LoadState(o.RuntimeRoot)
 	if err != nil {
@@ -135,39 +141,59 @@ func Update(o UpdateOptions) (State, error) {
 	finish := func(result string, err error) (State, error) {
 		state.Result = result
 		data, _ := json.MarshalIndent(state, "", "  ")
-		if saveErr := replaceFile(filepath.Join(dir, "state.json"), append(data, '\n'), 0o600); saveErr != nil {
+		if saveErr := replaceFile(store, "state.json", append(data, '\n'), 0o600); saveErr != nil {
 			err = errors.Join(err, fmt.Errorf("版本狀態未能記錄：%w", saveErr))
 		}
 		return state, err
 	}
+	restoreFailed := func(saved string, r record, err error) (State, error) {
+		state.Current = ""
+		installed := filepath.Join(r.InstallDir, executableName(runtime.GOOS))
+		if actual, err := reportedVersion(installed); err == nil && versionPattern.MatchString(actual) {
+			state.Current = actual
+		}
+		retry := filepath.Join(dir, saved, "files", executableName(runtime.GOOS)) + " update"
+		if saved == previous {
+			retry += " --rollback"
+		}
+		return finish(ResultRestoreFailed, fmt.Errorf("%w\n%s 仍保留在本機，排除原因後執行：%s", err, r.From, retry))
+	}
 
 	// 取得鎖之後才確認，另一個程序可能剛完成更新。
-	if _, err := os.Lstat(applying); err == nil {
-		from, err := restore(applying)
-		state.Current = from
+	if _, err := store.Lstat(applying); err == nil {
+		r, err := loadBackup(o, store, applying)
 		if err != nil {
-			return finish(ResultRestoreFailed, err)
+			return State{}, fmt.Errorf("有尚未完成的更新：%w", err)
 		}
-		return finish(ResultRestored, errors.Join(errors.New("上次更新中斷"), os.RemoveAll(applying)))
+		if err := restore(store, applying, r); err != nil {
+			return restoreFailed(applying, r, err)
+		}
+		state.Current, state.Skipped = r.From, r.To
+		return finish(ResultRestored, errors.Join(errors.New("上次更新中斷"), store.RemoveAll(applying)))
 	}
 	if o.Rollback {
-		var backup record
-		data, err := os.ReadFile(filepath.Join(previous, recordFile))
+		r, err := loadBackup(o, store, previous)
 		if errors.Is(err, fs.ErrNotExist) {
 			return State{}, errors.New("沒有保留的上一版")
 		}
-		if err := errors.Join(err, json.Unmarshal(data, &backup)); err != nil {
+		if err != nil {
 			return State{}, err
 		}
-		if _, err := restore(previous); err != nil {
-			return finish(ResultRestoreFailed, err)
+		if err := restore(store, previous, r); err != nil {
+			return restoreFailed(previous, r, err)
 		}
-		state.Current, state.Skipped = backup.From, backup.To
-		os.RemoveAll(previous)
-		return finish(ResultRolledBack, nil)
+		state.Current, state.Skipped = r.From, r.To
+		return finish(ResultRolledBack, store.RemoveAll(previous))
+	}
+	if sameDir(filepath.Dir(o.Executable), filepath.Join(dir, previous, "files")) {
+		return State{}, errors.New("這是備份中的執行檔，只能用來回復上一版")
 	}
 
-	if since := time.Since(state.CheckedAt); o.Auto && since >= 0 && since < checkInterval {
+	interval := checkInterval
+	if state.Result == ResultCheckFailed {
+		interval = retryInterval
+	}
+	if since := time.Since(state.CheckedAt); o.Auto && since >= 0 && since < interval {
 		return State{}, nil
 	}
 	state.CheckedAt = time.Now().UTC()
@@ -188,19 +214,25 @@ func Update(o UpdateOptions) (State, error) {
 		return finish(ResultAvailable, nil)
 	}
 
-	files, err := download(config.Source, latest, sum, dir)
+	files, err := download(config.Source, latest, sum, store, dir)
 	if err != nil {
 		return finish(ResultDownloadFailed, err)
 	}
-	if err := backup(o, latest, files, applying); err != nil {
+	install, err := os.OpenRoot(filepath.Dir(o.Executable))
+	if err != nil {
 		return finish(ResultDownloadFailed, err)
 	}
-	if err := install(o, latest, files, applying, previous); err != nil {
-		if _, restoreErr := restore(applying); restoreErr != nil {
-			return finish(ResultRestoreFailed, errors.Join(err, restoreErr))
+	defer install.Close()
+	r, err := backup(o, latest, files, store, install)
+	if err != nil {
+		return finish(ResultDownloadFailed, err)
+	}
+	if err := apply(o.Executable, latest, files, store, install); err != nil {
+		if restoreErr := restore(store, applying, r); restoreErr != nil {
+			return restoreFailed(applying, r, errors.Join(err, restoreErr))
 		}
 		state.Skipped = latest
-		return finish(ResultRestored, errors.Join(err, os.RemoveAll(applying)))
+		return finish(ResultRestored, errors.Join(err, store.RemoveAll(applying)))
 	}
 	state.Current = latest
 	return finish(ResultUpdated, nil)
@@ -274,7 +306,7 @@ func fetch(source, name string, limit int64, timeout time.Duration) ([]byte, err
 }
 
 // download 取得並驗證新版，包含在暫存位置實際執行一次。尚未碰觸安裝目錄。
-func download(source, version, sum, dir string) (map[string][]byte, error) {
+func download(source, version, sum string, store *os.Root, dir string) (map[string][]byte, error) {
 	name := fmt.Sprintf("munin_%s_%s_%s.zip", version, runtime.GOOS, runtime.GOARCH)
 	data, err := fetch(source, name, maxPackageSize, 10*time.Minute)
 	if err != nil {
@@ -288,192 +320,254 @@ func download(source, version, sum, dir string) (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	trial := filepath.Join(dir, "trial")
-	defer os.RemoveAll(trial)
-	if err := replaceFile(filepath.Join(trial, executable), files[executable], 0o755); err != nil {
+	defer store.RemoveAll("trial")
+	if err := replaceFile(store, "trial/"+executable, files[executable], 0o755); err != nil {
 		return nil, err
 	}
-	return files, checkRuns(filepath.Join(trial, executable), version)
+	return files, checkRuns(filepath.Join(dir, "trial", executable), version)
 }
 
 func checkRuns(executable, version string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, executable, "version")
-	cmd.WaitDelay = time.Second
-	out, err := cmd.Output()
+	got, err := reportedVersion(executable)
 	if err != nil {
 		return fmt.Errorf("%s 無法執行：%w", version, err)
 	}
-	if got := strings.TrimSpace(string(out)); got != version {
+	if got != version {
 		return fmt.Errorf("執行檔回報的版本是 %.40q，預期 %s", got, version)
 	}
 	return nil
 }
 
+func reportedVersion(executable string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, executable, "version")
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	return strings.TrimSpace(string(out)), err
+}
+
 // backup 保存目前安裝的檔案。applying 只在備份完整後出現，存在即表示更新尚未完成。
-func backup(o UpdateOptions, version string, files map[string][]byte, applying string) error {
+func backup(o UpdateOptions, version string, files map[string][]byte, store, install *os.Root) (record, error) {
 	executable := executableName(runtime.GOOS)
 	r := record{From: o.Version, To: version, InstallDir: filepath.Dir(o.Executable)}
-	shipped := append(listed(packageFiles), executable)
-	for _, name := range shipped {
-		if info, err := os.Lstat(filepath.Join(r.InstallDir, filepath.FromSlash(name))); err != nil || !info.Mode().IsRegular() ||
-			filepath.Base(o.Executable) != executable {
-			return fmt.Errorf("%s 不是完整的發行包安裝位置（檢查 %s），請重新解壓發行包", r.InstallDir, name)
+	names := append(listed(packageFiles), executable)
+	for _, name := range names {
+		if info, err := install.Lstat(name); err != nil || !info.Mode().IsRegular() || filepath.Base(o.Executable) != executable {
+			return r, fmt.Errorf("%s 不是完整的發行包安裝位置（檢查 %s），請重新解壓發行包", r.InstallDir, name)
 		}
 	}
 	// 執行中的這份可能已被另一個程序更新，備份錯誤的版本會失去真正的上版。
 	if err := checkRuns(o.Executable, o.Version); err != nil {
-		return fmt.Errorf("安裝內容與執行中的版本不同，請重新執行：%w", err)
+		return r, fmt.Errorf("安裝內容與執行中的版本不同，請重新執行：%w", err)
 	}
-	staging := applying + ".new"
-	if err := os.RemoveAll(staging); err != nil {
-		return err
+	const staging = applying + ".new"
+	if err := store.RemoveAll(staging); err != nil {
+		return r, err
 	}
 	for name := range files {
-		if !slices.Contains(shipped, name) {
-			shipped = append(shipped, name)
+		if !slices.Contains(names, name) {
+			names = append(names, name)
 		}
 	}
-	for _, name := range shipped {
-		source := filepath.Join(r.InstallDir, filepath.FromSlash(name))
-		info, err := os.Lstat(source)
+	for _, name := range names {
+		info, err := install.Lstat(name)
 		if errors.Is(err, fs.ErrNotExist) {
 			r.Added = append(r.Added, name)
 			continue
 		}
 		if err != nil {
-			return err
+			return r, err
 		}
 		if !info.Mode().IsRegular() {
-			return fmt.Errorf("%s 不是一般檔案", source)
+			return r, fmt.Errorf("%s 不是一般檔案", name)
 		}
-		data, err := os.ReadFile(source)
+		data, err := install.ReadFile(name)
 		if err != nil {
-			return err
+			return r, err
 		}
-		if err := replaceFile(filepath.Join(staging, "files", filepath.FromSlash(name)), data, info.Mode().Perm()); err != nil {
-			return err
+		if err := replaceFile(store, staging+"/files/"+name, data, info.Mode().Perm()); err != nil {
+			return r, err
 		}
 		r.Files = append(r.Files, name)
 	}
 	data, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
-		return err
+		return r, err
 	}
-	if err := replaceFile(filepath.Join(staging, recordFile), data, 0o600); err != nil {
-		return err
+	if err := replaceFile(store, staging+"/"+recordFile, data, 0o600); err != nil {
+		return r, err
 	}
-	return os.Rename(staging, applying)
+	return r, store.Rename(staging, applying)
 }
 
-// install 套用新版並確認可執行，成功後把備份轉為可回復的上版。
-func install(o UpdateOptions, version string, files map[string][]byte, applying, previous string) error {
-	dir, executable := filepath.Dir(o.Executable), executableName(runtime.GOOS)
-	for _, name := range slices.Sorted(maps.Keys(files)) {
-		if name == executable {
-			continue // 最後才換執行檔，中斷時較可能仍是可用的舊版
+// apply 套用新版並確認可執行，成功後把備份轉為可回復的上版。
+func apply(executable, version string, files map[string][]byte, store, install *os.Root) error {
+	var changes []change
+	for name, data := range files {
+		perm := os.FileMode(0o644)
+		if name == executableName(runtime.GOOS) {
+			perm = 0o755
 		}
-		if err := replaceFile(filepath.Join(dir, filepath.FromSlash(name)), files[name], 0o644); err != nil {
+		changes = append(changes, change{name, data, perm})
+	}
+	var obsolete []string
+	for _, name := range listed(packageFiles) {
+		if files[name] == nil {
+			obsolete = append(obsolete, name)
+		}
+	}
+	if err := applyChanges(install, changes, obsolete); err != nil {
+		return err
+	}
+	if err := checkRuns(executable, version); err != nil {
+		return err
+	}
+	if err := store.RemoveAll(previous); err != nil {
+		return err
+	}
+	return store.Rename(applying, previous)
+}
+
+func sameDir(a, b string) bool {
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
+}
+
+// loadBackup 讀取備份紀錄，並確認備份屬於目前的安裝位置。
+// 從備份中的執行檔啟動時，目前位置就是備份本身，只要求原安裝位置仍在。
+func loadBackup(o UpdateOptions, store *os.Root, saved string) (record, error) {
+	var r record
+	data, err := store.ReadFile(saved + "/" + recordFile)
+	if err != nil {
+		return r, err
+	}
+	if err := json.Unmarshal(data, &r); err != nil {
+		return r, err
+	}
+	current, rescue := filepath.Dir(o.Executable), filepath.Join(store.Name(), saved, "files")
+	_, missing := os.Stat(r.InstallDir)
+	if sameDir(current, r.InstallDir) || sameDir(current, rescue) && missing == nil {
+		return r, nil
+	}
+	return r, fmt.Errorf("備份屬於安裝位置 %s，不是目前使用的 %s。請從原位置執行，已搬移時先移回原位置", r.InstallDir, current)
+}
+
+// restore 把備份放回安裝位置並確認可執行，不刪除備份，可重複執行。
+func restore(store *os.Root, saved string, r record) error {
+	install, err := os.OpenRoot(r.InstallDir)
+	if err != nil {
+		return err
+	}
+	defer install.Close()
+	var changes []change
+	for _, name := range r.Files {
+		source := saved + "/files/" + name
+		data, err := store.ReadFile(source)
+		if err != nil {
+			return err
+		}
+		info, err := store.Stat(source)
+		if err != nil {
+			return err
+		}
+		if current, err := install.ReadFile(name); err == nil && bytes.Equal(current, data) {
+			continue
+		}
+		changes = append(changes, change{name, data, info.Mode().Perm()})
+	}
+	if err := applyChanges(install, changes, r.Added); err != nil {
+		return err
+	}
+	return checkRuns(filepath.Join(r.InstallDir, executableName(runtime.GOOS)), r.From)
+}
+
+type change struct {
+	name string
+	data []byte
+	perm os.FileMode
+}
+
+// applyChanges 先寫好所有暫存檔，目錄不可寫或空間不足時不會留下新舊混雜的內容。
+// 執行檔最後才替換，中斷時較可能仍是原本可用的版本。
+func applyChanges(install *os.Root, changes []change, remove []string) error {
+	executable := executableName(runtime.GOOS)
+	if i := slices.IndexFunc(changes, func(c change) bool { return c.name == executable }); i >= 0 {
+		last := changes[i]
+		changes = append(slices.Delete(changes, i, i+1), last)
+	}
+	for _, c := range changes {
+		defer install.Remove(c.name + newSuffix)
+		if err := writeNew(install, c.name, c.data, c.perm); err != nil {
 			return err
 		}
 	}
-	for _, name := range listed(packageFiles) {
-		if files[name] == nil {
-			if err := removeFile(dir, name); err != nil {
-				return err
-			}
+	for _, name := range remove {
+		if err := removeFile(install, name); err != nil {
+			return err
 		}
 	}
-	if err := replaceFile(o.Executable, files[executable], 0o755); err != nil {
-		return err
-	}
-	if err := checkRuns(o.Executable, version); err != nil {
-		return err
-	}
-	if err := os.RemoveAll(previous); err != nil {
-		return err
-	}
-	return os.Rename(applying, previous)
-}
-
-// restore 把備份放回安裝目錄並確認可執行，不刪除備份，可重複執行。
-func restore(dir string) (version string, err error) {
-	var r record
-	data, err := os.ReadFile(filepath.Join(dir, recordFile))
-	if err != nil {
-		return "", err
-	}
-	if err := json.Unmarshal(data, &r); err != nil {
-		return "", err
-	}
-	var failures error
-	for _, name := range r.Files {
-		source := filepath.Join(dir, "files", filepath.FromSlash(name))
-		target := filepath.Join(r.InstallDir, filepath.FromSlash(name))
-		data, err := os.ReadFile(source)
-		if err != nil {
-			failures = errors.Join(failures, err)
-			continue
+	for _, c := range changes {
+		if err := commitNew(install, c.name); err != nil {
+			return err
 		}
-		info, err := os.Stat(source)
-		if err != nil {
-			failures = errors.Join(failures, err)
-			continue
-		}
-		if current, err := os.ReadFile(target); err == nil && bytes.Equal(current, data) {
-			continue
-		}
-		failures = errors.Join(failures, replaceFile(target, data, info.Mode().Perm()))
 	}
-	for _, name := range r.Added {
-		failures = errors.Join(failures, removeFile(r.InstallDir, name))
-	}
-	if failures == nil {
-		failures = checkRuns(filepath.Join(r.InstallDir, executableName(runtime.GOOS)), r.From)
-	}
-	return r.From, failures
+	return nil
 }
 
 // removeFile 刪除發行檔案，以及因此變空的資源目錄。
-func removeFile(dir, name string) error {
-	target := filepath.Join(dir, filepath.FromSlash(name))
-	if err := os.Remove(target); err != nil && !errors.Is(err, fs.ErrNotExist) {
+func removeFile(install *os.Root, name string) error {
+	if err := install.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	for parent := filepath.Dir(target); parent != dir && os.Remove(parent) == nil; {
-		parent = filepath.Dir(parent)
+	for parent := path.Dir(name); parent != "."; parent = path.Dir(parent) {
+		// 使用者可能以符號連結代替目錄，只移除真正的空目錄。
+		if info, err := install.Lstat(parent); err != nil || !info.IsDir() || install.Remove(parent) != nil {
+			break
+		}
 	}
 	return nil
 }
 
 // replaceFile 先寫暫存檔再更名，中斷時保留原檔。
-func replaceFile(target string, data []byte, perm os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+func replaceFile(root *os.Root, name string, data []byte, perm os.FileMode) error {
+	defer root.Remove(name + newSuffix)
+	if err := writeNew(root, name, data, perm); err != nil {
 		return err
 	}
-	temp, err := os.CreateTemp(filepath.Dir(target), ".munin-*")
+	return commitNew(root, name)
+}
+
+const newSuffix = ".munin-new"
+
+func writeNew(root *os.Root, name string, data []byte, perm os.FileMode) error {
+	if err := root.MkdirAll(path.Dir(name), 0o755); err != nil {
+		return err
+	}
+	root.Remove(name + newSuffix) // 先前中斷留下的暫存檔
+	file, err := root.OpenFile(name+newSuffix, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(temp.Name())
-	_, err = temp.Write(data)
-	if err := errors.Join(err, temp.Chmod(perm), temp.Sync(), temp.Close()); err != nil {
-		return err
-	}
-	err = os.Rename(temp.Name(), target)
+	_, err = file.Write(data)
+	return errors.Join(err, file.Chmod(perm), file.Sync(), file.Close())
+}
+
+func commitNew(root *os.Root, name string) error {
+	err := root.Rename(name+newSuffix, name)
 	if err == nil || runtime.GOOS != "windows" {
 		return err
 	}
 	// Windows 不能覆寫執行中的檔案，但可以先把它改名。
-	old := target + ".old"
-	os.Remove(old)
-	if os.Rename(target, old) != nil {
+	old := name + ".old"
+	root.Remove(old)
+	if root.Rename(name, old) != nil {
 		return err
 	}
-	if err := os.Rename(temp.Name(), target); err != nil {
-		return errors.Join(err, os.Rename(old, target))
+	if err := root.Rename(name+newSuffix, name); err != nil {
+		return errors.Join(err, root.Rename(old, name))
 	}
-	os.Remove(old) // 仍在執行時會失敗，下次更新再清除
+	root.Remove(old) // 仍在執行時會失敗，下次更新再清除
 	return nil
 }

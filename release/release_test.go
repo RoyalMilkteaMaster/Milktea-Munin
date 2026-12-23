@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	marker    = "SYNTHETIC-PRIVATE-MARKER"
+	marker    = "SYNTHETIC-PRIVATE-" + "MARKER" // 拆開，避免這份原始碼本身含有標記
 	skillFile = "skills/munin-memory-init/SKILL.md"
 	platform  = runtime.GOOS + "/" + runtime.GOARCH
 )
@@ -58,12 +58,16 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+// isolated 不繼承目前環境，避免 CLAUDE_CONFIG_DIR、CODEX_HOME 等變數指向真實帳號。
+func isolated(home string) []string {
+	return append(slices.Clone(goEnv), "PATH="+os.Getenv("PATH"), "HOME="+home, "USERPROFILE="+home, "GIT_CONFIG_GLOBAL="+os.DevNull)
+}
+
 // execute 以隔離的家目錄執行指定的 munin。
 func execute(t *testing.T, exe, home string, wantCode int, args ...string) string {
 	t.Helper()
 	cmd := exec.Command(exe, args...)
-	cmd.Env = append(os.Environ(), goEnv...)
-	cmd.Env = append(cmd.Env, "HOME="+home, "USERPROFILE="+home, "MUNIN_RUNTIME_ROOT=", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	cmd.Env = isolated(home)
 	out, err := cmd.CombinedOutput()
 	if cmd.ProcessState == nil {
 		t.Fatal(err)
@@ -149,6 +153,7 @@ func plantPrivateFiles(t *testing.T, root string) {
 func git(t *testing.T, root string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+	cmd.Env = isolated(root)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %v：%v\n%s", args, err, out)
 	}
@@ -175,6 +180,10 @@ func TestSourceCheckWithoutGit(t *testing.T) {
 		t.Errorf("誤報公開文件：\n%s", out)
 	}
 	execute(t, muninPath, home, 1, "release-check-source", t.TempDir())
+
+	named := checkout(t)
+	write(t, filepath.Join(named, "docs", marker+".md"), "檔名也會公開\n")
+	wantContains(t, execute(t, muninPath, home, 1, "release-check-source", "--marker", marker, named), "檔名含指定的私人標記")
 }
 
 func TestSourceCheckUsesPendingGitContent(t *testing.T) {
@@ -265,8 +274,12 @@ func build(t *testing.T, root, out, version, source string) string {
 
 func TestPackageContainsOnlyApprovedFiles(t *testing.T) {
 	root, home := checkout(t), t.TempDir()
+	git(t, root, "init", "-q")
 	plantPrivateFiles(t, root)
 	write(t, filepath.Join(root, "skills", "munin-memory-init", "draft.md"), marker)
+	// 不在待提交清單的檔案，即使符合 go:embed 的樣式也不得編入執行檔。
+	write(t, filepath.Join(root, ".git", "info", "exclude"), "/templates/agents-memory/notes.md\n")
+	write(t, filepath.Join(root, "templates", "agents-memory", "notes.md"), marker)
 	dist := build(t, root, filepath.Join(root, "dist"), "v1.0.0", "https://example.invalid/latest")
 	asset := filepath.Join(dist, assetName("v1.0.0"))
 
@@ -308,7 +321,17 @@ func TestPackageContainsOnlyApprovedFiles(t *testing.T) {
 	// 執行檔與檔名宣稱的平台不符。
 	other := filepath.Join(filepath.Dir(tampered), "munin_v1.0.0_plan9_386.zip")
 	writeZip(t, other, files)
-	execute(t, muninPath, home, 1, "release-check-package", other)
+	wantContains(t, execute(t, muninPath, home, 1, "release-check-package", other), "不是 plan9/386")
+
+	// ZIP 註解、額外欄位與前後夾帶的資料也會隨發行包公開。
+	original := read(t, asset)
+	comment := original[:len(original)-2] + string([]byte{byte(len(marker)), 0}) + marker
+	for reason, content := range map[string]string{"註解": comment, "結尾": original + marker, "開頭": marker + original} {
+		write(t, tampered, content)
+		if out := execute(t, muninPath, home, 1, "release-check-package", tampered); strings.Contains(out, "通過：") && !strings.Contains(out, "未通過：") {
+			t.Errorf("%s夾帶資料仍通過：%s", reason, out)
+		}
+	}
 
 	// 核准資源混入憑證時不產生發行包。
 	write(t, filepath.Join(root, skillFile), "ghp_"+strings.Repeat("a1B2", 9))
@@ -316,6 +339,21 @@ func TestPackageContainsOnlyApprovedFiles(t *testing.T) {
 		"--version", "v1.0.1", "--source", "https://example.invalid/latest", "--platform", platform)
 	if _, err := os.Stat(filepath.Join(root, "dist", "v1.0.1")); err == nil {
 		t.Error("檢查未通過仍留下發行包")
+	}
+}
+
+// 會編入執行檔的範本混入私人內容時，不產生發行包。
+func TestBuildRefusesPrivateTemplates(t *testing.T) {
+	for name, args := range map[string][]string{"x.local.md": nil, "USER.md": {"--marker", marker}} {
+		root := checkout(t)
+		write(t, filepath.Join(root, "templates", "agents-memory", name), marker)
+		out := filepath.Join(t.TempDir(), "dist")
+		wantContains(t, execute(t, muninPath, t.TempDir(), 1, append([]string{"release-build", "--root", root, "--out", out,
+			"--version", "v1.0.0", "--source", "https://example.invalid/latest", "--platform", platform}, args...)...),
+			"templates/agents-memory/"+name)
+		if _, err := os.Stat(filepath.Join(out, "v1.0.0")); err == nil {
+			t.Error("檢查未通過仍留下發行包")
+		}
 	}
 }
 

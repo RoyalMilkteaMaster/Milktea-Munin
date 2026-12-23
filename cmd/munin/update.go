@@ -74,12 +74,11 @@ func runUpdate(args []string, stdout, stderr io.Writer) int {
 	case release.ResultRestored:
 		fmt.Fprintf(stderr, "更新失敗，已恢復 %s\n", state.Current)
 	case release.ResultRestoreFailed:
-		folder, retry := "applying", "update"
-		if *rollback {
-			folder, retry = "previous", "update --rollback"
+		if state.Current == "" {
+			fmt.Fprintln(stderr, "未能恢復上一版，目前安裝的執行檔無法使用")
+		} else {
+			fmt.Fprintf(stderr, "未能恢復上一版，目前為 %s\n", state.Current)
 		}
-		saved := filepath.Join(runtimeRoot, "update", folder, "files", filepath.Base(executable))
-		fmt.Fprintf(stderr, "未能恢復 %s，上版仍保留在本機。排除下列原因後執行：%s %s\n", state.Current, saved, retry)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "原因：", err)

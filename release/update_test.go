@@ -108,6 +108,12 @@ func (u *user) munin(wantCode int, args ...string) string {
 	return execute(u.t, u.exe, u.home, wantCode, args...)
 }
 
+// rescue 改用備份中的執行檔。
+func (u *user) rescue(wantCode int, backup string, args ...string) string {
+	u.t.Helper()
+	return execute(u.t, backup, u.home, wantCode, args...)
+}
+
 // wantVersion 確認可執行的版本、對應資源與私人資料。
 func (u *user) wantVersion(version string) {
 	u.t.Helper()
@@ -132,23 +138,32 @@ func (u *user) statePath() string { return filepath.Join(u.home, ".munin", "upda
 
 func (u *user) wantResult(want string) {
 	u.t.Helper()
-	var state struct{ Result string }
+	var state struct{ Result, Current string }
 	if err := json.Unmarshal([]byte(read(u.t, u.statePath())), &state); err != nil {
 		u.t.Fatal(err)
 	}
 	if state.Result != want {
 		u.t.Errorf("記錄的結果為 %q，預期 %q", state.Result, want)
 	}
+	// 記錄的版本必須是安裝位置實際可執行的版本，無法執行時留空。
+	cmd := exec.Command(u.exe, "version")
+	cmd.Env = isolated(u.home)
+	out, err := cmd.Output()
+	if actual := strings.TrimSpace(string(out)); (err == nil && state.Current != actual) || (err != nil && state.Current != "") {
+		u.t.Errorf("記錄的版本為 %q，實際為 %q（%v）", state.Current, actual, err)
+	}
 }
 
-// aDayLater 讓上次檢查時間往前移，等同經過一天。
-func (u *user) aDayLater() {
+func (u *user) aDayLater() { u.t.Helper(); u.later(25 * time.Hour) }
+
+// later 讓上次檢查時間往前移，等同經過一段時間。
+func (u *user) later(elapsed time.Duration) {
 	u.t.Helper()
 	var state map[string]any
 	if err := json.Unmarshal([]byte(read(u.t, u.statePath())), &state); err != nil {
 		u.t.Fatal(err)
 	}
-	state["checked_at"] = time.Now().Add(-25 * time.Hour)
+	state["checked_at"] = time.Now().Add(-elapsed)
 	data, _ := json.Marshal(state)
 	write(u.t, u.statePath(), string(data))
 }
@@ -313,7 +328,8 @@ func TestResourcesFollowTheVersion(t *testing.T) {
 	}
 	// 新版無法使用時，保留的上版可以自行回復。
 	previous := filepath.Join(u.home, ".munin", "update", "previous", "files", exeName)
-	execute(t, previous, u.home, 0, "update", "--rollback")
+	wantContains(t, u.rescue(1, previous, "update", "--confirm", "v1.0.1"), "未變更") // 備份本身不是安裝位置
+	u.rescue(0, previous, "update", "--rollback")
 	u.wantVersion("v1.0.0")
 	if _, err := os.Stat(filepath.Dir(added)); err == nil {
 		t.Error("回復後仍留下新版才有的資源")
@@ -349,22 +365,34 @@ func TestFailedRestoreIsReportedAndRetried(t *testing.T) {
 	backup := filepath.Join(u.home, ".munin", "update", "applying", "files", exeName)
 	wantContains(t, u.munin(1, "update", "--confirm", "v1.0.1"), "未能恢復", backup+" update")
 	u.wantResult("restore_failed")
+	// 帶 --rollback 時仍先處理未完成的更新，提示須指向實際存在的備份。
+	wantContains(t, u.rescue(1, backup, "update", "--rollback"), "未能恢復", backup+" update\n")
 
 	// 安裝位置的執行檔已失效，排除原因後依提示用保留的上版恢復。
 	os.Chmod(u.install, 0o755)
-	wantContains(t, execute(t, backup, u.home, 1, "update"), "已恢復 v1.0.0")
+	wantContains(t, u.rescue(1, backup, "update"), "已恢復 v1.0.0")
 	u.wantResult("restored")
 	u.wantVersion("v1.0.0")
 }
 
 // 套用途中程序被強制結束，下次執行時恢復，不會卡在鎖定狀態。
 func TestInterruptedUpdateIsRecovered(t *testing.T) {
-	u := installed(t, "v1.0.0", "")
+	u := installed(t, "v1.0.0", `{"mode":"auto"}`)
+	other := filepath.Join(u.home, "apps", "other")
+	if err := os.CopyFS(other, os.DirFS(u.install)); err != nil {
+		t.Fatal(err)
+	}
+	u.private = u.privateData()
 	serve(http.FileServer(http.Dir(fakeRelease(t, "v1.0.1", fmt.Sprintf(brokenAfterInstall, "kill -9 $PPID"), nil))))
 	u.munin(-1, "update", "--confirm", "v1.0.1")
 	backup := filepath.Join(u.home, ".munin", "update", "applying", "files", exeName)
-	wantContains(t, execute(t, backup, u.home, 1, "update", "--auto"), "中斷", "已恢復 v1.0.0")
+	// 另一份安裝不代為處理，也不當成自己的更新。
+	wantContains(t, execute(t, filepath.Join(other, exeName), u.home, 1, "update"), "未變更", u.install)
+	wantContains(t, u.rescue(1, backup, "update", "--auto"), "中斷", "已恢復 v1.0.0")
 	u.wantResult("restored")
+	u.wantVersion("v1.0.0")
+	u.aDayLater()
+	u.munin(3, "update", "--auto")
 	u.wantVersion("v1.0.0")
 }
 
@@ -403,7 +431,7 @@ func TestConcurrentUpdateIsRefused(t *testing.T) {
 		files.ServeHTTP(w, r)
 	}))
 	first := exec.Command(u.exe, "update", "--confirm", "v1.0.1")
-	first.Env = append(os.Environ(), "HOME="+u.home, "USERPROFILE="+u.home, "MUNIN_RUNTIME_ROOT=")
+	first.Env = isolated(u.home)
 	if err := first.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -417,4 +445,97 @@ func TestConcurrentUpdateIsRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	u.wantVersion("v1.0.1")
+}
+
+func updated(t *testing.T) *user {
+	t.Helper()
+	u := installed(t, "v1.0.0", "")
+	serve(http.FileServer(http.Dir(published(t, "v1.0.1"))))
+	u.munin(0, "update", "--confirm", "v1.0.1")
+	return u
+}
+
+func TestRollbackOnlyAffectsTheCurrentInstallation(t *testing.T) {
+	u := updated(t)
+	moved := filepath.Join(u.home, "apps", "moved")
+	if err := os.Rename(u.install, moved); err != nil {
+		t.Fatal(err)
+	}
+	previous := filepath.Join(u.home, ".munin", "update", "previous", "files", exeName)
+	for _, exe := range []string{filepath.Join(moved, exeName), previous} {
+		wantContains(t, execute(t, exe, u.home, 1, "update", "--rollback"), "未變更", u.install)
+	}
+	if got := strings.TrimSpace(execute(t, filepath.Join(moved, exeName), u.home, 0, "version")); got != "v1.0.1" {
+		t.Errorf("搬移後的安裝被改為 %s", got)
+	}
+	if _, err := os.Stat(u.install); err == nil {
+		t.Error("在舊位置重建了安裝")
+	}
+	// 備份仍保留，移回後可以回復。
+	if err := os.Rename(moved, u.install); err != nil {
+		t.Fatal(err)
+	}
+	u.munin(0, "update", "--rollback")
+	u.wantVersion("v1.0.0")
+}
+
+func TestPartialRollbackChangesNothing(t *testing.T) {
+	u := updated(t)
+	dir := filepath.Dir(filepath.Join(u.install, skillFile))
+	readOnly(t, dir)
+	wantContains(t, u.munin(1, "update", "--rollback"), "未能恢復", "update --rollback\n")
+	u.wantResult("restore_failed")
+	u.wantVersion("v1.0.1")
+	os.Chmod(dir, 0o755)
+	u.munin(0, "update", "--rollback")
+	u.wantResult("rolled_back")
+	u.wantVersion("v1.0.0")
+}
+
+// 資源目錄是符號連結時，不得經由它讀寫安裝位置以外的檔案。
+func TestLinkedResourceDirectoryIsNotFollowed(t *testing.T) {
+	link := func(u *user) string {
+		private := filepath.Join(u.home, "my-skills")
+		if err := os.Rename(filepath.Join(u.install, "skills"), private); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(private, filepath.Join(u.install, "skills")); err != nil {
+			t.Skip("無法建立符號連結：", err)
+		}
+		file := filepath.Join(private, strings.TrimPrefix(skillFile, "skills/"))
+		write(t, file, marker)
+		return file
+	}
+	u := installed(t, "v1.0.0", "")
+	private := link(u)
+	serve(http.FileServer(http.Dir(published(t, "v1.0.1"))))
+	wantContains(t, u.munin(1, "update", "--confirm", "v1.0.1"), "未變更")
+	u.wantResult("download_failed")
+	if read(t, private) != marker {
+		t.Error("更新改動了安裝位置以外的檔案")
+	}
+
+	u = updated(t)
+	private = link(u)
+	u.munin(1, "update", "--rollback")
+	u.wantResult("restore_failed")
+	if read(t, private) != marker {
+		t.Error("回復改動了安裝位置以外的檔案")
+	}
+}
+
+func TestFailedCheckIsRetriedSooner(t *testing.T) {
+	u := installed(t, "v1.0.0", "")
+	serve(http.NotFoundHandler())
+	u.munin(1, "update", "--auto")
+	serve(http.FileServer(http.Dir(published(t, "v1.0.1"))))
+	if out := u.munin(0, "update", "--auto"); out != "" || requests.Load() != 0 {
+		t.Errorf("失敗後立即重試：%s", out)
+	}
+	u.later(2 * time.Hour)
+	u.munin(3, "update", "--auto")
+	u.later(2 * time.Hour)
+	if out := u.munin(0, "update", "--auto"); out != "" {
+		t.Errorf("成功檢查後一天內重複檢查：%s", out)
+	}
 }

@@ -11,7 +11,7 @@ go run ./cmd/munin release-check-source --marker "<不得公開的文字>" .
 
 - 目錄本身有 `.git` 時，檢查已追蹤與未被排除的檔案，並檢查已暫存但與工作目錄不同的內容。沒有 `.git`（例如解壓的 ZIP）時，檢查目錄內每一個檔案。
 - 檔案須位於 `release/source-paths.txt` 列出的位置。私人附錄、`docs/work/`、使用者資料、憑證、執行狀態與建置產物即使位於核准位置也會被擋下。
-- 內容檢查涵蓋常見憑證格式、這台電腦的家目錄路徑與 `--marker` 指定的文字，報告不顯示命中的內容。程式無法判斷一般文字是否屬於個人資料，發布前仍須由本人查看差異。
+- 內容檢查涵蓋常見憑證格式、這台電腦的家目錄路徑與 `--marker` 指定的文字，後者也比對檔名。報告只列檔名與原因。程式無法判斷一般文字是否屬於個人資料，發布前仍須由本人查看差異。
 - 不檢查過去的 Git 歷史。
 
 ## 建立與檢查發行包
@@ -24,18 +24,22 @@ go run ./cmd/munin release-check-package --marker "<不得公開的文字>" dist
 
 產物位於 `dist/<版本>/`，包含每個平台一個 `munin_<版本>_<系統>_<架構>.zip` 與 `SHA256SUMS`，須一起上傳到同一個 GitHub Release。`--source` 會寫入執行檔，作為日後檢查更新的位置。
 
+建置前會先執行公開原始碼檢查，可用 `--marker` 指定不得公開的文字，未通過就不建立發行包。執行檔只由檢查過的檔案建置，被 Git 排除的檔案不會編入。沒有 `.git` 的目錄會檢查所有檔案，請用 `--out` 把產物放在原始碼目錄以外。
+
+`release-check-package` 會重建壓縮檔並逐位元組比對，擋下 ZIP 註解與夾帶資料。須使用與建置時相同的 Go 版本。
+
 發行包只含指定平台的執行檔與 `release/package-files.txt` 逐檔列出的資源。新增 Skills 資源時在該檔加一行，位置限於 `skills/`、`ai-platforms/`、`README.md` 與 `LICENSE`。
 
 ## 更新
 
-安裝位置是解壓後的整個發行包，執行檔與隨附資源須留在同一目錄。更新只替換發行包的檔案。
+安裝位置是解壓後的整個發行包，執行檔與隨附資源須留在同一目錄。更新只替換發行包的檔案，不會經由符號連結寫到安裝位置以外。備份只供原安裝位置使用，更新後搬移過目錄時，須先移回原位置才能回復。
 
 | 命令 | 行為 |
 |---|---|
 | `munin update` | 立即檢查，不變更 |
 | `munin update --confirm <版本>` | 使用者確認該版本後更新 |
 | `munin update --rollback` | 回復更新前保留的上一版 |
-| `munin update --auto` | 供平台接入、管理流程或 Keeper 觸發。依設定執行，24 小時內最多檢查一次，無事時不輸出 |
+| `munin update --auto` | 供平台接入、管理流程或 Keeper 觸發。依設定執行，24 小時內最多檢查一次（上次無法檢查時為 1 小時），無事時不輸出，可重複呼叫 |
 
 結束碼：`0` 完成或無事，`1` 失敗，`2` 用法錯誤，`3` 有新版本待使用者決定。
 
@@ -49,7 +53,7 @@ go run ./cmd/munin release-check-package --marker "<不得公開的文字>" dist
 
 ## 狀態與失敗
 
-`.munin/update/state.json` 記錄 `checked_at`、`current`、`latest`、`result` 與 `skipped`，程式以 `release.LoadState` 讀取。
+`.munin/update/state.json` 記錄 `checked_at`、`current`、`latest`、`result` 與 `skipped`，`current` 在安裝的執行檔無法使用時為空。程式以 `release.LoadState` 讀取。
 
 | `result` | 安裝狀態 |
 |---|---|
@@ -57,6 +61,6 @@ go run ./cmd/munin release-check-package --marker "<不得公開的文字>" dist
 | `updated`、`rolled_back` | 已更新，或已依使用者要求回復 |
 | `check_failed`、`download_failed` | 未變更，仍使用原版本 |
 | `restored` | 套用失敗或中斷，已恢復原版本 |
-| `restore_failed` | 未能放回原版本，備份仍在 `.munin/update/applying/`，回復時則在 `previous/`。依輸出的命令重試 |
+| `restore_failed` | 未能放回上一版，實際版本見 `current`。備份仍在 `.munin/update/applying/`，回復時則在 `previous/`。依輸出的命令重試 |
 
 新版須先通過校驗碼、內容位置與試執行，才會替換檔案。替換途中被中斷時，下一次執行 `munin update` 會先恢復。安裝位置的執行檔無法執行時，改用備份中的執行檔，例如 `.munin/update/applying/files/munin update`。套用失敗或使用者回復過的版本不再自動套用。
