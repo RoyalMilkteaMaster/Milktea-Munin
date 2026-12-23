@@ -41,7 +41,7 @@ func tells(mode string, w weight) bool {
 
 // notice 只由固定文字、工作名稱、錯誤類別、版本與數量組成，不含內容、路徑或受限對象。
 type notice struct {
-	key    string
+	key    string // 重要性或失敗類別改變時須不同，才會重新告知
 	weight weight
 	count  int // 待決數量增加時才再次告知，其他通知為 1
 	text   string
@@ -64,15 +64,29 @@ func noticeMode(runtimeRoot string, c memory.Context) string {
 	return mode
 }
 
-// savedNotice 是記憶在本機保存成功後的指示，失敗時不得呼叫。requested 表示使用者明確要求記住。
-func savedNotice(mode string, requested bool) string {
+// printSavedNotice 依保存結果與通知模式，指示 AI 是否告知使用者，保存記憶的命令共用。
+// requested 表示使用者明確要求記住。沒有新保存內容時不輸出，由命令說明實際結果。
+func printSavedNotice(w io.Writer, runtimeRoot string, c memory.Context, requested, saved bool) {
 	switch {
+	case !saved:
 	case requested:
-		return "通知：回覆使用者「已記在共同記憶庫」"
-	case tells(mode, routine):
-		return "通知：告知使用者已保存於本機"
+		fmt.Fprintln(w, "通知：回覆使用者「已記在共同記憶庫」")
+	case tells(noticeMode(runtimeRoot, c), routine):
+		fmt.Fprintln(w, "通知：告知使用者已保存於本機")
+	default:
+		fmt.Fprintln(w, "通知：例行保存，不需告知使用者")
 	}
-	return "通知：例行保存，不需告知使用者"
+}
+
+var errAccessUnknown = errors.New("無法確認記憶授權，已停止存取。執行 munin memory-access 可查看原因")
+
+// checkLocalState 核對目前對話能否讀寫本機的設定與狀態。錯誤不含受限對象、路徑或設定內容。
+func checkLocalState(runtimeRoot string, c memory.Context, op memory.Operation) error {
+	access, err := memory.OpenAccess(runtimeRoot, c)
+	if err != nil {
+		return errAccessUnknown
+	}
+	return access.Check(op, memory.Resource{Path: memory.LocalState})
 }
 
 // health 是各模組目前的實際狀態，設定入口與通知共用。
@@ -130,11 +144,11 @@ func (h health) notices() (list []notice) {
 			}
 			switch {
 			case t.Result == keeper.Failed && t.Error == "storage":
-				add("failed:"+t.Name, urgent, "本機：%s 無法儲存，尚未完成", t.Name)
+				add("failed:"+t.Name+":"+t.Error, urgent, "本機：%s 無法儲存，尚未完成", t.Name)
 			case t.Result == keeper.Failed && t.Name == "git-sync":
-				add("failed:"+t.Name, ordinary, "遠端：尚未同步（%s），本機內容仍保留", t.Error)
+				add("failed:"+t.Name+":"+t.Error, ordinary, "遠端：尚未同步（%s），本機內容仍保留", t.Error)
 			case t.Result == keeper.Failed:
-				add("failed:"+t.Name, ordinary, "維護：%s 未完成（%s）", t.Name, t.Error)
+				add("failed:"+t.Name+":"+t.Error, ordinary, "維護：%s 未完成（%s）", t.Name, t.Error)
 			case t.Result == keeper.Done:
 				add("done:"+t.Name+":"+t.LastRun.Format(time.RFC3339), routine, "維護：%s 已完成", t.Name)
 			}
@@ -198,9 +212,11 @@ func runNotices(args []string, stdout, stderr io.Writer) int {
 	if _, err := os.Stat(runtimeRoot); errors.Is(err, fs.ErrNotExist) {
 		return exitOK // 尚未使用任何功能，不建立檔案
 	}
-	// 隔離的對話不取得任何 Munin 狀態，留給其他對話告知。
-	if access, err := memory.OpenAccess(runtimeRoot, *context); err == nil && access.Check(memory.Read, memory.Resource{Path: memory.LocalState}) != nil {
-		return exitOK
+	if err := checkLocalState(runtimeRoot, *context, memory.Read); errors.Is(err, errAccessUnknown) {
+		fmt.Fprintf(stdout, "需要告知使用者：\n  - 本機：%v\n", err)
+		return exitFailed
+	} else if err != nil {
+		return exitOK // 隔離的對話不取得任何 Munin 狀態，留給其他對話告知
 	}
 	mode, notices := noticeMode(runtimeRoot, *context), inspect(home, runtimeRoot).notices()
 	if err := tellOnce(filepath.Join(runtimeRoot, "notices.json"), mode, notices, stdout); err != nil {

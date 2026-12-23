@@ -89,7 +89,7 @@ func runProjectUpdate(args []string, stdout, stderr io.Writer) int {
 	}
 	if changed {
 		fmt.Fprintln(stdout, "已保存於本機，未執行同步")
-		fmt.Fprintln(stdout, savedNotice(noticeMode(u.RuntimeRoot, memory.Context{Project: p.ID, Ephemeral: os.Getenv(memory.EphemeralEnv)}), false))
+		printSavedNotice(stdout, u.RuntimeRoot, memory.Context{Project: p.ID, Ephemeral: os.Getenv(memory.EphemeralEnv)}, false, true)
 	} else {
 		fmt.Fprintln(stdout, "無變化，未寫入概覽或每日摘要")
 	}

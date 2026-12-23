@@ -82,6 +82,8 @@ var (
 	updateKeys  = []string{"update.mode", "update.auto_allow", "update.source"}
 )
 
+const unset = "（未指定）"
+
 var layerNames = map[memory.PreferenceLayer]string{
 	memory.ProjectPreference: "專案設定", memory.LocalPreference: "本機設定", memory.GlobalPreference: "全域設定", memory.ProductDefault: "產品預設",
 }
@@ -127,6 +129,17 @@ func runSettings(args []string, stdout, stderr io.Writer) int {
 	var err error
 	if s.home, s.runtimeRoot, err = localRoots(); err != nil {
 		fmt.Fprintln(stderr, "失敗：", err)
+		return exitFailed
+	}
+	op := memory.Read
+	if len(changes) > 0 {
+		op = memory.Write
+	}
+	if err := checkLocalState(s.runtimeRoot, s.context, op); err != nil {
+		fmt.Fprintf(stderr, "未提供也未變更任何設定：%v\n", err)
+		if !errors.Is(err, errAccessUnknown) {
+			fmt.Fprintln(stderr, "未提供帳號、專案、AI 或環境識別時，套用該類最嚴的限制。授權由使用者本人以 munin memory-access 調整。")
+		}
 		return exitFailed
 	}
 	if len(changes) == 0 {
@@ -258,10 +271,23 @@ func (s *settingsCenter) change(changes map[string]string, confirmed bool) int {
 		if len(keys) == 0 {
 			continue
 		}
-		err := step.apply(changes)
+		before := map[string]string{}
+		for _, key := range step.keys {
+			before[key], _ = s.moduleSetting(key)
+		}
+		// 取得鎖或套用前一項的期間，授權可能已收緊。
+		err := checkLocalState(s.runtimeRoot, s.context, memory.Write)
+		if err == nil {
+			err = step.apply(changes)
+		}
 		if err == nil {
 			for _, key := range keys {
 				err = errors.Join(err, s.verify(key, changes[key]))
+			}
+			for _, key := range step.keys {
+				if now, _ := s.moduleSetting(key); !slices.Contains(keys, key) && now != before[key] {
+					fmt.Fprintf(s.stdout, "  %s = %s（隨之改變，原為 %s）\n", key, cmp.Or(now, unset), cmp.Or(before[key], unset))
+				}
 			}
 		}
 		if err == nil {
@@ -282,7 +308,7 @@ func (s *settingsCenter) change(changes map[string]string, confirmed bool) int {
 		}
 		return exitFailed
 	}
-	fmt.Fprintln(s.stdout, "以上為套用後重新讀取的結果，其他設定與功能未變更。")
+	fmt.Fprintln(s.stdout, "以上為套用後重新讀取的結果，未列出的設定沒有變更。")
 	return exitOK
 }
 
@@ -309,10 +335,13 @@ func (s *settingsCenter) verify(key, value string) error {
 	if err != nil {
 		return err
 	}
-	if value != "" && strings.ReplaceAll(value, " ", "") != strings.ReplaceAll(current, " ", "") {
+	if key == "keeper.tasks" {
+		value = strings.Join(taskList(value), ",")
+	}
+	if value != "" && value != current {
 		return fmt.Errorf("重新讀取為 %s，與要求不同", orNone(current))
 	}
-	fmt.Fprintf(s.stdout, "  %s = %s\n", key, cmp.Or(current, "（未指定）"))
+	fmt.Fprintf(s.stdout, "  %s = %s\n", key, cmp.Or(current, unset))
 	return nil
 }
 
@@ -334,6 +363,16 @@ func (s *settingsCenter) changePreference(p preferenceSetting, value string) err
 
 func (s *settingsCenter) changeEnvironment(changes map[string]string) error {
 	return environment.ChangeSettings(memory.InitOptions{Home: s.home, RuntimeRoot: s.runtimeRoot}, changes["environment.mode"], changes["environment.profile"])
+}
+
+// taskList 拆開以逗號分隔的工作名稱，略過空項目。
+func taskList(value string) (tasks []string) {
+	for task := range strings.SplitSeq(value, ",") {
+		if task = strings.TrimSpace(task); task != "" {
+			tasks = append(tasks, task)
+		}
+	}
+	return tasks
 }
 
 func (s *settingsCenter) changeKeeper(changes map[string]string) error {
@@ -370,12 +409,7 @@ func (s *settingsCenter) changeKeeper(changes map[string]string) error {
 				settings.Custom[group] = value
 			}
 		case "keeper.tasks":
-			settings.Tasks = nil
-			for task := range strings.SplitSeq(value, ",") {
-				if task = strings.TrimSpace(task); task != "" {
-					settings.Tasks = append(settings.Tasks, task)
-				}
-			}
+			settings.Tasks = taskList(value)
 		}
 	}
 	warnings, err := k.Apply(settings)
@@ -519,7 +553,7 @@ func (s *settingsCenter) show() int {
 		fmt.Fprintln(s.stdout, "調整：keeper 可用 on、off，頻率可用 low、balanced、active，AI 可用 codex、claude，各組間隔例如 12h、2w、1mo")
 		for _, key := range slices.Concat(keeperKeys, managerKeys) {
 			if value, err := s.moduleSetting(key); check(err) {
-				fmt.Fprintf(s.stdout, "  %s = %s\n", key, cmp.Or(value, "（未指定）"))
+				fmt.Fprintf(s.stdout, "  %s = %s\n", key, cmp.Or(value, unset))
 			}
 		}
 	}

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"milktea-munin/keeper"
+	"milktea-munin/memory"
 )
 
 // fakeSchedule 記錄排程項目，不碰系統排程。
@@ -268,7 +269,8 @@ func TestLibraryFailureIsNeverHealthy(t *testing.T) {
 	}
 
 	write(t, filepath.Join(home, ".munin", "config.json"), "損壞")
-	wantContains(t, settings(t, exitFailed), "無法讀取", "本機保存：無法確認", "維護工作：無法確認")
+	wantContains(t, settings(t, exitFailed), "無法確認記憶授權")
+	wantContains(t, munin(t, exitFailed, "notices"), "無法確認記憶授權")
 	settings(t, exitFailed, set("notify_mode=quiet")...)
 	if got := readFile(t, filepath.Join(home, ".munin", "config.json")); got != "損壞" {
 		t.Errorf("損壞的設定被覆寫：%s", got)
@@ -400,19 +402,26 @@ func TestSettingsCheckForUpdates(t *testing.T) {
 	wantContains(t, out, "尚未以目前版本檢查", "待處理：無")
 }
 
-// 明確要求才回覆已記住，例行保存依模式決定。
+// 明確要求且保存成功才回覆已記住，例行保存依模式決定，沒有保存時不給任何通知。
 func TestSavedNotice(t *testing.T) {
-	for _, test := range []struct {
-		mode      string
-		requested bool
-		want      string
-	}{
-		{noticeImportant, true, "已記在共同記憶庫"}, {noticeQuiet, true, "已記在共同記憶庫"}, {noticeInstant, true, "已記在共同記憶庫"},
-		{noticeImportant, false, "不需告知"}, {noticeQuiet, false, "不需告知"}, {noticeInstant, false, "已保存於本機"},
-	} {
-		wantContains(t, savedNotice(test.mode, test.requested), test.want)
-	}
 	home, _ := settingsUser(t)
+	runtimeRoot := filepath.Join(home, ".munin")
+	for _, test := range []struct{ mode, requested, routine string }{
+		{noticeImportant, "已記在共同記憶庫", "不需告知"}, {noticeQuiet, "已記在共同記憶庫", "不需告知"}, {noticeInstant, "已記在共同記憶庫", "已保存於本機"},
+	} {
+		settings(t, exitOK, set("notify_mode="+test.mode)...)
+		notice := func(requested, saved bool) string {
+			var out strings.Builder
+			printSavedNotice(&out, runtimeRoot, memory.Context{Project: memory.None}, requested, saved)
+			return out.String()
+		}
+		wantContains(t, notice(true, true), test.requested)
+		wantContains(t, notice(false, true), test.routine)
+		if out := notice(true, false) + notice(false, false); out != "" {
+			t.Errorf("%s：沒有保存時不應通知：%s", test.mode, out)
+		}
+	}
+	settings(t, exitOK, append(set("notify_mode="), "--layer", "local")...)
 	memoryInit(t, exitOK)
 	project := newProject(t, filepath.Join(home, "demo"), "合成")
 	wantContains(t, munin(t, exitOK, "project-update", "--dir", project, "--progress", "第一步"), "不需告知使用者")
@@ -420,4 +429,104 @@ func TestSavedNotice(t *testing.T) {
 	seen := versionID.FindString(munin(t, exitOK, "project-show", "--dir", project))
 	wantContains(t, munin(t, exitOK, "project-update", "--dir", project, "--seen", seen, "--progress", "第二步"), "告知使用者已保存於本機")
 	wantMissing(t, munin(t, exitNeedsConfirm, "project-update", "--dir", project, "--seen", seen, "--progress", "第三步"), "通知：")
+}
+
+// 隔離的對話不能經設定入口查看或修改共用狀態，唯讀的對話只能查看。
+func TestSettingsRespectAccess(t *testing.T) {
+	home, _ := settingsUser(t)
+	memoryInit(t, exitOK)
+	munin(t, exitOK, "memory-access", "--limit", "project:p-hidden=isolated", "--limit", "project:p-other=isolated", "--limit", "project:p-view=read-only")
+	write(t, filepath.Join(home, "agents-memory", "keeper.json"), `{"manager":"d-0123456789abcdef"}`)
+	before := snapshot(t, home)
+	for _, args := range [][]string{nil, set("update.mode=manual"), set("keeper.manager=this"), append(set("keeper.frequency=low"), "--confirm")} {
+		// 沒有提供專案時套用最嚴的限制。
+		for _, project := range [][]string{{"--project", "p-hidden"}, nil} {
+			out := settings(t, exitFailed, append(project, args...)...)
+			wantContains(t, out, "受限")
+			wantMissing(t, out, home, "p-other", "p-hidden", "d-0123456789abcdef", "本機保存", "memory_sources")
+		}
+	}
+	for _, pair := range []string{"update.mode=manual", "keeper.frequency=low", "notify_mode=quiet"} {
+		wantContains(t, settings(t, exitFailed, append(set(pair), "--project", "p-view")...), "受限")
+	}
+	wantSame(t, before, snapshot(t, home))
+	wantContains(t, settings(t, exitOK, "--project", "p-view"), "update.mode = confirm", "project:p-other=isolated")
+	settings(t, exitOK, append(set("update.mode=manual"), "--project", "none")...)
+}
+
+// 授權無法讀取時停止提供與消耗通知，修復後獲授權的對話仍會收到。
+func TestUnreadableAccessStopsNoticesAndSettings(t *testing.T) {
+	home, _ := settingsUser(t)
+	memoryInit(t, exitOK)
+	library := filepath.Join(home, "agents-memory")
+	write(t, filepath.Join(library, "private", "note.md"), "synthetic-body\n")
+	gitIn(t, library, "init", "-q")
+	gitIn(t, library, "add", "-f", "private")
+	config := filepath.Join(home, ".munin", "config.json")
+	valid := readFile(t, config)
+	for _, broken := range []string{`"ephemeral_access": "bad"`, `"access_limits": {"projct:p-hidden": "isolated"}`} {
+		write(t, config, strings.Replace(valid, "{", "{"+broken+",", 1))
+		for _, project := range []string{"p-hidden", "none"} {
+			out := munin(t, exitFailed, "notices", "--project", project)
+			wantContains(t, out, "無法確認記憶授權")
+			wantMissing(t, out, "Git", "p-hidden", home)
+			out = settings(t, exitFailed, "--project", project)
+			wantContains(t, out, "無法確認記憶授權")
+			wantMissing(t, out, "Git", "p-hidden", home, "memory_sources")
+		}
+		settings(t, exitFailed, set("update.mode=manual")...)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".munin", "notices.json")); err == nil {
+		t.Error("無法確認授權時不應記下已告知")
+	}
+	write(t, config, valid)
+	wantContains(t, munin(t, exitOK, "notices"), "本機限定內容已被 Git 追蹤")
+}
+
+// 已告知的失敗惡化為重大風險時，各模式都要重新告知。
+func TestWorseFailureIsToldAgain(t *testing.T) {
+	home, _ := settingsUser(t)
+	memoryInit(t, exitOK)
+	provideJob(t, "tool-inventory")
+	settings(t, exitOK, set("keeper=on")...)
+	fail := func(kind string) string {
+		taskState(t, home, `"tool-inventory":{"result":"failed","error":"`+kind+`"}`)
+		return munin(t, exitOK, "notices")
+	}
+	for _, mode := range []string{"important", "quiet", "instant"} {
+		settings(t, exitOK, set("notify_mode=important")...)
+		wantContains(t, fail("offline"), "未完成（offline）")
+		settings(t, exitOK, set("notify_mode="+mode)...)
+		wantContains(t, fail("storage"), "tool-inventory 無法儲存")
+		if out := fail("storage"); out != "" {
+			t.Errorf("%s：相同的重大風險不應重複告知：%s", mode, out)
+		}
+	}
+}
+
+// 連帶改變的設定也要顯示，不能說成未變更。
+func TestSettingsReportLinkedChanges(t *testing.T) {
+	m := newMachine(t, apt("ripgrep", "14"))
+	schedule := &fakeSchedule{}
+	original := keeperSchedulers
+	keeperSchedulers = func() []keeper.Scheduler { return []keeper.Scheduler{schedule} }
+	t.Cleanup(func() { keeperSchedulers = original })
+	m.apply(exitOK, "items:\n  - {id: 'apt:ripgrep', purpose: 搜尋, category: required}\n")
+	settings(t, exitOK, set("environment.mode=independent", "environment.profile=laptop")...)
+	settings(t, exitOK, set("environment.mode=layered", "environment.profile=desk")...)
+
+	wantContains(t, settings(t, exitOK, set("environment.profile=laptop")...), "environment.profile = laptop", "environment.mode = independent（隨之改變，原為 layered）")
+	wantContains(t, settings(t, exitOK, set("environment.mode=single")...), "environment.mode = single", "environment.profile = （未指定）（隨之改變，原為 laptop）")
+	wantContains(t, settings(t, exitOK, set("keeper=on")...), "keeper = on", "keeper.scheduler = orca（隨之改變，原為 （未指定））")
+	wantMissing(t, settings(t, exitOK, set("keeper=on")...), "隨之改變")
+}
+
+func TestSettingsTaskListIgnoresEmptyItems(t *testing.T) {
+	settingsUser(t)
+	for _, list := range []string{"git-sync,", ",git-sync", "git-sync,, "} {
+		out := settings(t, exitOK, set("keeper.tasks="+list, "update.mode=manual")...)
+		wantContains(t, out, "keeper.tasks = git-sync\n", "update.mode = manual")
+	}
+	wantContains(t, settings(t, exitOK, set("keeper.tasks=git-sync, tool-inventory")...), "keeper.tasks = git-sync,tool-inventory")
+	wantContains(t, settings(t, exitOK, set("keeper.tasks=,")...), "keeper.tasks = （未指定）")
 }

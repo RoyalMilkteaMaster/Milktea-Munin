@@ -19,8 +19,9 @@ description: 查看或調整 Munin 的有效設定、Keeper 維護、通知、�
    - 啟用 Keeper 用 `keeper=on`，停用用 `keeper=off`。需要 AI 判斷的工作另設 `keeper.agent=codex` 或 `claude`，由使用者選擇。`keeper.sync`、`keeper.import`、`keeper.tidy` 是各組的自訂間隔，例如 `12h`、`2w`。`keeper.tasks` 以逗號分隔，只執行列出的工作。
    - 共享與隔離用 `munin memory-access --limit "<對象>=<等級>"`，`--list` 可查看。
 4. 依結束碼處理：
-   - `0`：輸出是重新讀取的結果，據此回報。
+   - `0`：輸出是重新讀取的結果，據此回報，包含標示「隨之改變」的設定。
    - `3`：尚未變更。把問題交給使用者決定，不替使用者推定。本人確認後以相同參數加上 `--confirm`，或依輸出補上需要的設定。
+   - 輸出「受限」或「無法確認記憶授權」：照實說明，不改用其他識別重試。授權只能由使用者本人決定。
    - 其他：回報錯誤原文與輸出中已套用、未完成及尚未處理的項目，不得說成全部完成。
 5. 有新版本時說明版本，使用者確認後執行 `munin update --confirm <版本>`。`munin update --rollback` 可回復上一版。
 
