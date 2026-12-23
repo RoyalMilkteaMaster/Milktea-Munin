@@ -22,7 +22,7 @@ type machine struct {
 
 func newMachine(t *testing.T, items ...environment.Item) *machine {
 	t.Helper()
-	m := &machine{t: t, home: newUser(t), items: items}
+	m := &machine{t: t, home: newUser(t), items: slices.Clone(items)}
 	m.use()
 	return m
 }
@@ -36,7 +36,7 @@ func (m *machine) use() {
 	currentTime = func() time.Time { return time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC) }
 	scanEnvironment = func() environment.Inventory {
 		inventory := environment.Inventory{Items: slices.Clone(m.items)}
-		for _, source := range []string{"apt", "npm", "command", "git-config", "winget", "windows-app"} {
+		for _, source := range []string{"apt", "npm", "command", "git-config", "claude-mcp", "winget", "windows-app"} {
 			env, status := "wsl", environment.Scanned
 			if strings.HasPrefix(source, "win") {
 				env = "windows"
@@ -265,7 +265,7 @@ func TestVersionAndSettingChanges(t *testing.T) {
 	wantContains(t, m.backup(exitOK), "apt:ripgrep（wsl）14.1.0 → 15.0")
 
 	m.items[1].Value = "false"
-	wantContains(t, m.backup(exitNeedsConfirm), "設定值與需求不同，需求未變更：\n  - git-config:pull.rebase", "設定值 false")
+	wantContains(t, m.backup(exitNeedsConfirm), "設定值或來源與需求不同，需求未變更：\n  - git-config:pull.rebase", "設定值 false")
 	m.apply(exitOK, "keep: [git-config:pull.rebase]\n")
 	m.backup(exitOK)
 	wantContains(t, m.read(commonFile), `value: "true"`)
@@ -448,4 +448,167 @@ func TestBackupRespectsDataOwnershipAndMemory(t *testing.T) {
 	wantContains(t, memoryInit(t, exitOK), "已連接既有記憶庫："+m.path("agents-memory"))
 	m.backup(exitOK)
 	wantContains(t, m.read(".munin/config.json"), `"memory_enabled": true`, `"mode": "layered"`)
+}
+
+func mcp(name, env, source string) environment.Item {
+	return environment.Item{ID: "claude-mcp:" + name, Name: name, Kind: "mcp", Environment: env, Source: source}
+}
+
+func gitSetting(name, env, value string) environment.Item {
+	id := "git-config:" + name
+	return environment.Item{ID: id, Name: name, Kind: "git", Environment: env, Value: value, Source: id}
+}
+
+// entry 取出 YAML 中一筆需求的文字。
+func entry(t *testing.T, content, id string) string {
+	t.Helper()
+	_, rest, found := strings.Cut(content, "  - id: "+id+"\n")
+	if !found {
+		t.Fatalf("缺少 %s：\n%s", id, content)
+	}
+	body, _, _ := strings.Cut(rest, "  - id: ")
+	return body
+}
+
+// MCP 的取得來源與全域套件的識別相同時，仍是兩項需求。
+func TestInstallSourceIsNotIdentity(t *testing.T) {
+	docs := mcp("docs", "wsl", "npm:docs-mcp")
+	pkg := environment.Item{ID: "npm:docs-mcp", Name: "docs-mcp", Kind: "package", Environment: "wsl", Source: "npm:docs-mcp"}
+	a := "  - {id: claude-mcp:docs, purpose: 查文件, category: required}\n"
+	b := "  - {id: npm:docs-mcp, purpose: 指令, category: optional}\n"
+	for _, decisions := range []string{"items:\n" + a + b, "items:\n" + b + a} {
+		m := newMachine(t, docs, pkg)
+		m.apply(exitOK, decisions)
+		content := m.read(commonFile)
+		wantContains(t, entry(t, content, "claude-mcp:docs"), "purpose: 查文件", "category: required")
+		wantContains(t, entry(t, content, "npm:docs-mcp"), "purpose: 指令", "category: optional")
+		m.remove("claude-mcp:docs")
+		wantContains(t, m.backup(exitNeedsConfirm), "這次未偵測到，需求未變更：\n  - claude-mcp:docs")
+	}
+
+	// 同一份決定中，明列的識別只影響自己，不會改到以它為別名的另一項。
+	m := newMachine(t, docs, pkg)
+	m.apply(exitOK, "items: [{id: claude-mcp:docs, purpose: 查文件, category: required, aliases: [npm:docs-mcp]}]\nignore: [npm:docs-mcp]\n")
+	wantContains(t, entry(t, m.read(commonFile), "claude-mcp:docs"), "category: required")
+	wantContains(t, entry(t, m.read(commonFile), "npm:docs-mcp"), "category: ignored")
+
+	m = newMachine(t, docs, pkg)
+	wantContains(t, m.apply(exitOK, "items:\n"+a), "有 1 項待決", "npm:docs-mcp")
+	wantContains(t, m.apply(exitOK, "ignore: [npm:docs-mcp]\n", "--profile", "p"), "必要 1、選用 0、專案限定 0、忽略 1")
+}
+
+// 同一設定在各環境的值不同時，逐一列出並分別保存。
+func TestSettingValuesDifferByEnvironment(t *testing.T) {
+	both := []environment.Item{gitSetting("core.autocrlf", "wsl", "input"), gitSetting("core.autocrlf", "windows", "true")}
+	m := newMachine(t, both...)
+	wantContains(t, m.backup(exitNeedsConfirm), "設定值 wsl=input、windows=true")
+	m.apply(exitOK, "items: [{id: git-config:core.autocrlf, purpose: 換行, category: required}]\n")
+	wantContains(t, m.read(commonFile), `values: {windows: "true", wsl: input}`, "environments: [wsl, windows]")
+	m.backup(exitOK)
+
+	// 只有一個環境改變時，不影響另一個環境的值。
+	m.items[1].Value = "false"
+	wantContains(t, m.backup(exitNeedsConfirm), "設定值 false", "需求為 true", "環境 windows")
+	m.apply(exitOK, "items: [{id: git-config:core.autocrlf, scope: common}]\n")
+	wantContains(t, m.read(commonFile), `values: {windows: "false", wsl: input}`)
+
+	// 使用者可以只確認其中一個環境，另一個仍待決。
+	m = newMachine(t, both...)
+	wantContains(t, m.apply(exitOK, "items: [{id: git-config:core.autocrlf, purpose: 換行, category: required, environments: [wsl]}]\n"),
+		"有 1 項待決", "設定值 true")
+	wantContains(t, m.read(commonFile), "value: input", "environments: [wsl]")
+	m.apply(exitOK, "items: [{id: git-config:core.autocrlf, scope: common}]\n")
+	wantContains(t, m.read(commonFile), `values: {windows: "true", wsl: input}`)
+
+	// 也可以指定所有環境使用同一個值。
+	m = newMachine(t, both...)
+	m.apply(exitOK, "items: [{id: git-config:core.autocrlf, purpose: 換行, category: required, value: input}]\n")
+	if content := m.read(commonFile); !strings.Contains(content, "value: input") || strings.Contains(content, "values:") {
+		t.Errorf("應只有一個值：\n%s", content)
+	}
+	m = newMachine(t, both...)
+	wantContains(t, m.apply(exitFailed, "items: [{id: git-config:core.autocrlf, purpose: a, category: required, values: {mac: x}}]\n"), "values")
+	wantContains(t, m.apply(exitFailed, "items: [{id: git-config:core.autocrlf, purpose: a, category: required, values: {wsl: /home/synthetic/x}}]\n"), "含本機路徑")
+}
+
+func TestChangedSourceNeedsConfirmation(t *testing.T) {
+	m := newMachine(t, mcp("notes", "wsl", "https://old.example.invalid"))
+	m.apply(exitOK, "items: [{id: claude-mcp:notes, purpose: 筆記, category: required}]\n")
+	common := m.read(commonFile)
+	m.items[0].Source = "https://new.example.invalid"
+	for range 2 { // 未決時每次都會再提出
+		wantContains(t, m.backup(exitNeedsConfirm), "claude-mcp:notes", "來源 https://new.example.invalid", "需求為 https://old.example.invalid")
+		m.apply(exitOK, "keep: []\n")
+	}
+	if m.read(commonFile) != common {
+		t.Error("確認前不應改變需求")
+	}
+	m.apply(exitOK, "keep: [claude-mcp:notes]\n")
+	m.backup(exitOK)
+	m.items[0].Source = "" // 改用無法辨識來源的寫法
+	wantContains(t, m.backup(exitNeedsConfirm), "來源不明", "需求為 https://old.example.invalid")
+	wantContains(t, m.apply(exitFailed, "items: [{id: claude-mcp:notes, scope: common}]\n"), "缺少 source")
+	m.apply(exitOK, "items: [{id: claude-mcp:notes, source: 'https://third.example.invalid', scope: common}]\n")
+	wantContains(t, m.read(commonFile), "source: https://third.example.invalid")
+	m.backup(exitOK)
+
+	// 已確認的項目以不同來源出現在另一個環境時，不得沿用原來源擴大適用範圍。
+	m.items = append(m.items, mcp("notes", "windows", "https://b.example.invalid"))
+	wantContains(t, m.backup(exitNeedsConfirm), "出現在未列入的環境", "來源 https://b.example.invalid")
+	wantContains(t, m.apply(exitFailed, "items: [{id: claude-mcp:notes, scope: common}]\n"), "缺少 source")
+
+	// 各環境同名但來源不同，逐一列出，由使用者指明。
+	m = newMachine(t, mcp("notes", "wsl", "https://a.example.invalid"), mcp("notes", "windows", "https://b.example.invalid"))
+	wantContains(t, m.backup(exitNeedsConfirm), "來源 wsl=https://a.example.invalid、windows=https://b.example.invalid")
+	wantContains(t, m.apply(exitFailed, "items: [{id: claude-mcp:notes, purpose: 筆記, category: required}]\n"), "缺少 source")
+	wantContains(t, m.apply(exitOK, `items:
+  - {id: claude-mcp:notes, purpose: 筆記, category: required, source: 'https://a.example.invalid', environments: [wsl]}
+  - {id: claude-mcp:notes-windows, name: notes, kind: mcp, purpose: 筆記, category: required, source: 'https://b.example.invalid', environments: [windows], aliases: [claude-mcp:notes]}
+`), "必要 2、")
+	m.backup(exitOK)
+}
+
+// 本人清單明列的欄位不得無聲丟棄。
+func TestUserListFieldsAreKeptOrAsked(t *testing.T) {
+	list := filepath.Join(t.TempDir(), "list.yaml")
+	manual := environment.Item{ID: "command:rg", Name: "rg", Kind: "cli", Environment: "wsl"}
+	m := newMachine(t, apt("ripgrep", "14.1.0"), manual, apt("jq", "1.7"))
+	write(t, list, "items: [{name: ripgrep, purpose: 搜尋文字, category: required, environments: [wsl, linux], aliases: [command:rg], version: '>=14'}]\n")
+	wantContains(t, m.backup(exitNeedsConfirm, "--list", list), "適用 wsl、linux", "別名 command:rg", "版本條件 >=14")
+	m.apply(exitOK, "items: [{id: apt:ripgrep}]\nignore: [apt:jq]\n", "--list", list)
+	wantContains(t, entry(t, m.read(commonFile), "apt:ripgrep"), "environments: [wsl, linux]", "aliases: ['command:rg']", "version: '>=14'")
+
+	// 內容相同就不再詢問，與已確認的需求不同時列為待決。
+	m.backup(exitOK, "--list", list)
+	write(t, list, "items: [{name: jq, purpose: 處理 JSON, category: required}, {name: RipGrep, category: optional, version: '>=15'}]\n")
+	before := snapshot(t, m.home)
+	out := m.backup(exitNeedsConfirm, "--list", list)
+	wantContains(t, out, "有 2 項待決", "本人清單與已確認的需求不同，需求未變更：\n  - apt:jq", "分類 required", "  - apt:ripgrep", "分類 optional")
+	wantSame(t, before, snapshot(t, m.home))
+	out = m.apply(exitOK, "items: [{id: apt:jq, scope: common}]\nkeep: [apt:ripgrep]\n", "--list", list)
+	wantContains(t, out, "必要 2、選用 0、專案限定 0、忽略 0")
+	if strings.Contains(out, "項待決") {
+		t.Errorf("已決定的項目仍列為待決：\n%s", out)
+	}
+	// 只列名稱也算要帶走，不能因先前忽略而略過。
+	m.apply(exitOK, "items: [{id: apt:jq, category: ignored, scope: common}]\n")
+	write(t, list, "items: [{name: jq}]\n")
+	wantContains(t, m.backup(exitNeedsConfirm, "--list", list), "有 1 項待決", "apt:jq")
+}
+
+func TestEditAndKeepTogether(t *testing.T) {
+	m := newMachine(t, apt("ripgrep", "14.1.0"), gitSetting("pull.rebase", "wsl", "true"))
+	m.apply(exitOK, `items:
+  - {id: apt:ripgrep, purpose: 搜尋文字, category: required}
+  - {id: git-config:pull.rebase, purpose: 線性歷史, category: required}
+`)
+	m.remove("apt:ripgrep")
+	m.items[0].Value = "false"
+	m.apply(exitOK, `items:
+  - {id: apt:ripgrep, category: optional, scope: common}
+  - {id: git-config:pull.rebase, category: optional, scope: common}
+keep: [apt:ripgrep, git-config:pull.rebase]
+`)
+	wantContains(t, m.backup(exitOK), "必要 0、選用 2")
+	wantContains(t, m.read(commonFile), `value: "true"`) // 維持需求的值
 }

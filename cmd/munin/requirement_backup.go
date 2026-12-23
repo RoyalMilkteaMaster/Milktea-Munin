@@ -1,12 +1,14 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -87,13 +89,17 @@ var pendingTitles = []struct{ reason, title string }{
 	{environment.NewItem, "新發現，尚未分類"},
 	{environment.NewEnvironment, "已確認的需求，出現在未列入的環境"},
 	{environment.RemovedItem, "上次基準有、這次未偵測到，需求未變更"},
-	{environment.ChangedValue, "設定值與需求不同，需求未變更"},
+	{environment.Changed, "設定值或來源與需求不同，需求未變更"},
+	{environment.ListDiffers, "本人清單與已確認的需求不同，需求未變更"},
 	{environment.Unrecognized, "本人清單中未能對應到盤點結果"},
 }
 
 func printBackupReport(w io.Writer, r *environment.Report) {
 	if r.Saved {
 		fmt.Fprintf(w, "已保存本機基準：%s\n", currentTime().Format(time.DateOnly))
+		if len(r.Pending) > 0 {
+			fmt.Fprintf(w, "仍有 %d 項待決，下次會再列出\n", len(r.Pending))
+		}
 	} else {
 		fmt.Fprintf(w, "盤點完成，有 %d 項待決，尚未變更任何資料\n", len(r.Pending))
 	}
@@ -170,14 +176,49 @@ func printPending(w io.Writer, p environment.Pending) {
 	add("類型 ", p.Item.Kind)
 	add("環境 ", strings.Join(p.Environments, "、"))
 	add("版本 ", strings.Join(p.Versions, "、"))
-	add("設定值 ", p.Item.Value)
+	if !slices.Equal(p.Item.Environments, p.Environments) {
+		add("適用 ", strings.Join(p.Item.Environments, "、"))
+	}
+	value := func(i environment.Item) string { return i.Value }
+	source := func(i environment.Item) string { return i.Source }
+	add("設定值 ", cmp.Or(eachEnvironment(p.Items, value), p.Item.Value))
 	add("用途 ", p.Item.Purpose)
 	add("分類 ", p.Item.Category)
-	if p.Item.Source == "" {
+	add("版本條件 ", p.Item.Version)
+	add("別名 ", strings.Join(p.Item.Aliases, "、"))
+	if s := eachEnvironment(p.Items, source); p.Item.Source == "" && s == "" {
 		add("", "來源不明")
-	} else if p.Item.Source != p.Item.ID {
-		add("來源 ", p.Item.Source)
+	} else if s = cmp.Or(s, p.Item.Source); s != p.Item.ID {
+		add("來源 ", s)
+	}
+	if p.Reason == environment.Changed {
+		var current []string
+		for _, i := range p.Items {
+			now := p.Current.ValueIn(i.Environment)
+			if i.Value == "" {
+				now = p.Current.Source
+			}
+			if !slices.Contains(current, now) {
+				current = append(current, now)
+			}
+		}
+		add("需求為 ", strings.Join(current, "、"))
 	}
 	add("需判斷是否相關 ", strings.Join(p.Similar, "、"))
 	fmt.Fprintf(w, "  - %s\n", strings.Join(parts, "｜"))
+}
+
+// eachEnvironment 在各環境內容相同時只列一次，不同時逐一列出。
+func eachEnvironment(items []environment.Item, get func(environment.Item) string) string {
+	var values, labelled []string
+	for _, i := range items {
+		if !slices.Contains(values, get(i)) {
+			values = append(values, get(i))
+		}
+		labelled = append(labelled, i.Environment+"="+cmp.Or(get(i), "不明"))
+	}
+	if len(values) == 1 {
+		return values[0]
+	}
+	return strings.Join(labelled, "、")
 }

@@ -54,6 +54,9 @@ func TestScanMachine(t *testing.T) {
 	fakeTool(t, bin, "dpkg-query", "-W", "ripgrep\t14.1.0\toptional\tno\nbase-files\t13\trequired\tyes\nlibauto\t1\toptional\tno")
 	fakeTool(t, bin, "npm", "ls -g", `!1{"dependencies":{"npm":{"version":"11.0.0"},"@synthetic/tool":{"version":"1.2.3"}}}`)
 	fakeTool(t, bin, "uv", "tool list", "ruff v0.6.0\n- ruff", "--version", "uv 0.9.1")
+	fakeTool(t, bin, "flatpak", "list", "org.synthetic.Viewer\t2.0\norg.synthetic.NoVersion\t")
+	fakeTool(t, bin, "brew", "leaves", "tree", "--formula", "tree HEAD-abcdef\nlibrary 1.0", "--cask", "synthetic-font latest")
+	fakeTool(t, bin, "pipx", "list", "nothing has been installed with pipx")
 	fakeTool(t, bin, "cargo", "install", "!2")
 	fakeTool(t, bin, "go", "version", "go version go1.27.5 linux/amd64")
 	fakeTool(t, bin, "git", "config", "init.defaultbranch main\npull.rebase true", "--version", "git version 2.50.1")
@@ -71,7 +74,7 @@ func TestScanMachine(t *testing.T) {
 		"git.exe", "core.autocrlf true")
 
 	put(t, filepath.Join(home, ".claude.json"), `{"mcpServers":{
-		"docs":{"command":"npx","args":["-y","@synthetic/docs-mcp","--api-key","SECRET"],"env":{"KEY":"SECRET"}},
+		"docs":{"command":"npx","args":["-y","@synthetic/docs-mcp@1.4.0","--api-key","SECRET"],"env":{"KEY":"SECRET"}},
 		"flagged":{"command":"npx","args":["--token","SECRET","pkg"]},
 		"remote":{"url":"https://user:SECRET@mcp.example.invalid/SECRET?key=SECRET"}}}`)
 	put(t, filepath.Join(account, "skills", "review", "SKILL.md"), "合成\n")
@@ -93,10 +96,14 @@ func TestScanMachine(t *testing.T) {
 		"wsl apt:ripgrep":                            {Kind: "package", Version: "14.1.0", Source: "apt:ripgrep"},
 		"wsl npm:@synthetic/tool":                    {Kind: "package", Version: "1.2.3", Source: "npm:@synthetic/tool"},
 		"wsl uv:ruff":                                {Kind: "package", Version: "0.6.0", Source: "uv:ruff"},
+		"wsl flatpak:org.synthetic.Viewer":           {Kind: "app", Version: "2.0", Source: "flatpak:org.synthetic.Viewer"},
+		"wsl flatpak:org.synthetic.NoVersion":        {Kind: "app", Source: "flatpak:org.synthetic.NoVersion"},
+		"wsl brew:tree":                              {Kind: "package", Version: "HEAD-abcdef", Source: "brew:tree"},
+		"wsl cask:synthetic-font":                    {Kind: "app", Version: "latest", Source: "cask:synthetic-font"},
 		"wsl command:go":                             {Kind: "language", Version: "1.27.5"},
 		"wsl command:git":                            {Kind: "git", Version: "2.50.1"},
 		"wsl git-config:pull.rebase":                 {Kind: "git", Value: "true", Source: "git-config:pull.rebase"},
-		"wsl claude-mcp:docs":                        {Kind: "mcp", Source: "npm:@synthetic/docs-mcp"},
+		"wsl claude-mcp:docs":                        {Kind: "mcp", Version: "1.4.0", Source: "npm:@synthetic/docs-mcp"},
 		"wsl claude-mcp:flagged":                     {Kind: "mcp"},
 		"wsl claude-mcp:remote":                      {Kind: "mcp", Source: "https://mcp.example.invalid"},
 		"wsl codex-mcp:search":                       {Kind: "mcp", Source: "uv:search-mcp"},
@@ -127,7 +134,7 @@ func TestScanMachine(t *testing.T) {
 		delete(got, key)
 	}
 	for key := range got {
-		if key != "wsl command:uv" && key != "wsl git-config:init.defaultbranch" {
+		if key != "wsl command:uv" && key != "wsl command:pipx" && key != "wsl git-config:init.defaultbranch" {
 			t.Errorf("預期外的 %s", key)
 		}
 	}
@@ -137,7 +144,7 @@ func TestScanMachine(t *testing.T) {
 	// 失敗與不存在分開，才不會把盤點失敗當成移除。
 	for _, want := range []SourceStatus{
 		{"wsl", "cargo", Failed, "查詢失敗，結束碼 2"},
-		{"wsl", "brew", Absent, ""},
+		{"wsl", "snap", Absent, ""},
 		{"windows", "npm", Failed, "查詢失敗，結束碼 7"},
 		{"windows", "orca-setting", Failed, "此版本的偏好存在 ORCA 資料庫，未讀取，請由本人清單補充"},
 		{"wsl", "npm", Scanned, ""},

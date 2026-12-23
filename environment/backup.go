@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -38,7 +39,8 @@ const (
 	NewItem        = "new"         // 尚未分類
 	NewEnvironment = "environment" // 已確認的需求出現在未列入的環境
 	RemovedItem    = "removed"     // 上次基準有、這次沒有
-	ChangedValue   = "changed"     // 設定值與需求不同
+	Changed        = "changed"     // 設定值或來源與需求不同
+	ListDiffers    = "list"        // 本人清單與已確認的需求不同
 	Unrecognized   = "user"        // 本人清單中無法對應到盤點結果
 )
 
@@ -48,9 +50,9 @@ type Pending struct {
 	Item         Requirement
 	Environments []string
 	Versions     []string
-	Similar      []string // 可能是改名、合併、重複或替代，需要判斷
-
-	items []Item // 相關的本機項目，現況與基準
+	Similar      []string     // 可能是改名、合併、重複或替代，需要判斷
+	Current      *Requirement // 已確認的需求，新項目為 nil
+	Items        []Item       // 相關的本機項目，已移除者取自上次基準
 }
 
 // Report 只記錄實際偵測與完成的狀態。
@@ -230,24 +232,30 @@ func strictYAML(data []byte, value any, name string) error {
 	return nil
 }
 
-func parseUserList(data []byte) ([]Requirement, error) {
+func parseUserList(data []byte) ([]listed, error) {
 	var file struct{ Items []Requirement }
+	var nodes struct{ Items []yaml.Node }
 	if err := strictYAML(data, &file, "本人清單"); err != nil {
 		return nil, err
 	}
-	for _, r := range file.Items {
+	if err := yaml.Unmarshal(data, &nodes); err != nil {
+		return nil, err
+	}
+	var list []listed
+	for i, r := range file.Items {
 		if r.Name == "" && r.ID == "" {
 			return nil, errors.New("本人清單的每一項都需要 name 或 id")
 		}
+		list = append(list, listed{r, nodes.Items[i]})
 	}
-	return file.Items, nil
+	return list, nil
 }
 
 // comparison 把盤點結果與需求、上次基準比對。
 type comparison struct {
 	inventory Inventory
 	previous  baseline
-	userList  []Requirement
+	userList  []listed
 	kept      map[string]bool // 使用者決定維持需求不變的待決項目
 
 	pending  []Pending
@@ -266,19 +274,15 @@ func (c *comparison) run(requirements []Requirement) {
 		covered, elsewhere := lookup(requirements, item)
 		switch {
 		case covered != nil:
-			if covered.Wanted() && covered.ID == item.ID && covered.Value != item.Value && (old == nil || old.Value != item.Value) {
-				suggestion := *covered
-				suggestion.Value = item.Value
-				c.add(ChangedValue, suggestion, item)
+			if covered.Wanted() && changed(*covered, item, old) {
+				c.add(Changed, covered, item)
 			}
 		case elsewhere != nil:
 			if old == nil {
-				suggestion := *elsewhere
-				suggestion.Environments = append(slices.Clone(elsewhere.Environments), item.Environment)
-				c.add(NewEnvironment, suggestion, item)
+				c.add(NewEnvironment, elsewhere, item)
 			}
 		default:
-			c.add(NewItem, Requirement{ID: item.ID, Name: item.Name, Kind: item.Kind, Source: item.Source, Value: item.Value}, item)
+			c.add(NewItem, nil, item)
 		}
 	}
 	for _, r := range requirements {
@@ -286,30 +290,48 @@ func (c *comparison) run(requirements []Requirement) {
 			c.checkInstalled(r)
 		}
 	}
-	c.mergeUserList(requirements)
 	c.pending = slices.DeleteFunc(c.pending, func(p Pending) bool { return c.kept[p.Reason+" "+p.Item.ID] })
+	c.mergeUserList(requirements)
 	c.findSimilar(requirements)
 }
 
-func (c *comparison) add(reason string, suggestion Requirement, item Item) {
-	i := slices.IndexFunc(c.pending, func(p Pending) bool { return p.Reason == reason && p.Item.ID == suggestion.ID })
-	if i < 0 {
-		c.pending = append(c.pending, Pending{Reason: reason, Item: suggestion})
+// add 把同一項在各環境的情況合併成一筆待決，建議內容從已確認的需求開始。
+func (c *comparison) add(reason string, current *Requirement, item Item) {
+	id := item.ID
+	if current != nil {
+		id = current.ID
+	}
+	i := slices.IndexFunc(c.pending, func(p Pending) bool { return p.Reason == reason && p.Item.ID == id })
+	first := i < 0
+	if first {
+		p := Pending{Reason: reason, Current: current, Item: Requirement{ID: id, Name: item.Name, Kind: item.Kind, Source: item.Source}}
+		if current != nil {
+			p.Item = *current
+			p.Item.Environments = slices.Clone(current.Environments)
+		}
+		c.pending = append(c.pending, p)
 		i = len(c.pending) - 1
 	}
 	p := &c.pending[i]
-	p.items = append(p.items, item)
+	p.Items = append(p.Items, item)
 	p.Environments = append(p.Environments, item.Environment)
 	if item.Version != "" && !slices.Contains(p.Versions, item.Version) {
 		p.Versions = append(p.Versions, item.Version)
 	}
-	switch reason {
-	case NewItem:
-		p.Item.Environments = slices.Clone(p.Environments)
-	case NewEnvironment:
-		if !slices.Contains(p.Item.Environments, item.Environment) {
-			p.Item.Environments = append(p.Item.Environments, item.Environment)
-		}
+	if reason == RemovedItem {
+		return
+	}
+	if reason != Changed && !slices.Contains(p.Item.Environments, item.Environment) {
+		p.Item.Environments = append(p.Item.Environments, item.Environment)
+	}
+	if item.Value != "" {
+		p.Item.setValue(item.Environment, item.Value)
+	}
+	switch {
+	case reason == Changed && first && item.Source != item.ID:
+		p.Item.Source = item.Source
+	case item.Source != p.Item.Source && item.Source != item.ID && (item.Source != "" || reason != NewEnvironment):
+		p.Item.Source = "" // 各環境來源不同，由使用者指明
 	}
 }
 
@@ -334,7 +356,7 @@ func (c *comparison) checkInstalled(r Requirement) {
 		case !c.scanned(c.previous.Items[i]):
 			c.unjudged = append(c.unjudged, fmt.Sprintf("%s（%s）", r.ID, env))
 		default:
-			c.add(RemovedItem, r, c.previous.Items[i])
+			c.add(RemovedItem, &r, c.previous.Items[i])
 		}
 	}
 	if missing {
@@ -348,6 +370,7 @@ func (c *comparison) scanned(item Item) bool {
 	})
 }
 
+// mergeUserList 以本人清單明列的欄位覆蓋建議內容。與已確認的需求不同時列為待決。
 func (c *comparison) mergeUserList(requirements []Requirement) {
 	for _, wanted := range c.userList {
 		same := func(r Requirement) bool {
@@ -356,33 +379,77 @@ func (c *comparison) mergeUserList(requirements []Requirement) {
 			}
 			return normalize(r.Name) == normalize(wanted.Name) || sameTool(r.ID, wanted.Name)
 		}
-		if slices.ContainsFunc(requirements, same) {
-			continue
-		}
 		var found []*Pending
+		known := func(id string) bool {
+			return slices.ContainsFunc(found, func(p *Pending) bool { return p.Item.ID == id })
+		}
 		for i := range c.pending {
-			if same(c.pending[i].Item) {
+			if same(c.pending[i].Item) && !known(c.pending[i].Item.ID) {
 				found = append(found, &c.pending[i])
 			}
 		}
-		if len(found) == 1 {
-			item := &found[0].Item
-			item.Name = cmp.Or(wanted.Name, item.Name)
-			item.Kind = cmp.Or(wanted.Kind, item.Kind)
-			item.Purpose = cmp.Or(wanted.Purpose, item.Purpose)
-			item.Source = cmp.Or(wanted.Source, item.Source)
-			item.Category = cmp.Or(wanted.Category, item.Category)
-			item.Version = cmp.Or(wanted.Version, item.Version)
-			item.Recommended = wanted.Recommended || item.Recommended
-			continue
+		satisfied := false
+		for _, r := range requirements {
+			if !same(r) || known(r.ID) {
+				continue
+			}
+			p := &Pending{Reason: ListDiffers, Current: &r, Item: wanted.over(r)}
+			if p.Item.equal(r) || c.kept[ListDiffers+" "+r.ID] {
+				satisfied = true
+				break
+			}
+			found = append(found, p)
 		}
-		p := Pending{Reason: Unrecognized, Item: wanted, Environments: wanted.Environments}
-		p.Item.ID = cmp.Or(wanted.ID, "user:"+wanted.Name)
-		for _, f := range found {
-			p.Similar = append(p.Similar, f.Item.ID)
+		switch {
+		case satisfied:
+		case len(found) == 1 && found[0].Reason == ListDiffers:
+			c.pending = append(c.pending, *found[0])
+		case len(found) == 1:
+			found[0].Item = wanted.over(found[0].Item)
+		default:
+			p := Pending{Reason: Unrecognized, Item: wanted.Requirement, Environments: wanted.Environments}
+			p.Item.ID = cmp.Or(wanted.ID, "user:"+wanted.Name)
+			for _, f := range found {
+				p.Similar = append(p.Similar, f.Item.ID)
+			}
+			c.pending = append(c.pending, p)
 		}
-		c.pending = append(c.pending, p)
 	}
+}
+
+// listed 是本人清單的一項，保留原始節點以分辨明列與省略的欄位。
+type listed struct {
+	Requirement
+	node yaml.Node
+}
+
+func (l listed) over(r Requirement) Requirement {
+	result := r
+	if r.Category == Ignored {
+		result.Category = "" // 列入清單就是想帶走，未寫分類時需要重新決定
+	}
+	overlay(&result, &l.node) // 已在讀取時驗證過格式
+	result.ID = r.ID
+	if l.ID == "" && r.Category != "" {
+		result.Name = r.Name // 名稱只用來對應已確認的需求
+	}
+	return result
+}
+
+// overlay 套用節點中有寫到的欄位，其餘維持不變。
+func overlay(r *Requirement, node *yaml.Node) error {
+	r.Values = maps.Clone(r.Values)
+	if field(node, "value") != nil && field(node, "values") == nil {
+		r.Values = nil // 指定所有環境使用同一個值
+	}
+	r.Environments, r.Aliases = slices.Clone(r.Environments), slices.Clone(r.Aliases)
+	if err := node.Decode(r); err != nil {
+		return err
+	}
+	if field(node, "values") == nil {
+		r.settleValues() // 適用環境可能已改變
+	}
+	return nil
 }
 
 // findSimilar 只標出可能相關的項目，是否為改名、合併或替代由 AI 協助判斷、使用者決定。
@@ -424,7 +491,7 @@ func (c *comparison) newBaseline() []Item {
 		}
 	}
 	for _, p := range c.pending {
-		for _, item := range p.items {
+		for _, item := range p.Items {
 			items = slices.DeleteFunc(items, func(i Item) bool { return i.ID == item.ID && i.Environment == item.Environment })
 			if old := findItem(c.previous.Items, item); old != nil {
 				items = append(items, *old)
@@ -434,19 +501,35 @@ func (c *comparison) newBaseline() []Item {
 	return items
 }
 
-// lookup 找出涵蓋這個項目的需求。elsewhere 是同一項目但未列入此環境的需求。
+// lookup 找出涵蓋這個項目的需求，識別完全相同者優先。elsewhere 是同一項目但未列入此環境的需求。
 func lookup(requirements []Requirement, item Item) (covered, elsewhere *Requirement) {
 	for i := range requirements {
 		r := &requirements[i]
 		switch {
 		case !matches(*r, item):
-		case r.AppliesTo(item.Environment) || r.Category == Ignored:
-			return r, nil
-		default:
+		case !r.AppliesTo(item.Environment) && r.Category != Ignored:
 			elsewhere = r
+		case r.ID == item.ID:
+			return r, nil
+		case covered == nil:
+			covered = r
 		}
 	}
-	return nil, elsewhere
+	return covered, elsewhere
+}
+
+// changed 判斷本機的設定值或來源是否與需求不同。已決定維持需求的差異會留在基準，不再提出。
+func changed(r Requirement, item Item, old *Item) bool {
+	if item.Value != "" && item.Value != r.ValueIn(item.Environment) && (old == nil || old.Value != item.Value) {
+		return true
+	}
+	if item.Source == item.ID || item.Source == r.Source {
+		return false // 套件的來源就是識別，不會單獨改變
+	}
+	if old == nil {
+		return item.Source != ""
+	}
+	return old.Source != item.Source
 }
 
 func matches(r Requirement, item Item) bool {
@@ -472,9 +555,9 @@ func distinct(items []Item) []Item {
 }
 
 // generic 是只知道名稱、不知道安裝來源的盤點方式。
-func generic(item Item) bool {
-	return slices.Contains([]string{"windows-app", "appx", "command"}, sourceOf(item.ID))
-}
+func generic(item Item) bool { return slices.Contains(nameOnly, sourceOf(item.ID)) }
+
+var nameOnly = []string{"windows-app", "appx", "command"}
 
 func findItem(items []Item, like Item) *Item {
 	i := slices.IndexFunc(items, func(i Item) bool { return i.ID == like.ID && i.Environment == like.Environment })

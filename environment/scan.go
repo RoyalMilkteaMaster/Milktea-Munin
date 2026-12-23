@@ -140,9 +140,10 @@ func (s *scanner) unix(env, home string) {
 	out, err = execute("pip3", "list", "--user", "--not-required", "--format=json", "--disable-pip-version-check")
 	items, err = pipPackages(out, err)
 	s.record(env, "pip", items, err)
-	table("pipx", "package", "pipx", "list", "--short")
-	table("uv", "package", "uv", "tool", "list")
-	table("cargo", "package", "cargo", "install", "--list")
+	for source, args := range map[string][]string{"pipx": {"list", "--short"}, "uv": {"tool", "list"}, "cargo": {"install", "--list"}} {
+		out, err := execute(source, args...)
+		s.record(env, source, versioned(packages(out, "package")), err)
+	}
 	s.record(env, "command", commands(), nil)
 	out, err = execute("git", gitConfigArgs...)
 	items, err = gitSettings(out, err)
@@ -178,9 +179,9 @@ func (s *scanner) windows(home string) {
 	items, err = pipPackages(out, err)
 	s.record(env, "pip", items, err)
 	out, err = tool("uv.exe", `& uv.exe tool list; exit $LASTEXITCODE`)
-	s.record(env, "uv", packages(out, "package"), err)
+	s.record(env, "uv", versioned(packages(out, "package")), err)
 	out, err = tool("cargo.exe", `& cargo.exe install --list; exit $LASTEXITCODE`)
-	s.record(env, "cargo", packages(out, "package"), err)
+	s.record(env, "cargo", versioned(packages(out, "package")), err)
 	out, err = powershell(fmt.Sprintf(`ConvertTo-Json -Compress -InputObject @(Get-Command '%s' -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_.Source -notlike '*\Microsoft\WindowsApps\python*' } | Select-Object @{n='name';e={[IO.Path]::GetFileNameWithoutExtension($_.Name)}},@{n='version';e={[string]$_.Version}},@{n='location';e={$_.Source}})`, strings.Join(commandNames(), "','")))
 	items, err = windowsItems(out, err, "cli")
 	s.record(env, "command", items, err)
@@ -264,16 +265,30 @@ func mountedPath(path string) string {
 	return "/mnt/" + strings.ToLower(path[:1]) + strings.ReplaceAll(path[2:], `\`, "/")
 }
 
-// packages 解析「名稱 版本」逐行輸出，略過縮排的附屬指令與沒有版本號的訊息。
+// packages 解析「名稱 版本」逐行輸出，版本可以空白或不是數字，略過縮排的附屬指令。
 func packages(out []byte, kind string) (items []Item) {
 	for line := range strings.Lines(string(out)) {
 		fields := strings.Fields(line)
-		if len(fields) < 2 || strings.HasPrefix(line, " ") || strings.HasPrefix(line, "-") || !strings.ContainsAny(fields[1], "0123456789") {
+		if len(fields) == 0 || strings.HasPrefix(line, " ") || strings.HasPrefix(line, "-") {
 			continue
 		}
-		items = append(items, Item{ID: fields[0], Kind: suggestKind(fields[0], kind), Version: strings.Trim(fields[1], "v:")})
+		item := Item{ID: fields[0], Kind: suggestKind(fields[0], kind)}
+		if len(fields) > 1 {
+			item.Version = strings.TrimSuffix(fields[1], ":")
+		}
+		items = append(items, item)
 	}
 	return items
+}
+
+// versioned 用於一定有版本號、但沒有項目時會輸出說明文字的工具。
+func versioned(items []Item) (result []Item) {
+	for _, item := range items {
+		if item.Version = strings.TrimPrefix(item.Version, "v"); versionNumber.MatchString(item.Version) {
+			result = append(result, item)
+		}
+	}
+	return result
 }
 
 // aptPackages 只列手動安裝的套件，略過發行版的必要套件。
@@ -527,29 +542,31 @@ func jsonServers(path string) ([]Item, error) {
 	}
 	var items []Item
 	for _, name := range sortedKeys(file.McpServers) {
-		items = append(items, Item{ID: name, Kind: "mcp", Source: file.McpServers[name].source(), Location: path})
+		source, version := file.McpServers[name].source()
+		items = append(items, Item{ID: name, Kind: "mcp", Source: source, Version: version, Location: path})
 	}
 	return items, nil
 }
 
-var packageName = regexp.MustCompile(`^(@[\w.-]+/)?[A-Za-z0-9][\w.-]*(@[\w.^~-]+)?$`)
+var packageName = regexp.MustCompile(`^((?:@[\w.-]+/)?[A-Za-z0-9][\w.-]*)(?:@([\w.^~-]+))?$`)
 
 // source 只取套件名稱或網址主機。參數與網址其餘部分可能含憑證，不記錄。
-func (s server) source() string {
+// 指定的版本另外回傳，調整版本才不會被當成更換來源。
+func (s server) source() (source, version string) {
 	if u, err := url.Parse(s.URL); err == nil && u.Host != "" {
-		return u.Scheme + "://" + u.Host
+		return u.Scheme + "://" + u.Host, ""
 	}
 	prefix := map[string]string{"npx": "npm:", "bunx": "npm:", "uvx": "uv:"}[strings.TrimSuffix(filepath.Base(strings.ReplaceAll(s.Command, `\`, "/")), ".cmd")]
 	for _, arg := range s.Args {
 		if arg == "-y" || arg == "--yes" {
 			continue
 		}
-		if prefix != "" && packageName.MatchString(arg) {
-			return prefix + arg
+		if m := packageName.FindStringSubmatch(arg); prefix != "" && m != nil {
+			return prefix + m[1], m[2]
 		}
 		break
 	}
-	return ""
+	return "", ""
 }
 
 // tomlTables 取出 [name.項目] 表格。
@@ -583,7 +600,7 @@ func tomlTables(path, name, kind string) ([]Item, error) {
 		}
 	}
 	for i := range items {
-		items[i].Source = servers[items[i].ID].source()
+		items[i].Source, items[i].Version = servers[items[i].ID].source()
 	}
 	return items, nil
 }

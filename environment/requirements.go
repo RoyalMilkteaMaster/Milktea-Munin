@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -41,23 +42,65 @@ var (
 
 // Requirement 是使用者確認過的一筆可攜需求，不含已安裝版本與機器路徑。
 type Requirement struct {
-	ID           string   `yaml:"id"`
-	Name         string   `yaml:"name,omitempty"`
-	Kind         string   `yaml:"kind,omitempty"`
-	Purpose      string   `yaml:"purpose,omitempty"`
-	Source       string   `yaml:"source,omitempty"`
-	Category     string   `yaml:"category,omitempty"`
-	Recommended  bool     `yaml:"recommended,omitempty"`
-	Environments []string `yaml:"environments,flow,omitempty"`
-	Version      string   `yaml:"version,omitempty"`
-	Value        string   `yaml:"value,omitempty"`
-	Aliases      []string `yaml:"aliases,flow,omitempty"`
+	ID           string            `yaml:"id"`
+	Name         string            `yaml:"name,omitempty"`
+	Kind         string            `yaml:"kind,omitempty"`
+	Purpose      string            `yaml:"purpose,omitempty"`
+	Source       string            `yaml:"source,omitempty"`
+	Category     string            `yaml:"category,omitempty"`
+	Recommended  bool              `yaml:"recommended,omitempty"`
+	Environments []string          `yaml:"environments,flow,omitempty"`
+	Version      string            `yaml:"version,omitempty"`
+	Value        string            `yaml:"value,omitempty"`
+	Values       map[string]string `yaml:"values,flow,omitempty"` // 各環境的值不同時使用
+	Aliases      []string          `yaml:"aliases,flow,omitempty"`
 }
 
-var fieldNames = []string{"id", "name", "kind", "purpose", "source", "category", "recommended", "environments", "version", "value", "aliases"}
+var fieldNames = []string{"id", "name", "kind", "purpose", "source", "category", "recommended", "environments", "version", "value", "values", "aliases"}
 
+// refs 是視為同一項的識別。套件可改由其他來源安裝，MCP 與 Skill 的來源只說明取得方式，不是識別。
 func (r Requirement) refs() []string {
-	return append([]string{r.ID, r.Source}, r.Aliases...)
+	refs := append([]string{r.ID}, r.Aliases...)
+	source := sourceOf(r.ID)
+	if slices.Contains(installable, source) || slices.Contains(nameOnly, source) || source == "user" && r.Kind != "mcp" && r.Kind != "skill" {
+		refs = append(refs, r.Source)
+	}
+	return refs
+}
+
+// ValueIn 回傳設定類項目在該環境的值。
+func (r Requirement) ValueIn(environment string) string {
+	if value, ok := r.Values[environment]; ok {
+		return value
+	}
+	return r.Value
+}
+
+// setValue 只改變一個環境的值。
+func (r *Requirement) setValue(environment, value string) {
+	r.Values = maps.Clone(r.Values)
+	if r.Values == nil {
+		r.Values = map[string]string{}
+	}
+	r.Values[environment] = value
+	r.settleValues()
+}
+
+// settleValues 在各環境的值相同時收斂成單一 value，並去除不適用的環境。
+func (r *Requirement) settleValues() {
+	if len(r.Values) == 0 || len(r.Environments) == 0 {
+		return // 適用全部環境時，未列出的環境沿用 value
+	}
+	values, same := map[string]string{}, true
+	first := r.ValueIn(r.Environments[0])
+	for _, e := range r.Environments {
+		values[e] = r.ValueIn(e)
+		same = same && values[e] == first
+	}
+	r.Value, r.Values = "", values
+	if same {
+		r.Value, r.Values = first, nil
+	}
 }
 
 // AppliesTo 判斷需求是否適用該環境，未列環境表示全部適用。
@@ -106,7 +149,12 @@ func (r Requirement) check() error {
 		add(!slices.Contains(environments, e), "environments 只能是 "+strings.Join(environments, "、"))
 	}
 	add(r.Version != "" && !versionPattern.MatchString(r.Version), "version 必須是條件，例如 >=1.2 或 >=1.2,<2")
-	for _, text := range append(r.refs(), r.Name, r.Purpose, r.Value) {
+	texts := append([]string{r.ID, r.Source, r.Name, r.Purpose, r.Value}, r.Aliases...)
+	for e, value := range r.Values {
+		add(!slices.Contains(environments, e) || !r.AppliesTo(e), "values 的環境必須列在 environments")
+		texts = append(texts, value)
+	}
+	for _, text := range texts {
 		add(machinePath.MatchString(text), "含本機路徑，不可寫入可攜需求")
 		add(credential.MatchString(text), "疑似含憑證，不可寫入可攜需求")
 	}
