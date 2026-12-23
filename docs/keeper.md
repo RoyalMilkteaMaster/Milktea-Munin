@@ -31,7 +31,7 @@
 
 - 未選用，或執行模組尚未提供。
 - `import` 組與共用整理需要已啟用的 Memory。
-- `git-sync` 只需要已設定的 Git 遠端。只使用 Requirement 的人沒有啟用 Memory，仍要同步可攜需求。Memory 未啟用時哪些內容可以同步，由同步模組判斷。
+- `git-sync` 只需要已設定的 Git 遠端。只使用 Requirement 的人沒有啟用 Memory，仍要同步可攜需求。Memory 未啟用時哪些內容可以同步，見 [Git 同步](git-sync.md#同步的內容)。
 - 共用整理只在管理電腦執行。
 
 ## 排程方式

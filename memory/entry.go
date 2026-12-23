@@ -265,9 +265,22 @@ func SaveEntry(runtimeRoot, path, seen string, e Entry) error {
 }
 
 // lockLibrary 取得記憶庫的跨程序寫入鎖，持有者內部改用 saveEntry。需要同時改設定時，先取得本鎖。
-// shortcut: 只協調使用同一個 Runtime Root 的程序，不同 Runtime Root 共用實體記憶庫時由 Ticket 08 的單一執行者處理。
+// 不同 Runtime Root 共用同一份實體記憶庫時（例如 Windows 與 WSL），另以 Git 目錄內的鎖協調。
 func lockLibrary(runtimeRoot string) (unlock func(), err error) {
-	return Lock(filepath.Join(runtimeRoot, "library.lock"))
+	unlock, err = Lock(filepath.Join(runtimeRoot, "library.lock"))
+	if err != nil {
+		return nil, err
+	}
+	dataRoot, err := ConnectedDataRoot(runtimeRoot)
+	if err == nil {
+		var release func()
+		if release, err = lockShared(dataRoot); err == nil {
+			own := unlock
+			return func() { release(); own() }, nil
+		}
+	}
+	unlock()
+	return nil, err
 }
 
 func saveEntry(dataRoot, path, seen string, e Entry) error {

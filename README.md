@@ -103,4 +103,14 @@ CLAUDE_CONFIG_DIR=<另一個設定目錄> ~/.munin/app/munin claude-install --co
 | `~/agents-memory/private/` | 只留在這台電腦的記憶，不進 Git |
 | `~/.munin/` | 程式、本機設定與狀態 |
 
+### 在其他電腦使用同一份記憶
+
+自己建立一個空的私人 Git 儲存庫，在每台電腦初始化共同記憶後各執行一次：
+
+```bash
+~/.munin/app/munin memory-sync --remote <你的私人儲存庫位址> --confirm
+```
+
+之後在開始、結束與保存記憶時自動同步。登入方式由你先以 Git 設定好，Munin 不保存密碼。沒有 Git 或遠端也能使用，內容只留在這台電腦。同步範圍、衝突與改為本機限定的做法見原始碼庫的 `docs/git-sync.md`。
+
 Munin 的帳號與專案限制只管理經由 Munin 的存取，無法阻止有檔案權限的程式直接讀檔。詳細說明在原始碼庫的 `docs/`。

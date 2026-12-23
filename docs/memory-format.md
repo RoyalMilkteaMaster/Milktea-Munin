@@ -43,10 +43,11 @@
 - JSON 由 Go `encoding/json` 產生，會跳脫 `>`，內容不會提早結束註解。讀取時忽略不認得的欄位，改寫時保留。
 - 沒有註解的二級標題與其他文字是使用者手寫內容。讀取時可用，沒有穩定識別，任何模組都不得覆寫或刪除。
 - 本機限定由位置決定，放在 `private/` 下。
+- 來源 `sync:conflict` 的 `pending` 條目是[同步](git-sync.md#合併)時保留的另一方，由使用者以 `munin memory-pending` 決定。
 
 供應給對話時一律經過 `memory.ReadMemory`，見 [memory-reading.md](memory-reading.md)。
 
-程式以 `memory.ParseDocument` 讀取、`memory.SaveEntry` 寫入條目。後者比對所見版本，不符時回傳 `ErrVersionChanged` 且不變更檔案。條目含[一律拒絕](memory-write.md#憑證規則)等級的憑證時回傳 `*memory.SecretError`，同樣不變更檔案。這項檢查在條目轉成文字時執行，任何寫入功能都會經過，不需另外呼叫。待確認等級不在此處理，由各命令詢問使用者。保存後讀不到或判定會改變的位置、無法判定的種類、等級或狀態，以及編碼錯誤的檔案同樣拒絕，見[判定](memory-reading.md#判定)。寫入在 Runtime Root 的 `library.lock` 跨程序鎖內進行。`private/` 本身及其下的路徑不可是連結，否則拒絕寫入。
+程式以 `memory.ParseDocument` 讀取、`memory.SaveEntry` 寫入條目。後者比對所見版本，不符時回傳 `ErrVersionChanged` 且不變更檔案。條目含[一律拒絕](memory-write.md#憑證規則)等級的憑證時回傳 `*memory.SecretError`，同樣不變更檔案。這項檢查在條目轉成文字時執行，任何寫入功能都會經過，不需另外呼叫。待確認等級不在此處理，由各命令詢問使用者。保存後讀不到或判定會改變的位置、無法判定的種類、等級或狀態，以及編碼錯誤的檔案同樣拒絕，見[判定](memory-reading.md#判定)。寫入在 Runtime Root 的 `library.lock` 跨程序鎖內進行，記憶庫使用 Git 時另取 Git 目錄內的共用鎖，供 Windows 與 WSL 共用同一份庫。`private/` 本身及其下的路徑不可是連結，否則拒絕寫入。
 
 ## 專案識別與概覽
 

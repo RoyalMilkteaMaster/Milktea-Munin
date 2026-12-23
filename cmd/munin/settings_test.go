@@ -76,11 +76,16 @@ func taskState(t *testing.T, home, tasks string) {
 
 func provideJob(t *testing.T, name string) {
 	t.Helper()
+	real, registered := keeperJobs[name]
 	keeperJobs[name] = keeper.Job{
 		Check: func(context.Context) (bool, error) { return false, nil },
 		Run:   func(context.Context) (keeper.Outcome, error) { return keeper.Outcome{}, nil },
 	}
-	t.Cleanup(func() { delete(keeperJobs, name) })
+	t.Cleanup(func() {
+		if delete(keeperJobs, name); registered {
+			keeperJobs[name] = real
+		}
+	})
 }
 
 func TestSettingsShowEveryArea(t *testing.T) {

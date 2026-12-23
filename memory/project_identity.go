@@ -440,7 +440,7 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 		}
 		for _, e := range doc.Entries() {
 			e.Kind = judge(file, e).Kind
-			if e.Kind == "overview" && projectOf(e) != "" {
+			if e.Kind == "overview" && projectOf(e) != "" && foldTag(e.Status) != "pending" { // 同步衝突留下的另一方由使用者決定，不是另一份概覽
 				overviews = append(overviews, Overview{e, full(file.name)})
 			}
 		}

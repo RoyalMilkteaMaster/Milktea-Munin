@@ -37,9 +37,9 @@ munin settings --set write_density=balanced --layer local # 可重複 --set，�
 | `history_import` | `index`、`off`、`full`† | `history-index` 工作 |
 | `conflict_handling` | `evidence`、`ask`、`newest` | `native-memory-import` 工作 |
 | `forget_action` | `forget`、`archive` | `memory-forget` 命令 |
-| `sync_storage`‡ | `git`†、`local` | `git-sync` 工作 |
-| `sync_content`‡ | `standard`†、`memory-only`、`with-history`† | `git-sync` 工作 |
-| `sync_timing`‡ | `auto`、`manual` | `git-sync` 工作 |
+| `sync_storage`‡ | `git`†、`local` | [同步](git-sync.md) |
+| `sync_content`‡ | `standard`†、`memory-only`、`with-history`† | [同步](git-sync.md) |
+| `sync_timing`‡ | `auto`、`manual` | [同步](git-sync.md) |
 | `notify_mode` | `important`、`quiet`、`instant` | `munin notices` 與保存命令 |
 
 † 會擴大處理或同步範圍，從其他值改成它時須確認。‡ 作用於整個記憶庫，不能依專案設定。
@@ -63,4 +63,4 @@ munin settings --set write_density=balanced --layer local # 可重複 --set，�
 
 ## 健康狀態
 
-本機保存、遠端同步、維護工作與版本更新各自一行，不合併成「完成」。遠端只依本機 Git 設定與最近一次補同步的結果顯示，不連線確認。
+本機保存、遠端同步、維護工作與版本更新各自一行，不合併成「完成」。遠端只依本機 Git 設定與最近一次同步的結果顯示，不連線確認。沒有啟用 Keeper 時，待決與失敗取自 `munin memory-sync` 的結果。

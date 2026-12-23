@@ -587,6 +587,12 @@ func (s *settingsCenter) printHealth(h health) {
 			local = "記憶庫可寫入"
 		}
 	}
+	if !h.sync.Success.IsZero() {
+		remote += "。最近一次完成同步：" + localTime(h.sync.Success, "")
+	}
+	if h.sync.Held > 0 {
+		remote += fmt.Sprintf("。%d 個檔案未納入同步，執行 munin memory-sync 查看原因", h.sync.Held)
+	}
 	work := "無法確認"
 	if h.keeperErr == nil {
 		work = "Keeper 未啟用"
@@ -595,7 +601,7 @@ func (s *settingsCenter) printHealth(h health) {
 			if t.Blocked == "" {
 				count[t.Result]++
 			}
-			if t.Name == "git-sync" && t.Blocked == "" && t.Result != "" {
+			if t.Name == "git-sync" && t.Blocked == "" && t.Result != "" && !h.synced(t) {
 				remote += "。最近一次補同步：" + keeper.ResultText(t.Result)
 				if t.Result == keeper.Failed {
 					remote += "（" + t.Error + "），本機內容仍保留"

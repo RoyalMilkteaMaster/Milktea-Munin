@@ -80,6 +80,9 @@ func runMemoryRead(name string, stage memory.ReadStage, args []string, stdout, s
 	var result *memory.ReadResult
 	if err == nil {
 		request.RuntimeRoot = runtimeRoot
+		if stage == memory.Background {
+			syncLibrary(runtimeRoot, *context, memory.SyncStart) // 失敗時以本機內容繼續，結果由 notices 告知
+		}
 		result, err = memory.ReadMemory(request)
 	}
 	if err != nil {

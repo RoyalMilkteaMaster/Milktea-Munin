@@ -208,7 +208,7 @@ func (w *writer) correct(r WriteRequest, policy WritePolicy, words string) (*Wri
 		return nil, err
 	}
 	if r.Private && !w.isPrivate(target.Path) {
-		return nil, InvalidInput("更正不會搬移條目。這筆位於可同步的位置，不能以 --private 改為本機限定")
+		return nil, InvalidInput("更正不會搬移條目。這筆位於可同步的位置，不能以 --private 改為本機限定。使用者決定改為本機限定時，請把整筆移到 private/ 下的同一路徑，再執行 munin memory-sync 查看哪些副本仍存在")
 	}
 	if !sameContent(target.Entry, next) || target.unclear != "" { // 即使內容相同，也要把判定結果寫回檔案
 		next.Sources = mergeSources(next.Sources, r.defaultSource())

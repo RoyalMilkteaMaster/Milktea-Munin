@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -97,6 +98,7 @@ type health struct {
 	keeperErr  error
 	update     release.State
 	updateErr  error
+	sync       memory.SyncState
 }
 
 func inspect(home, runtimeRoot string) (h health) {
@@ -107,12 +109,18 @@ func inspect(home, runtimeRoot string) (h health) {
 	}
 	h.keeperErr = err
 	h.update, h.updateErr = release.LoadState(runtimeRoot)
+	h.sync, _ = memory.ReadSyncState(runtimeRoot) // 可重建，下次同步會重寫
 	return h
 }
 
 // updateStale 表示紀錄屬於另一個版本，例如使用者已自行換過版本。
 func (h health) updateStale() bool {
 	return h.update.Current != "" && h.update.Current != version && h.update.Result != release.ResultUpdated
+}
+
+// synced 表示最近一次同步比 Keeper 的這項紀錄新，以它的結果為準。
+func (h health) synced(t keeper.TaskStatus) bool {
+	return t.Name == "git-sync" && h.sync.Time.After(t.LastRun)
 }
 
 func (h health) notices() (list []notice) {
@@ -135,6 +143,9 @@ func (h health) notices() (list []notice) {
 		add("keeper", ordinary, "維護：無法讀取 Keeper 狀態")
 	case h.keeper != nil:
 		for _, t := range h.keeper.Tasks {
+			if h.synced(t) {
+				continue
+			}
 			if t.Decisions > 0 {
 				// shortcut: 只比較數量，同一工作的舊事項換成等量新事項時不會再次告知，Keeper 提供事項識別後改用識別。
 				list = append(list, notice{"decisions:" + t.Name, ordinary, t.Decisions, fmt.Sprintf("待決：%s %d 項", t.Name, t.Decisions)})
@@ -155,6 +166,21 @@ func (h health) notices() (list []notice) {
 		}
 		if h.keeper.Settings.Enabled && !h.keeper.Installed {
 			add("schedule", ordinary, "維護：Keeper 已啟用，但未確認排程存在")
+		}
+	}
+	// 沒有啟用 Keeper 時，同步仍由工作開始、結束與重要變更觸發。
+	if h.keeper == nil || !slices.ContainsFunc(h.keeper.Tasks, func(t keeper.TaskStatus) bool {
+		return t.Name == "git-sync" && !t.LastRun.IsZero() && !h.synced(t)
+	}) {
+		if h.sync.Decisions > 0 {
+			list = append(list, notice{"decisions:git-sync", ordinary, h.sync.Decisions, fmt.Sprintf("待決：同步 %d 項，執行 munin memory-sync 查看", h.sync.Decisions)})
+		}
+		switch h.sync.Error {
+		case "":
+		case "storage":
+			add("failed:git-sync:storage", urgent, "本機：Git 版本管理未能完成，記憶檔案仍保留")
+		default:
+			add("failed:git-sync:"+h.sync.Error, ordinary, "遠端：尚未同步（%s），本機內容仍保留", h.sync.Error)
 		}
 	}
 

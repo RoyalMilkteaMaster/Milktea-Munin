@@ -157,6 +157,10 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 			check(failure, exitUsage, "輸入不符", "project-update", "--dir", f.a, "--doc", filepath.Join(home, "x.md"))
 			check(flags, exitUsage, badWants, "project-update", bad)
 
+			check(result, exitOK, "未納入同步：PREFERENCES.md，疑似含憑證|未納入同步："+hidden, "memory-sync")
+			check(failure, exitUsage, "帳號密碼", "memory-sync", "--remote", "https://user:"+value+"@example.invalid/x.git")
+			check(flags, exitUsage, "未顯示", "memory-sync", bad)
+
 			// 記憶庫不見時，錯誤訊息帶有完整路徑。
 			if err := os.Rename(f.library, f.library+"-moved"); err != nil {
 				t.Fatal(err)
