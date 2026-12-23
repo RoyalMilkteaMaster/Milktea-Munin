@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -20,15 +19,6 @@ func munin(t *testing.T, wantCode int, args ...string) string {
 		t.Fatalf("munin %v\n結束碼 %d，預期 %d\n%s", args, code, wantCode, out.String())
 	}
 	return out.String()
-}
-
-func gitIn(t *testing.T, dir string, args ...string) {
-	t.Helper()
-	cmd := exec.Command("git", append([]string{"-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "-c", "init.defaultBranch=main"}, args...)...)
-	cmd.Dir = dir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("git %v：%v\n%s", args, err, out)
-	}
 }
 
 // newProject 建立含同名正式文件的合成專案，內容以 label 區分。
