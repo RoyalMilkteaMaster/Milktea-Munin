@@ -38,6 +38,14 @@ func (a *Access) LibraryPreference(key, productDefault string) (string, error) {
 	return value, err
 }
 
+// preferenceIn 取得一項偏好在指定專案的有效值，供處理不屬於目前對話的內容。不可讀時停止。
+func (a *Access) preferenceIn(project, key, productDefault string) (string, error) {
+	in := *a
+	in.context.Project = project
+	value, _, err := in.preference(key, productDefault, false, ProjectPreference, LocalPreference, GlobalPreference)
+	return value, err
+}
+
 func (a *Access) preference(key, productDefault string, skipRestricted bool, layers ...PreferenceLayer) (string, PreferenceLayer, error) {
 	for _, layer := range layers {
 		err := a.checkPreference(Read, layer, settingsFile)

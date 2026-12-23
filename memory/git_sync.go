@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -53,15 +54,20 @@ type SyncRequest struct {
 	Now     time.Time
 }
 
-// Held 是留在這台電腦、沒有納入提交的檔案。Path 為空字串時，原因涉及授權限制。
-type Held struct{ Path, Reason string }
+// Held 是沒有同步的檔案。Path 為空字串時，原因涉及授權限制。
+type Held struct {
+	Path, Reason string
+	Incoming     bool // 其他設備的變更，沒有寫進這台電腦
+	name         string
+}
 
 // SyncResult 分開描述本機與遠端實際發生的事。
 type SyncResult struct {
 	Skipped   string // 沒有執行的原因，此時其他欄位除 Remote 外皆為空
 	Checked   bool   // 本機變更已檢查並保存到 Git
 	Committed bool   // 這次建立了提交
-	Received  bool   // 已取得其他設備的變更
+	Fetched   bool   // 這台已有遠端的全部提交
+	Received  bool   // 這次取得了其他設備的變更
 	Pushed    bool   // 這次推送了內容
 	Behind    bool   // 遠端有新內容，須由完整的同步合併
 	Remote    RemoteState
@@ -79,14 +85,17 @@ type SyncFailure struct {
 	Err  error
 }
 
-// SyncState 是最近一次同步的結果，存在 .munin/sync.json，不含路徑與內容。
+// SyncState 是最近一次同步的結果，存在 .munin/sync.json，不含路徑與內容。各時間只在該動作完成時更新。
 type SyncState struct {
 	Time      time.Time `json:"time,omitzero"`
-	Success   time.Time `json:"success,omitzero"` // 最近一次遠端完成的時間
+	Success   time.Time `json:"success,omitzero"`   // 完整的同步完成
+	Fetched   time.Time `json:"fetched,omitzero"`   // 這台已有遠端的全部提交
+	Committed time.Time `json:"committed,omitzero"` // 建立提交
+	Pushed    time.Time `json:"pushed,omitzero"`    // 遠端收到推送
 	Error     string    `json:"error,omitempty"`
 	Decisions int       `json:"decisions,omitempty"`
 	Reported  int       `json:"reported,omitempty"` // 已交給 Keeper 的數量
-	Held      int       `json:"held,omitempty"`     // 沒有納入同步的檔案數
+	Held      int       `json:"held,omitempty"`     // 沒有同步的檔案數，包含沒有套用的
 	Behind    bool      `json:"behind,omitempty"`   // 遠端有尚未合併的內容
 	Copies    int       `json:"copies,omitempty"`   // 已停止同步、但其他位置仍可能有副本的項目，使用者要求同步時說明後歸零
 }
@@ -117,6 +126,9 @@ type syncRun struct {
 	policy   *syncPolicy
 	result   *SyncResult
 	copies   int
+	withheld map[string]*heldReason // 沒有寫進這台電腦的變更
+	unsent   bool                   // 本機有遠端沒有的提交
+	retried  bool                   // 剛才無法連線，這次沒有再試
 }
 
 const remoteMeaning = "接入同一遠端的設備會取得全部已同步內容與歷史，已送出的內容無法收回。"
@@ -152,6 +164,19 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (*SyncResult, error) {
 		state = SyncState{} // 可重建
 	}
 	err = s.execute(state)
+	outside := 0
+	for _, name := range slices.Sorted(maps.Keys(s.withheld)) {
+		if s.withheld[name].outside {
+			outside++
+			continue
+		}
+		held := heldFile(name, "", s.withheld[name])
+		held.Incoming = true
+		s.report(held)
+	}
+	if outside > 0 {
+		s.note(fmt.Sprintf("%d 個其他設備的變更不在目前選擇的同步內容內，沒有寫進這台電腦", outside))
+	}
 	var question *NeedsConfirmation
 	if errors.As(err, &question) {
 		s.result.Question, err = question.Question, nil
@@ -229,21 +254,10 @@ func (s *syncRun) prepare(ctx context.Context) (skipped string, err error) {
 
 	s.repo = openRepository(ctx, s.dataRoot)
 	s.repo.deadline = time.Now().Add(s.Timeout)
-	if s.Remote != "" && !s.Confirmed {
-		target, known := s.Remote, false
-		if remotes, err := git(s.repo.root, "remote"); hasRemote && err == nil && slices.Contains(remotes, s.Remote) {
-			addresses, err := s.addresses(s.Remote)
-			if err != nil {
-				return "", err
-			}
-			target, known = strings.Join(addresses, "、"), true
+	if s.Remote != "" {
+		if s.result.Question, err = s.askRemote(hasRemote); err != nil || s.result.Question != "" {
+			return "", err
 		}
-		question := "將連接遠端 " + urlUser.ReplaceAllString(target, "://") + "。請確認它是你本人的私人儲存庫。"
-		if hasRemote && !known {
-			question = "記憶庫已設定遠端，每人只使用一個。" + question + "原遠端的副本不會移除。"
-		}
-		s.result.Question = question + remoteMeaning + "確認後以相同參數加上 --confirm 執行"
-		return "", nil
 	}
 	mine, err := claimExecutor(s.repo.dir, s.Device, s.TakeOver)
 	if err != nil {
@@ -360,7 +374,7 @@ func (s *syncRun) execute(state SyncState) error {
 	}
 	if s.Event == SyncChange || s.ReceiveOnly {
 		if (state.Error == "offline" || state.Error == "timeout") && s.Now.Sub(state.Time) < syncRetryInterval && !s.Now.Before(state.Time) {
-			s.result.Failure = &SyncFailure{state.Error, errors.New("剛才無法連線，稍後再試")}
+			s.retried, s.result.Failure = true, &SyncFailure{state.Error, errors.New("剛才無法連線，稍後再試")}
 			return s.count()
 		}
 	}
@@ -410,8 +424,7 @@ func (s *syncRun) confirmedRemote() (string, error) {
 		return "", err
 	}
 	if confirmed, _ := s.repo.line("config", remoteKey); confirmed != digest(target) {
-		return "", &NeedsConfirmation{"記憶庫已有遠端 " + urlUser.ReplaceAllString(target, "://") + "，但尚未確認它是你本人的私人儲存庫，沒有連線或推送。" + remoteMeaning +
-			"確認後執行 munin memory-sync --remote " + remotes[0] + " --confirm"}
+		return "", &NeedsConfirmation{"記憶庫已有遠端 " + shownAddress(target) + "，但尚未確認它是你本人的私人儲存庫，沒有連線或推送。" + remoteMeaning + confirmAddress(target)}
 	}
 	s.repo.remote = remotes[0]
 	return remotes[0], nil
@@ -432,15 +445,59 @@ func (s *syncRun) singleAddress(name string) (string, error) {
 		return "", err
 	}
 	if len(list) != 1 {
-		return "", &NeedsConfirmation{"遠端 " + name + " 對應多個位址：" + urlUser.ReplaceAllString(strings.Join(list, "、"), "://") +
+		return "", &NeedsConfirmation{"遠端 " + name + " 對應多個位址：" + shownAddress(strings.Join(list, "、")) +
 			"。Munin 只使用一個，沒有連線或推送。使用者決定後執行 munin memory-sync --remote <位址> --confirm，其他位址會從這個遠端移除"}
 	}
 	return list[0], nil
 }
 
+var (
+	webUser  = regexp.MustCompile(`(?i)(https?://)[^/\s@]+@`)
+	password = regexp.MustCompile(`(://[^/\s@:]+):[^/\s@]*@`)
+)
+
+// shownAddress 隱藏位址中的憑證，保留 SSH 需要的帳號。
+func shownAddress(text string) string {
+	return password.ReplaceAllString(webUser.ReplaceAllString(text, "$1"), "$1@")
+}
+
+func confirmAddress(target string) string {
+	return `確認後執行 munin memory-sync --remote "` + shownAddress(target) + `" --confirm`
+}
+
+// askRemote 說明實際會連線的位址。只有使用者以該位址加上 --confirm 時不需再問，名稱與改寫前的位址之後都可能指向別處。
+func (s *syncRun) askRemote(hasRemote bool) (string, error) {
+	remotes, err := git(s.repo.root, "remote")
+	known := hasRemote && slices.Contains(remotes, s.Remote)
+	var target string
+	if known {
+		target, err = s.singleAddress(s.Remote)
+	} else if list, addressErr := git(s.repo.root, "ls-remote", "--get-url", s.Remote); addressErr != nil || len(list) != 1 { // 只套用 Git 的改寫設定，不連線
+		return "", errors.Join(errors.New("無法判斷遠端的實際位址"), addressErr)
+	} else {
+		target, err = list[0], nil
+	}
+	var question *NeedsConfirmation
+	if errors.As(err, &question) {
+		return question.Question, nil
+	}
+	if err != nil || target == s.Remote && s.Confirmed {
+		return "", err
+	}
+	text := "將連接遠端 " + shownAddress(target) + "。請確認它是你本人的私人儲存庫。"
+	if hasRemote && !known {
+		text = "記憶庫已設定遠端，每人只使用一個。" + text + "原遠端的副本不會移除。"
+	}
+	if target != s.Remote && !known {
+		text = "這台電腦的 Git 設定會改寫 " + shownAddress(s.Remote) + "。" + text
+	}
+	return text + remoteMeaning + confirmAddress(target), nil
+}
+
 // digest 辨識位址而不另存一份，位址可能含憑證。
 func digest(text string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(text))) }
 
+// setRemote 改用使用者確認過的位址。
 func (s *syncRun) setRemote() error {
 	remotes, err := git(s.repo.root, "remote")
 	if err != nil || len(remotes) > 1 {
@@ -449,16 +506,18 @@ func (s *syncRun) setRemote() error {
 	name := "origin"
 	if len(remotes) == 0 {
 		_, err = s.repo.run(nil, "remote", "add", name, s.Remote)
-	} else if name = remotes[0]; s.Remote != name {
+	} else {
+		name = remotes[0]
 		err = s.changeRemote(name)
 	}
 	if err != nil {
 		return err
 	}
 	target, err := s.singleAddress(name)
-	if err == nil {
-		_, err = s.repo.run(nil, "config", remoteKey, digest(target))
+	if err != nil || target != s.Remote { // 仍不同時由 confirmedRemote 說明
+		return err
 	}
+	_, err = s.repo.run(nil, "config", remoteKey, digest(target))
 	return err
 }
 
@@ -506,21 +565,31 @@ func (s *syncRun) upstream(remote, branch string) string {
 
 // localPlan 是目前內容與最近一次提交的差異，只讀取，不變更任何資料。
 type localPlan struct {
-	head      string
-	tree      gitTree
-	put       map[string][]byte // nil 表示刪除
-	drop      []string          // 不應被追蹤的檔案
-	exposed   []string          // 舊提交疑似含憑證的檔案
-	localized int               // 改為本機限定的項目
-	held      []Held
-	notes     []string
+	head     string
+	tree     gitTree
+	waiting  map[string]gitFile // 尚未套用其他設備的變更，工作檔不是這台的修改
+	receives bool               // 其中有現在可以套用的
+	put      map[string][]byte  // nil 表示刪除
+	drop     []string           // 不應被追蹤的檔案
+	held     []Held
+	notes    []string
+}
+
+func heldFile(name, prefix string, reason *heldReason) Held {
+	h := Held{Path: name, Reason: prefix + reason.text, name: name}
+	if reason.restricted {
+		h.Path, h.Reason = "", reason.text // 檔名可能透露隔離的對象
+	}
+	return h
+}
+
+// report 以同一個檔案最後的判定為準，不重複計算。
+func (s *syncRun) report(h Held) {
+	s.result.Held = append(slices.DeleteFunc(s.result.Held, func(old Held) bool { return old.name == h.name }), h)
 }
 
 func (p *localPlan) hold(name, prefix string, reason *heldReason) {
-	if reason.restricted {
-		name, prefix = "", "" // 檔名可能透露隔離的對象
-	}
-	p.held = append(p.held, Held{name, prefix + reason.text})
+	p.held = append(p.held, heldFile(name, prefix, reason))
 }
 
 func (s *syncRun) plan() (*localPlan, error) {
@@ -529,7 +598,11 @@ func (s *syncRun) plan() (*localPlan, error) {
 	if p.tree, err = s.repo.tree(p.head); err != nil {
 		return nil, err
 	}
-	if err := s.repo.load(p.tree); err != nil {
+	if p.waiting, err = s.repo.waiting(p.head); err != nil {
+		return nil, err
+	}
+	seen := overlay(p.tree, p.waiting)
+	if err := s.repo.load(p.tree, seen); err != nil {
 		return nil, err
 	}
 	work, others, err := readWork(s.repo.root, p.tree)
@@ -544,8 +617,15 @@ func (s *syncRun) plan() (*localPlan, error) {
 		names[name] = true
 	}
 	eligible, deleted, outside := 0, 0, 0
-	localized := map[string]bool{}
 	for _, name := range slices.Sorted(maps.Keys(names)) {
+		if _, waits := p.waiting[name]; waits {
+			reason, err := s.refused(name, seen, p.tree, p.tree)
+			if err != nil {
+				return nil, err
+			}
+			p.receives = p.receives || reason == nil
+			continue
+		}
 		file, tracked := p.tree[name]
 		if classify(name) == classNever {
 			p.drop = append(p.drop, name)
@@ -579,31 +659,11 @@ func (s *syncRun) plan() (*localPlan, error) {
 		}
 		if !exists {
 			deleted++
-			localized[name] = s.policy.privateFiles[name]
 		}
 		p.put[name] = current.data
-		if tracked && explicitSecret(string(old), "") != nil {
-			p.exposed = append(p.exposed, name)
-		}
-		if classify(name).markdown() {
-			kept := map[string]bool{}
-			for _, e := range ParseDocument(current.data).Entries() {
-				kept[e.ID] = true
-			}
-			for _, e := range ParseDocument(old).Entries() {
-				if !kept[e.ID] && s.policy.privateIDs[e.ID] {
-					localized[e.ID], localized[name] = true, false // 整個檔案搬移時以條目計算
-				}
-			}
-		}
 	}
 	if deleted >= 3 && deleted*2 > eligible && !(s.Confirmed && s.Remote == "" && !s.CleanHistory) {
 		return nil, &NeedsConfirmation{fmt.Sprintf("記憶庫少了 %d 個已追蹤的檔案，超過一半，尚未提交或同步。若是誤刪或尚未掛載，請先復原。確定要刪除時，使用者確認後執行 munin memory-sync --confirm", deleted)}
-	}
-	for _, moved := range localized {
-		if moved {
-			p.localized++
-		}
 	}
 	if outside > 0 {
 		p.notes = append(p.notes, fmt.Sprintf("%d 個檔案的修改不在目前選擇的同步內容內，只保存在這台電腦", outside))
@@ -632,6 +692,9 @@ func (s *syncRun) commitLocal() error {
 	if err := excludePrivate(s.dataRoot, &InitReport{}); err != nil {
 		return err
 	}
+	if err := s.catchUp(); err != nil {
+		return err
+	}
 	p, err := s.plan()
 	if err != nil {
 		return err
@@ -651,22 +714,69 @@ func (s *syncRun) commitLocal() error {
 		return err
 	}
 	commit, err := s.repo.commitTree(next, "munin: 保存本機變更", p.head)
-	if err == nil {
-		err = s.repo.advance(commit, p.head)
-	}
 	if err != nil {
 		return err
 	}
+	if err := s.move(commit, p.head, p.waiting); err != nil {
+		return err
+	}
 	s.result.Committed = true
-	s.copies += p.localized + len(p.drop) + len(p.exposed)
-	if p.localized > 0 {
-		s.note(fmt.Sprintf("%d 項已改為本機限定，之後不再同步。%s", p.localized, remainingCopies))
+	return nil
+}
+
+// move 是唯一移動分支的地方。內容離開追蹤後就沒有比對依據，因此不論由提交、接收或整理歷史造成，都在這裡記下仍有副本的項目。
+func (s *syncRun) move(commit, head string, waiting map[string]gitFile) error {
+	from, err := s.repo.tree(head)
+	if err != nil {
+		return err
 	}
-	if n := len(p.drop); n > 0 {
-		s.note(fmt.Sprintf("%d 個不應同步的檔案原本被 Git 追蹤（%s），已停止追蹤，檔案仍留在這台電腦。%s", n, strings.Join(shorten(p.drop), "、"), remainingCopies))
+	to, err := s.repo.tree(commit)
+	if err != nil {
+		return err
 	}
-	if len(p.exposed) > 0 {
-		s.note("先前的提交疑似含憑證（" + strings.Join(shorten(p.exposed), "、") + "），請更換該憑證。" + remainingCopies)
+	if err := s.repo.load(from, to); err != nil { // 先備妥比對依據才移動
+		return err
+	}
+	if err := s.repo.advance(commit, head, waiting); err != nil {
+		return err
+	}
+	var dropped, exposed []string
+	localized := map[string]bool{}
+	for _, name := range slices.Sorted(maps.Keys(from)) {
+		_, kept := to[name]
+		if classify(name) == classNever && !kept {
+			dropped = append(dropped, name)
+		}
+		if to[name] == from[name] || !classify(name).syncable() || !from[name].regular() {
+			continue
+		}
+		old, next := s.repo.content(from, name), s.repo.content(to, name)
+		if explicitSecret(string(old), "") != nil && explicitSecret(string(next), "") == nil {
+			exposed = append(exposed, name)
+		}
+		localized[name] = !kept && s.policy.privateFiles[name]
+		if classify(name).markdown() {
+			ids := map[string]bool{}
+			for _, e := range ParseDocument(next).Entries() {
+				ids[e.ID] = true
+			}
+			for _, e := range ParseDocument(old).Entries() {
+				if !ids[e.ID] && s.policy.privateIDs[e.ID] {
+					localized[e.ID], localized[name] = true, false // 整個檔案搬移時以條目計算
+				}
+			}
+		}
+	}
+	maps.DeleteFunc(localized, func(_ string, moved bool) bool { return !moved })
+	s.copies += len(localized) + len(dropped) + len(exposed)
+	if n := len(localized); n > 0 {
+		s.note(fmt.Sprintf("%d 項已改為本機限定，之後不再同步。%s", n, remainingCopies))
+	}
+	if n := len(dropped); n > 0 {
+		s.note(fmt.Sprintf("%d 個不應同步的檔案原本被 Git 追蹤（%s），已停止追蹤，檔案仍留在這台電腦。%s", n, strings.Join(shorten(dropped), "、"), remainingCopies))
+	}
+	if len(exposed) > 0 {
+		s.note("先前的提交疑似含憑證（" + strings.Join(shorten(exposed), "、") + "），請更換該憑證。" + remainingCopies)
 	}
 	return nil
 }
@@ -703,10 +813,8 @@ func (s *syncRun) exchange(remote, branch string) (err error) {
 			return err
 		}
 		head := s.repo.commit("HEAD")
-		if s.ReceiveOnly {
-			if head == theirs {
-				s.result.Remote = RemoteSynced
-			}
+		s.result.Fetched, s.unsent = !s.result.Behind, head != theirs
+		if s.ReceiveOnly { // 沒有檢查這台的修改，不能說已同步
 			return nil
 		}
 		if head == "" {
@@ -722,7 +830,7 @@ func (s *syncRun) exchange(remote, branch string) (err error) {
 			if err != nil {
 				return err
 			}
-			s.result.Pushed = true
+			s.result.Pushed, s.unsent = true, false
 			if _, err = s.repo.run(nil, "update-ref", tracking(remote, target), head); err != nil {
 				return err
 			}
@@ -778,10 +886,13 @@ func (s *syncRun) merge(theirs string) error {
 		return err
 	}
 	defer unlock()
-	if !s.ReceiveOnly {
-		if err := s.commitLocal(); err != nil { // 連線期間可能又有保存
-			return err
-		}
+	if s.ReceiveOnly {
+		err = s.catchUp()
+	} else {
+		err = s.commitLocal() // 連線期間可能又有保存
+	}
+	if err != nil {
+		return err
 	}
 	head := s.repo.commit("HEAD")
 	base := ""
@@ -844,45 +955,56 @@ func (s *syncRun) merge(theirs string) error {
 	if err := s.storeAll(next, m.files); err != nil {
 		return err
 	}
-	if err := s.apply(trees[1], next); err != nil {
+	waiting, err := s.repo.waiting(head)
+	if err != nil {
 		return err
+	}
+	refused, err := s.apply(overlay(trees[1], waiting), next, trees[2])
+	if err != nil {
+		return err
+	}
+	left := map[string]gitFile{}
+	for _, name := range refused {
+		if before, waits := waiting[name]; waits {
+			left[name] = before
+		} else {
+			left[name] = trees[0][name] // 之後以真正的共同版本合併，這台的修改才不會被當成舊內容
+		}
 	}
 	commit := theirs
 	if !s.ReceiveOnly {
-		if err := s.reload(); err != nil { // 合併可能帶來新的設定
-			return err
-		}
-		// 合併結果同樣須通過判定。通不過的只留在工作檔，提交中維持任一方原有的版本。
+		// 合併結果同樣須通過判定。通不過的只留在工作檔，提交中採用遠端的版本。
 		for name, data := range m.files {
-			if next[name] == trees[1][name] {
+			_, waits := left[name]
+			if !waits && next[name] == trees[1][name] {
 				continue
 			}
 			reason := s.policy.change(name, data, files[1][name], files[2][name])
-			if reason == nil {
+			if reason == nil && !waits {
 				continue
 			}
 			if delete(next, name); trees[2][name].id != "" {
 				next[name] = trees[2][name]
 			}
-			if !reason.outside {
-				p := localPlan{held: s.result.Held}
-				p.hold(name, "合併後", reason)
-				s.result.Held = p.held
+			if !waits && !reason.outside {
+				s.report(heldFile(name, "合併後", reason))
 			}
 		}
 		if !maps.Equal(next, trees[2]) {
 			if commit, err = s.repo.commitTree(next, "munin: 合併其他設備的變更", head, theirs); err != nil {
 				return err
 			}
-			s.result.Committed = true
 		}
+	}
+	if err := s.move(commit, head, left); err != nil {
+		return err
+	}
+	if commit != theirs {
+		s.result.Committed = true
 		if removed > 0 {
 			s.copies += removed
 			s.note(fmt.Sprintf("遠端含 %d 個不應同步的檔案，已停止追蹤且未寫入這台電腦。%s", removed, remainingCopies))
 		}
-	}
-	if err := s.repo.advance(commit, head); err != nil {
-		return err
 	}
 	s.result.Received = true
 	s.result.Conflicts += m.conflicts
@@ -905,10 +1027,76 @@ func foreign(tree gitTree) bool {
 	return found
 }
 
-// apply 把 from 到 to 的變更寫進記憶庫。這台沒有納入提交的內容以同樣的規則合併，不會被覆寫。
-func (s *syncRun) apply(from, to gitTree) error {
-	if err := s.repo.load(from, to); err != nil {
+// catchUp 套用先前保留、現在已通過判定的變更，例如使用者後來授權的專案。須持有記憶庫鎖。
+func (s *syncRun) catchUp() error {
+	head := s.repo.commit("HEAD")
+	waiting, err := s.repo.waiting(head)
+	if err != nil || len(waiting) == 0 {
 		return err
+	}
+	tree, err := s.repo.tree(head)
+	if err != nil {
+		return err
+	}
+	refused, err := s.apply(overlay(tree, waiting), tree, tree)
+	if err != nil || len(refused) == len(waiting) {
+		return err
+	}
+	maps.DeleteFunc(waiting, func(name string, _ gitFile) bool { return !slices.Contains(refused, name) })
+	s.result.Received = true
+	return s.move(head, head, waiting)
+}
+
+// refused 以送出時的同一個判定核對其他設備的變更，nil 才寫進這台電腦。判定的是實際會寫入的結果。
+// 結果不合格但其他設備的版本合格時，問題只在這台原有的內容，仍然寫入，提交時另行判定。
+func (s *syncRun) refused(name string, from, to, theirs gitTree) (*heldReason, error) {
+	if !classify(name).syncable() { // 使用者自己追蹤的其他檔案，只在這台沒有改過時更新
+		return nil, nil
+	}
+	full := filepath.Join(s.repo.root, filepath.FromSlash(name))
+	if realPath(full) != full {
+		return held("這台電腦的這個位置是連結"), nil
+	}
+	current, err := readOptional(full)
+	if err != nil {
+		return nil, err
+	}
+	incoming := s.repo.content(theirs, name)
+	before := [][]byte{s.repo.content(from, name), current, incoming}
+	result, _, err := joinWork(name, before[0], current, s.repo.content(to, name))
+	if err != nil || s.policy.change(name, result, before...) == nil {
+		return nil, err
+	}
+	return s.policy.change(name, incoming, before...), nil
+}
+
+// joinWork 是把 before 到 after 的變更寫進目前內容的結果，保留這台尚未提交的修改。
+func joinWork(name string, before, current, after []byte) (data []byte, conflicts int, err error) {
+	if same(current, before) {
+		return after, 0, nil
+	}
+	m, err := mergeLibrary(map[string][]byte{name: before}, map[string][]byte{name: current}, map[string][]byte{name: after})
+	if err != nil {
+		return nil, 0, err
+	}
+	if changed, ok := m.files[name]; ok {
+		after = changed
+	}
+	return after, m.conflicts, nil
+}
+
+func readOptional(full string) ([]byte, error) {
+	data, err := os.ReadFile(full)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	return data, err
+}
+
+// apply 把 from 到 to 的變更寫進記憶庫，回傳沒有通過判定而未寫入的檔案。這台沒有納入提交的內容以同樣的規則合併，不會被覆寫。
+func (s *syncRun) apply(from, to, theirs gitTree) (refused []string, err error) {
+	if err := s.repo.load(from, to, theirs); err != nil {
+		return nil, err
 	}
 	names := map[string]bool{}
 	for _, tree := range []gitTree{from, to} {
@@ -920,12 +1108,29 @@ func (s *syncRun) apply(from, to gitTree) error {
 			}
 		}
 	}
-	for _, name := range slices.Sorted(maps.Keys(names)) {
-		if err := s.applyFile(name, s.repo.content(from, name), s.repo.content(to, name)); err != nil {
-			return fmt.Errorf("無法寫入 %s，遠端的變更尚未全部套用，重新同步即可續做：%w", name, err)
+	s.withheld = map[string]*heldReason{}
+	list := slices.Sorted(maps.Keys(names))
+	if names[settingsFile] { // 其他檔案以合併後的設定判定
+		list = slices.Insert(slices.DeleteFunc(list, func(name string) bool { return name == settingsFile }), 0, settingsFile)
+	}
+	for _, name := range list {
+		reason, err := s.refused(name, from, to, theirs)
+		if err == nil && reason == nil {
+			err = s.applyFile(name, s.repo.content(from, name), s.repo.content(to, name))
+		}
+		if err != nil {
+			return nil, fmt.Errorf("無法寫入 %s，遠端的變更尚未全部套用，重新同步即可續做：%w", name, err)
+		}
+		if reason != nil {
+			refused = append(refused, name)
+			s.withheld[name] = reason
+		} else if name == settingsFile {
+			if err := s.reload(); err != nil {
+				return nil, err
+			}
 		}
 	}
-	return nil
+	return refused, nil
 }
 
 func (s *syncRun) applyFile(name string, before, after []byte) error {
@@ -940,39 +1145,23 @@ func (s *syncRun) applyFile(name string, before, after []byte) error {
 		}
 		defer unlock()
 	}
-	read := func() ([]byte, error) {
-		data, err := os.ReadFile(full)
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, nil
-		}
-		return data, err
-	}
 	for {
-		current, err := read()
+		current, err := readOptional(full)
 		if err != nil {
 			return err
 		}
-		data := after
-		if !same(current, before) {
-			if classify(name) == classOther {
-				return nil
-			}
-			m, err := mergeLibrary(map[string][]byte{name: before}, map[string][]byte{name: current}, map[string][]byte{name: after})
-			if err != nil {
-				return err
-			}
-			if changed, ok := m.files[name]; ok {
-				data = changed
-			}
-			s.result.Conflicts += m.conflicts
-		} else if before == nil && classify(name) == classOther {
-			return nil // 其他類型的檔案只更新，不新增
+		if classify(name) == classOther && (before == nil || !same(current, before)) {
+			return nil // 其他類型的檔案只更新沒有改過的，不新增
 		}
-		if same(data, current) {
+		data, conflicts, err := joinWork(name, before, current, after)
+		if err != nil {
+			return err
+		}
+		if s.result.Conflicts += conflicts; same(data, current) {
 			return nil
 		}
 		// 使用者可能正在編輯，合併期間有變動就重做。
-		if latest, err := read(); err != nil || !same(latest, current) {
+		if latest, err := readOptional(full); err != nil || !same(latest, current) {
 			if err != nil {
 				return err
 			}
@@ -1043,7 +1232,6 @@ func (s *syncRun) publishable(head, theirs string) (string, error) {
 		if clean, err = s.repo.commitTree(tree, "munin: 目前內容", theirs); err != nil {
 			return "", err
 		}
-		s.result.Committed = true
 	}
 	if clean == "" {
 		return "", errors.New("目前沒有可以送出的內容")
@@ -1051,9 +1239,14 @@ func (s *syncRun) publishable(head, theirs string) (string, error) {
 	if _, err := s.repo.run(nil, "update-ref", "refs/munin/before-clean-"+head[:12], head); err != nil {
 		return "", err
 	}
-	if err := s.repo.advance(clean, head); err != nil {
+	waiting, err := s.repo.waiting(head)
+	if err == nil {
+		err = s.move(clean, head, waiting)
+	}
+	if err != nil {
 		return "", err
 	}
+	s.result.Committed = clean != theirs || s.result.Committed
 	if unsafe, err = s.unsafe(clean, theirs); err != nil || len(unsafe) > 0 {
 		return "", errors.Join(errors.New("整理後仍有不能送出的內容，沒有推送"), err)
 	}
@@ -1143,9 +1336,18 @@ func (s *syncRun) count() error {
 }
 
 func (s *syncRun) saveState(state SyncState, failed error) error {
-	state.Time, state.Decisions, state.Behind = s.Now, s.result.Decisions, s.result.Behind
-	if !s.ReceiveOnly {
-		state.Held = len(s.result.Held)
+	state.Decisions, state.Behind = s.result.Decisions, s.result.Behind
+	if !s.retried { // 沒有嘗試連線時不延後下次重試
+		state.Time = s.Now
+	}
+	for at, done := range map[*time.Time]bool{&state.Fetched: s.result.Fetched, &state.Committed: s.result.Committed, &state.Pushed: s.result.Pushed,
+		&state.Success: s.result.Remote == RemoteSynced} {
+		if done {
+			*at = s.Now
+		}
+	}
+	if held := len(s.result.Held); !s.ReceiveOnly || held > state.Held { // 只取得內容時沒有檢查這台的檔案
+		state.Held = held
 	}
 	if s.result.Question != "" {
 		state.Decisions++
@@ -1157,9 +1359,9 @@ func (s *syncRun) saveState(state SyncState, failed error) error {
 	case s.result.Failure != nil:
 		state.Error = s.result.Failure.Kind
 	case s.result.Remote == RemoteSynced:
-		state.Error, state.Success = "", s.Now
-	case !s.ReceiveOnly: // 只取得內容時，先前未送出的失敗仍然存在
 		state.Error = ""
+	case !s.ReceiveOnly, s.result.Fetched && !s.unsent && slices.Contains([]string{"offline", "timeout", "auth"}, state.Error):
+		state.Error = "" // 只取得內容時，只有連線問題確定已解決
 	}
 	if s.Event == SyncSchedule {
 		state.Reported = state.Decisions
@@ -1198,7 +1400,7 @@ func SyncNeeded(ctx context.Context, r SyncRequest) (bool, error) {
 	p, err := s.plan()
 	unlock()
 	var question *NeedsConfirmation
-	if errors.As(err, &question) || err == nil && len(p.put)+len(p.drop) > 0 {
+	if errors.As(err, &question) || err == nil && (len(p.put)+len(p.drop) > 0 || p.receives) {
 		return true, nil
 	}
 	if err != nil {

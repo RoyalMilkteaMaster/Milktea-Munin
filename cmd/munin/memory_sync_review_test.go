@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -236,7 +237,7 @@ func TestRemoteWithSeveralAddressesIsNeverConfirmed(t *testing.T) {
 	d, one, two := newDevice(t, "agents-memory"), bareRemote(t), bareRemote(t)
 	syncNow(t, exitOK)
 	d.git(t, "remote", "add", "origin", one)
-	wantContains(t, syncNow(t, exitNeedsConfirm, "--remote", "origin"), one) // 確認前要看得到實際位址
+	wantContains(t, syncNow(t, exitNeedsConfirm, "--remote", "origin"), one, `--remote "`+one+`" --confirm`) // 確認前要看得到實際位址
 	d.git(t, "remote", "set-url", "--add", "origin", two)
 	wantContains(t, syncNow(t, exitNeedsConfirm, "--remote", "origin", "--confirm"), "多個位址", one, two)
 	for _, remote := range []string{one, two} {
@@ -437,4 +438,374 @@ func TestCommitMessagesAreCheckedBeforePush(t *testing.T) {
 	wantContains(t, syncNow(t, exitNeedsConfirm, "--remote", remote, "--confirm"), "提交訊息（含這台電腦")
 	syncNow(t, exitOK, "--clean-history", "--confirm")
 	wantMissing(t, published(t, remote), "SYNTHETIC")
+}
+
+func link(t *testing.T, d device, from, to string) {
+	t.Helper()
+	to = filepath.Join(d.library, filepath.FromSlash(to))
+	if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(d.library, filepath.FromSlash(from)), to); err != nil {
+		t.Skip("無法建立硬連結")
+	}
+}
+
+func remove(t *testing.T, d device, name string) {
+	t.Helper()
+	if err := os.Remove(filepath.Join(d.library, filepath.FromSlash(name))); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// 本機限定以檔案本身與內容辨識，不只看手寫正文：只有標題、不是 Markdown、條目正文與可攜檔案都算。
+func TestPrivateFilesAreRecognizedByIdentityAndContent(t *testing.T) {
+	d, remote := newDevice(t, "agents-memory"), bareRemote(t)
+	put(t, d, map[string]string{
+		"private/title.md": "## SYNTHETIC_TITLE\n", "private/plain.txt": "SYNTHETIC_PLAIN\n",
+		"private/entry.md":      entryText("m-priv0002", "decision", "私事", "SYNTHETIC_ENTRY", active),
+		"private/settings.json": `{"preferences":{"notify_mode":"quiet"}}`,
+		"topics/copied.md":      "# 摘錄\nSYNTHETIC_ENTRY\n",
+		"topics/text.md":        "# 摘錄\r\nSYNTHETIC_PLAIN\r\n",
+		"private/RULES.md":      "# 共同規則\n", // 預設標題不是本機限定的內容
+	})
+	link(t, d, "private/title.md", "topics/title.md")
+	link(t, d, "private/plain.txt", "topics/plain.md")
+	link(t, d, "private/settings.json", "settings.json")
+	out := connectRemote(t, remote)
+	for _, name := range []string{"topics/title.md", "topics/plain.md", "topics/copied.md", "topics/text.md", "settings.json"} {
+		wantContains(t, out, "未納入同步："+name)
+	}
+	wantMissing(t, out, "未納入同步：RULES.md")
+	wantMissing(t, published(t, remote), "SYNTHETIC", "notify_mode")
+}
+
+// 歷史需要真正的來源，完整內容另依該筆所屬專案的有效設定。
+func TestHistoryFollowsItsSourceAndProject(t *testing.T) {
+	const other = "p-00000000000000bb"
+	full := func(id, project, body string) string {
+		return strings.Replace(entryText(id, "history", "合成 "+id, body, active+`,"filtered":true`), `["global"]`, `["project:`+project+`"]`, 1)
+	}
+	source := func(value string) string {
+		return strings.Replace(entryText("m-0001", "history", "合成", "NO_SOURCE", active), `["user:2026-01-05"]`, value, 1)
+	}
+	d, remote := newDevice(t, "agents-memory"), bareRemote(t)
+	put(t, d, map[string]string{
+		"history/empty.md": source(`[""]`), "history/kind.md": source(`["user:"]`), "history/mixed.md": source(`["user:2026-01-05"," "]`),
+		"history/self.md": source(`["sync:conflict"]`), // 同步自己加上的來源不是證據
+		"history/off.md":  full("m-0002", isolatedProject, "PROJECT_OFF"),
+		"history/on.md":   full("m-0003", other, "PROJECT_ON"),
+		"settings.json":   `{"preferences":{"sync_content":"with-history","history_import":"full"},"project_preferences":{"` + isolatedProject + `":{"history_import":"off"}}}`,
+	})
+	connectRemote(t, remote)
+	all := published(t, remote)
+	wantContains(t, all, "PROJECT_ON")
+	wantMissing(t, all, "NO_SOURCE", "PROJECT_OFF")
+}
+
+// sync_conflicts 由同步產生，仍以格式擁有者的規則逐項檢查。
+func TestConflictRecordsAreCheckedLikeTheFieldsTheyReplace(t *testing.T) {
+	const requirements = "environment/common/requirements.yaml"
+	item := "version: 1\nitems:\n  - id: user:demo.x\n    name: demo\n    kind: cli\n    purpose: 合成\n    source: demo\n    category: required\n    environments: [linux]\n"
+	settings := func(conflicts string) string {
+		return `{"preferences":{"notify_mode":"important"},"sync_conflicts":{` + conflicts + `}}`
+	}
+	for _, c := range []struct {
+		name, text string
+		held       bool
+	}{
+		{"settings.json", settings(`"device_id":"SYNTHETIC"`), true},
+		{"settings.json", settings(`"device_id":"（已刪除）"`), true},
+		{"settings.json", settings(`"state":{"host":"SYNTHETIC"}`), true},
+		{"settings.json", settings(`"preferences.last_run":"SYNTHETIC"`), true},
+		{"settings.json", settings(`"preferences.notify_mode":"SYNTHETIC"`), true},
+		{"settings.json", settings(`"preferences.notify_mode":{"host":"SYNTHETIC"}`), true},
+		{"settings.json", settings(`"preferences.notify_mode (2)":"SYNTHETIC"`), true},
+		{"keeper.json", `{"manager":"d-0123456789abcdef","sync_conflicts":{"manager":"SYNTHETIC"}}`, true},
+		{requirements, item + "sync_conflicts:\n  user:demo.x.host: SYNTHETIC\n", true},
+		{requirements, item + "sync_conflicts:\n  user:other.purpose: SYNTHETIC\n", true},
+		{"settings.json", settings(`"":"SYNTHETIC"`), true},
+		{"settings.json", settings(`"SYNTHETIC.":"（已刪除）"`), true},
+		{requirements, item + "sync_conflicts:\n  user:demo.x: SYNTHETIC\n", true},
+		{"settings.json", settings(`"":"（已刪除）"`), false},
+		{"settings.json", settings(`"preferences.notify_mode":"quiet","preferences.notify_mode (2)":"instant"`), false},
+		{"settings.json", settings(`"preferences.notify_mode":"（已刪除）"`), false},
+		{"keeper.json", `{"manager":"d-0123456789abcdef","sync_conflicts":{"manager":"d-0123456789abcdee"}}`, false},
+		{requirements, item + "sync_conflicts:\n  user:demo.x.purpose: 另一個用途\n  user:demo.x: （已刪除）\n", false},
+	} {
+		t.Run(c.text, func(t *testing.T) {
+			d, remote := newDevice(t, "agents-memory"), bareRemote(t)
+			put(t, d, map[string]string{c.name: c.text})
+			out := connectRemote(t, remote)
+			if c.held {
+				wantContains(t, out, "未納入同步："+c.name)
+			} else {
+				wantMissing(t, out, "未納入")
+			}
+			wantMissing(t, published(t, remote), "SYNTHETIC", "device_id")
+		})
+	}
+}
+
+// 一方清掉整組待決紀錄、另一方又新增一項時，紀錄本身不會變成一項衝突。
+func TestResolvedConflictRecordsStayValid(t *testing.T) {
+	text := func(mode, density, conflicts string) string {
+		return `{"preferences":{"notify_mode":"` + mode + `","write_density":"` + density + `"}` + conflicts + `}`
+	}
+	record := `,"sync_conflicts":{"preferences.notify_mode":"instant"}`
+	got, _ := meet(t, "settings.json", text("quiet", "full", record), text("quiet", "full", ""),
+		text("quiet", "full", `,"sync_conflicts":{"preferences.notify_mode":"instant","preferences.write_density":"minimal"}`))
+	wantContains(t, got, `"preferences.write_density": "minimal"`)
+	wantMissing(t, got, "已刪除", `"preferences.notify_mode"`)
+}
+
+// 確認的是 Git 改寫後實際連線的位址。名稱與改寫前的位址都不算確認過。
+func TestConfirmationCoversTheActualAddress(t *testing.T) {
+	d, shown, actual := newDevice(t, "agents-memory"), bareRemote(t), bareRemote(t)
+	empty := func(remotes ...string) {
+		t.Helper()
+		for _, remote := range remotes {
+			if refs := gitIn(t, remote, "for-each-ref"); refs != "" {
+				t.Errorf("不應推送：%s", refs)
+			}
+		}
+	}
+	syncNow(t, exitOK)
+	const ssh = "ssh://git@example.invalid/x.git"
+	wantContains(t, syncNow(t, exitNeedsConfirm, "--remote", ssh), `--remote "`+ssh+`" --confirm`) // 帳號是位址的一部分
+	d.git(t, "config", "url."+actual+".insteadOf", shown)
+	command := `--remote "` + actual + `" --confirm`
+	wantContains(t, syncNow(t, exitNeedsConfirm, "--remote", shown), actual, command)
+	wantContains(t, syncNow(t, exitNeedsConfirm, "--remote", shown, "--confirm"), actual, command)
+	d.git(t, "remote", "add", "origin", shown)
+	wantContains(t, syncNow(t, exitNeedsConfirm, "--remote", "origin", "--confirm"), command)
+	wantContains(t, syncNow(t, exitNeedsConfirm), command)
+	empty(shown, actual)
+
+	d.git(t, "config", "--unset", "url."+actual+".insteadOf")
+	d.git(t, "config", "url."+actual+".pushInsteadOf", shown) // 只改寫推送
+	wantContains(t, syncNow(t, exitNeedsConfirm, "--remote", shown, "--confirm"), "多個位址", shown, actual)
+	empty(shown, actual)
+
+	connectRemote(t, actual)
+	empty(shown)
+	d.git(t, "config", "url."+shown+".insteadOf", actual) // 確認後才改寫，須重新確認
+	put(t, d, map[string]string{"topics/new.md": "# 新內容\n"})
+	wantContains(t, syncNow(t, exitNeedsConfirm), "尚未確認", shown)
+	empty(shown)
+}
+
+// 接收與送出用同一個判定：受限的變更不寫入，取得授權後才以原本的共同版本補上。
+func TestIncomingChangesNeedTheSameAuthorization(t *testing.T) {
+	for _, receive := range [][]string{{"memory-sync", "--project", "none"}, {"memory-read", "--project", "none"}} {
+		t.Run(receive[0], func(t *testing.T) {
+			a, b, remote := twoDevices(t, func(a device) {
+				put(t, a, map[string]string{"decisions/gone.md": scopedEntry("m-0001", "保留甲"), "decisions/edited.md": scopedEntry("m-0002", "原文"), "topics/open.md": "# 一般\n"})
+			})
+			b.use(t)
+			memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+			a.use(t)
+			remove(t, a, "decisions/gone.md")
+			put(t, a, map[string]string{"decisions/edited.md": scopedEntry("m-0002", "甲的修改"), "decisions/added.md": scopedEntry("m-0003", "甲的新增"), "topics/open.md": "# 一般\n甲的補充\n"})
+			syncNow(t, exitOK)
+			head := gitIn(t, remote, "rev-parse", "main")
+
+			b.use(t)
+			for range 2 { // 重做也不會把這台的舊版本當成修改送出
+				if out := munin(t, exitOK, receive...); receive[0] == "memory-sync" {
+					wantContains(t, out, "3 個檔案受授權限制") // 同一個檔案只算一次
+				}
+				out := syncNow(t, exitOK, "--project", "none")
+				wantContains(t, out, "3 個檔案受授權限制")
+				wantMissing(t, out, "gone.md", "edited.md", "added.md")
+				wantContains(t, b.read(t, "decisions/gone.md"), "保留甲")
+				wantContains(t, b.read(t, "decisions/edited.md"), "原文")
+				wantContains(t, b.read(t, "topics/open.md"), "甲的補充")
+				if _, err := os.Stat(filepath.Join(b.library, "decisions", "added.md")); err == nil {
+					t.Error("受限的新內容不應寫入")
+				}
+			}
+			put(t, b, map[string]string{"topics/b.md": "# 乙的新檔\n"}) // 之後的提交仍記得尚未套用的變更
+			syncNow(t, exitOK, "--project", "none")
+			wantMissing(t, gitIn(t, remote, "diff", "--name-only", strings.TrimSpace(head), "main"), "decisions/")
+
+			memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=read-write", "--confirm")
+			if needed, err := keeperJobs["git-sync"].Check(context.Background()); err != nil || !needed {
+				t.Errorf("取得授權後應補上：%v %v", needed, err)
+			}
+			wantMissing(t, syncNow(t, exitOK), "受授權限制")
+			wantContains(t, b.read(t, "decisions/edited.md"), "甲的修改")
+			wantContains(t, b.read(t, "decisions/added.md"), "甲的新增")
+			if _, err := os.Stat(filepath.Join(b.library, "decisions", "gone.md")); err == nil {
+				t.Error("取得授權後應套用刪除")
+			}
+			wantMissing(t, gitIn(t, remote, "diff", "--name-only", strings.TrimSpace(head), "main"), "decisions/")
+			wantMissing(t, b.git(t, "for-each-ref"), "refs/munin/received")
+		})
+	}
+}
+
+// 其他設備送來的內容也經過同一個內容判定，不合格的不寫入這台電腦。
+func TestIncomingContentPassesTheSameVerdict(t *testing.T) {
+	_, b, remote := twoDevices(t, nil)
+	clone := filepath.Join(t.TempDir(), "other")
+	gitIn(t, filepath.Dir(clone), "clone", "-q", remote, clone)
+	for name, text := range map[string]string{
+		"RULES.md":            "# 共同規則\n見 /home/" + "synthetic/notes\n",
+		"history/raw.md":      "## user: SYNTHETIC\n",
+		"topics/damaged.md":   "# 標題\n<!-- munin {\"id\":\"m-1\" -->\n正文\n",
+		"settings.json":       `{"preferences":{"sync_content":"with-history","last_run":"SYNTHETIC"}}`,
+		"topics/ordinary.md":  "# 一般內容\n",
+		"daily/2026-01-05.md": entryText("m-0001", "daily", "2026-01-05", "- 進度", active),
+	} {
+		write(t, filepath.Join(clone, filepath.FromSlash(name)), text)
+	}
+	gitIn(t, clone, "add", ".")
+	gitIn(t, clone, "commit", "-qm", "其他工具")
+	gitIn(t, clone, "push", "-q", "origin", "HEAD:main")
+	b.use(t)
+	before := b.read(t, "RULES.md")
+	out := syncNow(t, exitOK)
+	for _, name := range []string{"RULES.md", "history/raw.md", "topics/damaged.md", "settings.json"} {
+		wantContains(t, out, "未套用其他設備的變更："+name)
+	}
+	wantSame(t, map[string]string{"": before}, map[string]string{"": b.read(t, "RULES.md")})
+	wantContains(t, b.read(t, "topics/ordinary.md"), "一般內容")
+	wantContains(t, b.read(t, "daily/2026-01-05.md"), "進度")
+	for _, name := range []string{"history/raw.md", "topics/damaged.md", "settings.json"} {
+		if _, err := os.Stat(filepath.Join(b.library, filepath.FromSlash(name))); err == nil {
+			t.Errorf("不應寫入 %s", name)
+		}
+	}
+
+	// 這台同時修改不合格的檔案時，兩邊的內容都還在，遠端修正後再合併。
+	put(t, b, map[string]string{"RULES.md": before + "\n乙的補充\n"})
+	syncNow(t, exitOK)
+	write(t, filepath.Join(clone, "RULES.md"), before+"\n甲的補充\n")
+	gitIn(t, clone, "commit", "-qam", "修正")
+	gitIn(t, clone, "push", "-q", "origin", "HEAD:main")
+	syncNow(t, exitOK)
+	wantContains(t, b.read(t, "RULES.md"), "甲的補充", "乙的補充")
+	syncNow(t, exitOK)
+	wantContains(t, gitIn(t, remote, "show", "main:RULES.md"), "甲的補充", "乙的補充")
+}
+
+// 不論由提交或接收移動版本，改為本機限定的提醒都會記下。
+func TestReceivingKeepsTheRemainingCopiesReminder(t *testing.T) {
+	const reminder = "仍可能保有副本"
+	a, b, remote := twoDevices(t, func(a device) { remember(t, exitOK, preference("改為限定", "合成內容。")...) })
+	b.use(t)
+	put(t, b, map[string]string{"private/PREFERENCES.md": b.read(t, "PREFERENCES.md")})
+	remove(t, b, "PREFERENCES.md")
+	a.use(t)
+	remove(t, a, "PREFERENCES.md")
+	syncNow(t, exitOK)
+	b.use(t)
+	munin(t, exitOK, "memory-read")
+	wantContains(t, gitIn(t, remote, "show", "main~1:PREFERENCES.md"), "合成內容。")
+	wantContains(t, munin(t, exitOK, "notices"), reminder)
+	munin(t, exitOK, "memory-read")
+	syncNow(t, exitOK, "--event", "end")
+	wantContains(t, syncNow(t, exitOK), reminder)
+	wantMissing(t, syncNow(t, exitOK), reminder)
+}
+
+// 每種結果各自記錄，時間只在該動作完成時更新。
+func TestEachOutcomeHasItsOwnTime(t *testing.T) {
+	a, b, remote := twoDevices(t, nil)
+	b.use(t)
+	state := func() (s memory.SyncState) {
+		t.Helper()
+		if err := json.Unmarshal([]byte(readFile(t, filepath.Join(b.home, ".munin", "sync.json"))), &s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	check := func(step string, before memory.SyncState, success, fetched, committed, pushed bool) memory.SyncState {
+		t.Helper()
+		after := state()
+		for name, c := range map[string]struct{ got, want bool }{
+			"完成同步": {!after.Success.Equal(before.Success), success}, "取得": {!after.Fetched.Equal(before.Fetched), fetched},
+			"提交": {!after.Committed.Equal(before.Committed), committed}, "推送": {!after.Pushed.Equal(before.Pushed), pushed},
+		} {
+			if c.got != c.want {
+				t.Errorf("%s：%s的時間更新為 %v，預期 %v", step, name, c.got, c.want)
+			}
+		}
+		return after
+	}
+	s := state()
+	put(t, b, map[string]string{"USER.md": "# 使用者\n尚未送出\n"})
+	munin(t, exitOK, "memory-read")
+	s = check("只取得", s, false, true, false, false)
+	wantContains(t, settings(t, exitOK), "最近一次取得其他設備的內容")
+
+	if err := os.Rename(remote, remote+"-offline"); err != nil {
+		t.Fatal(err)
+	}
+	syncNow(t, exitFailed)
+	s = check("只提交", s, false, false, true, false)
+	munin(t, exitOK, "memory-read")
+	if again := check("等待重試", s, false, false, false, false); !again.Time.Equal(s.Time) || again.Error != "offline" {
+		t.Errorf("沒有嘗試連線時不應延後重試：%+v", again)
+	}
+	if err := os.Rename(remote+"-offline", remote); err != nil {
+		t.Fatal(err)
+	}
+	syncNow(t, exitOK)
+	s = check("推送", s, true, true, false, true)
+	syncNow(t, exitOK)
+	s = check("無變更", s, true, true, false, false)
+
+	a.use(t)
+	syncNow(t, exitOK)
+	put(t, a, map[string]string{"topics/a.md": "# 甲\n"})
+	syncNow(t, exitOK)
+	b.use(t)
+	put(t, b, map[string]string{"topics/b.md": "# 乙\n"})
+	ownGit(t, b)
+	munin(t, exitOK, "memory-read")
+	if s = check("落後", s, false, false, false, false); !s.Behind {
+		t.Error("應記錄尚未合併")
+	}
+}
+
+// 判定的是實際會寫入的結果：這台已移到 private/ 的條目不會擋住同一檔案的其他變更，移除也仍會送出。
+func TestReceivingKeepsALocalMoveToPrivate(t *testing.T) {
+	a, b, remote := twoDevices(t, func(a device) {
+		put(t, a, map[string]string{"PREFERENCES.md": entryText("m-0001", "preference", "改為限定", "合成私事。", active) + "\n" + entryText("m-0002", "preference", "一般", "原文。", active)})
+	})
+	b.use(t)
+	put(t, b, map[string]string{"private/PREFERENCES.md": entryText("m-0001", "preference", "改為限定", "合成私事。", active), "PREFERENCES.md": entryText("m-0002", "preference", "一般", "原文。", active)})
+	a.use(t)
+	put(t, a, map[string]string{"PREFERENCES.md": strings.Replace(a.read(t, "PREFERENCES.md"), "原文。", "甲的修改。", 1)})
+	syncNow(t, exitOK)
+	b.use(t)
+	munin(t, exitOK, "memory-read")
+	wantContains(t, b.read(t, "PREFERENCES.md"), "甲的修改。")
+	wantMissing(t, b.read(t, "PREFERENCES.md"), "合成私事。")
+	wantContains(t, syncNow(t, exitOK), "1 項已改為本機限定")
+	wantMissing(t, gitIn(t, remote, "show", "main:PREFERENCES.md"), "合成私事。")
+}
+
+// 這台選擇較少的同步內容時也不接收其餘內容，之後放寬再補上，期間不會當成這台刪除。
+func TestContentChoiceAppliesToReceiving(t *testing.T) {
+	a, b, remote := twoDevices(t, nil)
+	b.use(t)
+	settings(t, exitOK, "--layer", "local", "--set", "sync_content=memory-only")
+	a.use(t)
+	put(t, a, map[string]string{"daily/2026-01-05.md": entryText("m-0001", "daily", "2026-01-05", "- 進度", active), "topics/a.md": "# 甲\n"})
+	syncNow(t, exitOK)
+	b.use(t)
+	for range 2 {
+		wantContains(t, syncNow(t, exitOK), "1 個其他設備的變更不在目前選擇的同步內容內")
+	}
+	wantContains(t, b.read(t, "topics/a.md"), "甲")
+	if _, err := os.Stat(filepath.Join(b.library, "daily")); err == nil {
+		t.Error("不應寫入選擇以外的內容")
+	}
+	settings(t, exitOK, "--layer", "local", "--set", "sync_content=standard", "--confirm")
+	syncNow(t, exitOK)
+	wantContains(t, b.read(t, "daily/2026-01-05.md"), "進度")
+	wantContains(t, remoteFiles(t, remote), "daily/2026-01-05.md")
 }

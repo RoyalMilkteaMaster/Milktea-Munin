@@ -235,6 +235,10 @@ func printSyncResult(w io.Writer, r *memory.SyncResult) int {
 			restricted++
 			continue
 		}
+		if held.Incoming {
+			fmt.Fprintf(w, "未套用其他設備的變更：%s，%s。這台電腦的檔案沒有改變\n", held.Path, held.Reason)
+			continue
+		}
 		fmt.Fprintf(w, "未納入同步：%s，%s。內容只在這台電腦\n", held.Path, held.Reason)
 	}
 	if restricted > 0 {

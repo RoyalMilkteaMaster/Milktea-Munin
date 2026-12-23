@@ -2,9 +2,11 @@ package memory
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -234,8 +236,46 @@ func (r *repository) commitTree(tree gitTree, message string, parents ...string)
 	return r.line(args...)
 }
 
-// advance 將目前分支由 old 移到 commit，索引只更新原本與 old 相同的項目。期間有其他提交時失敗，不覆蓋。
-func (r *repository) advance(commit, old string) error {
+// receivedRef 記下其他設備的哪些變更還沒寫進工作檔，見 waiting。只在這台電腦。
+const receivedRef = "refs/munin/received"
+
+// waiting 列出 head 中尚未套用到工作檔的檔案，值是工作檔目前依據的版本，零值表示當時沒有這個檔案。
+// 紀錄是一個提交：上一個提交是套用時的分支位置，兩者不同的檔案就是尚未套用的。
+func (r *repository) waiting(head string) (map[string]gitFile, error) {
+	list := map[string]gitFile{}
+	record, parent := r.commit(receivedRef), r.commit(receivedRef+"^")
+	if record == "" || parent == "" || head == "" {
+		return list, nil
+	}
+	if base, _ := r.line("merge-base", parent, head); base != parent { // 分支沒有移到那裡，工作檔不受影響
+		return list, nil
+	}
+	seen, err := r.tree(record)
+	if err != nil {
+		return nil, err
+	}
+	received, err := r.tree(parent)
+	for name := range joinTrees(seen, received) {
+		if seen[name] != received[name] {
+			list[name] = seen[name]
+		}
+	}
+	return list, err
+}
+
+// overlay 是工作檔實際依據的內容。
+func overlay(tree gitTree, waiting map[string]gitFile) gitTree {
+	seen := maps.Clone(tree)
+	for name, file := range waiting {
+		if delete(seen, name); file.id != "" {
+			seen[name] = file
+		}
+	}
+	return seen
+}
+
+// advance 將目前分支由 old 移到 commit，並記下尚未套用的檔案。索引只更新原本與 old 相同的項目。期間有其他提交時失敗，不覆蓋。
+func (r *repository) advance(commit, old string, waiting map[string]gitFile) error {
 	from, err := r.tree(old)
 	if err != nil {
 		return err
@@ -244,14 +284,22 @@ func (r *repository) advance(commit, old string) error {
 	if err != nil {
 		return err
 	}
+	record := strings.Repeat("0", len(commit)) // 沒有時一併移除
+	if seen := overlay(to, waiting); !maps.Equal(seen, to) {
+		if record, err = r.commitTree(seen, "munin: 尚未套用的變更", commit); err != nil {
+			return err
+		}
+	}
 	// 索引過時會讓使用者之後的手動提交還原其他設備的修改，因此先更新索引，失敗時再還原。
 	if err := r.updateIndex(from, to); err != nil {
 		return err
 	}
-	if old == "" {
-		old = strings.Repeat("0", len(commit))
+	// 兩者一起更新，中斷時不會只剩其中一個。
+	refs := "update " + receivedRef + " " + record + "\n"
+	if commit != old {
+		refs += "update HEAD " + commit + " " + cmp.Or(old, strings.Repeat("0", len(commit))) + "\n"
 	}
-	if _, err := r.run(nil, "update-ref", "-m", "munin", "HEAD", commit, old); err != nil {
+	if _, err := r.run([]byte(refs), "update-ref", "-m", "munin", "--stdin"); err != nil {
 		return errors.Join(err, r.updateIndex(to, from))
 	}
 	return nil

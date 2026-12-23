@@ -636,6 +636,9 @@ func (s *settingsCenter) printHealth(h health) {
 	if !h.sync.Success.IsZero() {
 		remote += "。最近一次完成同步：" + localTime(h.sync.Success, "")
 	}
+	if h.sync.Fetched.After(h.sync.Success) {
+		remote += "。最近一次取得其他設備的內容：" + localTime(h.sync.Fetched, "")
+	}
 	if h.sync.Held > 0 {
 		remote += fmt.Sprintf("。%d 個檔案未納入同步，執行 munin memory-sync 查看原因", h.sync.Held)
 	}

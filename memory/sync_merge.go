@@ -19,6 +19,7 @@ import (
 const (
 	syncConflictSource = "sync:conflict"  // 同步產生的待確認條目以這個來源辨識
 	keySyncConflicts   = "sync_conflicts" // 設定與可攜需求中，未採用的另一方
+	deletedVersion     = "（已刪除）"          // 未採用的一方是刪除
 )
 
 // merged 是三方合併的結果。files 只列與 theirs 不同的檔案，nil 表示刪除。
@@ -601,6 +602,9 @@ func (m *fieldMerge) merge(at string, b, o, t *yaml.Node) *yaml.Node {
 	case sameNode(b, t):
 		return o
 	}
+	if at == keySyncConflicts { // 一方已全部處理完，仍逐項比較
+		o, t = cmp.Or(o, &yaml.Node{Kind: yaml.MappingNode}), cmp.Or(t, &yaml.Node{Kind: yaml.MappingNode})
+	}
 	join := func(name string) string { return strings.TrimPrefix(at+"."+name, ".") }
 	if o != nil && t != nil && o.Kind == yaml.MappingNode && t.Kind == yaml.MappingNode {
 		result := *t
@@ -653,7 +657,7 @@ func (m *fieldMerge) merge(at string, b, o, t *yaml.Node) *yaml.Node {
 		}
 	}
 	if loser == nil {
-		loser = scalar("（已刪除）")
+		loser = scalar(deletedVersion)
 	}
 	m.conflicts = append(m.conflicts, scalar(at), loser)
 	return winner

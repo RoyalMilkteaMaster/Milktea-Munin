@@ -202,7 +202,7 @@ func TestChangedRemoteAddressNeedsConfirmationAgain(t *testing.T) {
 	connectRemote(t, remote)
 	d.git(t, "remote", "set-url", "origin", other)
 	remember(t, exitOK, preference("新內容", "合成。")...)
-	wantContains(t, syncNow(t, exitNeedsConfirm), "尚未確認", other, "--remote origin --confirm")
+	wantContains(t, syncNow(t, exitNeedsConfirm), "尚未確認", `--remote "`+other+`" --confirm`)
 	d.git(t, "remote", "set-url", "origin", remote)
 	d.git(t, "remote", "set-url", "--push", "origin", other) // 取得與推送的位址不同
 	wantContains(t, syncNow(t, exitNeedsConfirm, "--remote", "origin", "--confirm"), "多個位址")

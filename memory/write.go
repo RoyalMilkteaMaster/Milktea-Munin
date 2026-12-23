@@ -665,7 +665,7 @@ func (r *WriteRequest) validate() error {
 		return InvalidInput("時間格式為 YYYY-MM-DD")
 	}
 	for _, source := range e.Sources {
-		if kind, id, _ := strings.Cut(source, ":"); strings.TrimSpace(kind) == "" || strings.TrimSpace(id) == "" {
+		if !validSource(source) {
 			return InvalidInput(fmt.Sprintf("來源 %q 的格式須為 類型:識別", source))
 		}
 	}
@@ -774,6 +774,11 @@ func (r *WriteRequest) defaultSource() string {
 		kind = "user:"
 	}
 	return kind + r.Now.Format(time.DateOnly)
+}
+
+func validSource(source string) bool {
+	kind, id, _ := strings.Cut(source, ":")
+	return strings.TrimSpace(kind) != "" && strings.TrimSpace(id) != ""
 }
 
 func withoutBlank(list []string) (kept []string) {
