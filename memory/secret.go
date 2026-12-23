@@ -38,8 +38,8 @@ const (
 	// secretSuffix 是不改變標示詞意義的後綴：複數、「碼」、編號與括號內的補充。
 	secretSuffix = `s?(?:\s*[碼码值])?(?:\s*\d+)?(?:\s*[(\[【][^()\[\]【】\n]{0,40}[)\]】])?`
 
-	closing = `[\s"'` + "`" + `*_~\\)\]>」』”’]*`     // 標示詞與符號之間的引號、括號與 Markdown 標記
-	opening = `[\s"'` + "`" + `*_~\\(\[<「『【“‘|>-]*` // 符號與值之間的
+	closing = `[\s"'` + "`" + `*_~\\>\p{Pe}\p{Pf}\p{Pi}]*`    // 標示詞與符號之間的引號、括號與 Markdown 標記
+	opening = `[\s"'` + "`" + `*_~\\<|>\p{Ps}\p{Pi}\p{Pf}-]*` // 符號與值之間的
 	assign  = `(?:[:=]+>?|-+>|[→⇒➜])`
 	value   = `[^\s"'` + "`" + `*_~\\()\[\]<>「」『』【】“”‘’|,，.。;；、-]`
 )
@@ -51,7 +51,32 @@ var pemStart = regexp.MustCompile(`(?i)-----BEGIN`)
 
 func hasPEM(text string) bool { return pemStart.MatchString(normalizeWidth(text)) }
 
+// untilPEM 保留到起始標記所在的那一行。標記留著，內容才仍會被判為含憑證。
+func untilPEM(text string) string {
+	end := 0
+	for line := range strings.Lines(text) {
+		if end += len(line); hasPEM(line) {
+			break
+		}
+	}
+	return text[:end]
+}
+
+const maskedReason = "有內容在私鑰等 PEM 的起始標記之後，任何參數都不能放行，未提供。請告知使用者自行開啟檔案移除，不要代為開啟或轉述"
+
 const rewordAdvice = "若是憑證請移除。若只是說明文字，請拿掉標示詞後面的冒號、等號、箭頭，或「是、為、is」等連接詞，再執行一次"
+
+// mark 是一個標點或包裝字元。固定格式的開頭與值可以分別被任何標點包住，因此以 Unicode 類別忽略，不列舉。
+// markGap 是開頭與值之間可以忽略的標點，兩邊都有標點時中間也可以有空白。
+const (
+	mark    = `[\p{P}\p{S}]`
+	markGap = `(?:` + mark + `*|` + mark + `+\s+` + mark + `+)`
+)
+
+// bearerGap 是 Bearer 與值之間可以忽略的部分：空白與兩側的標點、指定值的符號與連接詞，或只有標點。
+// 只隔一個用來連接名稱或並列的標點時不算，例如 bearer_v2、Bearer/OAuth2。空白後面單獨的「-」是清單項目，也不算。
+const bearerGap = `(?:` + mark + `*(?:[^\P{P}-]|[\s\p{S}])*(?:\s` + mark + `*|(?:` + assign + `|is|are|was|是|為|为)(?:\s|` + mark + `)*)` +
+	`|[^\P{P}\p{Pc}\p{Pd}/.,;?#&@、。]|\p{S}|` + mark + `{2,})`
 
 // mixed 是大小寫或數字與字母夾雜之處。隨機值到處都有，一般字詞很少，用來認出被「-」「_」隔開而沒有連續長字串的值。
 const mixed = `(?:\d[a-z]|(?-i:[a-z][A-Z]))`
@@ -60,13 +85,16 @@ const mixed = `(?:\d[a-z]|(?-i:[a-z][A-Z]))`
 // 開頭之後須有夠長的連續英數字或像隨機值，npm_config_userconfig、sk-learn-tutorials 這類由一般字詞組成的名稱不算。
 // glpat- 的值只有 20 字元，AIza 的值常含「-」「_」，因此條件較嚴。路徑整理會把網址的「//」變成「/」，因此不限斜線數量。sk- 見 skKey。
 // 開頭前面不能是英數字。「_」可能是 Markdown 標記，\b 會把它當成同一個字詞，因此另外列出。
-var fixedCredential = regexp.MustCompile(`(?i)` + pemBlock + `|:/+[^/\s@]+:[^/\s@]*@|(?:\b|_)eyJ[\w-]{10,}\.` +
-	`|(?:\b|_)(?:(?:gh[pousr]_|github_pat_|glpat-|xox[abeprs]-)[\w-]*[a-z0-9]{16,}|(?:npm_|hf_|AKIA)[a-z0-9]{16,}` +
-	`|glpat-(?:[\w-]{10,}` + mixed + `|` + mixed + `[\w-]{10,})|(?-i:AIza)[\w-]{12,})` +
-	`|bearer` + closing + `(?:\s["'` + "`" + `*_~\\(\[<「『【“‘]*|(?:` + assign + `|is|are|was|是|為|为)` + opening + `)(?:\S*\d|[A-Za-z0-9._~+/=-]{16,})`)
+var fixedCredential = regexp.MustCompile(`(?i)` + pemBlock + `|:/+[^/\s@]+:[^/\s@]*@|(?:\b|_)(?:eyJ` + markGap + `[\w-]{10,}\.` +
+	`|(?:gh[pousr]_|github_pat_|glpat-|xox[abeprs]-)` + markGap + `[\w-]*[a-z0-9]{16,}|(?:npm_|hf_|AKIA)` + markGap + `[a-z0-9]{16,}` +
+	`|glpat-` + markGap + `(?:[\w-]{10,}` + mixed + `|` + mixed + `[\w-]{10,})|(?-i:AIza)` + markGap + `[\w-]{12,})` +
+	`|bearer` + bearerGap + `(?:\S*\d|[A-Za-z0-9._~+/=-]{16,})`)
 
-// skValue 是 sk- 開頭的值。第一組是前面的「_」，第三組是已知前段之後的部分。ant- 後面只認 api03 這類短代號，否則值的第一段會被當成前段。
-var skValue = regexp.MustCompile(`(?i)(?:\b|(_+))sk-((?:proj-|lf-|ant-[a-z]{1,8}\d{0,2}-)?([\w-]*))`)
+// skValue 是 sk- 開頭的值，依序為前面的「_」、標點、已知前段、標點與之後的部分。ant- 後面只認 api03 這類短代號，否則值的第一段會被當成前段。
+// 標點的規則同 markGap，但緊接著的「-」「_」是值的一部分。
+var skValue = regexp.MustCompile(`(?i)(?:\b|(_+))sk-` + skGap + `(proj-|lf-|ant-[a-z]{1,8}\d{0,2}-)?` + skGap + `([\w-]*)`)
+
+const skGap = `(` + mark + `+\s+` + mark + `+|(?:[^\P{P}_-]|\p{S})*)`
 
 var (
 	skShape = regexp.MustCompile(`(?i)\d|[a-z]{16}|[a-f]{8}(?:-[a-f]{4}){3}-[a-f]{12}`)
@@ -82,17 +110,24 @@ func skKey(text string) []int {
 		if m == nil {
 			return nil
 		}
-		value, rest := text[from+m[4]:from+m[5]], text[from+m[6]:from+m[7]]
+		rest := text[from+m[10] : from+m[11]]
 		if m[2] >= 0 { // 前後成對的「_」是 Markdown 標記，不算值的一部分
-			wrap := text[from+m[2] : from+m[3]]
-			value, rest = strings.TrimSuffix(value, wrap), strings.TrimSuffix(rest, wrap)
+			rest = strings.TrimSuffix(rest, text[from+m[2]:from+m[3]])
+		}
+		value := rest
+		if m[6] >= 0 {
+			value = text[from+m[6]:from+m[7]] + rest
 		}
 		single := strings.Trim(rest, "-_") // 不成對的標記也不分段
 		if len(rest) >= 12 && (skShape.MatchString(value) || len(value) >= 16 && skMixed.MatchString(value)) ||
 			len(single) >= 12 && !strings.ContainsAny(single, "-_") {
 			return []int{from + m[0], from + m[1]}
 		}
-		from += m[1]
+		if m[4] < m[5] || m[8] < m[9] { // 隔著標點的也可能是另一個金鑰，從它重新判斷
+			from += m[10]
+		} else {
+			from += m[1]
+		}
 	}
 }
 
@@ -157,7 +192,7 @@ func explicitSecret(text, next string) *SecretError {
 }
 
 // EnteredPath 將命令收到的路徑轉為完整路徑，所有會保存或用來衍生其他值的路徑都由此取得。
-// 整理會消去「..」與它前面的目錄，連結會隱藏實際位置，因此依序檢查收到的原值、整理後的路徑與解開連結後的位置。
+// 整理會消去「..」與它前面的目錄，連結會隱藏實際位置，因此依序檢查收到的原值、整理後的路徑、每一層連結的目標與解開連結後的位置。
 // 相對路徑以 base 為準，空字串表示目前的工作目錄，它同樣是輸入。next 是被拒時的下一步。
 // 回傳的路徑不解開連結，保存的才是使用者指定的名稱。
 func EnteredPath(base, path, next string) (string, error) {
@@ -177,16 +212,60 @@ func EnteredPath(base, path, next string) (string, error) {
 		path = base + string(filepath.Separator) + path
 	}
 	path = filepath.Clean(path)
-	real, err := filepath.EvalSymlinks(path)
-	if missing := (*fs.PathError)(nil); errors.As(err, &missing) {
-		real = missing.Path // 尚未建立或連結失效時，這是解開連結後缺少的位置
+	targets, unsure := followLinks(path)
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		targets = append(targets, real) // Windows 的短檔名在這裡還原
 	}
-	for _, at := range []string{path, real} {
+	for _, at := range append(targets, path) {
 		if err := explicitSecret(at, next); err != nil {
 			return "", err
 		}
 	}
-	return path, nil
+	return path, unsure
+}
+
+// followLinks 逐層解開 path 的連結，回傳每一層的目標與最後的位置，不存在的部分照樣保留。
+// 無法讀取、連結循環，或不存在的位置後面還有「..」時，不能確認指向哪裡，回傳錯誤與已讀到的目標。
+func followLinks(path string) (targets []string, err error) {
+	unsure := InvalidInput("無法確認路徑中的連結指向哪裡，未變更。請使用者檢查連結與讀取權限，或改用其他位置")
+	for range 255 {
+		link, rest, ok := firstLink(path)
+		if !ok {
+			return targets, unsure
+		}
+		if link == "" {
+			return append(targets, filepath.Clean(path)), nil
+		}
+		target, err := os.Readlink(link)
+		if err != nil {
+			return targets, unsure
+		}
+		targets = append(targets, target)
+		if !filepath.IsAbs(target) {
+			target = filepath.Dir(link) + string(filepath.Separator) + target
+		}
+		path = target + rest
+	}
+	return targets, unsure
+}
+
+// firstLink 找出完整路徑中最上層的連結與它後面的部分，沒有連結時為空字串。ok 為 false 表示不能確認。
+func firstLink(path string) (link, rest string, ok bool) {
+	for i := len(filepath.VolumeName(path)) + 1; i <= len(path); i++ {
+		if i < len(path) && !os.IsPathSeparator(path[i]) {
+			continue
+		}
+		info, err := os.Lstat(path[:i])
+		switch {
+		case errors.Is(err, fs.ErrNotExist): // 後面沒有可以讀取的連結
+			return "", "", !slices.Contains(strings.Split(filepath.ToSlash(path[i:]), "/"), "..")
+		case err != nil:
+			return "", "", false
+		case info.Mode()&fs.ModeSymlink != 0:
+			return path[:i], path[i:], true
+		}
+	}
+	return "", "", true
 }
 
 // Hidden 取代不能輸出的文字。
@@ -239,14 +318,14 @@ func MaskSecrets(text string) string {
 // Withheld 是不能輸出這筆內容的原因，可以輸出時為空字串。所有輸出條目內容的功能都以此判斷，不引用標題與正文。
 // 只套用一律拒絕的情況，提到標示詞的內容由各命令決定。
 func (e StoredEntry) Withheld() string {
+	if e.afterPEM {
+		return maskedReason
+	}
 	err := explicitSecret(strings.Join([]string{e.plain(), e.ID, e.Kind, e.Status, e.Level}, "\n"), "")
 	if err == nil {
 		err = explicitSecret(e.Path, "")
 	}
-	switch {
-	case e.afterPEM: // 識別也在標記之後，不列出
-		return "有內容在私鑰等 PEM 的起始標記之後，任何參數都不能放行，未提供。請告知使用者自行開啟檔案移除，不要代為開啟或轉述"
-	case err == nil:
+	if err == nil {
 		return ""
 	}
 	what := "有內容"

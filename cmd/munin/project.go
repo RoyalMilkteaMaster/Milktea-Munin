@@ -141,7 +141,11 @@ func printProject(w io.Writer, p *memory.Project) {
 		fmt.Fprintf(w, "位置：%s\n", p.Root)
 	}
 	if withheld != "" {
-		fmt.Fprintf(w, "概覽：%s\n版本：%s\n%s\n", p.Overview.Path, p.Overview.Version(), withheld)
+		fmt.Fprintf(w, "概覽：%s\n", p.Overview.Path)
+		if version := p.Overview.Version(); version != "" {
+			fmt.Fprintf(w, "版本：%s\n", version)
+		}
+		fmt.Fprintln(w, withheld)
 		return
 	}
 	fmt.Fprintf(w, "概覽：%s\n版本：%s\n%s\n", p.Overview.Path, p.Overview.Version(), p.Overview.Body)

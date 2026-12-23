@@ -156,7 +156,20 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 		sections := ParseDocument(data).sections
 		place := placeOf(file)
 		for _, section := range sections {
-			e := Entry{raw: section.raw, Status: place.Status, Level: place.Level, Scope: place.Scope, afterPEM: section.afterPEM}
+			if section.afterPEM { // 沒有種類與等級可以判斷，因此視為可能是必讀的紅燈
+				e := judge(file, Entry{Scope: section.scope, Status: "active"})
+				switch fits := match(e.Scope, q.Context, q.Domains); {
+				case e.deep() && !q.Deep || !relevant(name, e.Scope):
+				case fits == matchHidden:
+					withheld++
+					r.RulesMissing = r.RulesMissing || !e.deep()
+				default:
+					r.addGap(name, "可能有必讀的紅燈教訓未提供，"+maskedReason)
+					r.RulesMissing = r.RulesMissing || !e.deep()
+				}
+				continue
+			}
+			e := Entry{raw: section.raw, Status: place.Status, Level: place.Level, Scope: place.Scope}
 			switch {
 			case section.broken:
 				if relevant(name, place.Scope) {
@@ -167,7 +180,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				e = *section.entry
 			default:
 				depth := 0
-				depth, e.Title, e.Body = handwritten(section.raw)
+				depth, e.Title, e.Body = handwritten(untilPEM(section.raw))
 				// 只有檔案標題時沒有內容，但整個教訓檔只有一行標題時，標題就是教訓。
 				if e.Body == "" && (e.Title == "" || depth == 1 && (place.Kind != "lesson" || len(sections) > 1)) {
 					continue
@@ -185,8 +198,6 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				continue
 			}
 			switch {
-			case e.unclear == unclearStatus && e.afterPEM: // 標題與識別也不提供
-				problem(name, "條目的狀態無法辨識，未當成有效內容")
 			case e.unclear == unclearStatus:
 				problem(name, "條目的狀態無法辨識，未當成有效內容："+cmp.Or(e.Title, e.ID))
 			case e.deep(): // 不是有效內容，種類與等級不影響現在的規則

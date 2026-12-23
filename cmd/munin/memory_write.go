@@ -130,7 +130,7 @@ func runMemoryPending(args []string, stdout, stderr io.Writer) int {
 		return writeFailure(err, stdout, stderr)
 	}
 	if named {
-		pending = slices.DeleteFunc(pending, func(p memory.PendingEntry) bool { return p.Proposal.ID != d.ID })
+		pending = slices.DeleteFunc(pending, func(p memory.PendingEntry) bool { return p.Proposal.ID != d.ID && p.Proposal.ID != "" })
 	}
 	fmt.Fprintf(stdout, "待確認：%d 項\n", len(pending))
 	for _, p := range pending {
@@ -237,6 +237,11 @@ func printBothSides(w io.Writer, current, proposal *memory.StoredEntry, currentO
 		unclear = printEntry(w, "現值", current, currentOK)
 	}
 	unclear = printEntry(w, "待確認內容", proposal, proposalOK) || unclear
+	refused := memory.CheckAccept(current, proposal) != nil
+	if refused && proposal.ID == "" {
+		fmt.Fprintln(w, "其中可能有待確認內容。檔案內的標記移除以前不能採用，也不能以命令捨棄。")
+		return
+	}
 	if proposal.ID == "" {
 		fmt.Fprintln(w, "使用者確認後，以相同參數加上 --confirm 執行。")
 		return
@@ -253,7 +258,7 @@ func printBothSides(w io.Writer, current, proposal *memory.StoredEntry, currentO
 	if current != nil {
 		both += " --current " + current.Version()
 	}
-	if memory.CheckAccept(current, proposal) != nil {
+	if refused {
 		fmt.Fprintf(w, "檔案內的標記移除以前不能採用。使用者決定捨棄時執行下列命令，並加上這次對話的存取情境參數：\n  捨棄：%s --discard\n", base)
 	} else {
 		fmt.Fprintf(w, "使用者決定後執行其中一項，並加上這次對話的存取情境參數：\n  採用：%s --accept\n  捨棄：%s --discard\n", both, base)

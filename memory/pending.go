@@ -2,6 +2,7 @@ package memory
 
 import (
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -12,6 +13,7 @@ type PendingEntry struct {
 }
 
 // Pending 列出目前對話可讀的待確認內容，不變更任何資料。
+// PEM 起始標記之後可能還有候選，無法得知有幾筆，因此每個檔案列為一項，只有位置。
 func Pending(runtimeRoot string, c Context) ([]PendingEntry, error) {
 	_, dataRoot, err := openLibrary(runtimeRoot)
 	if err != nil {
@@ -24,7 +26,7 @@ func Pending(runtimeRoot string, c Context) ([]PendingEntry, error) {
 	if err := w.access.Check(Read, Resource{}); err != nil {
 		return nil, err
 	}
-	if w.entries, w.broken, err = loadEntries(dataRoot); err != nil {
+	if w.entries, w.broken, w.masked, err = loadEntries(dataRoot); err != nil {
 		return nil, err
 	}
 	var pending []PendingEntry
@@ -32,6 +34,9 @@ func Pending(runtimeRoot string, c Context) ([]PendingEntry, error) {
 		if e.Status == "pending" && w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
 			pending = append(pending, PendingEntry{e, w.currentOf(e)})
 		}
+	}
+	for _, path := range w.maskedFiles() {
+		pending = append(pending, PendingEntry{Proposal: maskedIn(path)})
 	}
 	return pending, nil
 }
@@ -89,13 +94,15 @@ func Decide(d Decision) (*WriteResult, error) {
 	if current != nil {
 		currentVersion = current.Version()
 	}
-	if d.Seen != proposal.Version() || d.Accept && d.Current != currentVersion {
-		return &WriteResult{State: Undecided, Reason: "內容與所見的版本不同，尚未執行決定", Current: current, Proposal: proposal, Remote: w.remote(proposal.Path, false)}, nil
-	}
 	if d.Accept {
 		if err := CheckAccept(current, proposal); err != nil {
 			return nil, err
 		}
+	}
+	if d.Seen != proposal.Version() || d.Accept && d.Current != currentVersion {
+		return &WriteResult{State: Undecided, Reason: "內容與所見的版本不同，尚未執行決定", Current: current, Proposal: proposal, Remote: w.remote(proposal.Path, false)}, nil
+	}
+	if d.Accept {
 		if err := explicitSecret(proposal.plain(), acceptNext); err != nil {
 			return nil, err
 		}
@@ -134,6 +141,7 @@ func Decide(d Decision) (*WriteResult, error) {
 }
 
 // currentOf 找出採用後會更新的現值。候選保存之後才出現的同主題內容也算。
+// 指定的現值不在，而有檔案含起始標記之後的內容時，它可能就在其中，因此只回傳位置，見 CheckAccept。
 func (w *writer) currentOf(proposal StoredEntry) *StoredEntry {
 	if proposal.Replaces == "" {
 		return w.find(proposal.Entry, proposal.Path, w.isPrivate(proposal.Path), sameTopic)
@@ -141,6 +149,10 @@ func (w *writer) currentOf(proposal StoredEntry) *StoredEntry {
 	i := slices.IndexFunc(w.entries, func(e StoredEntry) bool {
 		return e.ID == proposal.Replaces && !e.deep() && e.Kind == proposal.Kind && sameScope(e.Entry, proposal.Entry)
 	})
+	if files := w.maskedFiles(); i < 0 && len(files) > 0 {
+		e := maskedIn(strings.Join(files, "、"))
+		return &e
+	}
 	if i < 0 || w.access.Check(Read, Resource{Path: w.entries[i].Path, Scope: w.entries[i].Scope}) != nil {
 		return nil
 	}

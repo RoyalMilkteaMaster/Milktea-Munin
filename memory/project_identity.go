@@ -123,6 +123,10 @@ func identifyProject(runtimeRoot, dir string) (*Project, error) {
 	current := p.evidence()
 	var matches []string
 	for _, o := range overviews {
+		if o.afterPEM {
+			p.Candidates = append(p.Candidates, "概覽在檔案內 PEM 的起始標記之後，不能排除是同一專案，請使用者自行開啟檔案移除："+o.Path)
+			continue
+		}
 		id := projectOf(o.Entry)
 		reason := ""
 		evidence := compareEvidence(o.Sources, current)
@@ -429,6 +433,7 @@ func overlaps(a, b []string) bool {
 }
 
 // loadOverviews 讀取共用與本機限定的概覽，檔案的列舉與判定都和 ReadMemory 相同。
+// 概覽在 PEM 起始標記之後時只有檔案位置，歸屬由檔名而來，只供說明與拒絕寫入。
 // broken 是含有無法解析註解、不是 UTF-8 文字、無法讀取或連到不供讀取位置的檔案與目錄。
 func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err error) {
 	dirs := []string{"project-overviews", "private/project-overviews"}
@@ -456,11 +461,17 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 		if err != nil {
 			continue
 		}
+		count := len(overviews)
 		for _, e := range doc.Entries() {
 			e.Kind = judge(file, e).Kind
 			if e.Kind == "overview" && projectOf(e) != "" {
 				overviews = append(overviews, Overview{e, full(file.name)})
 			}
+		}
+		if len(overviews) == count && doc.masked() { // 檔案內已有可讀的概覽時，不當成同一專案的第二份
+			e := placeOf(file)
+			e.afterPEM = true
+			overviews = append(overviews, Overview{e, full(file.name)})
 		}
 	}
 	return overviews, broken, nil

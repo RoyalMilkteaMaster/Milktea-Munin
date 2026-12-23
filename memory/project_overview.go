@@ -350,9 +350,6 @@ func prepareDaily(dataRoot, overview, id, title, progress string, now time.Time)
 	}
 	for _, e := range doc.Entries() {
 		if e = judge(file, e); e.Kind == "daily" && !e.deep() && len(e.Scope) == 1 && projectOf(e) == id {
-			if e.afterPEM {
-				return nil, maskedError(path)
-			}
 			entry = e
 			break
 		}

@@ -46,7 +46,7 @@ type Entry struct {
 
 	past     bool   // 位於歷史目錄，由 judge 判定
 	unclear  string // judge 無法辨識的欄位
-	afterPEM bool   // 正文位於同一檔案的私鑰起始標記之後，見 ParseDocument
+	afterPEM bool   // 代表一個檔案中起始標記之後的內容，只有位置，見 maskedIn
 }
 
 // Version 回傳讀取當時的版本，之後修改欄位不影響結果。不是由檔案讀出的條目為空字串。
@@ -63,12 +63,14 @@ type Document struct{ sections []section }
 
 type section struct {
 	raw      string
-	entry    *Entry // nil 表示使用者手寫內容
-	broken   bool   // 有 munin 註解但無法解析，視同手寫內容保留
-	afterPEM bool   // 位於私鑰起始標記之後
+	entry    *Entry   // nil 表示使用者手寫內容，或在起始標記之後
+	broken   bool     // 有 munin 註解但無法解析，視同手寫內容保留
+	afterPEM bool     // 位於私鑰起始標記之後，標記在條目的標題或註解時也算
+	scope    []string // 起始標記之後的條目只留下範圍，供核對授權，不輸出也不比對內容
 }
 
 // ParseDocument 將檔案切成手寫內容與條目，不會失敗。
+// 起始標記之後的條目在這裡就移除，之後的比對、去重與輸出都拿不到，只有原文為了保留檔案而留著。
 func ParseDocument(data []byte) *Document {
 	doc := &Document{}
 	text := string(data)
@@ -91,11 +93,10 @@ func ParseDocument(data []byte) *Document {
 	found := false
 	for i := range doc.sections {
 		s := &doc.sections[i]
-		if s.entry != nil {
-			found = found || s.entry.afterPEM // 標記在標題或註解時，這一筆的正文也在標記之後
-			s.entry.afterPEM = found
+		found = found || s.afterPEM
+		if s.afterPEM = found; found && s.entry != nil {
+			s.scope, s.entry = s.entry.Scope, nil
 		}
-		s.afterPEM = found
 		found = found || hasPEM(s.raw)
 	}
 	return doc
@@ -110,6 +111,8 @@ func (d *Document) add(raw string) {
 	if comment := commentAfter(lines, 0); isHeading(lines[0]) && strings.HasPrefix(comment, commentStart) {
 		s.entry = parseEntry(raw, lines[0], comment)
 		s.broken = s.entry == nil
+		head, _, _ := strings.Cut(raw, comment)
+		s.afterPEM = hasPEM(head + comment)
 	}
 	d.sections = append(d.sections, s)
 }
@@ -124,8 +127,7 @@ func parseEntry(raw, heading, comment string) *Entry {
 		delete(e.extra, key)
 	}
 	_, body, _ := strings.Cut(raw, comment)
-	e.Body = strings.Trim(toLF(body), blank)
-	e.afterPEM = hasPEM(raw[:len(raw)-len(body)])
+	e.Body = strings.Trim(toLF(untilPEM(body)), blank)
 	return e
 }
 
@@ -162,7 +164,18 @@ func nextFence(open, line string) string {
 
 func toLF(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
 
-// Entries 依檔案順序回傳所有條目的副本。
+// readable 是起始標記之前的段落。
+func (d *Document) readable() []section {
+	if i := slices.IndexFunc(d.sections, func(s section) bool { return s.afterPEM }); i >= 0 {
+		return d.sections[:i]
+	}
+	return d.sections
+}
+
+// masked 表示檔案有起始標記之後的內容。
+func (d *Document) masked() bool { return len(d.readable()) < len(d.sections) }
+
+// Entries 依檔案順序回傳所有條目的副本，不含起始標記之後的內容。
 func (d *Document) Entries() []Entry {
 	var entries []Entry
 	for _, s := range d.sections {
@@ -231,9 +244,6 @@ func (d *Document) Remove(id string) {
 // markdown 產生條目文字，並確認重新讀取後仍是同一筆且不影響後面的內容。
 // 所有條目寫入都經過這裡，因此在此拒絕明確的憑證，寫入功能不需各自檢查。待確認的情況由各命令詢問。
 func (e Entry) markdown() (string, error) {
-	if e.afterPEM { // 由被遮蔽的條目改寫而來，寫到別處就會變成可以讀取
-		return "", errors.New("這筆內容在原檔案 PEM 的起始標記之後，讀取不提供，也不能沿用，未變更。請使用者自行開啟檔案移除")
-	}
 	if e.Scope == nil {
 		e.Scope = []string{}
 	}
@@ -354,6 +364,9 @@ func prepareEdit(dataRoot, path string, edit func(*Document) error) (write func(
 	}, nil
 }
 
+// maskedIn 代表檔案中起始標記之後的內容。內容不能讀取，因此只有位置。
+func maskedIn(path string) StoredEntry { return StoredEntry{Entry{afterPEM: true}, path} }
+
 // maskedError 表示寫入會用到起始標記之後的內容。不寫出憑證的標示詞，否則整段訊息不顯示。
 func maskedError(path string) error {
 	return fmt.Errorf("檔案內有 PEM 的起始標記，讀取不提供標記之後的內容，未變更。請使用者自行開啟檔案移除：%s", path)
@@ -366,7 +379,7 @@ func checkPEM(path string, before, after *Document) error {
 		i := slices.IndexFunc(before.sections, func(old section) bool {
 			return strings.TrimRight(old.raw, blank) == strings.TrimRight(s.raw, blank)
 		})
-		if s.entry != nil && s.afterPEM && i < 0 || !s.afterPEM && i >= 0 && before.sections[i].afterPEM {
+		if s.afterPEM && i < 0 || !s.afterPEM && i >= 0 && before.sections[i].afterPEM {
 			return maskedError(path)
 		}
 	}
