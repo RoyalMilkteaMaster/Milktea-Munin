@@ -99,6 +99,7 @@ func runProjectUpdate(args []string, stdout, stderr io.Writer) int {
 func projectFailure(err error, p *memory.Project, stdout, stderr io.Writer) int {
 	var question *memory.NeedsConfirmation
 	var invalid memory.InvalidInput
+	var secret *memory.SecretError
 	switch {
 	case errors.As(err, &question):
 		fmt.Fprintf(stdout, "需要確認，尚未變更任何資料\n%s\n", question.Question)
@@ -109,8 +110,11 @@ func projectFailure(err error, p *memory.Project, stdout, stderr io.Writer) int 
 			printProject(stdout, p)
 		}
 		return exitNeedsConfirm
+	case errors.As(err, &secret):
+		fmt.Fprintf(stderr, "輸入不符，未變更：%v\n這次輸入沒有憑證時，它在既有概覽或當日摘要中：以新內容取代概覽的該欄位，或由使用者自行開啟檔案移除。\n", err)
+		return exitUsage
 	case errors.As(err, &invalid):
-		fmt.Fprintln(stderr, "輸入不符，未變更：", err)
+		fmt.Fprintln(stderr, "輸入不符，未變更：", visible(err.Error(), true))
 		return exitUsage
 	}
 	fmt.Fprintln(stderr, "失敗：", err)
@@ -122,11 +126,20 @@ func printProject(w io.Writer, p *memory.Project) {
 		fmt.Fprintf(w, "專案：%s（%s）\n位置：%s\n概覽：尚未建立\n", p.Name, p.ID, p.Root)
 		return
 	}
-	fmt.Fprintf(w, "專案：%s（%s）\n", p.Overview.Title, p.ID)
+	withheld := p.Overview.Withheld()
+	if withheld == "" {
+		fmt.Fprintf(w, "專案：%s（%s）\n", p.Overview.Title, p.ID)
+	} else {
+		fmt.Fprintf(w, "專案：%s\n", visible(p.ID, true))
+	}
 	if p.Root == "" {
 		fmt.Fprintln(w, "位置：此電腦找不到，在專案目錄執行 munin project-update 可重新連接")
 	} else {
 		fmt.Fprintf(w, "位置：%s\n", p.Root)
+	}
+	if withheld != "" {
+		fmt.Fprintf(w, "概覽：%s\n版本：%s\n%s\n", visible(p.Overview.Path, true), p.Overview.Version(), withheld)
+		return
 	}
 	fmt.Fprintf(w, "概覽：%s\n版本：%s\n%s\n", p.Overview.Path, p.Overview.Version(), p.Overview.Body)
 	fmt.Fprintln(w, "來源（技術細節與正式決策以原專案文件為準）：")

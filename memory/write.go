@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Basis 是呼叫端標明的寫入依據。核心不判讀內容，寒暄與一次性細節由呼叫端略過。
@@ -141,7 +142,7 @@ func (w *writer) add(r WriteRequest, policy WritePolicy) (*WriteResult, error) {
 	// 先看同範圍的現值，沒有時才看較廣的範圍。較廣的現值互相不同時，無法確定哪一筆適用，仍另外保存。
 	topic := w.find(next, path, r.Private, sameTopic)
 	same := topic
-	if topic == nil && w.find(next, path, r.Private, func(e, next Entry) bool { return covers(e, next) && !sameValue(e, next) }) == nil {
+	if topic == nil && w.find(next, path, r.Private, func(e, next StoredEntry) bool { return covers(e, next) && !sameValue(e.Entry, next.Entry) }) == nil {
 		same = w.find(next, path, r.Private, covers)
 	}
 	if same != nil && sameValue(same.Entry, next) {
@@ -180,7 +181,7 @@ func (w *writer) add(r WriteRequest, policy WritePolicy) (*WriteResult, error) {
 		if other := w.find(next, path, !r.Private, sameTopic); other != nil && !sameValue(other.Entry, next) {
 			return ask("另一個保存位置已有同主題的不同內容。要改變現值請更正那一筆，確定兩者並存才另外保存", other)
 		}
-		if similar := w.find(next, path, r.Private, func(e, next Entry) bool { return e.Body == next.Body && narrower(next.Scope, e.Scope) }); similar != nil && !sameText(similar.Title, next.Title) {
+		if similar := w.find(next, path, r.Private, func(e, next StoredEntry) bool { return e.Body == next.Body && narrower(next.Scope, e.Scope) }); similar != nil && !sameText(similar.Title, next.Title) {
 			return ask("已有正文相同但標題不同的一筆。同一件事不必再存，確定是另一件事才另外保存", similar)
 		}
 		if w.handwritten(path, next.Title) {
@@ -304,34 +305,38 @@ func openWriter(runtimeRoot string, c Context) (w *writer, unlock func(), err er
 	return w, unlock, nil
 }
 
-// loadEntries 讀取記憶庫的所有條目，broken 是含有無法解析註解，或經連結指向記憶庫以外而未讀取的檔案。
+// loadEntries 讀取記憶庫的所有條目，broken 是含有無法解析註解，或經連結指向不供讀取的位置而未讀取的檔案。
+// 哪些位置算記憶、哪些已封存，與 ReadMemory 一致，否則會以對話讀不到的內容當成現值。
 // shortcut: 每次寫入都讀取整個記憶庫，條目多到寫入變慢時再加上可重建的索引。
 func loadEntries(dataRoot string) (entries []StoredEntry, broken []string, err error) {
 	root := realPath(dataRoot) // WalkDir 不進入本身是連結的起點
 	seen := map[string]bool{}
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		switch {
-		case err != nil:
-			return err
-		case d.IsDir() && d.Name() == ".git":
-			return filepath.SkipDir
-		case d.IsDir() || filepath.Ext(path) != ".md":
-			return nil
-		}
-		real := realPath(path)
-		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() || seen[real] {
-			return nil // 失效的連結、連到目錄的連結，或已由另一個路徑讀過
-		}
-		seen[real] = true
-		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
 		}
-		if !contains(root, real) {
+		rel, err := filepath.Rel(root, path)
+		switch {
+		case err != nil:
+			return err
+		case d.IsDir() && neverRead(filepath.ToSlash(rel)):
+			return filepath.SkipDir
+		case d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".md") || neverRead(filepath.ToSlash(rel)):
+			return nil
+		}
+		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+			return nil // 失效的連結，或連到目錄的連結
+		}
+		real, ok := insideLibrary(root, path)
+		if !ok {
 			broken = append(broken, rel)
 			return nil
 		}
-		data, err := os.ReadFile(real) // 讀取核對過的實際位置
+		if seen[real] || retired(rel) && !retired(real) {
+			return nil // 已由另一個路徑讀過，或封存目錄內指向有效檔案的連結，原檔會另外讀到
+		}
+		seen[real] = true
+		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(real))) // 讀取核對過的實際位置
 		if err != nil {
 			return err
 		}
@@ -340,11 +345,21 @@ func loadEntries(dataRoot string) (entries []StoredEntry, broken []string, err e
 			broken = append(broken, rel)
 		}
 		for _, e := range doc.Entries() {
+			e.Kind, e.Level, e.Status = foldTag(e.Kind), foldTag(e.Level), foldTag(e.Status)
+			if retired(real) {
+				e.Status = "archived"
+			}
 			entries = append(entries, StoredEntry{e, rel})
 		}
 		return nil
 	})
 	return entries, broken, err
+}
+
+// retired 表示位置在 archive/ 或 history/，其中的條目不是現值。
+func retired(rel string) bool {
+	place := locate(filepath.ToSlash(rel))
+	return place.Status == "archived" || place.Kind == "history"
 }
 
 // byID 找出使用中的條目。
@@ -361,7 +376,7 @@ func (w *writer) byID(id string) (*StoredEntry, error) {
 	}
 	switch {
 	case found == nil && len(w.broken) > 0:
-		return nil, InvalidInput(fmt.Sprintf("找不到條目 %s。下列檔案含無法解析的註解，或指向記憶庫以外，請先檢查：%s", id, strings.Join(w.broken, "、")))
+		return nil, InvalidInput(fmt.Sprintf("找不到條目 %s。下列檔案含無法解析的註解，或經連結指向記憶庫以外等不供讀取的位置，請先檢查：%s", id, strings.Join(w.broken, "、")))
 	case found == nil:
 		return nil, InvalidInput(fmt.Sprintf("找不到條目 %s，可能已被移除。要重新保存請省略識別", id))
 	}
@@ -369,10 +384,11 @@ func (w *writer) byID(id string) (*StoredEntry, error) {
 }
 
 // find 在可同步或本機限定的可讀有效條目裡，找第一筆相符的其他條目。path 是 next 的位置。
-func (w *writer) find(next Entry, path string, private bool, match func(existing, next Entry) bool) *StoredEntry {
+func (w *writer) find(next Entry, path string, private bool, match func(existing, next StoredEntry) bool) *StoredEntry {
+	at := StoredEntry{next, path}
 	for i, e := range w.entries {
 		if e.Status == "active" && e.Kind == next.Kind && e.ID != next.ID && w.isPrivate(e.Path) == private &&
-			sameDay(e, path) && match(e.Entry, next) &&
+			e.day() == at.day() && match(e, at) &&
 			w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
 			return &w.entries[i]
 		}
@@ -380,9 +396,18 @@ func (w *writer) find(next Entry, path string, private bool, match func(existing
 	return nil
 }
 
-// sameDay 讓每日摘要只與同一天的檔案比對，其他種類不受限制。
-func sameDay(e StoredEntry, path string) bool {
-	return e.Kind != "daily" || filepath.Base(e.Path) == filepath.Base(path)
+// day 是每日摘要的日期檔名，只與同一天的內容比對。其他種類為空字串。
+func (e StoredEntry) day() string {
+	if e.Kind != "daily" {
+		return ""
+	}
+	return filepath.Base(e.Path)
+}
+
+// topic 相同表示種類、標題與適用範圍都相同，每日摘要另須為同一天。
+// 讀取的「本機限定優先」與寫入的現值、衝突都以此判斷。
+func (e StoredEntry) topic() string {
+	return strings.Join(append([]string{e.Kind, e.day(), foldText(e.Title)}, scopeTags(e.Scope)...), "\n")
 }
 
 // sameValue 表示使用者看得到的內容相同。呼叫端沒有指明日期時不比對日期。
@@ -394,18 +419,36 @@ func sameValue(e, next Entry) bool {
 }
 
 // covers 表示 e 是同一主題，且範圍與 next 相同或更廣。
-func covers(e, next Entry) bool {
+func covers(e, next StoredEntry) bool {
 	return sameText(e.Title, next.Title) && narrower(next.Scope, e.Scope)
 }
 
-func sameTopic(e, next Entry) bool {
-	return sameText(e.Title, next.Title) && sameScope(e, next)
+func sameTopic(a, b StoredEntry) bool { return a.topic() == b.topic() }
+
+func sameScope(a, b Entry) bool { return slices.Equal(scopeTags(a.Scope), scopeTags(b.Scope)) }
+
+// scopeTags 是可直接比較的適用範圍。全域不構成限制，因此略去。
+func scopeTags(scope []string) []string {
+	var tags []string
+	for _, tag := range scope {
+		if tag = canonicalTag(tag); !strings.HasPrefix(tag, "global:") {
+			tags = append(tags, tag)
+		}
+	}
+	slices.Sort(tags)
+	return slices.Compact(tags)
 }
 
-func sameScope(a, b Entry) bool { return narrower(a.Scope, b.Scope) && narrower(b.Scope, a.Scope) }
+func sameText(a, b string) bool { return foldText(a) == foldText(b) }
 
-func sameText(a, b string) bool {
-	return strings.EqualFold(strings.Join(strings.Fields(a), " "), strings.Join(strings.Fields(b), " "))
+// foldText 不分大小寫與空白寬度。結果與 strings.EqualFold 一致，strings.ToLower 會漏掉 Σ 與 ς 這類對應。
+func foldText(s string) string {
+	return strings.Map(func(c rune) rune {
+		for next := unicode.SimpleFold(c); next > c; next = unicode.SimpleFold(c) {
+			c = next
+		}
+		return c
+	}, strings.Join(strings.Fields(s), " "))
 }
 
 // sameContent 比對使用者看得到的內容，不含來源與狀態。
@@ -450,8 +493,8 @@ func (w *writer) undecided(reason string, next Entry, target *StoredEntry, path 
 		return result, nil
 	}
 	for i, e := range w.entries {
-		if e.Status == "pending" && e.Kind == next.Kind && e.Replaces == next.Replaces && sameTopic(e.Entry, next) && sameContent(e.Entry, next) &&
-			len(missingSources(e.Sources, next.Sources)) == 0 && sameDay(e, path) && w.isPrivate(e.Path) == w.isPrivate(path) {
+		if e.Status == "pending" && e.Replaces == next.Replaces && sameTopic(e, StoredEntry{next, path}) && sameContent(e.Entry, next) &&
+			len(missingSources(e.Sources, next.Sources)) == 0 && w.isPrivate(e.Path) == w.isPrivate(path) {
 			result.Proposal = &w.entries[i]
 			return result, nil
 		}
@@ -509,7 +552,7 @@ func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResul
 	}
 	settle := func(doc *Document) error {
 		for _, e := range doc.Entries() {
-			if e.Status == "pending" && e.ID != next.ID && e.Kind == next.Kind && sameContent(e, next) && sameTopic(e, next) &&
+			if e.Status == "pending" && e.ID != next.ID && sameContent(e, next) && sameTopic(StoredEntry{e, path}, StoredEntry{next, path}) &&
 				(e.Replaces == "" || e.Replaces == next.ID) && len(missingSources(next.Sources, e.Sources)) == 0 {
 				doc.Remove(e.ID)
 			}
@@ -770,6 +813,10 @@ func (e Entry) plain() string {
 // 拒絕會破壞檔案結構的內容與憑證，並避免把這台電腦的路徑寫進可同步的檔案。
 func (w *writer) checkContent(e Entry, path string) error {
 	text, err := e.markdown() // 檢查實際會寫入的全文，包含不認得的欄位
+	var secret *SecretError
+	if errors.As(err, &secret) {
+		return err
+	}
 	if err != nil {
 		return InvalidInput(err.Error())
 	}

@@ -38,7 +38,16 @@ const (
 	value   = `[^\s"'` + "`" + `*_~\\()\[\]<>「」『』【】“”‘’|,，.。;；、-]`
 )
 
-const rewordAdvice = "若是憑證請移除。若只是說明文字，請拿掉標示詞後面的冒號、等號、箭頭，或「是、為、is」等連接詞，再執行一次，之後可由使用者以 --not-secret 確認"
+const rewordAdvice = "若是憑證請移除。若只是說明文字，請拿掉標示詞後面的冒號、等號、箭頭，或「是、為、is」等連接詞，再執行一次"
+
+// fixedCredential 是不需標示詞就能認出的格式，記憶與可攜需求共用這一份。
+// npm_ 與 hf_ 後面要求較長，避免誤判 npm_config_cache 這類設定名稱。
+var fixedCredential = regexp.MustCompile(`(?i)-----BEGIN|://[^/\s@]+:[^/\s@]*@|\beyJ[\w-]{10,}\.` +
+	`|\b(?:(?:gh[pousr]_|github_pat_|glpat-|xox[abeprs]-|sk-|AKIA|AIza)[\w-]{12,}|(?:npm_|hf_)[\w-]{16,})` +
+	`|bearer(?:\s+|` + closing + `(?:` + assign + `|is|are|was|是|為|为)` + opening + `)(?:\S*\d|[A-Za-z0-9._~+/=-]{16,})`)
+
+// HasFixedCredential 表示文字含固定格式的憑證，不含只靠標示詞判斷的情況。
+func HasFixedCredential(text string) bool { return fixedCredential.MatchString(normalizeWidth(text)) }
 
 // explicit 是一律拒絕的情況。有標示詞時，第一個群組是標示詞。
 // 拿掉連接符號後仍會成為 Bearer 固定格式的寫法列在第一項，避免給出行不通的改寫建議。
@@ -46,9 +55,7 @@ var explicit = []struct {
 	pattern      *regexp.Regexp
 	reason, next string
 }{
-	{regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|sk-|xox[abprs]-|AKIA|AIza)[A-Za-z0-9_-]{12,}|\beyJ[A-Za-z0-9_-]{10,}\.` +
-		`|://[^/\s:@]+:[^/\s@]+@|(?i:bearer(?:\s+|` + closing + `(?:` + assign + `|is|are|was|是|為|为)` + opening + `))(?:\S*\d|[A-Za-z0-9._~+/=-]{16,})`),
-		"內容符合私鑰、存取代碼、Bearer 或含密碼網址的固定格式", "請移除後再執行"},
+	{fixedCredential, "內容符合私鑰等 PEM 區塊、存取代碼、Bearer 或含密碼網址的固定格式", "請移除後再執行"},
 	{regexp.MustCompile(`(?i)(` + secretLabel + `)` + secretSuffix + closing + assign + opening + value),
 		"%s後面以冒號、等號或箭頭指定了值", rewordAdvice},
 	// 以文字連接時，值含數字或加上引號才算明確，例如「密碼是 123」。「是否」不是指定值。
@@ -65,6 +72,9 @@ var mentions = regexp.MustCompile(`(?i)(` + secretLabel + `)` +
 // notSecret 表示使用者本人看過這份文字並確認不是憑證，只影響後者。
 func CheckSecret(text string, notSecret bool) error {
 	if err := explicitSecret(text, ""); err != nil {
+		if err.Next == rewordAdvice {
+			err.Next += "，之後可由使用者以 --not-secret 確認"
+		}
 		return err
 	}
 	if words := SecretWords(text); words != "" && !notSecret {
@@ -74,7 +84,7 @@ func CheckSecret(text string, notSecret bool) error {
 }
 
 // explicitSecret 只檢查一律拒絕的情況。next 是下一步，空字串表示採用該情況的一般建議。
-func explicitSecret(text, next string) error {
+func explicitSecret(text, next string) *SecretError {
 	text = normalizeWidth(text)
 	for _, e := range explicit {
 		if m := e.pattern.FindStringSubmatch(text); m != nil {
@@ -88,6 +98,23 @@ func explicitSecret(text, next string) error {
 		}
 	}
 	return nil
+}
+
+// Withheld 是不能輸出這筆內容的原因，可以輸出時為空字串。所有輸出條目內容的功能都以此判斷，不引用標題與正文。
+// 只套用一律拒絕的情況，提到標示詞的內容由各命令決定。
+func (e StoredEntry) Withheld() string {
+	err := explicitSecret(strings.Join([]string{e.plain(), e.ID, e.Kind, e.Status, e.Level}, "\n"), "")
+	if err == nil {
+		err = explicitSecret(e.Path, "")
+	}
+	if err == nil {
+		return ""
+	}
+	what := "有內容"
+	if e.ID != "" && explicitSecret(e.ID, "") == nil {
+		what = "條目 " + e.ID + " "
+	}
+	return what + "含明確的憑證，任何參數都不能放行，未提供：" + err.Reason + "。請告知使用者自行開啟檔案移除，不要代為開啟或轉述"
 }
 
 // SecretWords 列出觸發待確認的標示詞，沒有時為空字串。

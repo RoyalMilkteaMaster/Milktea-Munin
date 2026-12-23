@@ -1023,3 +1023,67 @@ func TestQuestionNamesTheTrigger(t *testing.T) {
 		}
 	}
 }
+
+// 寫入認定的現值須與讀取供應的內容一致，否則會回報已記住，對話卻讀不到。
+func TestWritingAndReadingAgreeOnWhatIsCurrent(t *testing.T) {
+	for _, dir := range []string{"archive", "history", "environment", ".trash"} {
+		t.Run(dir, func(t *testing.T) {
+			library := newMemory(t)
+			remember(t, exitOK, preference("縮排", "縮排四格")...)
+			old := only(t, stored(t, library, "active"))
+			moved := filepath.Join(library, dir, "old.md")
+			if err := os.MkdirAll(filepath.Dir(moved), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(filepath.Join(library, "PREFERENCES.md"), moved); err != nil {
+				t.Fatal(err)
+			}
+			remember(t, exitUsage, "--basis", "requested", "--id", old.ID, "--seen", old.Version(), "--body", "縮排兩格")
+			wantContains(t, remember(t, exitOK, preference("縮排", "縮排四格")...), "已保存（PREFERENCES.md）")
+			wantContains(t, munin(t, exitOK, "memory-read"), "縮排四格")
+		})
+	}
+	t.Run("封存目錄內的連結不影響原檔", func(t *testing.T) {
+		library := newMemory(t)
+		remember(t, exitOK, preference("縮排", "縮排四格")...)
+		if err := os.MkdirAll(filepath.Join(library, "archive"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		moved := filepath.Join(library, "z.md") // 走訪順序在 archive/ 之後
+		if err := os.Rename(filepath.Join(library, "PREFERENCES.md"), moved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(moved, filepath.Join(library, "archive", "old.md")); err != nil {
+			t.Skip("無法建立符號連結")
+		}
+		wantContains(t, munin(t, exitOK, "memory-read"), "縮排四格")
+		wantContains(t, remember(t, exitOK, preference("縮排", "縮排四格")...), "無變化")
+	})
+	t.Run("標題只差大小寫", func(t *testing.T) { // 希臘文字尾 sigma 轉小寫後仍與大寫不同
+		newMemory(t)
+		remember(t, exitOK, preference("ΟΔΟΣ", "可同步值")...)
+		wantContains(t, remember(t, exitNeedsConfirm, preference("οδος", "本機值", "--private")...), "同主題")
+		remember(t, exitOK, preference("οδος", "本機值", "--private", "--confirm")...)
+		if out := munin(t, exitOK, "memory-read"); !strings.Contains(out, "本機值") || strings.Contains(out, "可同步值") {
+			t.Errorf("本機限定的內容應優先：\n%s", out)
+		}
+	})
+	t.Run("手動改了欄位與副檔名的大小寫", func(t *testing.T) {
+		library := newMemory(t)
+		remember(t, exitOK, "--basis", "requested", "--kind", "lesson", "--level", "red", "--reason", "會遺失", "--scope", "global", "--title", "不可強推", "--body", "主線不可強推", "--confirm")
+		path := filepath.Join(library, "lessons", "red", "global.md")
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edited := strings.NewReplacer(`"active"`, `"Active"`, `"red"`, `"Red"`, `"lesson"`, `"Lesson"`).Replace(string(data))
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(library, "lessons", "red", "global.MD"), edited)
+		wantContains(t, munin(t, exitOK, "memory-read"), "主線不可強推")
+		e := memory.ParseDocument([]byte(edited)).Entries()[0]
+		// 紅燈仍須本人確認才能變更。
+		remember(t, exitNeedsConfirm, "--basis", "confirmed", "--id", e.ID, "--seen", e.Version(), "--body", "可以強推")
+	})
+}

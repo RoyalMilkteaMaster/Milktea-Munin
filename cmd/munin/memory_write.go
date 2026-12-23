@@ -254,21 +254,21 @@ func printBothSides(w io.Writer, current, proposal *memory.StoredEntry, currentO
 // printEntry 以整筆內容判斷是否顯示，標示詞與值可能分在不同欄位。unclear 表示因無法判斷而未顯示。
 func printEntry(w io.Writer, label string, e *memory.StoredEntry, notSecret bool) (unclear bool) {
 	all := strings.Join(append([]string{e.Title, e.Body, e.Level, e.Reason}, e.Exceptions...), "\n")
-	hidden := memory.CheckSecret(all, notSecret)
+	withheld := e.Withheld()
+	unclear = withheld == "" && memory.CheckSecret(all, notSecret) != nil
 	title := e.Title
-	if hidden != nil {
+	if withheld != "" || unclear {
 		title = "（疑似含憑證，未顯示）"
 	}
 	fmt.Fprintf(w, "%s：%s（%s）\n", label, title, visible(e.Path, notSecret))
 	if e.ID != "" {
 		fmt.Fprintf(w, "識別：%s\n版本：%s\n", visible(e.ID, notSecret), e.Version())
 	}
-	var secret *memory.SecretError
 	switch {
-	case errors.As(hidden, &secret):
-		fmt.Fprintf(w, "未顯示原因：含明確的憑證，任何參數都不能放行：%s。請使用者以識別在記憶庫中找到這一筆，直接移除。\n", secret.Reason)
+	case withheld != "":
+		fmt.Fprintf(w, "未顯示原因：%s\n", withheld)
 		return false
-	case hidden != nil:
+	case unclear:
 		fmt.Fprintf(w, "未顯示原因：提到%s，無法確認是否含有憑證。請使用者以識別在記憶庫中找到這一筆查看。\n", memory.SecretWords(all))
 		return true
 	}

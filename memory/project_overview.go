@@ -95,6 +95,13 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 		return p, false, err
 	}
 
+	saveDaily := func() error { return nil }
+	if progressed {
+		if saveDaily, err = prepareDaily(dataRoot, target.Path, p.ID, target.Title, u.Progress, u.Now); err != nil {
+			return p, false, err
+		}
+	}
+
 	// 概覽最後才寫，前面失敗時重跑仍會補齊對照與每日摘要。
 	if err := p.rememberLocation(u.RuntimeRoot); err != nil {
 		return p, false, err
@@ -102,10 +109,8 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	if !changed && p.Overview != nil {
 		return p, false, nil
 	}
-	if progressed {
-		if err := recordDaily(dataRoot, target.Path, p.ID, target.Title, u.Progress, u.Now); err != nil {
-			return p, false, err
-		}
+	if err := saveDaily(); err != nil {
+		return p, false, err
 	}
 	if err := saveEntry(dataRoot, target.Path, before.Version(), target.Entry); err != nil {
 		return p, false, err
@@ -177,8 +182,8 @@ func (u *ProjectUpdate) resolveProject(p *Project) error {
 	case u.New && p.mapped && p.Overview != nil:
 		// 重跑同一命令不應多建專案，附上現有概覽的版本才視為要拆開。
 		if u.Seen != p.Overview.Version() {
-			return &NeedsConfirmation{fmt.Sprintf("此位置已登記為 %s（%s），不重複建立。確定要拆成另一個專案時，加上 --new --seen %s",
-				p.Overview.Title, p.ID, p.Overview.Version())}
+			return &NeedsConfirmation{fmt.Sprintf("此位置已登記為 %s，不重複建立。確定要拆成另一個專案時，加上 --new --seen %s",
+				p.Overview.label(), p.Overview.Version())}
 		}
 		u.Seen = ""
 		p.ID = NewID("p-")
@@ -252,8 +257,9 @@ func setField(body, label, value string) string {
 	return strings.TrimLeft(body+"\n"+prefix+value, "\n")
 }
 
-// recordDaily 將有變化的進度記入當日摘要，同日同專案合為一筆。只在確有進度時呼叫。
-func recordDaily(dataRoot, overview, id, title, progress string, now time.Time) error {
+// prepareDaily 將有變化的進度併入當日摘要，同日同專案合為一筆。只在確有進度時呼叫。
+// 內容先通過檢查才回傳寫入動作，既有摘要含憑證時不留下部分變更。
+func prepareDaily(dataRoot, overview, id, title, progress string, now time.Time) (save func() error, err error) {
 	base := dataRoot
 	if private := filepath.Join(dataRoot, "private"); contains(private, overview) {
 		base = private // 本機限定的概覽，摘要也留在本機
@@ -261,7 +267,7 @@ func recordDaily(dataRoot, overview, id, title, progress string, now time.Time) 
 	path := filepath.Join(base, "daily", now.Format(time.DateOnly)+".md")
 	data, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
-		return err
+		return nil, err
 	}
 	entry := Entry{ID: NewID("m-"), Title: title, Kind: "daily", Scope: []string{scopeProject + id}, Sources: []string{scopeProject + id}, Status: "active"}
 	for _, e := range ParseDocument(data).Entries() {
@@ -272,8 +278,11 @@ func recordDaily(dataRoot, overview, id, title, progress string, now time.Time) 
 	}
 	line := "- " + progress
 	if slices.Contains(strings.Split(entry.Body, "\n"), line) {
-		return nil
+		return func() error { return nil }, nil
 	}
 	entry.Body += "\n" + line
-	return saveEntry(dataRoot, path, entry.Version(), entry)
+	if _, err := entry.markdown(); err != nil {
+		return nil, err
+	}
+	return func() error { return saveEntry(dataRoot, path, entry.Version(), entry) }, nil
 }

@@ -34,6 +34,23 @@ type Overview struct {
 	Path string
 }
 
+// Withheld 見 StoredEntry.Withheld。只看檔名，不受記憶庫所在路徑影響。
+func (o Overview) Withheld() string {
+	return StoredEntry{o.Entry, filepath.Base(o.Path)}.Withheld()
+}
+
+// label 是供使用者辨識的名稱與識別，含憑證的概覽不顯示名稱。
+func (o Overview) label() string {
+	title, id := o.Title, projectOf(o.Entry)
+	if o.Withheld() != "" {
+		title = "（疑似含憑證，未顯示）"
+	}
+	if explicitSecret(id, "") != nil {
+		id = "未顯示"
+	}
+	return title + "（" + id + "）"
+}
+
 // Project 是一個路徑或工作樹的辨識結果。
 type Project struct {
 	ID         string // 空字串表示未登記或歸屬不明
@@ -118,7 +135,7 @@ func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
 			reason = "此位置先前屬於它，但 Git 紀錄已不同"
 		}
 		if reason != "" {
-			p.Candidates = append(p.Candidates, fmt.Sprintf("%s（%s）：%s", o.Title, id, reason))
+			p.Candidates = append(p.Candidates, o.label()+"："+reason)
 		}
 	}
 	if len(matches) == 1 {

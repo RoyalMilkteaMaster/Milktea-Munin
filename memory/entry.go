@@ -211,6 +211,7 @@ func (d *Document) Remove(id string) {
 }
 
 // markdown 產生條目文字，並確認重新讀取後仍是同一筆且不影響後面的內容。
+// 所有條目寫入都經過這裡，因此在此拒絕明確的憑證，寫入功能不需各自檢查。待確認的情況由各命令詢問。
 func (e Entry) markdown() (string, error) {
 	if e.Scope == nil {
 		e.Scope = []string{}
@@ -231,6 +232,9 @@ func (e Entry) markdown() (string, error) {
 	}
 	body := strings.Trim(toLF(e.Body), blank)
 	text := strings.TrimRight("## "+e.Title+"\n"+commentStart+string(meta)+commentEnd+"\n"+body, blank)
+	if err := explicitSecret(e.plain()+"\n"+text, ""); err != nil { // JSON 會跳脫部分字元，原文也要檢查
+		return "", err
+	}
 	check := ParseDocument([]byte(text + "\n## 後續內容\n")).sections
 	if len(check) != 2 || check[0].entry == nil || check[0].entry.Title != e.Title || check[0].entry.Body != body {
 		return "", errors.New("條目的標題或正文會破壞檔案結構：標題須為單行，正文不得含二級標題或未關閉的程式碼區塊")
