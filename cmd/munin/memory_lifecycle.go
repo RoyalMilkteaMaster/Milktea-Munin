@@ -105,20 +105,16 @@ func runMemoryForget(args []string, stdout, stderr io.Writer) int {
 
 func printForgotten(w io.Writer, r *memory.ForgetResult) {
 	fmt.Fprintf(w, "本機：已停止使用（%s）\n", visible(r.Entry.Path, false))
-	if r.Proposals+r.Indexes > 0 {
-		fmt.Fprintf(w, "一併停用：待確認內容 %d 筆、歷史索引 %d 筆\n", r.Proposals, r.Indexes)
+	if r.Proposals+r.Indexes+r.Dailies > 0 {
+		fmt.Fprintf(w, "一併停用：待確認內容 %d 筆、歷史索引 %d 筆、相同進度的每日摘要 %d 筆\n", r.Proposals, r.Indexes, r.Dailies)
 	}
-	if r.Until.IsZero() {
-		fmt.Fprintln(w, "復原：無法復原，沒有保留內容")
-	} else {
-		fmt.Fprintf(w, "復原：%s 以前可執行 munin memory-restore --id %s，期滿移除內容\n", localTime(r.Until, ""), visible(r.Entry.ID, false))
-	}
+	fmt.Fprintf(w, "復原：%s 以前可執行 munin memory-restore --id %s，期滿移除內容\n", localTime(r.Until, ""), visible(r.Entry.ID, false))
 	if r.Sources > 0 {
 		fmt.Fprintf(w, "來源：%d 個來源項目不再匯入，同一來源的其他項目不受影響。項目是整個對話時，之後的新訊息也不匯入\n", r.Sources)
 	}
 	fmt.Fprintf(w, "遠端：%s\n", r.Remote)
 	if r.Restricted {
-		fmt.Fprintln(w, "注意：有相關的候選或索引因授權限制而沒有處理")
+		fmt.Fprintln(w, "注意：有候選、索引或摘要因授權限制而沒有停用，在允許的對話仍可能出現")
 	}
 	fmt.Fprintf(w, "注意：其他獨立來源若記載相同資訊，仍可能再次匯入。原始來源、Git 歷史與其他設備的副本沒有變更，要徹底刪除先執行 munin memory-purge --id %s 查看範圍\n", visible(r.Entry.ID, false))
 	printRemaining(w, r.Remaining)

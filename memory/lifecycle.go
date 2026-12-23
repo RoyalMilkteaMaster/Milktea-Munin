@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
@@ -11,7 +12,7 @@ type LifecycleRequest struct {
 	RuntimeRoot string
 	Context     Context
 	ID, Seen    string // 條目與所見的版本
-	Confirmed   bool   // 使用者本人已確認解除或恢復紅燈，或已知無法復原
+	Confirmed   bool   // 使用者本人已確認解除或恢復紅燈
 	Now         time.Time
 }
 
@@ -84,8 +85,19 @@ func (w *writer) archive(r LifecycleRequest) (*WriteResult, error) {
 	}
 	next := e.Entry
 	next.Status = "archived"
+	proposals := 0
+	pieces, _ := w.withDerived(*e)
+	for _, p := range pieces[1:] {
+		if p.Status == "pending" {
+			proposals++
+		}
+	}
 	w.notSecret = true // 搬移已保存的內容，不是新的輸入
-	return w.save(next, e, toArchive(e.Path))
+	result, err := w.save(next, e, toArchive(e.Path))
+	if err == nil && proposals > 0 {
+		result.Notes = append(result.Notes, fmt.Sprintf("還有 %d 筆待確認內容要更新這一筆，沒有一併封存，請由使用者以 munin memory-pending 決定", proposals))
+	}
+	return result, err
 }
 
 // Unarchive 讓封存的條目恢復使用，放回原本的位置。

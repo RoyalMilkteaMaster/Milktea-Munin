@@ -161,15 +161,20 @@ func enclosingRepositories(root string) []string {
 
 // git 對指定的 repository 執行唯讀命令。
 func git(repository string, args ...string) ([]string, error) {
+	out, err := gitCommand(repository, args...).Output()
+	if len(out) == 0 {
+		return nil, err
+	}
+	return strings.Split(strings.TrimSpace(string(out)), "\n"), err
+}
+
+// gitCommand 的參數其他程序看得到，不可含記憶的內容。
+func gitCommand(repository string, args ...string) *exec.Cmd {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = repository
 	// 避免採用外層 Git 環境或更上層的儲存庫。
 	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(v string) bool {
 		return strings.HasPrefix(v, "GIT_")
 	}), "GIT_CEILING_DIRECTORIES="+filepath.Dir(repository))
-	out, err := cmd.Output()
-	if len(out) == 0 {
-		return nil, err
-	}
-	return strings.Split(strings.TrimSpace(string(out)), "\n"), err
+	return cmd
 }

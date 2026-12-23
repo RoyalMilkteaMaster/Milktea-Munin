@@ -238,17 +238,26 @@ func Import(r ImportRequest) (*ImportReport, error) {
 			return nil, err
 		}
 	}
-	for _, e := range s.entries {
-		if e.Status == "pending" && s.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
-			s.report.Pending++
-		}
-	}
+	s.report.Pending = s.countPending(s.entries)
 	found := s.report
-	found.Changed = len(found.Candidates)+found.Indexed+found.Duplicates+found.Own+found.Withheld > 0
-	if r.DryRun || len(s.changes)+len(s.chats) == 0 {
+	found.Changed = found.changed()
+	if r.DryRun || len(s.changes)+len(s.chats)+len(found.Candidates) == 0 {
 		return s.report, nil
 	}
 	return s.report, s.commit()
+}
+
+func (s *importScan) countPending(entries []StoredEntry) (count int) {
+	for _, e := range entries {
+		if e.Status == "pending" && s.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
+			count++
+		}
+	}
+	return count
+}
+
+func (r *ImportReport) changed() bool {
+	return len(r.Candidates)+r.Indexed+r.Duplicates+r.Own+r.Withheld > 0
 }
 
 func (s *importScan) selected(src ImportSource, f importFormat) bool {
@@ -720,8 +729,10 @@ func (s *importScan) commit() error {
 	if err != nil {
 		return err
 	}
-	// 讀取來源期間遺忘或排除的對話，不再寫回索引。
-	s.chats = slices.DeleteFunc(s.chats, func(c indexedChat) bool { return record[c.item.id].Excluded })
+	s.dropForgotten(w, record)
+	if len(s.changes)+len(s.chats) == 0 {
+		return nil
+	}
 	if err := s.writeIndex(w); err != nil {
 		return err
 	}
@@ -732,6 +743,32 @@ func (s *importScan) commit() error {
 			}
 		}
 	})
+}
+
+// dropForgotten 以鎖內的紀錄與條目更新要寫入的索引及要輸出的結果。讀取來源期間遺忘或排除的內容都不再出現。
+func (s *importScan) dropForgotten(w *writer, record importRecord) {
+	s.chats = slices.DeleteFunc(s.chats, func(c indexedChat) bool {
+		if record[c.item.id].Excluded && c.fresh {
+			s.report.Indexed--
+		}
+		return record[c.item.id].Excluded
+	})
+	var left []Candidate
+	for _, c := range s.report.Candidates {
+		c.Refs = slices.DeleteFunc(c.Refs, func(ref string) bool {
+			id, _, _ := strings.Cut(ref, "@")
+			return record[id].Excluded
+		})
+		c.Related = slices.DeleteFunc(c.Related, func(e StoredEntry) bool {
+			return !slices.ContainsFunc(w.entries, func(now StoredEntry) bool { return now.ID == e.ID && now.Version() == e.Version() })
+		})
+		if len(c.Refs) > 0 {
+			left = append(left, c)
+		}
+	}
+	s.report.Candidates = left
+	s.report.Pending = s.countPending(w.entries)
+	s.report.Changed = s.report.changed()
 }
 
 // writeIndex 每個對話一筆，放在 history/<月份>.md，不含對話原文，只有標題、期間與取得原文的方式。
