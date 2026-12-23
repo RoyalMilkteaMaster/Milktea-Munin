@@ -131,8 +131,9 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 	pool := slices.Clone(w.entries)
 	var batches []forgotten // 隔離內容所屬的遺忘，順序與 pool 相同
 	for _, f := range list {
-		for _, e := range f.entries() {
-			if f.ID == r.ID {
+		for _, s := range f.Items {
+			e := s.entry()
+			if f.ID == r.ID && s.Cuts == nil { // 只移出一行的摘要仍在使用，由它衍生的內容不清除
 				seeds = append(seeds, e)
 			}
 			pool, batches = append(pool, e), append(batches, f)
@@ -232,8 +233,9 @@ func without(list []forgotten, found map[int]piece, start int, sources []string)
 				continue
 			}
 			if cleared {
-				if s.Text, err = p.left.markdown(); err != nil {
-					return nil, err
+				s.Text = p.left.raw
+				if s.Cuts != nil { // 切除的各段含有要清除的內容，留下的部分改以補行放回
+					s.Cuts, s.Rest = nil, ""
 				}
 			}
 			items = append(items, s)
@@ -251,7 +253,7 @@ func without(list []forgotten, found map[int]piece, start int, sources []string)
 func (p piece) label() string {
 	switch {
 	case p.left != nil:
-		return "每日摘要中的相同進度"
+		return "每日摘要中由 project-update 追加的一行"
 	case p.Kind == "history":
 		return "歷史索引"
 	case p.Status == "pending":

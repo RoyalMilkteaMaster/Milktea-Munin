@@ -36,7 +36,36 @@ type forgotten struct {
 
 type setAside struct {
 	Path string `json:"path"`
-	Text string `json:"text"` // 原本的完整文字
+	Text string `json:"text"` // 移出的內容，自成一筆條目
+
+	// 以下用來逐位元組放回。Rest 是移出後剩下部分的摘要，剩下的部分又有改動時不使用。
+	Rest string `json:"rest,omitempty"`
+	At   int    `json:"at,omitempty"`   // 整筆移出時，在檔案中的位置
+	Cuts []cut  `json:"cuts,omitempty"` // 只移出部分時，由條目原文切除的各段
+}
+
+// exactly 把內容放回移出時的位置，剩下的部分與移出當時不同時不變更。
+func (s setAside) exactly(doc *Document) bool {
+	if s.Cuts == nil {
+		text := string(doc.Bytes())
+		if s.Rest == "" || s.Rest != shortHash(text) {
+			return false
+		}
+		*doc = *ParseDocument([]byte(cut{s.At, s.Text}.into(text)))
+		return true
+	}
+	id := s.entry().ID
+	for i, section := range doc.sections {
+		if section.entry != nil && section.entry.ID == id && s.Rest == shortHash(section.raw) {
+			text := section.raw
+			for _, c := range slices.Backward(s.Cuts) {
+				text = c.into(text)
+			}
+			doc.sections[i] = ParseDocument([]byte(text)).sections[0]
+			return true
+		}
+	}
+	return false
 }
 
 func (s setAside) entry() StoredEntry {
@@ -58,9 +87,10 @@ func (f forgotten) entries() (entries []StoredEntry) {
 // 正在復原的 id 不算。索引只有標題，兩份索引不互相限制。
 func holder(list []forgotten, id string, e StoredEntry) int {
 	return slices.IndexFunc(list, func(f forgotten) bool {
-		return f.ID != id && slices.ContainsFunc(f.entries(), func(from StoredEntry) bool {
+		return f.ID != id && slices.ContainsFunc(f.Items, func(s setAside) bool {
+			from := s.entry()
 			_, ok := derived(from, e)
-			return ok && from.Kind != "history"
+			return ok && from.Kind != "history" && s.Cuts == nil // 只移出一行的摘要仍在使用
 		})
 	})
 }
@@ -193,12 +223,24 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 	}
 	pieces, restricted := w.withDerived(*e)
 	f := forgotten{ID: e.ID, At: r.Now.UTC()}
+	docs := map[string]*Document{} // 依序試算移出後的檔案，記下放回的位置
 	for _, p := range pieces {
 		text, err := p.text()
 		if err != nil { // 先於紅燈的確認，那項確認不包含永久移除
 			return nil, &NeedsConfirmation{"這筆或一併停用的內容含明確的憑證，或手動改動後不符合條目格式，遺忘後無法復原，未變更。請使用者修正檔案後再遺忘，或查看範圍後徹底刪除：munin memory-purge --id " + e.ID}
 		}
-		f.Items = append(f.Items, setAside{p.Path, text})
+		if docs[p.Path] == nil {
+			data, err := os.ReadFile(filepath.Join(w.dataRoot, p.Path))
+			if err != nil {
+				return nil, err
+			}
+			docs[p.Path] = ParseDocument(data)
+		}
+		item, err := p.setAside(text, docs[p.Path])
+		if err != nil {
+			return nil, err
+		}
+		f.Items = append(f.Items, item)
 	}
 	if !e.deep() {
 		if err := r.checkRed(e.Entry); err != nil {
@@ -245,6 +287,27 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 		}
 	}
 	return result, nil
+}
+
+// setAside 將 p 移出 doc，並記下逐位元組放回所需的位置。
+func (p piece) setAside(text string, doc *Document) (setAside, error) {
+	s := setAside{Path: p.Path, Text: text, Cuts: p.cuts}
+	before := string(doc.Bytes())
+	for _, section := range doc.sections {
+		if section.entry != nil && section.entry.ID == p.ID {
+			break
+		}
+		s.At += len(section.raw)
+	}
+	if err := p.takeOut(doc); err != nil {
+		return s, err
+	}
+	if p.left != nil {
+		s.At, s.Rest = 0, shortHash(p.left.raw)
+	} else if rest := string(doc.Bytes()); (cut{s.At, text}).into(rest) == before {
+		s.Rest = shortHash(rest)
+	}
+	return s, nil
 }
 
 func latest(list []forgotten, id string) int {
@@ -537,6 +600,7 @@ func Restore(r LifecycleRequest) (*WriteResult, error) {
 			excluded = append(excluded, id)
 		}
 	}
+	slices.Reverse(changes) // 與移出的順序相反，同一個檔案的位置才相符
 	undo, err := w.rewrite(changes)
 	if err != nil {
 		return nil, err
@@ -580,7 +644,8 @@ func (w *writer) sameDaily(e StoredEntry) *StoredEntry {
 	return sameDay
 }
 
-// putBack 將復原內容放回原本的位置。每日摘要在遺忘期間可能有新的進度，因此只補回缺少的行。
+// putBack 將復原內容放回原本的位置。原處在遺忘期間沒有改動時逐位元組還原，
+// 否則條目加在檔案結尾，每日摘要則把移出的行加在同一筆的結尾。
 func (w *writer) putBack(s setAside, item StoredEntry) ([]rewriting, error) {
 	if _, err := fileAt(w.dataRoot, filepath.Join(w.dataRoot, item.Path)); err != nil {
 		return nil, err
@@ -590,9 +655,12 @@ func (w *writer) putBack(s setAside, item StoredEntry) ([]rewriting, error) {
 			return nil, err
 		}
 		return []rewriting{{into.Path, func(doc *Document) error {
+			if s.exactly(doc) {
+				return nil
+			}
 			for _, e := range doc.Entries() {
 				if e.ID == into.ID {
-					e.Body = strings.Join(mergeSources(strings.Split(e.Body, "\n"), strings.Split(item.Body, "\n")...), "\n")
+					e.addLines(item.Entry)
 					return doc.Put(e)
 				}
 			}
@@ -605,5 +673,29 @@ func (w *writer) putBack(s setAside, item StoredEntry) ([]rewriting, error) {
 		}
 		return nil, InvalidInput("記憶庫已有相同識別但內容不同的條目，未復原：" + w.named(w.entries[j]))
 	}
-	return []rewriting{{item.Path, func(doc *Document) error { return doc.Put(ParseDocument([]byte(s.Text)).Entries()[0]) }}}, nil
+	return []rewriting{{item.Path, func(doc *Document) error {
+		if s.exactly(doc) {
+			return nil
+		}
+		return doc.Put(ParseDocument([]byte(s.Text)).Entries()[0])
+	}}}, nil
+}
+
+// addLines 把 from 的正文加在 e 的結尾。只略過已經有的追加進度，使用者自寫的行即使相同也保留，
+// 因為縮排的子項目離開原本的上下文就會改變意思。
+func (e *Entry) addLines(from Entry) {
+	if strings.Contains("\n"+e.Body+"\n", "\n"+from.Body+"\n") { // 上次復原中斷，已經放回
+		return
+	}
+	lines := strings.Split(e.Body, "\n")
+	for line := range strings.SplitSeq(from.Body, "\n") {
+		if mark := appendedMark(line); slices.Contains(from.Appended, mark) {
+			if slices.Contains(lines, line) {
+				continue
+			}
+			e.Appended = mergeSources(e.Appended, mark)
+		}
+		lines = append(lines, line)
+	}
+	e.Body = strings.Join(lines, "\n")
 }

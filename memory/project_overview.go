@@ -328,6 +328,9 @@ func prepareDaily(dataRoot, overview, id, title, progress string, now time.Time)
 		return func() error { return nil }, nil
 	}
 	entry.Body += "\n" + line
+	if mark := appendedMark(line); !slices.Contains(entry.Appended, mark) { // 遺忘時憑此與使用者自寫的相同文字區分
+		entry.Appended = append(slices.Clone(entry.Appended), mark)
+	}
 	if _, err := prepareEntry(dataRoot, path, entry.Version(), entry); err != nil {
 		return nil, err
 	}

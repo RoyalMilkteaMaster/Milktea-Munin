@@ -40,6 +40,7 @@ type Entry struct {
 	Time       string   `json:"time,omitempty"`
 	Exceptions []string `json:"exceptions,omitempty"`
 	Replaces   string   `json:"replaces,omitempty"` // 待確認條目採用後要更新的條目識別
+	Appended   []string `json:"appended,omitempty"` // project-update 追加的進度行，見 appendedMark
 
 	extra map[string]json.RawMessage // 不認得的欄位，改寫時保留
 	raw   string
@@ -107,7 +108,7 @@ func parseEntry(raw, heading, comment string) *Entry {
 	if !closed || json.Unmarshal([]byte(content), e) != nil || e.ID == "" || json.Unmarshal([]byte(content), &e.extra) != nil {
 		return nil
 	}
-	for _, key := range []string{"id", "kind", "scope", "sources", "status", "level", "reason", "time", "exceptions", "replaces"} {
+	for _, key := range []string{"id", "kind", "scope", "sources", "status", "level", "reason", "time", "exceptions", "replaces", "appended"} {
 		delete(e.extra, key)
 	}
 	_, body, _ := strings.Cut(raw, comment)
