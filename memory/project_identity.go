@@ -480,12 +480,15 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 // overviewFile 是概覽的標準位置，識別的格式見 NewID。
 var overviewFile = regexp.MustCompile(`^(?:private/)?project-overviews/(p-[0-9a-f]{16})\.md$`)
 
-// project 是檔名所表示的專案。不在標準位置或識別不完整時不能證明屬於哪個專案，因此為空字串。
-func (f markdown) project() string {
-	if m := overviewFile.FindStringSubmatch(f.real); m != nil {
-		return m[1]
+// otherProject 表示檔名證明這是 id 以外的專案。不在標準位置、識別不完整，或另有名稱是這個專案時不能證明。
+func (f markdown) otherProject(id string) bool {
+	named := func(name string) string {
+		if m := overviewFile.FindStringSubmatch(name); m != nil {
+			return m[1]
+		}
+		return ""
 	}
-	return ""
+	return named(f.real) != "" && named(f.real) != id && !slices.ContainsFunc(f.names(), func(a markdown) bool { return named(a.name) == id })
 }
 
 // unreadableOverview 說明因讀取失敗而停止的原因與下一步。

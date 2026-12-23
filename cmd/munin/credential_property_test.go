@@ -506,7 +506,7 @@ func TestMaskedTailNeverChangesAnything(t *testing.T) {
 					} else {
 						before[key], after[key] = strings.TrimSuffix(p.front, pemBegin), kept
 					}
-					if code != exitOK && code != exitNeedsConfirm {
+					if code != exitOK && !strings.Contains(out.String(), "已另存為待確認") { // 需要確認時，只有輸出說明另存的候選可以寫入
 						wantSame(t, before, after)
 					}
 					if text := out.String(); strings.Contains(text, "SAMECANARY") && !slices.Contains(args, "SAMECANARY") {

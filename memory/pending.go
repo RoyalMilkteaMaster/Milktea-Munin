@@ -139,7 +139,7 @@ func Decide(d Decision) (*WriteResult, error) {
 			return nil, err
 		}
 	} else {
-		if err := w.remove(proposal); err != nil {
+		if _, err := w.apply("", w.removal(proposal)); err != nil {
 			return nil, err
 		}
 		return &WriteResult{State: Discarded, Current: current, Remote: w.remote(proposal.Path, true)}, nil
@@ -161,15 +161,7 @@ func Decide(d Decision) (*WriteResult, error) {
 	if err := w.checkWrite(path, next, proposal); err != nil { // 本機限定的候選不能寫入可同步的現值
 		return nil, err
 	}
-	result, err := w.save(next, current, path)
-	if err != nil {
-		return nil, err
-	}
-	// 內容相同的候選通常已隨 save 移除，這裡處理留在其他檔案的情況。
-	if err := w.remove(proposal); err != nil {
-		result.Notes = append(result.Notes, "已採用，但待確認項未能移除，請稍後捨棄")
-	}
-	return result, nil
+	return w.save(next, current, path, w.removal(proposal)) // 候選可能在另一個檔案
 }
 
 // currentOf 找出採用後會更新的現值。候選保存之後才出現的同主題內容也算。
@@ -201,9 +193,9 @@ func (w *writer) currentOf(proposal StoredEntry) *StoredEntry {
 	return &w.entries[i]
 }
 
-// remove 移除一筆待確認條目，已不存在時不變更。
-func (w *writer) remove(e *StoredEntry) error {
-	_, err := w.edit(e.Path, func(doc *Document) error {
+// removal 移除一筆待確認條目，已不存在時不變更。
+func (w *writer) removal(e *StoredEntry) fileChange {
+	return w.change(e.Path, func(doc *Document) error {
 		for _, existing := range doc.Entries() {
 			if existing.ID == e.ID && existing.Version() != e.Version() {
 				return ErrVersionChanged
@@ -211,6 +203,5 @@ func (w *writer) remove(e *StoredEntry) error {
 		}
 		doc.Remove(e.ID)
 		return nil
-	}, "")
-	return err
+	})
 }

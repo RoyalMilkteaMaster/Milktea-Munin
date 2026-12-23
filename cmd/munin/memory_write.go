@@ -198,7 +198,11 @@ func writeFailure(err error, stdout, stderr io.Writer) int {
 	default:
 		fmt.Fprintln(stderr, "失敗：", visible(err.Error(), false))
 	}
-	fmt.Fprintln(stdout, "本機：未保存，既有內容未變更\n遠端：本次未執行同步")
+	state := "未保存，既有內容未變更"
+	if errors.Is(err, memory.ErrNotRestored) {
+		state = "未保存，部分檔案可能已變更"
+	}
+	fmt.Fprintf(stdout, "本機：%s\n遠端：本次未執行同步\n", state)
 	switch {
 	case question != nil:
 		return exitNeedsConfirm

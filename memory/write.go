@@ -337,7 +337,7 @@ func loadEntries(dataRoot string) (entries []StoredEntry, broken []string, maske
 	}
 	for _, real := range order {
 		path := names[real][0].name
-		if slices.Contains(names[real], markdown{real, real}) {
+		if slices.ContainsFunc(names[real], func(f markdown) bool { return f.name == real }) {
 			path = real
 		}
 		data, err := os.ReadFile(filepath.Join(dataRoot, filepath.FromSlash(path)))
@@ -353,18 +353,13 @@ func loadEntries(dataRoot string) (entries []StoredEntry, broken []string, maske
 		}
 		for _, entry := range doc.Entries() {
 			e := judge(names[real][0], entry)
-			for _, f := range names[real][1:] {
-				if other := judge(f, entry); other.strictness() > e.strictness() {
-					e = other
-				}
-			}
 			if e.past {
 				e.Status = "archived" // 對寫入而言，歷史目錄內的條目與封存相同
 			}
 			entries = append(entries, StoredEntry{e, filepath.FromSlash(path)})
 		}
 		if hidden := doc.masked(); hidden != nil {
-			for _, f := range names[real] {
+			for _, f := range names[real][0].names() { // 看不到種類，因此每個名稱的位置都算
 				for _, e := range maskedOwners(f, *hidden) {
 					if !e.deep() {
 						masked = append(masked, StoredEntry{e, filepath.FromSlash(path)})
@@ -535,7 +530,7 @@ func (w *writer) undecided(reason string, next Entry, target *StoredEntry, path 
 		}
 	}
 	next.ID = NewID("m-")
-	stored, err := w.edit(path, func(doc *Document) error { return doc.Put(next) }, next.ID)
+	stored, err := w.apply(next.ID, w.change(path, func(doc *Document) error { return doc.Put(next) }))
 	if err != nil {
 		return nil, err
 	}
@@ -551,8 +546,8 @@ func (w *writer) destination(next Entry, target *StoredEntry, now time.Time) str
 	return entryPath(next, w.isPrivate(target.Path), now)
 }
 
-// save 寫入有效內容，並移除已不需決定的相同候選。跨檔搬移完成前不動候選，失敗時才能完整還原。
-func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResult, error) {
+// save 寫入有效內容，並移除已不需決定的相同候選。跨檔搬移與 also 一起檢查與寫入，任何一個檔案不能改寫時都不變更。
+func (w *writer) save(next Entry, target *StoredEntry, path string, also ...fileChange) (*WriteResult, error) {
 	if err := w.checkContent(next, path); err != nil {
 		return nil, err
 	}
@@ -597,9 +592,7 @@ func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResul
 			}
 		}
 	}
-	remove := func(doc *Document) error { doc.Remove(next.ID); return nil }
-
-	stored, err := w.edit(path, func(doc *Document) error {
+	changes := []fileChange{w.change(path, func(doc *Document) error {
 		version := seen
 		if moved {
 			version = ""
@@ -607,32 +600,24 @@ func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResul
 		if err := expect(doc, version); err != nil {
 			return err
 		}
-		if !moved {
-			settle(path, doc)
-		}
+		settle(path, doc)
 		return doc.Put(next)
-	}, next.ID)
-	if err != nil {
-		return nil, err
-	}
-	result := &WriteResult{State: Saved, Current: stored, Remote: w.remote(path, true)}
+	})}
 	if moved {
-		_, err := w.edit(target.Path, func(doc *Document) error {
+		changes = append(changes, w.change(target.Path, func(doc *Document) error {
 			if err := expect(doc, seen); err != nil {
 				return err
 			}
 			settle(target.Path, doc)
-			return remove(doc)
-		}, "")
-		if err != nil {
-			_, undo := w.edit(path, remove, "") // 不留下兩筆相同識別
-			return nil, errors.Join(err, undo)
-		}
-		if _, err := w.edit(path, func(doc *Document) error { settle(path, doc); return nil }, ""); err != nil {
-			result.Notes = append(result.Notes, "已保存，但內容相同的待確認項未能移除，請稍後捨棄")
-		}
+			doc.Remove(next.ID)
+			return nil
+		}))
 	}
-	result.Notes = append(result.Notes, w.otherPlace(next, path)...)
+	stored, err := w.apply(next.ID, append(changes, also...)...)
+	if err != nil {
+		return nil, err
+	}
+	result := &WriteResult{State: Saved, Current: stored, Remote: w.remote(path, true), Notes: w.otherPlace(next, path)}
 	if files := w.maskedFiles(nil); len(files) > 0 {
 		result.Notes = append(result.Notes, "下列檔案有 PEM 的起始標記，無法確認標記之後是否已有相同或衝突的記憶。"+maskedAdvice+"："+strings.Join(files, "、"))
 	}
@@ -653,25 +638,26 @@ func (w *writer) otherPlace(next Entry, path string) []string {
 	return []string{"相同內容也保存在本機限定的位置（" + other.Path + "）"}
 }
 
-// edit 改寫一個檔案，回傳寫入後識別為 id 的條目。
-func (w *writer) edit(path string, change func(*Document) error, id string) (stored *StoredEntry, err error) {
-	err = editDocument(w.dataRoot, filepath.Join(w.dataRoot, path), func(doc *Document) error {
-		if err := change(doc); err != nil {
-			return err
-		}
-		for _, e := range doc.Entries() {
-			if e.ID == id {
-				stored = &StoredEntry{e, path}
-			}
-		}
-		return nil
-	})
-	// 不留下空檔。根文件與使用者的連結除外。
-	full := filepath.Join(w.dataRoot, path)
-	if info, statErr := os.Lstat(full); err == nil && statErr == nil && info.Mode().IsRegular() && info.Size() == 0 && filepath.Dir(path) != "." {
-		err = os.Remove(full)
+func (w *writer) change(path string, edit func(*Document) error) fileChange {
+	return fileChange{filepath.Join(w.dataRoot, path), edit}
+}
+
+// apply 一起執行一項操作的全部改寫，回傳寫入後識別為 id 的條目，它在第一個改寫的檔案。
+func (w *writer) apply(id string, changes ...fileChange) (*StoredEntry, error) {
+	edits, err := prepareEdits(w.dataRoot, changes...)
+	if err != nil {
+		return nil, err
 	}
-	return stored, err
+	if err := writeFiles(edits, nil); err != nil {
+		return nil, err
+	}
+	for _, e := range edits[0].after.Entries() {
+		if e.ID == id {
+			path, err := filepath.Rel(w.dataRoot, changes[0].path)
+			return &StoredEntry{e, path}, err
+		}
+	}
+	return nil, nil
 }
 
 func (w *writer) remote(path string, saved bool) RemoteState {

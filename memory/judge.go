@@ -3,6 +3,7 @@ package memory
 import (
 	"cmp"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"unicode/utf8"
@@ -17,8 +18,29 @@ const (
 
 // judge 判定一筆內容是什麼：種類、等級、狀態、適用範圍，以及是否為過去的內容。
 // 讀取、寫入、待確認與專案概覽都以此為準，不各自推定，結果見 docs/memory-reading.md 的「判定」。
-// 種類與等級無法辨識時依位置補上。手寫內容由呼叫端以 placeOf 填入狀態、等級與範圍，沒有識別。
+// 同一個實際檔案有多個名稱時，每個名稱各判定一次再取最嚴的，因此結果與由哪個名稱讀到無關，只有範圍依這個名稱的位置。
+// 任一名稱判為概覽就是概覽，另外保留紅燈與無法辨識的結果。
 func judge(file markdown, e Entry) Entry {
+	names := file.names()
+	strictest := judgeAt(names[0], e)
+	overview := strictest.Kind == "overview"
+	for _, f := range names[1:] {
+		one := judgeAt(f, e)
+		overview = overview || one.Kind == "overview"
+		if one.strictness() > strictest.strictness() {
+			strictest = one
+		}
+	}
+	if overview {
+		strictest.Kind = "overview"
+	}
+	strictest.Scope = judgeAt(file, e).Scope
+	return strictest
+}
+
+// judgeAt 只依一個名稱判定。種類與等級無法辨識時依位置補上。
+// 手寫內容不會改寫，因此以每個名稱各讀一次，由呼叫端以 placeOf 填入狀態、等級與範圍，沒有識別。
+func judgeAt(file markdown, e Entry) Entry {
 	place := placeOf(file)
 	e.Kind, e.Level, e.Status = foldTag(e.Kind), foldTag(e.Level), foldTag(e.Status)
 	e.past, e.unclear = place.past, ""
@@ -42,7 +64,7 @@ func judge(file markdown, e Entry) Entry {
 	return e
 }
 
-// placeOf 由檔案位置決定手寫內容的種類、等級、狀態與範圍。經連結讀到時，仍保留實際位置的封存、歷史與專案限制。
+// placeOf 由一個名稱的位置決定手寫內容的種類、等級、狀態與範圍。經連結讀到時，仍保留實際位置的封存、歷史與專案限制。
 func placeOf(file markdown) Entry {
 	place, target := locate(file.name), locate(file.real)
 	place.past = place.Kind == "history" || target.Kind == "history"
@@ -60,9 +82,16 @@ func placeOf(file markdown) Entry {
 func maskedOwners(file markdown, hidden section) []Entry {
 	var owners []Entry
 	for _, scope := range hidden.owners {
-		owners = append(owners, judge(file, Entry{Scope: scope, Status: "active"}))
+		owners = append(owners, judgeAt(file, Entry{Scope: scope, Status: "active"}))
 	}
 	return owners
+}
+
+// overview 表示檔案的任何一個名稱或實際位置在概覽目錄。
+func (f markdown) overview() bool {
+	return slices.ContainsFunc(f.names(), func(a markdown) bool {
+		return locate(a.name).Kind == "overview" || locate(a.real).Kind == "overview"
+	})
 }
 
 // deep 是退出日常查找、需要主動追溯的內容，寫入時也不當成現值。
@@ -97,7 +126,7 @@ func (e Entry) unresolved() string {
 	return ""
 }
 
-// fileAt 是 path 在記憶庫內的名稱與實際位置，path 可以尚未建立。
+// fileAt 是 path 在記憶庫內的名稱、實際位置與其他名稱，path 可以尚未建立。
 // 實際位置在記憶庫以外或不供讀取時為錯誤，呼叫端不讀取也不寫入。
 func fileAt(dataRoot, path string) (file markdown, err error) {
 	real, readable := locationIn(realPath(dataRoot), realPath(path))
@@ -109,6 +138,13 @@ func fileAt(dataRoot, path string) (file markdown, err error) {
 	if !readable {
 		return file, fmt.Errorf("實際位置在記憶庫以外或不供讀取，保存後讀不到，未變更。請使用者檢查連結：%s", file.name)
 	}
+	if file.info, err = os.Stat(path); err == nil {
+		files, _, _ := markdownFiles(dataRoot)
+		file.aliases = sameFile(files, file.info)
+		if !slices.ContainsFunc(file.aliases, func(f markdown) bool { return f.name == file.name }) {
+			file.aliases = append(file.aliases, file) // 讀取不會列出的名稱
+		}
+	}
 	return file, nil
 }
 
@@ -119,7 +155,7 @@ func checkPlace(dataRoot, path string, e Entry) error {
 	if err != nil {
 		return err
 	}
-	want, got := judge(markdown{file.name, file.name}, e), judge(file, e)
+	want, got := judgeAt(markdown{name: file.name, real: file.name}, e), judge(file, e)
 	if reason := got.unresolved(); reason != "" {
 		return InvalidInput(reason)
 	}

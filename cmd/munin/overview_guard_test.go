@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"flag"
 	"fmt"
 	"go/ast"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/cryptotest"
@@ -458,19 +460,116 @@ func TestMaskedTailKeepsTheChoiceOfProject(t *testing.T) {
 	}
 }
 
-// 直接寫檔的程式只能是下列與記憶條目無關的函式，其他都須經過 prepareEdit，概覽與起始標記的保護都在那裡。
+// writers 是能改變檔案的函式，依匯入路徑列出。os.Mkdir 等只建立目錄的不算。
+var writers = map[string]*regexp.Regexp{
+	"os":                   regexp.MustCompile(`^(WriteFile|Rename|Remove|RemoveAll|Create|CreateTemp|OpenFile|OpenRoot|NewFile|Truncate|Symlink|Link|CopyFS)$`),
+	"io/ioutil":            regexp.MustCompile(`^(WriteFile|TempFile)$`),
+	"milktea-munin/memory": regexp.MustCompile(`^WriteFileAtomic$`),
+	// 系統呼叫只允許檔案鎖。
+	"syscall": regexp.MustCompile(`^(Open|Creat|Rename|Unlink|Rmdir|Truncate|Ftruncate|Link|Symlink|Write|Pwrite|Syscall|RawSyscall|CreateFile|MoveFile|DeleteFile|RemoveDirectory|WriteFile|NewLazyDLL|LoadDLL|LoadLibrary)`),
+}
+
+// directWrites 列出原始碼中直接使用上述函式的位置，格式是「所在的函式 使用的函式」，套件層級的宣告沒有所在的函式。
+// 以匯入路徑辨識套件，因此別名與句點匯入也算。所有引用都算，不只呼叫，因此先把函式放進變數或當成參數也算。
+// inside 是檔案所屬套件的匯入路徑，套件內不寫套件名稱也能使用自己的函式。
+func directWrites(t *testing.T, name string, source any, inside string) (found []string) {
+	t.Helper()
+	tree, err := parser.ParseFile(token.NewFileSet(), name, source, parser.SkipObjectResolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packages, bare := map[string]string{}, []string{inside}
+	for _, spec := range tree.Imports {
+		at, _ := strconv.Unquote(spec.Path.Value)
+		switch {
+		case spec.Name == nil:
+			packages[path.Base(at)] = at
+		case spec.Name.Name == ".":
+			bare = append(bare, at)
+		default:
+			packages[spec.Name.Name] = at
+		}
+	}
+	writes := func(at, name string) bool { return writers[at] != nil && writers[at].MatchString(name) }
+	for _, decl := range tree.Decls {
+		in := ""
+		if f, ok := decl.(*ast.FuncDecl); ok {
+			in = f.Name.Name
+			if f.Recv != nil {
+				of := f.Recv.List[0].Type
+				if star, ok := of.(*ast.StarExpr); ok {
+					of = star.X
+				}
+				in = of.(*ast.Ident).Name + "." + in
+			}
+		}
+		var visit func(n ast.Node) bool
+		visit = func(n ast.Node) bool {
+			switch n := n.(type) {
+			case *ast.FuncDecl: // 名稱本身不是引用
+				ast.Inspect(n.Type, visit)
+				if n.Body != nil {
+					ast.Inspect(n.Body, visit)
+				}
+				return false
+			case *ast.SelectorExpr:
+				if of, ok := n.X.(*ast.Ident); ok && writes(packages[of.Name], n.Sel.Name) {
+					found = append(found, in+" "+n.Sel.Name)
+				}
+				ast.Inspect(n.X, visit) // 欄位與方法的名稱不是引用
+				return false
+			case *ast.Ident:
+				if slices.ContainsFunc(bare, func(at string) bool { return writes(at, n.Name) }) {
+					found = append(found, in+" "+n.Name)
+				}
+			}
+			return true
+		}
+		ast.Inspect(decl, visit)
+	}
+	return found
+}
+
+func TestDirectWritesAreFoundHoweverTheyAreWritten(t *testing.T) {
+	for name, c := range map[string]struct {
+		source, inside string
+		want           []string
+	}{
+		"直接呼叫":       {`import "os"; func f() { os.WriteFile("", nil, 0) }`, "", []string{"f WriteFile"}},
+		"套件層級的函式變數":  {`import "os"; var put = os.WriteFile; func f() { put("", nil, 0) }`, "", []string{" WriteFile"}},
+		"函式內的函式變數":   {`import "os"; func f() { put := os.Rename; put("", "") }`, "", []string{"f Rename"}},
+		"匯入別名":       {`import fs2 "os"; func f() { fs2.WriteFile("", nil, 0) }`, "", []string{"f WriteFile"}},
+		"別名加上函式變數":   {`import fs2 "os"; var put = fs2.Remove`, "", []string{" Remove"}},
+		"句點匯入":       {`import . "os"; func f() { WriteFile("", nil, 0) }`, "", []string{"f WriteFile"}},
+		"當成參數":       {`import "os"; func f() { use(os.RemoveAll) }`, "", []string{"f RemoveAll"}},
+		"放在結構或集合":    {`import "os"; var all = map[string]any{"x": os.Create}`, "", []string{" Create"}},
+		"匿名函式":       {`import "os"; var put = func() { os.Truncate("", 0) }`, "", []string{" Truncate"}},
+		"方法":         {`import "os"; func (s *store) save() { os.Link("", "") }`, "", []string{"store.save Link"}},
+		"舊的套件":       {`import "io/ioutil"; func f() { ioutil.WriteFile("", nil, 0) }`, "", []string{"f WriteFile"}},
+		"系統呼叫":       {`import "syscall"; func f() { syscall.Unlink("") }`, "", []string{"f Unlink"}},
+		"共用的寫檔函式":    {`import m "milktea-munin/memory"; var put = m.WriteFileAtomic`, "", []string{" WriteFileAtomic"}},
+		"套件內的寫檔函式":   {`func f() { put := WriteFileAtomic; put("", nil) }`, "milktea-munin/memory", []string{"f WriteFileAtomic"}},
+		"只是同名":       {`import "os"; func WriteFile() { doc.Remove(os.Args[0]); os.ReadFile(""); WriteFile() }`, "", nil},
+		"宣告寫檔函式本身不算": {`func WriteFileAtomic() {}`, "milktea-munin/memory", nil},
+	} {
+		if got := directWrites(t, name+".go", "package x; "+c.source, c.inside); !slices.Equal(got, c.want) {
+			t.Errorf("%s：找到 %q，預期 %q", name, got, c.want)
+		}
+	}
+}
+
+// 直接寫檔的程式只能是下列與記憶條目無關的函式，其他都須經過 prepareEdits 與 writeFiles，概覽與起始標記的保護都在那裡。
 func TestOnlyTheSharedWriterChangesMemory(t *testing.T) {
 	allowed := map[string][]string{
 		"memory": {
-			"prepareEdit", "writer.edit", // 共用的寫入處，後者只移除改寫後變成空白的檔案
-			"WriteFileAtomic", "UpdateConfig", "Access.writePreference", "Access.recordChat", "TryLock", // 本機設定、設定值與鎖
+			"writeFiles",                                                                                             // 共用的寫入處
+			"writeTemp", "WriteFileAtomic", "UpdateConfig", "Access.writePreference", "Access.recordChat", "TryLock", // 本機設定、設定值與鎖
 			"createIfMissing", "excludePrivate", "checkAccess", // memory-init 只建立缺少的檔案與補上 .gitignore
 		},
 		"cmd/munin": {"tellOnce"}, // 通知的紀錄，由主線的 notices.go 提供
 	}
 	outside := []string{"environment", "keeper", "release", "ai-platforms", "tests"} // 只寫自己的設定、狀態與成品
-	writes := regexp.MustCompile(`^(WriteFile|WriteFileAtomic|Rename|Remove|RemoveAll|Create|CreateTemp|OpenFile|OpenRoot|Truncate|Symlink|Link|CopyFS)$`)
-	root := filepath.Join("..", "..")
+	root, checked := filepath.Join("..", ".."), 0
 	err := filepath.WalkDir(root, func(file string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(file, ".go") || strings.HasSuffix(file, "_test.go") {
 			return err
@@ -480,45 +579,15 @@ func TestOnlyTheSharedWriterChangesMemory(t *testing.T) {
 		if top, _, _ := strings.Cut(dir, "/"); slices.Contains(outside, top) {
 			return nil
 		}
-		tree, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
-		if err != nil {
-			return err
-		}
-		for _, decl := range tree.Decls {
-			name := ""
-			if f, ok := decl.(*ast.FuncDecl); ok {
-				name = f.Name.Name
-				if f.Recv != nil {
-					of := f.Recv.List[0].Type
-					if star, ok := of.(*ast.StarExpr); ok {
-						of = star.X
-					}
-					name = of.(*ast.Ident).Name + "." + name
-				}
+		for _, use := range directWrites(t, file, nil, "milktea-munin/"+dir) {
+			checked++
+			if in, called, _ := strings.Cut(use, " "); in == "" || !slices.Contains(allowed[dir], in) {
+				t.Errorf("%s 的 %s 直接使用 %s。寫入記憶庫時請改用 memory.SaveEntry 等經過 prepareEdits 的函式，確認與記憶條目無關時才加入清單", filepath.ToSlash(rel), cmp.Or(in, "套件層級的宣告"), called)
 			}
-			ast.Inspect(decl, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				called := ""
-				switch f := call.Fun.(type) {
-				case *ast.Ident:
-					called = f.Name
-				case *ast.SelectorExpr:
-					if of, ok := f.X.(*ast.Ident); ok && (of.Name == "os" || of.Name == "memory") {
-						called = f.Sel.Name
-					}
-				}
-				if writes.MatchString(called) && !slices.Contains(allowed[dir], name) {
-					t.Errorf("%s 的 %s 直接呼叫 %s。寫入記憶庫時請改用 memory.SaveEntry 等經過 prepareEdit 的函式，確認與記憶條目無關時才加入清單", filepath.ToSlash(rel), name, called)
-				}
-				return true
-			})
 		}
 		return nil
 	})
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || checked == 0 {
+		t.Fatal(checked, err)
 	}
 }

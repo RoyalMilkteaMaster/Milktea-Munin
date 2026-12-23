@@ -326,20 +326,26 @@ func lockLibrary(runtimeRoot string) (unlock func(), err error) {
 }
 
 func saveEntry(dataRoot, path, seen string, e Entry) error {
-	write, err := prepareEntry(dataRoot, path, seen, e)
+	change, err := entryChange(dataRoot, path, seen, e)
 	if err != nil {
 		return err
 	}
-	return write()
+	edits, err := prepareEdits(dataRoot, change)
+	if err != nil {
+		return err
+	}
+	return writeFiles(edits, nil)
 }
 
-// prepareEntry 執行 saveEntry 的全部檢查，通過才回傳寫入動作。
-// 需要寫入多個檔案時先逐一檢查，失敗才不會只寫入一部分。
-func prepareEntry(dataRoot, path, seen string, e Entry) (write func() error, err error) {
-	if err := checkPlace(dataRoot, path, e); err != nil {
-		return nil, err
-	}
-	return prepareEdit(dataRoot, path, func(doc *Document) error {
+// fileChange 是對一個檔案的改寫，path 是完整路徑，檔案可以尚未建立。
+type fileChange struct {
+	path string
+	edit func(*Document) error
+}
+
+// entryChange 是 saveEntry 的改寫。位置與條目不符時為錯誤，版本在讀取檔案後核對。
+func entryChange(dataRoot, path, seen string, e Entry) (fileChange, error) {
+	return fileChange{path, func(doc *Document) error {
 		current := ""
 		for _, existing := range doc.Entries() {
 			if existing.ID == e.ID {
@@ -350,50 +356,123 @@ func prepareEntry(dataRoot, path, seen string, e Entry) (write func() error, err
 			return ErrVersionChanged
 		}
 		return doc.Put(e)
-	})
+	}}, checkPlace(dataRoot, path, e)
 }
 
-// editDocument 重新讀取並改寫一個檔案，須持有記憶庫鎖。內容相同時不寫入。
-func editDocument(dataRoot, path string, edit func(*Document) error) error {
-	write, err := prepareEdit(dataRoot, path, edit)
-	if err != nil {
-		return err
-	}
-	return write()
+// fileEdit 是一個檔案已通過全部檢查、尚未寫入的改寫。
+type fileEdit struct {
+	path, real string // real 是解開連結後的位置，寫入這裡才會保留使用者設定的符號連結
+	before     []byte
+	after      *Document
+	exists     bool
+	remove     bool // 改寫後沒有內容，不留下空檔
 }
 
-// prepareEdit 執行 editDocument 寫入以前的步驟，通過才回傳寫入動作。
-func prepareEdit(dataRoot, path string, edit func(*Document) error) (write func() error, err error) {
-	if err := checkPrivatePath(dataRoot, path); err != nil {
-		return nil, err
-	}
-	data, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
-	}
-	doc, err := parseText(path, data)
-	if err != nil {
-		return nil, err
-	}
-	if err := edit(doc); err != nil {
-		return nil, err
-	}
-	// 讀取不提供起始標記之後的內容，因此條目不能寫到那裡，標記也不能移除、取代或搬移，否則後面的內容會變成可以讀取。
-	if ParseDocument(data).protected() != ParseDocument(doc.Bytes()).protected() {
-		return nil, maskedError(path)
-	}
-	if err := guardOverviews(dataRoot, path, ParseDocument(data), doc); err != nil {
-		return nil, err
-	}
-	return func() error {
-		if string(doc.Bytes()) == string(data) {
-			return nil
+// prepareEdits 讀取並改寫檔案，執行寫入以前的全部檢查，不變更任何檔案，須持有記憶庫鎖。所有記憶檔案的寫入都經過這裡與 writeFiles。
+// 一項操作的全部改寫須一次傳入。不同名稱指向同一個檔案時依序合成一次，後者才不會蓋過前者。
+func prepareEdits(dataRoot string, changes ...fileChange) ([]*fileEdit, error) {
+	var edits []*fileEdit
+	for _, c := range changes {
+		if err := checkPrivatePath(dataRoot, c.path); err != nil {
+			return nil, err
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		real := realPath(c.path)
+		i := slices.IndexFunc(edits, func(e *fileEdit) bool { return e.real == real })
+		if i < 0 {
+			data, err := os.ReadFile(c.path)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return nil, err
+			}
+			doc, invalid := parseText(c.path, data)
+			if invalid != nil {
+				return nil, invalid
+			}
+			i, edits = len(edits), append(edits, &fileEdit{path: c.path, real: real, before: data, after: doc, exists: err == nil})
+		}
+		if err := c.edit(edits[i].after); err != nil {
+			return nil, err
+		}
+	}
+	for _, e := range edits {
+		// 讀取不提供起始標記之後的內容，因此條目不能寫到那裡，標記也不能移除、取代或搬移，否則後面的內容會變成可以讀取。
+		if ParseDocument(e.before).protected() != ParseDocument(e.after.Bytes()).protected() {
+			return nil, maskedError(e.path)
+		}
+		file, err := fileAt(dataRoot, e.path)
+		if err != nil {
+			return nil, err
+		}
+		if err := guardOverviews(dataRoot, e.path, file, ParseDocument(e.before), e.after); err != nil {
+			return nil, err
+		}
+		// 根文件與使用者的連結所指向的檔案保留空檔。
+		e.remove = e.exists && len(e.after.Bytes()) == 0 && filepath.Dir(e.path) != filepath.Clean(dataRoot) && !file.linked(dataRoot)
+	}
+	return edits, nil
+}
+
+// ErrNotRestored 表示寫入到一半失敗，而且沒有完全還原。
+var ErrNotRestored = errors.New("已改寫的檔案未能全部還原，請使用者檢查")
+
+// writeFiles 寫入 prepareEdits 的結果。每個檔案都先在原目錄寫好暫存檔，確認能改寫才變更第一個檔案。
+// 任何一步失敗時還原，檔案、內容與目錄都與執行前相同。ready 在確認之後、變更之前執行，可以為 nil。
+func writeFiles(edits []*fileEdit, ready func() error) (err error) {
+	edits = slices.DeleteFunc(edits, func(e *fileEdit) bool { return string(e.after.Bytes()) == string(e.before) })
+	var undo []func() error
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, step := range slices.Backward(undo) {
+			if failed := step(); failed != nil {
+				err = errors.Join(err, ErrNotRestored, failed)
+			}
+		}
+	}()
+	temps := make([]string, len(edits))
+	for i, e := range edits {
+		dir, from := filepath.Dir(e.path), len(undo)
+		for at := dir; ; at = filepath.Dir(at) {
+			if _, err := os.Lstat(at); !errors.Is(err, fs.ErrNotExist) {
+				break
+			}
+			undo = slices.Insert(undo, from, func() error { // 上層在前，還原時才會由內而外移除
+				if err := os.Remove(at); !errors.Is(err, fs.ErrNotExist) {
+					return err
+				}
+				return nil // 還沒建立
+			})
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
-		return WriteFileAtomic(realPath(path), doc.Bytes()) // 保留使用者設定的符號連結
-	}, nil
+		if temps[i], err = writeTemp(e.real, e.after.Bytes()); err != nil {
+			return err
+		}
+		defer os.Remove(temps[i])
+	}
+	if ready != nil {
+		if err := ready(); err != nil {
+			return err
+		}
+	}
+	for i, e := range edits {
+		if e.remove {
+			err = os.Remove(e.real)
+		} else {
+			err = os.Rename(temps[i], e.real)
+		}
+		if err != nil {
+			return err
+		}
+		undo = append(undo, func() error {
+			if !e.exists {
+				return os.Remove(e.real)
+			}
+			return WriteFileAtomic(e.real, e.before)
+		})
+	}
+	return nil
 }
 
 // maskedIn 代表檔案中起始標記之後的內容。內容不能讀取，因此只有位置。
