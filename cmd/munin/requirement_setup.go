@@ -49,12 +49,7 @@ func runRequirementSetup(args []string, stdout, stderr io.Writer) int {
 		if o.Location.Home, o.Location.RuntimeRoot, err = localRoots(); err != nil {
 			return nil, err
 		}
-		o.Location.Confirmed = *confirm
-		if *dataRoot != "" {
-			if o.Location.DataRoot, err = filepath.Abs(*dataRoot); err != nil {
-				return nil, err
-			}
-		}
+		o.Location.DataRoot, o.Location.Confirmed = *dataRoot, *confirm
 		if *login != "" {
 			connected, err := environment.Login(ctx, o, *login)
 			for _, name := range connected {

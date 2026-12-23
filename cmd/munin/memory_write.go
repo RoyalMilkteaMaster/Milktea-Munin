@@ -130,12 +130,21 @@ func runMemoryPending(args []string, stdout, stderr io.Writer) int {
 		return writeFailure(err, stdout, stderr)
 	}
 	if named {
-		pending = slices.DeleteFunc(pending, func(p memory.PendingEntry) bool { return p.Proposal.ID != d.ID })
+		pending = slices.DeleteFunc(pending, func(p memory.PendingEntry) bool { return p.Proposal.ID != d.ID && p.Proposal.ID != "" })
 	}
 	fmt.Fprintf(stdout, "待確認：%d 項\n", len(pending))
 	for _, p := range pending {
 		// 只顯示使用者指定的版本，之後又改動的內容仍須重新確認。
-		printBothSides(stdout, p.Current, &p.Proposal, d.NotSecret && p.Current != nil && d.Current == p.Current.Version(), d.NotSecret && d.Seen == p.Proposal.Version())
+		currentOK, proposalOK := d.NotSecret && p.Current != nil && d.Current == p.Current.Version(), d.NotSecret && d.Seen == p.Proposal.Version()
+		if p.Locked == nil {
+			printBothSides(stdout, p.Current, &p.Proposal, currentOK, proposalOK)
+			continue
+		}
+		if p.Current != nil {
+			printEntry(stdout, "現值", p.Current, currentOK)
+		}
+		printEntry(stdout, "待確認內容", &p.Proposal, proposalOK)
+		fmt.Fprintln(stdout, "目前不能採用，也不能捨棄：", visible(p.Locked.Error(), false))
 	}
 	return exitOK
 }
@@ -189,7 +198,11 @@ func writeFailure(err error, stdout, stderr io.Writer) int {
 	default:
 		fmt.Fprintln(stderr, "失敗：", visible(err.Error(), false))
 	}
-	fmt.Fprintln(stdout, "本機：未保存，既有內容未變更\n遠端：本次未執行同步")
+	state := "未保存，既有內容未變更"
+	if errors.Is(err, memory.ErrNotRestored) {
+		state = "未保存，部分檔案可能已變更"
+	}
+	fmt.Fprintf(stdout, "本機：%s\n遠端：本次未執行同步\n", state)
 	switch {
 	case question != nil:
 		return exitNeedsConfirm
@@ -237,6 +250,15 @@ func printBothSides(w io.Writer, current, proposal *memory.StoredEntry, currentO
 		unclear = printEntry(w, "現值", current, currentOK)
 	}
 	unclear = printEntry(w, "待確認內容", proposal, proposalOK) || unclear
+	refused := memory.CheckAccept(current, proposal)
+	var duplicated memory.InvalidInput
+	reason := "檔案內的整個 PEM 區塊移除以前不能採用"
+	if errors.As(refused, &duplicated) {
+		reason = "目前不能採用：" + visible(refused.Error(), false)
+	} else if refused != nil && proposal.ID == "" {
+		fmt.Fprintln(w, "其中可能有待確認內容。整個 PEM 區塊移除以前不能採用，也不能以命令捨棄。")
+		return
+	}
 	if proposal.ID == "" {
 		fmt.Fprintln(w, "使用者確認後，以相同參數加上 --confirm 執行。")
 		return
@@ -253,7 +275,11 @@ func printBothSides(w io.Writer, current, proposal *memory.StoredEntry, currentO
 	if current != nil {
 		both += " --current " + current.Version()
 	}
-	fmt.Fprintf(w, "使用者決定後執行其中一項，並加上這次對話的存取情境參數：\n  採用：%s --accept\n  捨棄：%s --discard\n", both, base)
+	if refused != nil {
+		fmt.Fprintf(w, "%s。使用者決定捨棄時執行下列命令，並加上這次對話的存取情境參數：\n  捨棄：%s --discard\n", reason, base)
+	} else {
+		fmt.Fprintf(w, "使用者決定後執行其中一項，並加上這次對話的存取情境參數：\n  採用：%s --accept\n  捨棄：%s --discard\n", both, base)
+	}
 	if unclear {
 		fmt.Fprintf(w, "  查看：%s --not-secret\n", both)
 	}
