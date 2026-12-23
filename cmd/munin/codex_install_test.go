@@ -421,6 +421,8 @@ func TestCodexInstallDoesNotDuplicateExistingEntries(t *testing.T) {
 		{"根目錄本身", ".agents/skills", named},
 		{"同一帳號的分組資料夾", ".codex/skills/group/other", named},
 		{"沒有名稱時用資料夾名稱", ".agents/skills/group/munin-settings", unnamed},
+		{"加引號的鍵", ".agents/skills/group/other", "---\n\"name\": munin-settings\ndescription: 合成\n---\n"},
+		{"Codex 會自行修補的說明", ".agents/skills/other", "---\nname: \"munin\\x2dsettings\"\ndescription: 用途: 說明\n---\n"},
 		{"加引號與註解", ".agents/skills/other", "---\r\ndescription: 合成\r\nname : \"munin-settings\" # 註解\r\n---"},
 		{"多行寫法", ".agents/skills/other", "---\nname: >-\n  munin-settings\ndescription: 合成\n---\n"},
 	} {
@@ -441,11 +443,15 @@ func TestCodexInstallDoesNotDuplicateExistingEntries(t *testing.T) {
 	write(t, filepath.Join(shared, "body", "SKILL.md"), unnamed+"name: munin-settings\n")
 	elsewhere := filepath.Join(u.home, "dotfiles", "munin-settings")
 	write(t, filepath.Join(elsewhere, "SKILL.md"), unnamed)
+	write(t, filepath.Join(u.home, "dotfiles", "named.md"), named)
 	write(t, filepath.Join(shared, "linked-file", "notes.md"), "")
-	if err := os.Symlink(filepath.Join(elsewhere, "SKILL.md"), filepath.Join(shared, "linked-file", "SKILL.md")); err != nil {
+	if err := os.Symlink(filepath.Join(u.home, "dotfiles", "named.md"), filepath.Join(shared, "linked-file", "SKILL.md")); err != nil {
 		t.Skip("無法建立符號連結")
 	}
-	os.Symlink(shared, filepath.Join(shared, "loop"))
+	// 循環連結夠多，重複走訪同一目錄時會逾時。
+	for i := range 30 {
+		os.Symlink(shared, filepath.Join(shared, fmt.Sprintf("loop-%d", i)))
+	}
 	u.install(exitOK)
 	// 跟隨目錄連結，名稱取自實際的資料夾。
 	os.Symlink(elsewhere, filepath.Join(shared, "link"))

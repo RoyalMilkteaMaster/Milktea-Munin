@@ -15,6 +15,8 @@ import (
 	"slices"
 	"strings"
 
+	"go.yaml.in/yaml/v3"
+
 	"milktea-munin/memory"
 	"milktea-munin/templates"
 )
@@ -30,8 +32,7 @@ var (
 	guidance string
 
 	accountName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@-]*$`)
-	skillHeader = regexp.MustCompile(`(?s)\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\z)`)
-	skillName   = regexp.MustCompile(`(?m)^name[ \t]*:(.*(?:\n[ \t]+.*)*)`)
+	keyValue    = regexp.MustCompile(`^([ \t]*[^ \t#:][^:]*:[ \t]+)([^ \t"'|>*%].*)$`)
 	plainPath   = regexp.MustCompile(`^[A-Za-z0-9_./:-]+$`)
 )
 
@@ -147,7 +148,7 @@ func Install(o Options) (*Report, error) {
 		others := slices.DeleteFunc(existing[name], func(path string) bool { return samePath(path, skill) })
 		if len(others) > 0 {
 			return nil, &memory.NeedsConfirmation{Question: fmt.Sprintf(
-				"已有同名的 Skill：%s。Codex 不會合併，會列出兩份。請本人確認後移走或改名，再重新安裝。", strings.Join(others, "、"))}
+				"已有同名或無法確認名稱的 Skill：%s。Codex 不會合併同名項目，會列出兩份。請本人確認後移走或改名，再重新安裝。", strings.Join(others, "、"))}
 		}
 		body := entry
 		if name == memoryInit {
@@ -208,7 +209,8 @@ func (o Options) skills() map[string][]string {
 				for _, e := range entries {
 					path := filepath.Join(dir, e.Name())
 					if e.Name() == "SKILL.md" && e.Type().IsRegular() {
-						if name := nameOf(filepath.Join(real, e.Name())); name != "" {
+						data, _ := os.ReadFile(path) // 無法讀取時 Codex 同樣不會載入
+						for _, name := range names(filepath.Base(real), string(data)) {
 							found[name] = append(found[name], path)
 						}
 					} else if info, err := os.Stat(path); err == nil && info.IsDir() && !strings.HasPrefix(e.Name(), ".") {
@@ -222,24 +224,80 @@ func (o Options) skills() map[string][]string {
 	return found
 }
 
-// nameOf 回傳 Codex 顯示的 Skill 名稱，沒有填寫時為資料夾名稱，不是 Skill 時為空字串。
-func nameOf(path string) string {
-	data, err := os.ReadFile(path)
-	header := skillHeader.FindStringSubmatch(lf(string(data)))
-	if err != nil || header == nil {
-		return ""
+// names 回傳 Codex 會顯示的 Skill 名稱，不是 Skill 時為空。無法確認時回傳可能相同的入口。
+// 規則依 Codex CLI 0.179.0 實測，install_test.go 可與實際的 Codex 核對。
+func names(folder, skill string) []string {
+	lines := strings.Split(skill, "\n")
+	fence := func(line string) bool { return strings.TrimSpace(line) == "---" }
+	if !fence(lines[0]) {
+		return nil
 	}
-	var words []string
-	if match := skillName.FindStringSubmatch(header[1]); match != nil {
-		words = strings.Fields(match[1])
+	lines = lines[1:]
+	end := slices.IndexFunc(lines, fence)
+	if end < 0 {
+		return nil
 	}
-	if len(words) > 0 && strings.ContainsAny(words[0][:1], ">|") {
-		words = words[1:] // YAML 多行文字的起始符號
+	lines = lines[:end]
+	root, err := parse(strings.Join(lines, "\n"))
+	if err != nil {
+		// 例如「description: 用途: 說明」不是有效的 YAML，Codex 會替這類值補上引號再試一次。
+		root, err = parse(quoteInvalid(lines))
 	}
-	if i := slices.IndexFunc(words, func(w string) bool { return strings.HasPrefix(w, "#") }); i >= 0 {
-		words = words[:i]
+	if err != nil {
+		text := strings.Join(lines, "\n")
+		return slices.DeleteFunc(slices.Clone(Entries), func(name string) bool {
+			// 名稱不是逐字出現，就只可能以跳脫字元寫成。
+			return name != folder && !strings.Contains(text, name) && !strings.Contains(text, `\`)
+		})
 	}
-	return cmp.Or(strings.Trim(strings.Join(words, " "), `"'`), filepath.Base(filepath.Dir(path)))
+	if root.Kind != yaml.MappingNode {
+		return nil
+	}
+	var found []string
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if key, value := resolve(root.Content[i]), resolve(root.Content[i+1]); key.Kind == yaml.ScalarNode && key.Value == "name" {
+			name := ""
+			if value.Kind != yaml.ScalarNode {
+				name = value.Tag // 不是文字，不會與入口同名
+			} else if value.Tag != "!!null" {
+				name = strings.Join(strings.Fields(value.Value), " ")
+			}
+			found = append(found, cmp.Or(name, folder))
+		}
+	}
+	if found == nil {
+		found = []string{folder}
+	}
+	return found
+}
+
+func parse(text string) (*yaml.Node, error) {
+	var document yaml.Node
+	if err := yaml.Unmarshal([]byte(text), &document); err != nil || len(document.Content) == 0 {
+		return &document, err
+	}
+	return document.Content[0], nil
+}
+
+func resolve(node *yaml.Node) *yaml.Node {
+	if node.Kind == yaml.AliasNode {
+		return node.Alias
+	}
+	return node
+}
+
+// quoteInvalid 逐行替不能作為值的內容加上引號。引號、區塊與別名開頭的值 Codex 不修補。
+func quoteInvalid(lines []string) string {
+	fixed := make([]string, len(lines))
+	for i, line := range lines {
+		fixed[i] = strings.TrimSuffix(line, "\r")
+		if m := keyValue.FindStringSubmatch(fixed[i]); m != nil {
+			if _, err := parse("name: " + m[2]); err != nil {
+				fixed[i] = m[1] + "'" + strings.ReplaceAll(m[2], "'", "''") + "'"
+			}
+		}
+	}
+	return strings.Join(fixed, "\n")
 }
 
 // fill 代入路徑。
