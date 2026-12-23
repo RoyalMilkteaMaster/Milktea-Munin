@@ -1,0 +1,44 @@
+// Command munin 是 Milktea-Munin 的共用執行入口。
+package main
+
+import (
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"slices"
+)
+
+// 結束碼供平台 Skills 判斷下一步。
+const (
+	exitOK           = 0
+	exitFailed       = 1
+	exitUsage        = 2
+	exitNeedsConfirm = 3 // 未變更任何資料，等待使用者決定
+)
+
+type command struct {
+	summary string
+	run     func(args []string, stdout, stderr io.Writer) int
+}
+
+// commands 由各命令自己的檔案在 init() 中登記，新增命令不需修改本檔。
+var commands = map[string]command{}
+
+func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		if c, ok := commands[args[0]]; ok {
+			return c.run(args[1:], stdout, stderr)
+		}
+		fmt.Fprintf(stderr, "未知命令：%s\n", args[0])
+	}
+	fmt.Fprintln(stderr, "用法：munin <命令> [參數]")
+	for _, name := range slices.Sorted(maps.Keys(commands)) {
+		fmt.Fprintf(stderr, "  %-24s %s\n", name, commands[name].summary)
+	}
+	return exitUsage
+}

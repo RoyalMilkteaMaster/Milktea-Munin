@@ -1,0 +1,313 @@
+package main
+
+import (
+	"bytes"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+var rootFiles = []string{".gitignore", "MEMORY.md", "PREFERENCES.md", "RULES.md", "USER.md"}
+
+// newUser 建立一個與真實環境隔離的使用者環境並切換過去。
+func newUser(t *testing.T) string {
+	t.Helper()
+	home := t.TempDir()
+	useHome(t, home)
+	return home
+}
+
+func useHome(t *testing.T, home string) {
+	t.Helper()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for _, name := range []string{"MUNIN_RUNTIME_ROOT", "CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
+		t.Setenv(name, "")
+	}
+}
+
+func memoryInit(t *testing.T, wantCode int, args ...string) string {
+	t.Helper()
+	var out bytes.Buffer
+	if code := run(append([]string{"memory-init"}, args...), &out, &out); code != wantCode {
+		t.Fatalf("結束碼 %d，預期 %d\n%s", code, wantCode, out.String())
+	}
+	return out.String()
+}
+
+func write(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// snapshot 回傳目錄下所有檔案的相對路徑與內容，空目錄以結尾斜線表示。
+func snapshot(t *testing.T, root string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || path == root {
+			return err
+		}
+		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
+		if d.IsDir() {
+			files[rel+"/"] = ""
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		files[rel] = string(data)
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}
+
+func names(files map[string]string) []string {
+	list := []string{}
+	for name := range files {
+		list = append(list, name)
+	}
+	slices.Sort(list)
+	return list
+}
+
+func wantContains(t *testing.T, out string, parts ...string) {
+	t.Helper()
+	for _, part := range parts {
+		if !strings.Contains(out, part) {
+			t.Errorf("輸出缺少 %q：\n%s", part, out)
+		}
+	}
+}
+
+func wantSame(t *testing.T, before, after map[string]string) {
+	t.Helper()
+	if !slices.Equal(names(before), names(after)) {
+		t.Fatalf("檔案清單改變：\n前 %v\n後 %v", names(before), names(after))
+	}
+	for name := range before {
+		if before[name] != after[name] {
+			t.Errorf("%s 內容改變：\n前 %q\n後 %q", name, before[name], after[name])
+		}
+	}
+}
+
+func TestCleanUsersGetSeparateLibraries(t *testing.T) {
+	alice := newUser(t)
+	out := memoryInit(t, exitOK)
+	wantContains(t, out, "已建立", filepath.Join(alice, "agents-memory"), "已接入 AI：無", "未跨設備同步", "未啟用 Keeper")
+
+	library := snapshot(t, filepath.Join(alice, "agents-memory"))
+	if got := names(library); !slices.Equal(got, rootFiles) {
+		t.Fatalf("只應建立根文件，實際為 %v", got)
+	}
+	for name, content := range library {
+		if strings.Contains(content, alice) {
+			t.Errorf("%s 含本機路徑", name)
+		}
+	}
+	// 只啟用 Memory 時，家目錄只多出記憶庫與本機設定。
+	entries, _ := os.ReadDir(alice)
+	if len(entries) != 2 {
+		t.Errorf("家目錄出現預期外的項目：%v", entries)
+	}
+	if got := names(snapshot(t, filepath.Join(alice, ".munin"))); !slices.Equal(got, []string{"config.json"}) {
+		t.Errorf("本機狀態應只有設定檔，實際為 %v", got)
+	}
+
+	write(t, filepath.Join(alice, "agents-memory", "USER.md"), "合成使用者甲的資料\n")
+	aliceBefore := snapshot(t, alice)
+
+	bob := newUser(t)
+	out = memoryInit(t, exitOK)
+	if strings.Contains(out, alice) {
+		t.Errorf("乙的報告出現甲的路徑：\n%s", out)
+	}
+	wantSame(t, library, snapshot(t, filepath.Join(bob, "agents-memory")))
+	wantSame(t, aliceBefore, snapshot(t, alice))
+}
+
+// 已有記憶、指令和偏好的環境：確認歸屬前不變更，確認後只補缺項，重跑無變化。
+func TestExistingLibraryIsConfirmedThenOnlyCompleted(t *testing.T) {
+	home := newUser(t)
+	library := filepath.Join(home, "agents-memory")
+	write(t, filepath.Join(library, "MEMORY.md"), "# 我的索引\r\n自訂內容")
+	write(t, filepath.Join(library, "PREFERENCES.md"), "")
+	write(t, filepath.Join(library, "lessons", "red", "合成教訓.md"), "不得覆寫\n")
+	write(t, filepath.Join(library, ".gitignore"), "*.tmp")
+	write(t, filepath.Join(home, ".codex", "AGENTS.md"), "既有 Codex 指令\n")
+	write(t, filepath.Join(home, ".claude", "CLAUDE.md"), "既有 Claude 指令\n")
+	before := snapshot(t, home)
+
+	out := memoryInit(t, exitNeedsConfirm)
+	wantContains(t, out, "尚未變更任何資料", library)
+	wantSame(t, before, snapshot(t, home))
+
+	out = memoryInit(t, exitOK, "--data-root", library, "--confirm")
+	wantContains(t, out, "已連接既有記憶庫", "RULES.md、USER.md", "保留：MEMORY.md、PREFERENCES.md",
+		"Codex（"+filepath.Join(home, ".codex")+"）：已偵測到，尚未接入", "已接入 AI：無")
+	after := snapshot(t, home)
+	for name, content := range before {
+		if name == "agents-memory/.gitignore" {
+			content += "\n/private/\n"
+		}
+		if after[name] != content {
+			t.Errorf("%s 被改寫為 %q", name, after[name])
+		}
+	}
+	for name := range after {
+		_, existed := before[name]
+		if !existed && !slices.Contains([]string{"agents-memory/RULES.md", "agents-memory/USER.md", ".munin/", ".munin/config.json"}, name) {
+			t.Errorf("建立了預期外的 %s", name)
+		}
+	}
+
+	out = memoryInit(t, exitOK)
+	wantContains(t, out, "已連接既有記憶庫："+library, "新增：無")
+	wantSame(t, after, snapshot(t, home))
+}
+
+func TestNoSecondLibrary(t *testing.T) {
+	home := newUser(t)
+	other := filepath.Join(home, "other")
+	memoryInit(t, exitOK)
+	before := snapshot(t, home)
+
+	// 已接入時，即使確認也不另建空白記憶庫。
+	wantContains(t, memoryInit(t, exitNeedsConfirm, "--data-root", other), "不另建第二份")
+	wantContains(t, memoryInit(t, exitNeedsConfirm, "--data-root", other, "--confirm"), "不另建第二份")
+	wantSame(t, before, snapshot(t, home))
+
+	// 移動後不在原處重建，由使用者指出新位置。
+	library := filepath.Join(home, "agents-memory")
+	if err := os.Rename(library, other); err != nil {
+		t.Fatal(err)
+	}
+	moved := snapshot(t, home)
+	wantContains(t, memoryInit(t, exitNeedsConfirm), library, "不存在或沒有內容")
+	wantContains(t, memoryInit(t, exitNeedsConfirm, "--data-root", other), "是否改用")
+	wantSame(t, moved, snapshot(t, home))
+	memoryInit(t, exitOK, "--data-root", other, "--confirm")
+	wantContains(t, memoryInit(t, exitOK), "已連接既有記憶庫："+other, "新增：無")
+	if _, err := os.Stat(library); err == nil {
+		t.Error("在原位置重建了記憶庫")
+	}
+
+	// 尚未接入時，預設位置的既有資料會先提出。
+	home = newUser(t)
+	write(t, filepath.Join(home, "agents-memory", "MEMORY.md"), "既有\n")
+	wantContains(t, memoryInit(t, exitNeedsConfirm, "--data-root", filepath.Join(home, "new")), filepath.Join(home, "agents-memory"))
+}
+
+func TestRuntimeRootOverrideAndSharedConfig(t *testing.T) {
+	home := newUser(t)
+	runtimeRoot, library := filepath.Join(t.TempDir(), "runtime"), filepath.Join(t.TempDir(), "library")
+	t.Setenv("MUNIN_RUNTIME_ROOT", runtimeRoot)
+	config := filepath.Join(runtimeRoot, "config.json")
+	write(t, config, `{"other_module": {"n": 12345678901234567890}}`)
+	memoryInit(t, exitOK, "--data-root", library)
+	if data, _ := os.ReadFile(config); !strings.Contains(string(data), "12345678901234567890") {
+		t.Errorf("其他模組的設定遺失：%s", data)
+	}
+	if entries, _ := os.ReadDir(home); len(entries) != 0 {
+		t.Errorf("家目錄不應有變更：%v", entries)
+	}
+	wantContains(t, memoryInit(t, exitOK), "已連接既有記憶庫："+library)
+
+	write(t, config, "{壞掉")
+	before := snapshot(t, runtimeRoot)
+	wantContains(t, memoryInit(t, exitFailed), "無法解析")
+	wantSame(t, before, snapshot(t, runtimeRoot))
+}
+
+func TestRejectsUnsafeOrIncompleteRequests(t *testing.T) {
+	home := newUser(t)
+	write(t, filepath.Join(home, "file"), "一般檔案\n")
+	before := snapshot(t, home)
+	memoryInit(t, exitFailed, "--data-root", filepath.Join(home, ".munin", "memory"))
+	memoryInit(t, exitFailed, "--data-root", home, "--confirm")
+	memoryInit(t, exitFailed, "--data-root", filepath.Join(home, "file"), "--confirm")
+	memoryInit(t, exitUsage, "--data-root", "~/agents-memory")
+	memoryInit(t, exitUsage, "--confirm")
+	wantSame(t, before, snapshot(t, home))
+}
+
+func TestReportsDetectedPlatformsPerAccount(t *testing.T) {
+	home := newUser(t)
+	second := filepath.Join(t.TempDir(), "second-account")
+	t.Setenv("CLAUDE_CONFIG_DIR", second)
+	write(t, filepath.Join(home, ".claude", "CLAUDE.md"), "既有指令\n")
+	write(t, filepath.Join(second, "CLAUDE.md"), "既有指令\n<!-- munin:begin -->\n<!-- munin:end -->\n")
+	out := memoryInit(t, exitOK)
+	wantContains(t, out, "已接入 AI：Claude Code（"+second+"）\n", "未在此驗證",
+		"Claude Code（"+filepath.Join(home, ".claude")+"）：已偵測到，尚未接入", "Codex：未偵測到")
+}
+
+func TestReportsActualSyncState(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("需要 git")
+	}
+	home := newUser(t)
+	library := filepath.Join(home, "agents-memory")
+	git := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = library
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v：%v\n%s", args, err, out)
+		}
+	}
+	wantContains(t, memoryInit(t, exitOK), "同步狀態：純本機", "尚未使用 Git")
+
+	git("init", "-q")
+	wantContains(t, memoryInit(t, exitOK), "未設定遠端，未跨設備同步")
+
+	write(t, filepath.Join(library, "private", "合成 內容.md"), "本機限定\n")
+	git("add", ".")
+	if out := memoryInit(t, exitOK); strings.Contains(out, "被 Git 追蹤") {
+		t.Errorf("private/ 應由 .gitignore 排除：\n%s", out)
+	}
+	git("add", "-f", "private")
+	git("remote", "add", "origin", "https://user:synthetic-token@example.invalid/repo.git")
+	out := memoryInit(t, exitOK)
+	wantContains(t, out, "已設定遠端 origin，本次未執行同步", "private/ 已有 1 個檔案被 Git 追蹤")
+	if strings.Contains(out, "synthetic-token") {
+		t.Errorf("報告洩露遠端憑證：\n%s", out)
+	}
+
+	t.Setenv("PATH", "")
+	wantContains(t, memoryInit(t, exitOK), "同步狀態：無法確認")
+	newUser(t)
+	wantContains(t, memoryInit(t, exitOK), "找不到 Git")
+}
+
+func TestStorageFailureIsNotReportedAsSuccess(t *testing.T) {
+	home := newUser(t)
+	library := filepath.Join(home, "agents-memory")
+	write(t, filepath.Join(library, "MEMORY.md"), "既有\n")
+	if err := os.Chmod(library, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(library, 0o700) })
+	if f, err := os.Create(filepath.Join(library, "probe")); err == nil {
+		f.Close()
+		t.Skip("目前帳號不受目錄權限限制")
+	}
+	before := snapshot(t, library)
+	out := memoryInit(t, exitFailed, "--data-root", library, "--confirm")
+	if strings.Contains(out, "已連接") {
+		t.Errorf("儲存失敗卻回報成功：\n%s", out)
+	}
+	wantSame(t, before, snapshot(t, library))
+}
