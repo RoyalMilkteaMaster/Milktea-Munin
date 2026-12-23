@@ -49,6 +49,7 @@ type WriteRequest struct {
 	Context     Context
 	Basis       Basis
 	Confirmed   bool // 使用者本人已確認這份內容，不略過版本比對
+	NotSecret   bool // 使用者本人已確認無法判斷的內容不是憑證，見 CheckSecret
 
 	// Entry.ID 為空字串表示新增。更正時，空的欄位表示不變更，適用範圍與種類固定不變。
 	Entry   Entry
@@ -75,14 +76,21 @@ type WriteResult struct {
 
 // writer 持有記憶庫鎖，並以目前授權處理一次寫入。
 type writer struct {
-	dataRoot string
-	access   *Access
-	entries  []StoredEntry
-	broken   []string
+	dataRoot  string
+	access    *Access
+	entries   []StoredEntry
+	broken    []string
+	notSecret bool
 }
 
 // Remember 新增或更正一筆記憶。與所見版本不同時不覆蓋，另存為待確認條目以保留雙方。
 func Remember(r WriteRequest) (*WriteResult, error) {
+	// 先檢查所有輸入，之後的錯誤與提示才能引用它們。
+	e := r.Entry
+	input := slices.Concat([]string{e.Title, e.Body, e.Reason, e.Time, e.Level, e.Kind, e.ID, r.Seen, string(r.Basis)}, e.Exceptions, e.Sources, e.Scope)
+	if err := CheckSecret(strings.Join(input, "\n"), r.NotSecret); err != nil {
+		return nil, err
+	}
 	if err := r.validate(); err != nil {
 		return nil, err
 	}
@@ -91,6 +99,7 @@ func Remember(r WriteRequest) (*WriteResult, error) {
 		return nil, err
 	}
 	defer unlock()
+	w.notSecret = r.NotSecret
 	policy, err := w.access.WritePolicy()
 	if err != nil {
 		return nil, err
@@ -443,7 +452,7 @@ func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResul
 	settle := func(doc *Document) error {
 		for _, e := range doc.Entries() {
 			if e.Status == "pending" && e.ID != next.ID && e.Kind == next.Kind && sameContent(e, next) && sameTopic(e, next) &&
-				(e.Replaces == "" || e.Replaces == next.ID && len(missingSources(next.Sources, e.Sources)) == 0) {
+				(e.Replaces == "" || e.Replaces == next.ID) && len(missingSources(next.Sources, e.Sources)) == 0 {
 				doc.Remove(e.ID)
 			}
 		}
@@ -675,10 +684,12 @@ func withoutBlank(list []string) (kept []string) {
 	return kept
 }
 
+var dateSource = regexp.MustCompile(`^(user|assistant):\d{4}-\d{2}-\d{2}$`)
+
 // missingSources 列出 have 沒有的來源。只記錄日期的預設來源不影響判斷。
 func missingSources(have, want []string) []string {
 	return slices.DeleteFunc(slices.Clone(want), func(s string) bool {
-		return slices.Contains(have, s) || strings.HasPrefix(s, "user:") || strings.HasPrefix(s, "assistant:")
+		return slices.Contains(have, s) || dateSource.MatchString(s)
 	})
 }
 
@@ -692,33 +703,16 @@ func mergeSources(existing []string, added ...string) []string {
 	return merged
 }
 
-// 明確標示的憑證。password 類有 4 個字元就算，避免漏掉短密碼。
-// shortcut: 只辨識有標示或固定格式的憑證，匯入功能需要更完整的去敏時再擴充。
-var secretPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----`),
-	regexp.MustCompile(`\b(gh[pousr]_|github_pat_|sk-|xox[abprs]-|AKIA|AIza)[A-Za-z0-9_-]{12,}|\beyJ[A-Za-z0-9_-]{10,}\.`),
-	regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/-]{16,}|://[^/\s:@]+:[^/\s@]+@`),
-	regexp.MustCompile(`(?i)(password|passwd|passphrase|pwd|密碼|驗證碼)["'` + "`" + `*\s]*[=:：][\s"'` + "`" + `*「]*[!-~]{4,}`),
-	regexp.MustCompile(`(?i)(secret|token|api[_ -]?key|金鑰)["'` + "`" + `*\s]*[=:：][\s"'` + "`" + `*「]*[!-~]{8,}`),
-}
-
-// spokenPassword 是以文字連接的密碼，值含數字才算，避免誤擋一般說明。
-var spokenPassword = regexp.MustCompile(`(?i)(?:password|passwd|passphrase|pwd|密碼|驗證碼)\s*(?:is|是|為)[\s"'` + "`" + `*「]*([!-~]{4,})`)
-
-func hasSecret(text string) bool {
-	return slices.ContainsFunc(secretPatterns, func(p *regexp.Regexp) bool { return p.MatchString(text) }) ||
-		slices.ContainsFunc(spokenPassword.FindAllStringSubmatch(text, -1), func(m []string) bool { return strings.ContainsAny(m[1], "0123456789") })
-}
-
 // checkContent 是保存任何內容前的共同檢查，候選與手動改過的候選也要經過。
 // 拒絕會破壞檔案結構的內容與憑證，並避免把這台電腦的路徑寫進可同步的檔案。
 func (w *writer) checkContent(e Entry, path string) error {
-	if _, err := e.markdown(); err != nil {
+	text, err := e.markdown() // 檢查實際會寫入的全文，包含不認得的欄位
+	if err != nil {
 		return InvalidInput(err.Error())
 	}
-	text := strings.Join(slices.Concat([]string{e.Title, e.Body, e.Reason}, e.Exceptions, e.Sources, e.Scope), "\n")
-	if hasSecret(text) {
-		return InvalidInput("內容疑似含密碼、金鑰或存取代碼，這類資料不保存為記憶")
+	raw := strings.Join(slices.Concat([]string{e.Title, e.Body, e.Reason}, e.Exceptions, e.Sources, e.Scope), "\n") // 未經 JSON 跳脫
+	if err := CheckSecret(raw+"\n"+text, w.notSecret); err != nil {
+		return err
 	}
 	if w.isPrivate(path) {
 		return nil
@@ -726,7 +720,7 @@ func (w *writer) checkContent(e Entry, path string) error {
 	home, _ := os.UserHomeDir()
 	for _, local := range []string{home, w.dataRoot, w.access.context.Dir} {
 		// 最上層目錄（例如 /tmp）不足以識別這台電腦。
-		if local != "" && filepath.Dir(filepath.Dir(local)) != filepath.Dir(local) && strings.Contains(text, local) {
+		if local != "" && filepath.Dir(filepath.Dir(local)) != filepath.Dir(local) && strings.Contains(raw, local) {
 			return InvalidInput("可同步的記憶不可包含本機路徑。請改用專案內相對路徑，或以 --private 保存為本機限定")
 		}
 	}

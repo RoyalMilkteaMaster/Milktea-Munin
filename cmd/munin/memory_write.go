@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strings"
 
 	"milktea-munin/memory"
 )
@@ -15,10 +16,32 @@ func init() {
 	commands["memory-policy"] = command{"查看或調整記憶的寫入策略與保存密度", runMemoryPolicy}
 }
 
+const notSecretUsage = "使用者本人已確認被指出的內容不是憑證，不能放行明確的憑證"
+
+// parseFlags 與 flags.Parse 相同，但錯誤訊息引用的參數含憑證時不輸出。
+func parseFlags(flags *flag.FlagSet, args []string, stderr io.Writer) error {
+	var out strings.Builder
+	flags.SetOutput(&out)
+	err := flags.Parse(args)
+	if err != nil && !errors.Is(err, flag.ErrHelp) && memory.CheckSecret(err.Error(), false) != nil {
+		fmt.Fprintln(stderr, "參數格式不符，內容疑似含憑證，未顯示")
+		return err
+	}
+	io.WriteString(stderr, out.String())
+	return err
+}
+
+// visible 供輸出記憶內容、路徑與錯誤訊息使用，疑似含憑證時改為說明。
+func visible(text string, notSecret bool) string {
+	if memory.CheckSecret(text, notSecret) != nil {
+		return "（疑似含憑證，未顯示）"
+	}
+	return text
+}
+
 func runMemoryWrite(args []string, stdout, stderr io.Writer) int {
 	r := memory.WriteRequest{Now: now()}
 	flags := flag.NewFlagSet("memory-write", flag.ContinueOnError)
-	flags.SetOutput(stderr)
 	context := contextFlags(flags)
 	list := func(target *[]string) func(string) error {
 		return func(value string) error {
@@ -28,6 +51,7 @@ func runMemoryWrite(args []string, stdout, stderr io.Writer) int {
 	}
 	flags.StringVar((*string)(&r.Basis), "basis", "", "寫入`依據`：requested（使用者明確要求）、confirmed（使用者已確認）、handoff（必要交接）或 inferred（推測）")
 	flags.BoolVar(&r.Confirmed, "confirm", false, "使用者本人已確認這份內容")
+	flags.BoolVar(&r.NotSecret, "not-secret", false, notSecretUsage)
 	flags.StringVar(&r.Entry.ID, "id", "", "要更正的條目識別，省略時為新增")
 	flags.StringVar(&r.Seen, "seen", "", "更正時所見的版本")
 	flags.StringVar(&r.Entry.Kind, "kind", "", "profile、preference、rule、decision、lesson 或 daily。重大禁止請用 lesson 加上 --level red")
@@ -40,7 +64,7 @@ func runMemoryWrite(args []string, stdout, stderr io.Writer) int {
 	flags.StringVar(&r.Entry.Time, "time", "", "教訓的日期，預設為今天")
 	flags.Func("exception", "教訓的`例外`，可重複，更正時取代原有例外，空字串表示清空", list(&r.Entry.Exceptions))
 	flags.BoolVar(&r.Private, "private", false, "只留在這台電腦，不同步")
-	if err := flags.Parse(args); err != nil {
+	if err := parseFlags(flags, args, stderr); err != nil {
 		return exitUsage
 	}
 	if flags.NArg() > 0 {
@@ -57,7 +81,7 @@ func runMemoryWrite(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return writeFailure(err, stdout, stderr)
 	}
-	code := printWriteResult(stdout, result)
+	code := printWriteResult(stdout, result, r.NotSecret)
 	if result.State == memory.Saved {
 		if r.Basis == memory.Requested {
 			fmt.Fprintln(stdout, "已保存，可回覆使用者")
@@ -71,14 +95,14 @@ func runMemoryWrite(args []string, stdout, stderr io.Writer) int {
 func runMemoryPending(args []string, stdout, stderr io.Writer) int {
 	d := memory.Decision{Now: now()}
 	flags := flag.NewFlagSet("memory-pending", flag.ContinueOnError)
-	flags.SetOutput(stderr)
 	context := contextFlags(flags)
 	flags.StringVar(&d.ID, "id", "", "待確認內容的識別")
 	flags.StringVar(&d.Seen, "seen", "", "待確認內容的版本")
 	flags.StringVar(&d.Current, "current", "", "採用時，所見現值的版本")
 	flags.BoolVar(&d.Accept, "accept", false, "使用者本人決定採用")
+	flags.BoolVar(&d.NotSecret, "not-secret", false, notSecretUsage)
 	discard := flags.Bool("discard", false, "使用者本人決定捨棄")
-	if err := flags.Parse(args); err != nil {
+	if err := parseFlags(flags, args, stderr); err != nil {
 		return exitUsage
 	}
 	deciding := d.ID != "" || d.Seen != "" || d.Current != "" || d.Accept || *discard
@@ -96,7 +120,7 @@ func runMemoryPending(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return writeFailure(err, stdout, stderr)
 		}
-		return printWriteResult(stdout, result)
+		return printWriteResult(stdout, result, d.NotSecret)
 	}
 	pending, err := memory.Pending(d.RuntimeRoot, d.Context)
 	if err != nil {
@@ -104,19 +128,18 @@ func runMemoryPending(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "待確認：%d 項\n", len(pending))
 	for _, p := range pending {
-		printBothSides(stdout, p.Current, &p.Proposal)
+		printBothSides(stdout, p.Current, &p.Proposal, d.NotSecret)
 	}
 	return exitOK
 }
 
 func runMemoryPolicy(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("memory-policy", flag.ContinueOnError)
-	flags.SetOutput(stderr)
 	context := contextFlags(flags)
 	strategy := flags.String("strategy", "", "mixed（預設）、manual（只保存明確要求）或 auto（規則內自動）")
 	density := flags.String("density", "", "minimal（預設）、balanced 或 full")
 	layer := flags.String("layer", string(memory.GlobalPreference), "套用層級：project、local 或 global")
-	if err := flags.Parse(args); err != nil {
+	if err := parseFlags(flags, args, stderr); err != nil {
 		return exitUsage
 	}
 	if flags.NArg() > 0 {
@@ -145,30 +168,38 @@ func runMemoryPolicy(args []string, stdout, stderr io.Writer) int {
 func writeFailure(err error, stdout, stderr io.Writer) int {
 	var restricted *memory.Restricted
 	var invalid memory.InvalidInput
+	var question *memory.NeedsConfirmation
 	switch {
+	case errors.As(err, &question):
+		fmt.Fprintln(stdout, "待確認：", err)
+	case errors.Is(err, memory.ErrSecret):
+		fmt.Fprintln(stderr, "輸入不符：", err)
 	case errors.As(err, &restricted):
 		fmt.Fprintln(stdout, err)
 	case errors.As(err, &invalid):
-		fmt.Fprintln(stderr, "輸入不符：", err)
+		fmt.Fprintln(stderr, "輸入不符：", visible(err.Error(), false))
 	default:
-		fmt.Fprintln(stderr, "失敗：", err)
+		fmt.Fprintln(stderr, "失敗：", visible(err.Error(), false))
 	}
 	fmt.Fprintln(stdout, "本機：未保存，既有內容未變更\n遠端：本次未執行同步")
-	if errors.As(err, &invalid) {
+	switch {
+	case question != nil:
+		return exitNeedsConfirm
+	case errors.As(err, &invalid):
 		return exitUsage
 	}
 	return exitFailed
 }
 
-func printWriteResult(w io.Writer, r *memory.WriteResult) int {
+func printWriteResult(w io.Writer, r *memory.WriteResult, notSecret bool) int {
 	code := exitOK
 	switch r.State {
 	case memory.Saved:
-		fmt.Fprintf(w, "本機：已保存（%s）\n", r.Current.Path)
+		fmt.Fprintf(w, "本機：已保存（%s）\n", visible(r.Current.Path, notSecret))
 	case memory.Discarded:
 		fmt.Fprintln(w, "本機：已捨棄待確認內容，有效內容未變更")
 	case memory.Unchanged:
-		fmt.Fprintf(w, "本機：無變化，沒有另外寫入（%s）\n", r.Current.Path)
+		fmt.Fprintf(w, "本機：無變化，沒有另外寫入（%s）\n", visible(r.Current.Path, notSecret))
 	case memory.Undecided:
 		code = exitNeedsConfirm
 		fmt.Fprintf(w, "待確認：%s\n", r.Reason)
@@ -180,22 +211,22 @@ func printWriteResult(w io.Writer, r *memory.WriteResult) int {
 	}
 	fmt.Fprintf(w, "遠端：%s\n", r.Remote)
 	for _, note := range r.Notes {
-		fmt.Fprintf(w, "注意：%s\n", note)
+		fmt.Fprintf(w, "注意：%s\n", visible(note, notSecret))
 	}
 	if r.State == memory.Undecided {
-		printBothSides(w, r.Current, r.Proposal)
+		printBothSides(w, r.Current, r.Proposal, notSecret)
 	} else if r.Current != nil {
-		printEntry(w, "有效內容", r.Current)
+		printEntry(w, "有效內容", r.Current, notSecret)
 	}
 	return code
 }
 
 // printBothSides 列出雙方內容，並指出使用者決定後要執行的命令。
-func printBothSides(w io.Writer, current, proposal *memory.StoredEntry) {
+func printBothSides(w io.Writer, current, proposal *memory.StoredEntry, notSecret bool) {
 	if current != nil {
-		printEntry(w, "現值", current)
+		printEntry(w, "現值", current, notSecret)
 	}
-	printEntry(w, "待確認內容", proposal)
+	printEntry(w, "待確認內容", proposal, notSecret)
 	if proposal.ID == "" {
 		fmt.Fprintln(w, "使用者確認後，以相同參數加上 --confirm 執行。")
 		return
@@ -208,10 +239,21 @@ func printBothSides(w io.Writer, current, proposal *memory.StoredEntry) {
 	fmt.Fprintf(w, "使用者決定後執行其中一項，並加上這次對話的存取情境參數：\n  採用：%s\n  捨棄：%s --discard\n", accept, base)
 }
 
-func printEntry(w io.Writer, label string, e *memory.StoredEntry) {
-	fmt.Fprintf(w, "%s：%s（%s）\n", label, e.Title, e.Path)
+// printEntry 以整筆內容判斷是否顯示，標示詞與值可能分在不同欄位。
+func printEntry(w io.Writer, label string, e *memory.StoredEntry, notSecret bool) {
+	all := strings.Join(append([]string{e.Title, e.Body, e.Level, e.Reason}, e.Exceptions...), "\n")
+	hidden := memory.CheckSecret(all, notSecret) != nil
+	title := e.Title
+	if hidden {
+		title = "（疑似含憑證，未顯示）"
+	}
+	fmt.Fprintf(w, "%s：%s（%s）\n", label, title, visible(e.Path, notSecret))
 	if e.ID != "" {
-		fmt.Fprintf(w, "識別：%s\n版本：%s\n", e.ID, e.Version())
+		fmt.Fprintf(w, "識別：%s\n版本：%s\n", visible(e.ID, notSecret), e.Version())
+	}
+	if hidden {
+		fmt.Fprintln(w, "請使用者直接查看該檔案。確認不是憑證時可加上 --not-secret 顯示，仍未顯示表示含明確的憑證，請移除。")
+		return
 	}
 	if e.Level != "" {
 		fmt.Fprintf(w, "等級：%s，原因：%s，例外：%s\n", e.Level, e.Reason, listOrNone(e.Exceptions))

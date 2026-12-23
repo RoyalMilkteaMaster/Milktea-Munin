@@ -43,16 +43,21 @@ type Decision struct {
 	ID, Seen    string // 待確認條目與所見的版本
 	Current     string // 採用時，所見現值的版本，沒有現值時為空字串
 	Accept      bool   // 否則捨棄
+	NotSecret   bool   // 使用者本人已確認無法判斷的內容不是憑證
 	Now         time.Time
 }
 
 // Decide 採用或捨棄待確認內容。顯示後任一方又有變更時不執行，回傳雙方的現況。
 func Decide(d Decision) (*WriteResult, error) {
+	if err := CheckSecret(d.ID, false); err != nil {
+		return nil, err
+	}
 	w, unlock, err := openWriter(d.RuntimeRoot, d.Context)
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+	w.notSecret = d.NotSecret
 	proposal, err := w.byID(d.ID)
 	if err != nil {
 		return nil, err

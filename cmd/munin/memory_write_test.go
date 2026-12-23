@@ -613,31 +613,183 @@ func TestLinkedFilesOutsideLibraryAreNotRead(t *testing.T) {
 	wantContains(t, remember(t, exitOK, preference("甲", "值甲")...), "本機：無變化")
 }
 
-// B03：明確標示的密碼不論長短都拒絕，採用候選時也要檢查。
-func TestLabelledCredentialsAreNeverSaved(t *testing.T) {
+// B03：憑證規則由標示詞、分隔方式、值的形態與欄位組合驗證，規則見 docs/memory-write.md。
+// 每一種組合都不得保存，也不得把值輸出到命令結果。
+func TestLabelledCredentialsAreNeverSavedOrShown(t *testing.T) {
+	labels := []string{
+		"password", "PASSWORD", "Passwd", "passphrase", "pass code", "pwd", "PIN", "OTP", "secret", "client_secret", "DB_PASSWORD", "dbPassword",
+		"token", "access tokens", "API key", "api_key", "private-key", "credentials", "recovery code", "verification code", "session id", "cookie", "Authorization", "ｐａｓｓｗｏｒｄ", "pass\u200bword",
+		"密碼", "密码", "登入密碼", "口令", "帳密", "驗證碼", "验证码", "授權碼", "復原碼", "金鑰", "私鑰", "密钥", "權杖", "令牌", "憑證", "存取代碼", "PIN 碼",
+	}
+	assignments := []string{"=", ":", "：", "＝", " = ", " : ", ":\n", "=>", " -> ", "→", "\": \"", "**：", "` = `", "（正式環境）：", " 2: ", " := "}
+	others := []string{" ", "", "\n", " | ", "是", " is ", "為", "設為", "「", "(", "，", " - ", "/", "_prod=", "管理員："} // 不是明確指定，至少須待確認
+	values := []string{"7", "123", "hunter", "Zx9!qw", "１２３４５６", "合成測試", "合成測試123456", "「四五六」", "'q w e'", "日本語パス", "ñandú", "🔑🔑"}
+
 	library := newMemory(t)
 	before := snapshot(t, library)
-	for _, body := range []string{
-		"密碼：123456", "密碼是 123456", "password is a1bc", "密碼：「1234」", "password: hunter", "PASSWORD = 'abc123'", `{"password": "abc12"}`, "驗證碼：482913",
-		"DB_PASSWORD=abcd", "api key: abcdefgh1234", "Authorization: Bearer abcdefghijklmnop1234", "https://user:pass@example.invalid/x",
-	} {
-		wantContains(t, remember(t, exitUsage, preference("登入", body)...), "疑似含密碼")
+	check := func(text, value string, codes ...int) {
+		t.Helper()
+		var out bytes.Buffer
+		code := run(append([]string{"memory-write"}, preference("登入", text)...), &out, &out)
+		if !slices.Contains(codes, code) {
+			t.Errorf("%q 結束碼 %d，預期 %v", text, code, codes)
+		}
+		if len(value) > 1 && strings.Contains(out.String(), value) {
+			t.Errorf("%q 的值出現在輸出：\n%s", text, out.String())
+		}
+	}
+	for _, label := range labels {
+		for _, value := range values {
+			for _, separator := range assignments {
+				check("測試機 "+label+separator+value, value, exitUsage)
+			}
+			for _, separator := range others {
+				if separator == "" && (label == "PIN" || label == "OTP") && regexp.MustCompile(`^[A-Za-z]`).MatchString(value) {
+					continue // 短詞與英文字母相連時無法與一般單字區分，列為不涵蓋
+				}
+				check("測試機 "+label+separator+value, value, exitNeedsConfirm, exitUsage)
+			}
+		}
+	}
+	for _, text := range []string{"密碼是 123456", "password is a1", "密碼為「四五六」"} { // 以文字連接且值含數字或引號
+		check(text, "", exitUsage)
+	}
+	for _, text := range []string{"pass: abc", "key = abc", "auth: abc", "code: 482913", "代碼：482913", "loginPin: 1234", "userKey=abc"} { // 意義不明的標示詞
+		check(text, "", exitNeedsConfirm)
+	}
+	for _, text := range []string{
+		"-----BEGIN OPENSSH PRIVATE KEY-----", "ghp_abcdefghijklmnop1234", "sk-abcdefghijklmnop1234", "AKIAABCDEFGHIJKLMNOP", "eyJhbGciOiJIUzI1NiJ9.e30.x", "https://user:pw@example.invalid/x",
+	} { // 沒有標示詞的固定格式
+		check(text, text, exitUsage)
+	}
+	if t.Failed() {
+		t.FailNow()
 	}
 	wantSame(t, before, snapshot(t, library))
-	for i, body := range []string{"密碼一律存在密碼管理員", "密碼管理員：Bitwarden", "每次補讀 token: 約 500", "password is stored in the vault", "密碼至少 12 碼"} {
-		remember(t, exitOK, preference(fmt.Sprintf("一般說明 %d", i), body)...)
-	}
 
+	// 不含標示詞的內容照常保存。
+	for i, text := range []string{"使用繁體中文回覆。", "VS Code：深色主題", "Tests must pass before commit", "快捷鍵 Ctrl+K", "字型大小：14", "main 分支"} {
+		remember(t, exitOK, preference(fmt.Sprintf("一般說明 %d", i), text)...)
+	}
+}
+
+// 每個欄位、每條寫入路徑與錯誤訊息都用同一套規則。
+func TestCredentialRuleCoversEveryFieldAndPath(t *testing.T) {
+	library := newMemory(t)
 	munin(t, exitOK, "memory-policy", "--density", "balanced")
-	remember(t, exitNeedsConfirm, "--basis", "inferred", "--kind", "preference", "--scope", "global", "--title", "候選", "--body", "合成候選")
-	path := filepath.Join(library, "PREFERENCES.md")
-	data, _ := os.ReadFile(path)
-	write(t, path, strings.Replace(string(data), "合成候選", "password: synthetic-secret", 1))
-	before = snapshot(t, library)
-	list := munin(t, exitOK, "memory-pending")
-	wantContains(t, decide(t, exitUsage, list, "採用"), "疑似含密碼")
+	lesson := func(more ...string) []string {
+		return append([]string{"--basis", "requested", "--kind", "lesson", "--scope", "global", "--title", "檢查", "--body", "先備份。", "--level", "yellow", "--reason", "合成"}, more...)
+	}
+	remember(t, exitOK, lesson()...)
+	e := only(t, stored(t, library, "active"))
+	correct := []string{"--basis", "requested", "--id", e.ID, "--seen", e.Version()}
+	before := snapshot(t, library)
+	const secret = "synthetic-value"
+	for _, field := range []string{"--title", "--body", "--reason", "--exception", "--source", "--scope", "--time", "--id", "--seen", "--kind", "--level", "--basis"} {
+		for _, text := range []string{"chat:password=" + secret, "password=" + secret, "chat:密碼 " + secret} {
+			for _, base := range [][]string{lesson(), correct, append(slices.Clone(correct), "--seen", "stale"), {}} {
+				var out bytes.Buffer
+				code := run(append(append([]string{"memory-write"}, base...), field, text), &out, &out)
+				if code != exitUsage && code != exitNeedsConfirm || strings.Contains(out.String(), secret) {
+					t.Errorf("%s %q 結束碼 %d：\n%s", field, text, code, out.String())
+				}
+			}
+		}
+	}
+	for _, args := range [][]string{
+		{"memory-pending", "--id", "password=" + secret, "--seen", "x", "--discard"},
+		{"memory-policy", "--strategy", "password=" + secret},
+		{"memory-policy", "--density", "password=" + secret},
+		{"memory-write", "--confirm=password=" + secret},
+		{"memory-write", "--password=" + secret},
+	} {
+		if out := munin(t, exitUsage, args...); strings.Contains(out, secret) {
+			t.Errorf("%v 輸出了憑證：\n%s", args, out)
+		}
+	}
+	if out := munin(t, exitFailed, "memory-policy", "--strategy", "auto", "--layer", "password="+secret); strings.Contains(out, secret) {
+		t.Errorf("輸出了憑證：\n%s", out)
+	}
+	// 標題是標示詞、正文是值。
+	remember(t, exitNeedsConfirm, preference("密碼", secret)...)
 	wantSame(t, before, snapshot(t, library))
-	decide(t, exitOK, list, "捨棄")
+}
+
+// 無法判斷的內容由使用者決定，--confirm 不等於確認不是憑證，明確的憑證則不能放行。
+func TestUncertainCredentialsNeedTheirOwnConfirmation(t *testing.T) {
+	library := newMemory(t)
+	note := preference("登入方式", "密碼一律存在密碼管理員")
+	before := snapshot(t, library)
+	out := remember(t, exitNeedsConfirm, append(note, "--confirm")...)
+	wantContains(t, out, "無法確認", "--not-secret", "本機：未保存")
+	remember(t, exitUsage, preference("登入方式", "密碼：123", "--not-secret", "--confirm")...)
+	wantSame(t, before, snapshot(t, library))
+	wantContains(t, remember(t, exitOK, append(note, "--not-secret")...), "本機：已保存", "密碼一律存在密碼管理員")
+}
+
+// 手動改檔後才出現的憑證，列出、比對與採用時都不輸出，也不能成為有效內容，但可以捨棄。
+func TestHandEditedCredentialsAreHiddenAndNotAccepted(t *testing.T) {
+	for _, text := range []string{"password: synthetic-value", "密碼 synthetic-value"} {
+		library := newMemory(t)
+		munin(t, exitOK, "memory-policy", "--density", "balanced")
+		remember(t, exitNeedsConfirm, "--basis", "inferred", "--kind", "preference", "--scope", "global", "--title", "候選", "--body", "合成候選")
+		path := filepath.Join(library, "PREFERENCES.md")
+		data, _ := os.ReadFile(path)
+		write(t, path, strings.Replace(string(data), "合成候選", text, 1))
+		before := snapshot(t, library)
+		list := munin(t, exitOK, "memory-pending")
+		wantContains(t, list, "待確認：1 項", "未顯示", only(t, stored(t, library, "pending")).ID)
+		out := list + decide(t, map[bool]int{true: exitUsage, false: exitNeedsConfirm}[strings.Contains(text, ":")], list, "採用")
+		out += remember(t, exitOK, preference("其他", "內容")...)
+		remember(t, exitOK, preference("候選", "新值")...)
+		out += munin(t, exitOK, "memory-pending")
+		if strings.Contains(out, "synthetic-value") {
+			t.Errorf("輸出了憑證：\n%s", out)
+		}
+		write(t, path, before["PREFERENCES.md"])
+		decide(t, exitOK, list, "捨棄")
+	}
+}
+
+// B09：重複內容的來源提示不輸出憑證。
+func TestDuplicateSourceNoteHidesCredentials(t *testing.T) {
+	library := newMemory(t)
+	remember(t, exitOK, preference("e", "ok")...)
+	before := snapshot(t, library)
+	if out := remember(t, exitUsage, preference("e", "ok", "--source", "chat:password=synthetic-secret")...); strings.Contains(out, "synthetic-secret") {
+		t.Errorf("輸出了憑證：\n%s", out)
+	}
+	wantSame(t, before, snapshot(t, library))
+	wantContains(t, remember(t, exitOK, preference("e", "ok", "--source", "chat:s2")...), "chat:s2")
+}
+
+// B10：採用或直接保存一筆後，來源未被涵蓋的其他候選要留到決定為止。
+func TestAcceptingKeepsProposalsWithOtherSources(t *testing.T) {
+	library := newMemory(t)
+	munin(t, exitOK, "memory-policy", "--density", "balanced")
+	draft := func(source string) string {
+		return remember(t, exitNeedsConfirm, "--basis", "inferred", "--kind", "preference", "--scope", "global", "--title", "note", "--body", "hello", "--source", source)
+	}
+	first := draft("chat:one")
+	draft("chat:two")
+	draft("user:interview") // 自訂識別不是只記日期的預設來源
+	decide(t, exitOK, first, "採用")
+	left := stored(t, library, "pending")
+	if len(left) != 2 {
+		t.Fatalf("應留下兩筆未決候選：%+v", left)
+	}
+	for range left {
+		decide(t, exitOK, munin(t, exitOK, "memory-pending"), "採用")
+	}
+	e := only(t, stored(t, library, "active"))
+	for _, source := range []string{"chat:one", "chat:two", "user:interview"} {
+		if !slices.Contains(e.Sources, source) {
+			t.Errorf("來源 %s 遺失：%v", source, e.Sources)
+		}
+	}
+	if len(stored(t, library, "pending")) != 0 {
+		t.Error("全部採用後不應留下候選")
+	}
 }
 
 // B04：只追加來源也是變更，須依策略與紅燈規則確認。
