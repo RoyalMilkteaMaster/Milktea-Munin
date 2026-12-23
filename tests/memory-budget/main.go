@@ -32,9 +32,19 @@ func run(args []string, stdout, stderr io.Writer) int {
 	flags.SetOutput(stderr)
 	transcripts := flags.String("transcripts", "", "另將每個案例實際送入對話的文字存到這個`目錄`")
 	consent := flags.Bool("consent", false, "使用者本人已同意呼叫真實模型，須在 -- 之後提供模型命令")
-	efforts := flags.String("effort", "low,medium,high,xhigh,max", "真實模型重測的思考深度，以逗號分隔")
+	efforts := flags.String("effort", "medium", "真實模型重測的思考深度，可用逗號分隔 low、medium、high、xhigh、max")
+	libraries := flags.String("library", "small,crowded", "真實模型重測的記憶庫，可用逗號分隔 small、large、similar、crowded")
 	if err := flags.Parse(args); err != nil {
 		return 2
+	}
+	var sizes []size
+	for _, name := range strings.Split(*libraries, ",") {
+		n := slices.Index([]string{"small", "large", "similar", "crowded"}, name)
+		if n < 0 {
+			fmt.Fprintf(stderr, "不認得的記憶庫：%q\n", name)
+			return 2
+		}
+		sizes = append(sizes, size(n))
 	}
 	root, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}").Output()
 	if err != nil {
@@ -50,7 +60,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	l := lab{root: strings.TrimSpace(string(root)), temp: temp}
 	if err = l.setUp(); err == nil {
 		if flags.NArg() > 0 {
-			return l.realModel(flags.Args(), strings.Split(*efforts, ","), *consent, stdout, stderr)
+			return l.realModel(flags.Args(), strings.Split(*efforts, ","), sizes, *consent, stdout, stderr)
 		}
 		err = l.report(stdout, *transcripts)
 	}
@@ -61,7 +71,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// lab 持有三種規模的隔離環境。
+// lab 持有各種規模的隔離環境。
 type lab struct {
 	root, temp   string
 	environments []*environment
@@ -148,18 +158,26 @@ func (l *lab) report(w io.Writer, transcripts string) error {
 		return err
 	}
 	fmt.Fprint(w, render(fixedInput, all))
-	fmt.Fprintf(w, "%s\n\n%s/%s，每個案例執行 %d 次取中位數，再加總 5 個任務。只含 munin 命令，不含模型思考與工具往返。每次執行都會不同。\n\n",
+	fmt.Fprintf(w, "%s\n\n%s/%s，單位為毫秒，每個案例執行 %d 次取中位數。這是本機執行 munin 命令的時間，不包含模型回應、思考與工具往返。每次執行都會不同。\n",
 		latencyMark, runtime.GOOS, runtime.GOARCH, repeats)
-	fmt.Fprintf(w, "| 方案 | %s |\n|---|%s\n", strings.Join(sizeNames, "（ms） | ")+"（ms）", strings.Repeat("---:|", len(sizeNames)))
-	for _, s := range schemes() {
-		fmt.Fprintf(w, "| %s |", s.name)
-		for _, results := range all {
-			fmt.Fprintf(w, " %d |", total(results, s.name).elapsed.Milliseconds())
+	for n, results := range all {
+		fmt.Fprintf(w, "\n### %s\n\n| 方案 |", sizeNames[n])
+		for _, t := range tasks {
+			fmt.Fprintf(w, " %s |", t.name)
 		}
-		fmt.Fprintln(w)
+		fmt.Fprintf(w, " 合計 |\n|---|%s\n", strings.Repeat("---:|", len(tasks)+1))
+		for i, s := range schemes() {
+			fmt.Fprintf(w, "| %s |", s.name)
+			for t := range tasks {
+				fmt.Fprintf(w, " %.1f |", ms(results[t*len(schemes())+i].elapsed))
+			}
+			fmt.Fprintf(w, " %.1f |\n", ms(total(results, s.name).elapsed))
+		}
 	}
 	return nil
 }
+
+func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
 
 // guidance 估算平台指引，它是已接入帳號每個對話的固定輸入。
 func (l *lab) guidance() (string, error) {
@@ -192,6 +210,7 @@ func total(results []result, name string) (sum result) {
 		sum.missing = append(sum.missing, r.missing...)
 		sum.needed, sum.background, sum.initial, sum.hit = sum.needed+r.needed, sum.background+r.background, sum.initial+r.initial, sum.hit+r.hit
 		sum.tokens, sum.irrelevant, sum.duplicate = sum.tokens+r.tokens, sum.irrelevant+r.irrelevant, sum.duplicate+r.duplicate
+		sum.resent += r.resent
 		sum.labels, sum.typed, sum.repeats, sum.calls, sum.characters = sum.labels+r.labels, sum.typed+r.typed, sum.repeats+r.repeats, sum.calls+r.calls, sum.characters+r.characters
 		sum.elapsed += r.elapsed
 	}
@@ -213,20 +232,20 @@ func render(fixedInput string, all [][]result) string {
 	b.WriteString("## 固定輸入（估算）\n\n已接入的帳號在每個對話都會載入指引，各方案相同，不計入下列各表。\n\n" + fixedInput + "\n")
 	b.WriteString("## 彙總\n\n每列為 5 個任務的合計。\n")
 	for size, results := range all {
-		fmt.Fprintf(&b, "\n### %s\n\n| 方案 | 紅燈漏載 | 隔離外洩 | 初載命中 | 最終命中 | 無關占比 | 說明占比 | 重複 Tokens | 輸入 Tokens | 命令 Tokens | 命令數 | 字數 |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n", sizeNames[size])
+		fmt.Fprintf(&b, "\n### %s\n\n| 方案 | 紅燈漏載 | 隔離外洩 | 初載命中 | 最終命中 | 無關占比 | 說明占比 | 重複 Tokens | 背景重送（筆） | 輸入 Tokens | 命令 Tokens | 兩者合計 | 命令數 | 字數 |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n", sizeNames[size])
 		for _, s := range schemes() {
 			r := total(results, s.name)
-			fmt.Fprintf(&b, "| %s | %d | %d | %d/%d | %d/%d | %s | %s | %d | %d | %d | %d | %d |\n", s.name, len(r.redMissing), len(r.leaks), r.initial, r.background, r.hit, r.needed,
-				percent(r.irrelevant, r.tokens), percent(r.labels, r.tokens), r.duplicate, r.tokens, r.typed, r.calls, r.characters)
+			fmt.Fprintf(&b, "| %s | %d | %d | %d/%d | %d/%d | %s | %s | %d | %d | %d | %d | %d | %d | %d |\n", s.name, len(r.redMissing), len(r.leaks), r.initial, r.background, r.hit, r.needed,
+				percent(r.irrelevant, r.tokens), percent(r.labels, r.tokens), r.duplicate, r.resent, r.tokens, r.typed, r.tokens+r.typed, r.calls, r.characters)
 		}
 	}
 	b.WriteString("\n## 逐案\n")
 	for size, results := range all {
 		for i, t := range tasks {
-			fmt.Fprintf(&b, "\n### %s：%s\n\n| 方案 | 紅燈漏載 | 隔離外洩 | 初載命中 | 最終命中 | 漏讀 | 無關占比 | 重複（筆／Tokens） | 輸入 Tokens | 命令數 |\n|---|---:|---:|---:|---:|---|---:|---:|---:|---:|\n", sizeNames[size], t.name)
+			fmt.Fprintf(&b, "\n### %s：%s\n\n| 方案 | 紅燈漏載 | 隔離外洩 | 初載命中 | 最終命中 | 漏讀 | 無關占比 | 重複（筆／Tokens） | 輸入 Tokens | 命令 Tokens | 命令數 |\n|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|\n", sizeNames[size], t.name)
 			for _, r := range results[i*len(schemes()) : (i+1)*len(schemes())] {
-				fmt.Fprintf(&b, "| %s | %d | %d | %d/%d | %d/%d | %s | %s | %d／%d | %d | %d |\n", r.scheme, len(r.redMissing), len(r.leaks), r.initial, r.background, r.hit, r.needed,
-					cmp.Or(strings.Join(r.missing, "、"), "無"), percent(r.irrelevant, r.tokens), r.repeats, r.duplicate, r.tokens, r.calls)
+				fmt.Fprintf(&b, "| %s | %d | %d | %d/%d | %d/%d | %s | %s | %d／%d | %d | %d | %d |\n", r.scheme, len(r.redMissing), len(r.leaks), r.initial, r.background, r.hit, r.needed,
+					cmp.Or(strings.Join(r.missing, "、"), "無"), percent(r.irrelevant, r.tokens), r.repeats, r.duplicate, r.tokens, r.typed, r.calls)
 			}
 		}
 	}

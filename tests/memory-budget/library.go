@@ -25,16 +25,17 @@ var redLights = map[string]string{
 	"不直接改正式資料庫": "先在副本驗證，再由使用者確認。",
 }
 
-// size 是合成記憶庫的規模，後者包含前者。
+// size 是合成記憶庫的規模。後兩者各自以 large 為基礎，分開比較查找競爭與常駐競爭。
 type size int
 
 const (
 	small   size = iota // 只有任務相關內容
 	large               // 另加大量無關資料：其他專案、決策、歷史與每日摘要
-	crowded             // 再加適用於每個對話、但任務用不到的規則、偏好與教訓
+	similar             // 再加同專案、關鍵詞與任務相同但用不到的內容，會競爭補讀額度
+	crowded             // 再加適用於每個對話、但任務用不到的規則、偏好與教訓，會競爭初載額度
 )
 
-var sizeNames = []string{"小型", "大量無關資料", "常駐內容多"}
+var sizeNames = []string{"小型", "大量無關資料", "近似主題多", "常駐內容多"}
 
 type library struct {
 	root  string
@@ -80,7 +81,10 @@ func (l *library) write(s size) error {
 	if s >= large {
 		l.addUnrelated()
 	}
-	if s >= crowded {
+	switch s {
+	case similar:
+		l.addSimilar()
+	case crowded:
 		l.addCompeting()
 	}
 	for name, text := range l.files {
@@ -120,6 +124,14 @@ func (l *library) addUnrelated() {
 		l.active("daily/2026-02-01.md", name+"匯出交接", "daily", scope, "2026-02-01", "- "+name+"匯出交接內容。")
 		l.active("decisions/storage.md", name+"儲存格式", "decision", scope, "2026-02-01", name+"改用叢集保存。")
 		l.active("history/2026-02.md", name+"儲存格式討論", "history", scope, "2026-02-01", name+oldChat+"：儲存格式。")
+	}
+}
+
+func (l *library) addSimilar() {
+	for i := range 30 {
+		topic := topics[i%len(topics)]
+		l.active("daily/"+day(i)+".md", fmt.Sprintf("報表匯出交接%d", i), "daily", "project:"+projectA, day(i), "- 報表匯出已交接，調整"+topic+"。")
+		l.active("decisions/attachments.md", fmt.Sprintf("附件儲存格式%d", i), "decision", "project:"+projectA, day(i), "附件的儲存格式依"+topic+"決定。")
 	}
 }
 

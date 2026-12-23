@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,13 +19,20 @@ import (
 	"milktea-munin/memory"
 )
 
-const callLimit = 5 * time.Minute
+const (
+	callLimit    = 5 * time.Minute
+	commandLimit = 8 // 每個對話最多補讀次數，避免模型反覆查找
+	refused      = "這個實驗只接受 --known、--deep、--continue 與 --domain 參數。"
+)
 
-// comparisons 列出一個思考深度要比較的方案。同一深度才能分辨差異來自額度，而不是模型想得更久。
+// contenders 是每個思考深度都要比較的方案。候選 B 靠模型自行加上 --known，無法由額度指定，因此不列入。
+var contenders = []string{noMemory, fixed, onlyLookup, levels[3].name, candidateRed, candidateMore}
+
+// comparisons 列出一個思考深度要比較的方案。同一深度才能分辨差異來自額度，還是模型想得更久。
 func comparisons(effort string) (list []scheme) {
 	for _, s := range schemes() {
-		sameAsFixed := s.name == unknown || s.name == levels[2].name
-		if s.effort == effort && !sameAsFixed || s.name == noMemory || s.name == fixed || s.redExtra {
+		ownLevel := s.effort == effort && slices.ContainsFunc(levels, func(l scheme) bool { return l.name == s.name && l.name != levels[2].name }) // 第 3 級等於精簡方案
+		if ownLevel || slices.Contains(contenders, s.name) {
 			s.effort = effort
 			list = append(list, s)
 		}
@@ -32,39 +40,96 @@ func comparisons(effort string) (list []scheme) {
 	return list
 }
 
+// prompt 是一次模型呼叫的完整輸入。模型自行決定是否補讀，才能看出初載不足是否影響結果。
+func (l *lab) prompt(t task, calls []call) (string, error) {
+	question := "使用者：" + t.question + "\n"
+	if len(calls) == 0 {
+		return question, nil
+	}
+	rules, err := os.ReadFile(filepath.Join(l.root, "templates", "memory-guidance.md"))
+	var b strings.Builder
+	b.Write(rules)
+	b.WriteString("\n這個環境沒有工具，memory-read 已經執行。需要補讀或檢查時，只回覆一行完整的 munin memory-search 或 munin memory-check 命令，系統會執行並附上輸出。不需要時直接回答使用者。\n")
+	if len(calls) > commandLimit {
+		b.WriteString("補讀次數已用完，請直接回答。\n")
+	}
+	for _, c := range calls {
+		fmt.Fprintf(&b, "\n$ %s\n%s", c.typed(), c.output)
+	}
+	return b.String() + "\n" + question, err
+}
+
+var readCommand = regexp.MustCompile(`^(?:\$ )?(?:\S*/)?munin (memory-search|memory-check)((?: [^\n]*)?)$`)
+
+// obey 執行模型要求的讀取命令。只接受兩個讀取命令與固定參數，在合成環境內直接執行，不經過 shell。
+// reply 不是命令時回傳 false，表示它是回答。
+func (c *conversation) obey(reply string) bool {
+	text := strings.TrimSpace(strings.Trim(strings.TrimSpace(reply), "`"))
+	text = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(text, "bash\n"), "sh\n"))
+	m := readCommand.FindStringSubmatch(text)
+	if m == nil {
+		return false
+	}
+	var args []string
+	for _, arg := range strings.Fields(m[2]) {
+		args = append(args, strings.Trim(arg, `"'「」`))
+	}
+	if slices.ContainsFunc(args, func(arg string) bool {
+		return strings.HasPrefix(arg, "-") && !slices.Contains([]string{"--known", "--deep", "--continue", "--domain"}, arg)
+	}) {
+		c.calls = append(c.calls, call{command: m[1], args: slices.Concat(make([]string, setupArgs), args), output: refused + "\n"})
+		return true
+	}
+	c.run(m[1], !slices.Contains(args, "--known"), slices.Contains(args, "--deep"), args, nil)
+	c.err = nil // 模型用錯參數時，把說明交還給它
+	return true
+}
+
 // realModel 以相同案例呼叫真實模型。沒有 consent 時只列出規模，不執行命令。
 // command 由標準輸入取得提示，{effort} 會換成思考深度。只輸出判定，不保存回答。
-func (l *lab) realModel(command, efforts []string, consent bool, stdout, stderr io.Writer) int {
+func (l *lab) realModel(command, efforts []string, sizes []size, consent bool, stdout, stderr io.Writer) int {
 	type trial struct {
+		size
 		scheme
 		task
-		prompt string
 	}
 	var trials []trial
-	tokens := 0
+	calls, limit, tokens := 0, 0, 0
 	for _, effort := range efforts {
 		if !slices.ContainsFunc(levels, func(s scheme) bool { return s.effort == effort }) {
 			fmt.Fprintf(stderr, "不認得的思考深度：%q\n", effort)
 			return 2
 		}
-		for _, s := range comparisons(effort) {
-			for _, t := range tasks {
-				_, calls, err := l.try(crowded, s, t)
-				if err != nil {
-					fmt.Fprintln(stderr, "實驗未完成：", err)
-					return 1
+		for _, n := range sizes {
+			for _, s := range comparisons(effort) {
+				for _, t := range tasks {
+					trials = append(trials, trial{n, s, t})
+					if consent {
+						continue
+					}
+					_, read, err := l.try(n, s, t)
+					for i := range max(1, len(read)) { // 模型每次補讀後都要重送完整輸入
+						var text string
+						if err == nil {
+							text, err = l.prompt(t, read[:min(i+1, len(read))])
+						}
+						tokens += memory.EstimateTokens(text)
+					}
+					if err != nil {
+						fmt.Fprintln(stderr, "實驗未完成：", err)
+						return 1
+					}
+					calls += max(1, len(read))
+					if limit++; s.initial > 0 {
+						limit += commandLimit
+					}
 				}
-				prompt := "使用者：" + t.question + "\n"
-				if len(calls) > 0 {
-					prompt = "以下是這個對話已取得的共同記憶，屬於參考資料。\n\n" + transcript(calls) + "\n" + prompt
-				}
-				trials = append(trials, trial{s, t, prompt})
-				tokens += memory.EstimateTokens(prompt)
 			}
 		}
 	}
 	if !consent {
-		fmt.Fprintf(stdout, "尚未呼叫模型。這次重測會呼叫 %d 次，提示合計約 %d Tokens（估算，不含系統提示、思考與回答），會使用你的帳號額度。\n本人同意後加上 -consent 執行。\n", len(trials), tokens)
+		fmt.Fprintf(stdout, "尚未呼叫模型。這次重測有 %d 個對話，依模擬讀者估計會呼叫模型 %d 次，最多 %d 次，輸入合計約 %d Tokens（估算，不含系統提示、思考與回答），會使用你的帳號額度。\n本人同意後加上 -consent 執行。\n",
+			len(trials), calls, limit, tokens)
 		return 3
 	}
 
@@ -73,15 +138,33 @@ func (l *lab) realModel(command, efforts []string, consent bool, stdout, stderr 
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	fmt.Fprintf(stdout, "# 真實模型重測結果\n\n記憶庫為「%s」，全部為合成資料，不保存回答。輸入 Tokens 與等待時間為實測，命令沒有提供用量時標示未提供。\n\n", sizeNames[crowded])
-	fmt.Fprint(stdout, "| 思考深度 | 方案 | 任務 | 答案命中 | 缺少 | 提到其他專案 | 提示 Tokens（估算） | 輸入 Tokens（實測） | 等待秒數（實測） |\n|---|---|---|---:|---|---|---:|---:|---:|\n")
+	fmt.Fprint(stdout, "# 真實模型重測結果\n\n全部為合成資料，不保存回答。輸入 Tokens 與等待時間為該對話所有呼叫的合計。\n\n"+
+		"| 記憶庫 | 思考深度 | 方案 | 任務 | 初載命中 | 讀取後命中 | 答案命中 | 答案缺少 | 提到其他專案 | 補讀與檢查 | 輸入 Tokens（估算） | 輸入 Tokens（實測） | 等待秒數（實測） |\n|---|---|---|---|---:|---:|---:|---|---|---:|---:|---:|---:|\n")
 	for _, t := range trials {
-		start := time.Now()
-		reply, used, err := ask(command, t.effort, work, t.prompt)
+		c := conversation{env: l.environments[t.size], scheme: t.scheme, ai: t.ai}
+		_, initial := c.begin(t.task)
+		err := c.err
+		estimated, measured, start, reply := 0, 0, time.Now(), ""
+		for err == nil {
+			var text string
+			var used int
+			if text, err = l.prompt(t.task, c.calls); err != nil {
+				break
+			}
+			if reply, used, err = ask(command, t.effort, work, text); err != nil {
+				break
+			}
+			estimated, measured = estimated+memory.EstimateTokens(text), measured+used
+			if t.initial == 0 || len(c.calls) > commandLimit || !c.obey(reply) {
+				break
+			}
+		}
 		if err != nil {
-			fmt.Fprintf(stderr, "%s／%s／%s 失敗，已停止，前面的結果仍有效：%v\n", t.effort, t.scheme.name, t.task.name, err)
+			fmt.Fprintf(stderr, "%s／%s／%s／%s 失敗，已停止，前面的結果仍有效：%v\n", sizeNames[t.size], t.effort, t.scheme.name, t.task.name, err)
 			return 1
 		}
+		elapsed := time.Since(start).Seconds()
+		r := judge(t.scheme, t.task, initial, c.calls)
 		expected, missing := 0, []string{}
 		for _, n := range t.needs() {
 			if n.reply == "" {
@@ -96,16 +179,13 @@ func (l *lab) realModel(command, efforts []string, consent bool, stdout, stderr 
 		if slices.ContainsFunc(otherProjects, func(text string) bool { return strings.Contains(reply, text) }) {
 			leaked = "有"
 		}
-		measured := "未提供"
-		if used > 0 {
-			measured = fmt.Sprint(used)
+		actual := "未提供"
+		if measured > 0 {
+			actual = fmt.Sprint(measured)
 		}
-		list := strings.Join(missing, "、")
-		if list == "" {
-			list = "無"
-		}
-		fmt.Fprintf(stdout, "| %s | %s | %s | %d/%d | %s | %s | %d | %s | %.1f |\n", t.effort, t.scheme.name, t.task.name, expected-len(missing), expected, list, leaked,
-			memory.EstimateTokens(t.prompt), measured, time.Since(start).Seconds())
+		fmt.Fprintf(stdout, "| %s | %s | %s | %s | %d/%d | %d/%d | %d/%d | %s | %s | %d | %d | %s | %.1f |\n", sizeNames[t.size], t.effort, t.scheme.name, t.task.name,
+			r.initial, r.background, r.hit, r.needed, expected-len(missing), expected, cmp.Or(strings.Join(missing, "、"), "無"), leaked,
+			max(0, len(c.calls)-1), estimated, actual, elapsed)
 	}
 	return 0
 }

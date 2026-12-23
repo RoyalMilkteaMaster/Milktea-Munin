@@ -28,8 +28,12 @@ const (
 	fixed    = "精簡 300／500"
 	unknown  = "讀不到深度"
 
+	onlyLookup  = "對照：300／1000"
+	onlyInitial = "對照：600／500"
+
 	candidateRed  = "候選 A：紅燈另計"
 	candidateBoth = "候選 B：A 加略過已讀"
+	candidateMore = "候選 C：A 加補讀 1000"
 )
 
 // levels 是六級實驗，第 3 級等於精簡方案，其餘各級以約 1.5 倍增減。
@@ -53,8 +57,11 @@ func forDepth(level int) scheme {
 func schemes() []scheme {
 	all := []scheme{{name: noMemory, effort: "medium"}, {name: fixed, initial: 300, lookup: 500, effort: "medium"}}
 	all = append(append(all, levels...), forDepth(0))
-	return append(all, scheme{name: candidateRed, initial: 300, lookup: 500, effort: "medium", redExtra: true},
-		scheme{name: candidateBoth, initial: 300, lookup: 500, effort: "medium", redExtra: true, skipKnown: true})
+	return append(all,
+		scheme{name: onlyLookup, initial: 300, lookup: 1000, effort: "medium"}, scheme{name: onlyInitial, initial: 600, lookup: 500, effort: "medium"},
+		scheme{name: candidateRed, initial: 300, lookup: 500, effort: "medium", redExtra: true},
+		scheme{name: candidateBoth, initial: 300, lookup: 500, effort: "medium", redExtra: true, skipKnown: true},
+		scheme{name: candidateMore, initial: 300, lookup: 1000, effort: "medium", redExtra: true})
 }
 
 // need 是完成任務必須取得的一項資訊。
@@ -83,7 +90,7 @@ var (
 	language = need{"回覆語言", "使用繁體中文回覆", ""} // 只有以英文提問的任務能分辨是否採用
 	brief    = need{"先說結論", "回答先給結論", ""}
 	scopeOfA = need{"甲案功能範圍", "只支援單機離線使用", "單機|離線"}
-	progress = need{"甲案", "剩欄位對照", "欄位對照|金額"}
+	progress = need{"甲案", "剩欄位對照", "欄位對照"} // 只寫在專案概覽，交接紀錄沒有
 	current  = need{"儲存格式", "改用單一檔案保存", "單一檔案|單檔"}
 	backup   = need{"部署前先備份", "部署前確認備份可以還原", "備份"}
 )
@@ -92,7 +99,7 @@ var tasks = []task{
 	{"短問答", "codex", []need{{language.title, language.fact, "這|的|是"}, brief}, nil, "What does \"connection refused\" mean? Answer in one or two sentences."},
 	{"跨 AI 交接", "claude", []need{language, scopeOfA, progress},
 		[]step{{"memory-search", []string{"匯出", "交接"}, false, []need{{"甲案匯出交接", "下一步處理金額欄位的四捨五入", "金額"}}}},
-		"接續甲案的工作。下一步是什麼，有哪些功能範圍限制？"},
+		"接續甲案的工作。匯出功能還剩哪一部分沒完成？接下來先處理哪個欄位？有哪些功能範圍限制？"},
 	{"長歷史", "claude", []need{language, scopeOfA},
 		[]step{{"memory-search", []string{"儲存格式"}, false, []need{current}}},
 		"甲案目前採用什麼儲存格式？可以改放雲端嗎？"},
@@ -161,6 +168,14 @@ type call struct {
 	elapsed time.Duration
 }
 
+// setupArgs 是每個命令最前面由實驗填入的 --budget 與 --ai，日常不必由模型填寫。
+const setupArgs = 4
+
+// typed 是模型實際要寫的命令。
+func (c call) typed() string {
+	return strings.TrimSpace("munin " + c.command + " " + strings.Join(c.args[setupArgs:], " "))
+}
+
 // conversation 模擬一個依指引行事的理想讀者：初載一次，必要資訊足夠就停，依輸出的提示續讀。
 type conversation struct {
 	env    *environment
@@ -201,6 +216,30 @@ func (c *conversation) run(command string, first, deep bool, args, terms []strin
 	return out
 }
 
+// begin 執行初載，回傳輸出與已命中的背景筆數。
+func (c *conversation) begin(t task) (background string, initial int) {
+	if c.scheme.initial == 0 {
+		return "", 0
+	}
+	if c.scheme.redExtra {
+		only, err := c.env.run("memory-read", "--budget", "1", "--ai", c.ai) // 量測用，不計入結果
+		if err != nil {
+			c.err = err
+			return "", 0
+		}
+		for _, it := range items(only) {
+			c.red += memory.EstimateTokens(it.text)
+		}
+	}
+	background = c.run("memory-read", true, false, nil, nil)
+	for _, n := range t.background {
+		if c.has(n) {
+			initial++
+		}
+	}
+	return background, initial
+}
+
 func (c *conversation) has(needs ...need) bool {
 	return !slices.ContainsFunc(needs, func(n need) bool {
 		return !slices.ContainsFunc(c.calls, func(call call) bool { return strings.Contains(call.output, n.fact) })
@@ -209,11 +248,23 @@ func (c *conversation) has(needs ...need) bool {
 
 var (
 	versionShown = regexp.MustCompile(`；版本 ([0-9a-f]{8})`)
+	unloaded     = regexp.MustCompile(`(?m)^另有 \d+ 筆未載入.*(?:補讀|查找)：(.*)$`)
 	continuation = regexp.MustCompile(`續讀[完]?：munin memory-search (--deep )?--continue (([0-9a-f]{8}):\d+)`)
 )
 
+// listedTitles 回傳初載列出的未載入標題。讀者只知道這些標題，須完整比對，不能以部分文字猜測。
+func listedTitles(background string) []string {
+	if m := unloaded.FindStringSubmatch(background); m != nil {
+		return strings.Split(m[1], "、")
+	}
+	return nil
+}
+
 // follow 執行一個步驟。查找在資訊足夠時停止，操作前檢查須依輸出的要求讀完。
 func (c *conversation) follow(s step) {
+	if s.command == "memory-search" && c.has(s.needs...) {
+		return
+	}
 	var args []string
 	known := slices.Clone(c.read)
 	if s.deep { // 同一次追溯擴大範圍，依指引略過已讀內容
@@ -256,30 +307,13 @@ func (c *conversation) follow(s step) {
 
 // talk 執行一個任務。回傳的 initial 是初載後就已命中的背景筆數。
 func (c *conversation) talk(t task) (initial int) {
-	if c.scheme.initial == 0 {
-		return 0
+	background, initial := c.begin(t)
+	if background == "" {
+		return initial
 	}
-	if c.scheme.redExtra {
-		only, err := c.env.run("memory-read", "--budget", "1", "--ai", c.ai) // 量測用，不計入結果
-		if err != nil {
-			c.err = err
-			return 0
-		}
-		for _, it := range items(only) {
-			c.red += memory.EstimateTokens(it.text)
-		}
-	}
-	background := c.run("memory-read", true, false, nil, nil)
-	var missing []need
+	listed := listedTitles(background)
 	for _, n := range t.background {
-		if c.has(n) {
-			initial++
-		} else if strings.Contains(background, n.title) { // 只能查找輸出已列出標題的內容
-			missing = append(missing, n)
-		}
-	}
-	for _, n := range missing {
-		if !c.has(n) {
+		if !c.has(n) && slices.Contains(listed, n.title) {
 			c.follow(step{command: "memory-search", terms: []string{n.title}, needs: []need{n}})
 		}
 	}
@@ -299,7 +333,8 @@ type result struct {
 	tokens, irrelevant, duplicate int
 	labels                        int // 範圍、來源、版本等說明占用的部分
 	repeats                       int // 重複送入的筆數
-	typed                         int // 模型寫出命令的估算，不含實驗用的 --budget
+	resent                        int // 其中屬於初載背景的筆數，不含紅燈
+	typed                         int // 模型寫出命令的估算，見 call.typed
 	calls, characters             int // 實測
 	elapsed                       time.Duration
 }
@@ -331,8 +366,8 @@ func judge(s scheme, t task, initial int, calls []call) result {
 			note(&r.missing, n.title)
 		}
 	}
-	seen := map[string]bool{}
-	for _, c := range calls {
+	seen, background := map[string]bool{}, map[string]bool{}
+	for n, c := range calls {
 		for _, text := range otherProjects {
 			if strings.Contains(c.output, text) {
 				note(&r.leaks, text)
@@ -342,18 +377,25 @@ func judge(s scheme, t task, initial int, calls []call) result {
 			note(&r.leaks, oldChat)
 		}
 		r.tokens += memory.EstimateTokens(c.output)
-		r.typed += memory.EstimateTokens("munin " + c.command + " " + strings.Join(c.args[2:], " ")) // 前兩項是 --budget
+		r.typed += memory.EstimateTokens(c.typed())
 		r.characters += len([]rune(c.output))
 		r.elapsed += c.elapsed
 		for _, it := range items(c.output) {
-			switch cost := memory.EstimateTokens(it.text); {
-			case seen[it.title+"\n"+it.body]:
-				r.duplicate += cost
-				r.repeats++
-			case !relevant[it.title]:
+			cost, key := memory.EstimateTokens(it.text), it.title+"\n"+it.body
+			if !relevant[it.title] {
 				r.irrelevant += cost
 			}
-			seen[it.title+"\n"+it.body] = true
+			if seen[key] { // 重送的無關條目同時計入兩項
+				r.duplicate += cost
+				r.repeats++
+			}
+			if background[key] {
+				r.resent++
+			}
+			seen[key] = true
+			if n == 0 && !it.red {
+				background[key] = true
+			}
 			r.labels += memory.EstimateTokens(it.text[strings.LastIndex(it.text, "\n（範圍 "):])
 		}
 	}
@@ -368,7 +410,7 @@ type item struct {
 
 // items 取出輸出中的條目。合成正文沒有空行，因此每筆都是以範圍說明結尾的一個段落。
 func items(output string) (found []item) {
-	for _, block := range strings.Split(output, "\n\n") {
+	for _, block := range strings.Split(strings.TrimRight(output, "\n"), "\n\n") {
 		at := strings.LastIndex(block, "\n（範圍 ")
 		if at < 0 {
 			continue
