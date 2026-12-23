@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"milktea-munin/memory"
 	"milktea-munin/templates"
@@ -225,7 +226,7 @@ func TestCautionLessonsAreCheckedBeforeActing(t *testing.T) {
 	version := regexp.MustCompile(`版本 ([0-9a-f]{8})`).FindStringSubmatch(out[strings.Index(out, "[橘燈]"):])[1]
 	out = munin(t, exitOK, "memory-check", "--known", version)
 	wantLacks(t, out, "確認備份可以還原。")
-	wantContains(t, out, "1 筆已在對話中")
+	wantContains(t, out, "1 筆依 --known 略過")
 	f.add(t, "lessons/orange/deploy.md", "補充：先通知使用者。\n")
 	wantContains(t, munin(t, exitOK, "memory-check", "--known", version), "先通知使用者")
 
@@ -255,7 +256,7 @@ func TestOldDecisionsAreFoundByShortChineseTerms(t *testing.T) {
 	wantContains(t, munin(t, exitOK, "memory-search", "分頁"), "[黃燈] 表格欄位", "原因 表格欄位的原因")
 	wantContains(t, munin(t, exitOK, "memory-search", "m-0000000000000008"), "選用單檔資料庫")
 	wantContains(t, munin(t, exitOK, "memory-search", "--deep", "資料庫"), "單檔", "閒談")
-	wantContains(t, munin(t, exitOK, "memory-search", "--known", version, "資料庫"), "已在對話中")
+	wantContains(t, munin(t, exitOK, "memory-search", "--known", version, "資料庫"), "依 --known 略過")
 	wantContains(t, munin(t, exitOK, "memory-search", "不存在的詞"), "沒有找到", "不要推測過去的決定")
 
 	// 符合全部關鍵詞的優先，只符合部分的不送入正文。
@@ -325,7 +326,7 @@ func TestLookupStopsAtTheBudgetAndCanContinue(t *testing.T) {
 	long := strings.Repeat("無關段落。\n", 400) + "關鍵結論：採用離線優先。\n" + strings.Repeat("其他段落。\n", 400)
 	f.add(t, "decisions/long.md", item(99, "長文", "decision", `"global"`, "active", "", long))
 	out = munin(t, exitOK, "memory-search", "離線優先")
-	wantContains(t, out, "關鍵結論：採用離線優先。", "節錄", filepath.Join(f.library, "decisions", "long.md"))
+	wantContains(t, out, "關鍵結論：採用離線優先。", "節錄", "--continue")
 	if n := memory.EstimateTokens(out); n > memory.LookupBudget {
 		t.Errorf("節錄估算 %d", n)
 	}
@@ -352,9 +353,9 @@ func TestRedLessonsSurviveUnusualFiles(t *testing.T) {
 	write(t, filepath.Join(red, "一行.md"), "# 不可刪除名單\n")
 	write(t, filepath.Join(red, "多筆.md"), "# 紅燈清單\n\n## 不可直接退款\n")
 	f.add(t, "RULES.md", item(90, "種類寫錯", "ruel", `"global"`, "active", "", "仍要遵守。"))
-	outside := filepath.Join(f.home, "outside")
-	write(t, filepath.Join(outside, "lessons", "deep.md"), "連結內的教訓\n")
-	if os.Symlink(outside, filepath.Join(red, "linked")) != nil || os.Symlink(f.library, filepath.Join(red, "loop")) != nil {
+	inside := filepath.Join(f.library, "notes")
+	write(t, filepath.Join(inside, "lessons", "deep.md"), "連結內的教訓\n")
+	if os.Symlink(inside, filepath.Join(red, "linked")) != nil || os.Symlink(f.library, filepath.Join(red, "loop")) != nil {
 		t.Skip("無法建立符號連結")
 	}
 	out := munin(t, exitOK, "memory-read", "--budget", "1000")
@@ -365,10 +366,195 @@ func TestRedLessonsSurviveUnusualFiles(t *testing.T) {
 	}
 }
 
-func TestReadingStopsWhenMemoryIsDisabled(t *testing.T) {
+func TestReadingNeedsMemoryToBeEnabled(t *testing.T) {
 	f := newReadFixture(t)
 	path := filepath.Join(f.home, ".munin", "config.json")
+	for _, config := range []string{
+		fmt.Sprintf(`{"data_root": %q}`, f.library), // 只啟用 Requirement
+		fmt.Sprintf(`{"data_root": %q, "memory_enabled": false}`, f.library),
+	} {
+		write(t, path, config)
+		for _, args := range [][]string{{"memory-read"}, {"memory-check"}, {"memory-search", "資料庫"}} {
+			out := munin(t, exitFailed, args...)
+			wantContains(t, out, "尚未啟用 Memory", "先向使用者說明")
+			wantLacks(t, out, "繁體中文", "單檔")
+		}
+	}
+}
+
+// 平台與領域未提供時，共同規則標明範圍後提供，其他背景只列標題。
+func TestRulesWithUnknownScopeAreNotSkippedSilently(t *testing.T) {
+	f := newReadFixture(t)
+	f.add(t, "RULES.md", item(200, "資料庫規則", "rule", `"domain:database"`, "active", "", "正式庫禁止刪表。"))
+	f.add(t, "PREFERENCES.md", item(201, "影片偏好", "preference", `"domain:video"`, "active", "", "影片偏好正文。"))
+	out := munin(t, exitOK, "memory-read")
+	wantContains(t, out, "正式庫禁止刪表。", "範圍 domain:database", "影片偏好")
+	wantLacks(t, out, "影片偏好正文。")
+	wantContains(t, munin(t, exitOK, "memory-check", "刪表"), "正式庫禁止刪表。")
+	wantLacks(t, munin(t, exitOK, "memory-check", "--domain", "web", "刪表"), "正式庫禁止刪表。")
+	wantLacks(t, munin(t, exitOK, "memory-check", "部署"), "正式庫禁止刪表。")
+	wantContains(t, templates.MemoryGuidance, "--domain")
+}
+
+var continuation = regexp.MustCompile(`--continue ([0-9a-f]{8}:\d+)`)
+
+// readToEnd 依輸出的指示續讀，回傳全部內容。每次都守住補讀額度。
+func readToEnd(t *testing.T, out string) string {
+	t.Helper()
+	all := out
+	for range 50 {
+		next := continuation.FindStringSubmatch(out)
+		if next == nil {
+			return all
+		}
+		out = munin(t, exitOK, "memory-search", "--continue", next[1])
+		if n := memory.EstimateTokens(out); n > memory.LookupBudget {
+			t.Fatalf("續讀估算 %d", n)
+		}
+		all += out
+	}
+	t.Fatal("續讀沒有結束")
+	return ""
+}
+
+func numbered(prefix string, n int) (lines []string) {
+	for i := range n {
+		lines = append(lines, fmt.Sprintf("- %s第%03d條要遵守。", prefix, i))
+	}
+	return lines
+}
+
+func TestLongEntriesAreReadInFullWithoutOpeningTheFile(t *testing.T) {
+	f := newReadFixture(t)
+	ruleLines, decisionLines := numbered("規則", 80), numbered("快取決策", 80)
+	inA, inB := `"project:`+f.idA+`"`, `"project:`+f.idB+`"`
+	write(t, filepath.Join(f.library, "RULES.md"), item(210, "甲長規則", "rule", inA, "active", "", strings.Join(ruleLines, "\n"))+
+		item(211, "乙規則", "rule", inB, "active", "", "乙機密正文"))
+	f.add(t, "decisions/c.md", item(212, "長決策", "decision", inA, "active", "", strings.Join(decisionLines, "\n"))+
+		item(213, "乙決策", "decision", inB, "active", "", "乙機密正文"))
+	memoryAccess(t, exitOK, "--limit", "project:"+f.idB+"=isolated")
+	for _, c := range []struct {
+		args  []string
+		lines []string
+	}{{[]string{"memory-read"}, ruleLines}, {[]string{"memory-search", "快取決策"}, decisionLines}} {
+		out := munin(t, exitOK, c.args...)
+		wantContains(t, out, "節錄")
+		wantLacks(t, out, f.library)
+		if versionID.MatchString(out) {
+			t.Errorf("節錄不應提供可用於寫入的完整版本：\n%s", out)
+		}
+		all := readToEnd(t, out)
+		wantContains(t, all, c.lines...)
+		if !versionID.MatchString(all) {
+			t.Error("讀完後應提供完整版本，供寫入時比對")
+		}
+		wantLacks(t, all, "乙")
+	}
+
+	// 續讀每次重新核對內容與授權。
+	next := continuation.FindStringSubmatch(munin(t, exitOK, "memory-search", "快取決策"))[1]
+	f.add(t, "decisions/c.md", item(214, "別筆", "decision", inA, "active", "", "無關"))
+	wantContains(t, munin(t, exitOK, "memory-search", "--continue", next), "快取決策")
+	path := filepath.Join(f.library, "decisions", "c.md")
 	data, _ := os.ReadFile(path)
-	write(t, path, strings.Replace(string(data), `"memory_enabled": true`, `"memory_enabled": false`, 1))
-	wantLacks(t, munin(t, exitFailed, "memory-read"), "繁體中文")
+	write(t, path, strings.Replace(string(data), "第000條", "第零條", 1))
+	wantContains(t, munin(t, exitOK, "memory-search", "--continue", next), "重新查找")
+	for _, bad := range []string{"", "abc", "1234567:0", "12345678:-1", "12345678"} {
+		munin(t, exitUsage, "memory-search", "--continue", bad)
+	}
+	munin(t, exitUsage, "memory-search", "--continue", next, "快取")
+	wantContains(t, munin(t, exitOK, "memory-search", "--continue", continuation.FindStringSubmatch(munin(t, exitOK, "memory-search", "快取決策"))[1]+"999"), "重新查找")
+
+	// 沒有換行的長內容同樣能讀完。
+	f.add(t, "decisions/one.md", item(215, "單行", "rule", inA, "active", "", "單行開頭"+strings.Repeat("文", 1500)+"單行結尾"))
+	wantContains(t, readToEnd(t, munin(t, exitOK, "memory-search", "單行")), "單行開頭", "單行結尾")
+}
+
+func TestOversizedCautionLessonCanBeReadInFull(t *testing.T) {
+	f := newReadFixture(t)
+	lines := numbered("上線檢查", 120)
+	write(t, filepath.Join(f.library, "lessons", "orange", "long.md"), "# 上線檢查\n"+strings.Join(lines, "\n")+"\n")
+	out := munin(t, exitOK, "memory-check", "上線")
+	wantContains(t, out, "[橘燈] 上線檢查", lines[0], "操作前")
+	wantContains(t, readToEnd(t, out), lines...)
+}
+
+func TestLongHandwrittenPreferencesStartInTheBackground(t *testing.T) {
+	f := newReadFixture(t)
+	lines := numbered("偏好", 60)
+	write(t, filepath.Join(f.library, "PREFERENCES.md"), "# 長期偏好\n"+strings.Join(lines, "\n")+"\n")
+	out := munin(t, exitOK, "memory-read")
+	wantContains(t, out, lines[0], "節錄")
+	if n := memory.EstimateTokens(out); n > memory.BackgroundBudget {
+		t.Errorf("初載估算 %d", n)
+	}
+	wantContains(t, readToEnd(t, out), lines...)
+}
+
+func TestUngradedHandwrittenLessonIsReported(t *testing.T) {
+	f := newReadFixture(t)
+	write(t, filepath.Join(f.library, "lessons", "red.md"), "禁止刪除名單\n")
+	for _, name := range []string{"memory-read", "memory-check"} {
+		wantContains(t, munin(t, exitOK, name), "lessons/red.md", "等級", "先向使用者說明")
+	}
+}
+
+func TestLinksCannotWidenWhatIsRead(t *testing.T) {
+	f := newReadFixture(t)
+	outside := filepath.Join(f.home, "outside")
+	write(t, filepath.Join(outside, "note.txt"), "樣本庫外檔案")
+	write(t, filepath.Join(outside, "dir", "a.md"), "樣本庫外目錄")
+	write(t, filepath.Join(f.library, ".trash", "a.md"), "樣本隔離復原")
+	f.add(t, "archive/old.md", item(220, "樣本封存", "decision", `"global"`, "active", "", "樣本封存正文"))
+	f.add(t, "history/old.md", item(221, "樣本歷史", "history", `"global"`, "active", "", "樣本歷史正文"))
+	write(t, filepath.Join(f.library, "project-overviews", f.idB+".md"), "樣本乙手寫\n\n## 壞\n<!-- munin {\"id\": -->\n")
+	write(t, filepath.Join(f.library, "notes", "red.md"), "## 樣本紅燈\n庫內連結正文\n")
+	links := filepath.Join(f.library, "lessons", "red")
+	for name, target := range map[string]string{
+		"file.md": filepath.Join(outside, "note.txt"), "dir": filepath.Join(outside, "dir"),
+		"trash.md": filepath.Join(f.library, ".trash", "a.md"), "archived.md": filepath.Join(f.library, "archive", "old.md"),
+		"past": filepath.Join(f.library, "history"), "other.md": filepath.Join(f.library, "project-overviews", f.idB+".md"),
+		"kept.md": filepath.Join(f.library, "notes", "red.md"),
+	} {
+		if os.Symlink(target, filepath.Join(links, name)) != nil {
+			t.Skip("無法建立符號連結")
+		}
+	}
+	for _, args := range [][]string{{"memory-read"}, {"memory-check"}, {"memory-search", "樣本"}} {
+		out := munin(t, exitOK, args...)
+		wantContains(t, out, "[紅燈] 樣本紅燈", "庫內連結正文", "連結", "先向使用者說明")
+		wantLacks(t, out, "樣本庫外", "樣本隔離", "封存正文", "歷史正文", "樣本乙", "other.md")
+	}
+	out := munin(t, exitOK, "memory-search", "--deep", "--budget", "3000", "樣本")
+	wantContains(t, out, "封存正文", "歷史正文", "狀態 已封存")
+	wantLacks(t, out, "樣本庫外", "樣本隔離", "樣本乙")
+}
+
+func TestHistoryFolderNeedsAnExplicitLookupWhateverTheKind(t *testing.T) {
+	f := newReadFixture(t)
+	f.add(t, "history/old.md", item(230, "歷史決策", "decision", `"global"`, "active", "", "歷史樣本"))
+	out := munin(t, exitOK, "memory-search", "歷史樣本")
+	wantContains(t, out, "1 筆在封存、待確認或歷史索引中相符")
+	wantLacks(t, out, "歷史決策")
+	wantContains(t, munin(t, exitOK, "memory-search", "--deep", "歷史樣本"), "歷史決策")
+}
+
+// 候選數增加時，耗時不可平方成長。
+func TestManyBackgroundCandidatesStayFast(t *testing.T) {
+	f := newReadFixture(t)
+	measure := func(n int) time.Duration {
+		var text strings.Builder
+		for i := range n {
+			fmt.Fprintf(&text, "## 情境%d\n內容\n\n", i)
+		}
+		write(t, filepath.Join(f.library, "preferences", "large.md"), text.String())
+		write(t, filepath.Join(f.library, "lessons", "red", "large.md"), text.String())
+		start := time.Now()
+		munin(t, exitOK, "memory-read")
+		return time.Since(start)
+	}
+	small, large := measure(1000), measure(10000)
+	if large > 40*small && large > time.Second {
+		t.Errorf("1,000 筆 %v，10,000 筆 %v", small, large)
+	}
 }
