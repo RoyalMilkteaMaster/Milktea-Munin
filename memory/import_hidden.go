@@ -17,7 +17,10 @@ import (
 )
 
 // HiddenPart 是疑似含憑證而沒有提供的一處，只含位置與原因，不含內容。
-type HiddenPart struct{ Source, Place, At, Reason string }
+type HiddenPart struct {
+	Source, Place, At, Reason string
+	Find                      string // 印出檔案完整路徑的指令，Place 已足夠時為空字串
+}
 
 // hideReason 是一行或一則訊息被遮蔽的原因，零值表示沒有遮蔽。
 type hideReason struct {
@@ -35,6 +38,7 @@ const (
 	hiddenMarker
 	hiddenName
 	hiddenTitle
+	hiddenCopy
 	hiddenOutside
 	hiddenExcluded
 	hiddenUnread
@@ -56,6 +60,8 @@ func (h hideReason) text(unit string) string {
 		return "檔名或說明提到" + h.word
 	case hiddenTitle:
 		return "對話的標題提到標示詞"
+	case hiddenCopy:
+		return "同一個對話的另一份副本內容或遮蔽不同，無法確認何者較新"
 	case hiddenOutside:
 		return "授權範圍以外的訊息提到標示詞"
 	case hiddenExcluded:
@@ -137,18 +143,20 @@ func (s *importScan) locateLines() {
 	}
 }
 
-// locateMessages 列出對話中沒有提供的訊息，回傳授權範圍內的總數。位置另依這次的條件篩選。
-func (s *importScan) locateMessages(src ImportSource, item sourceItem) (total int) {
+// hiddenMessages 是授權範圍內沒有完整提供的訊息。
+func (i *sourceItem) hiddenMessages() []message {
+	return slices.DeleteFunc(slices.Clone(i.messages), func(m message) bool { return m.own || m.more || m.hidden == (hideReason{}) })
+}
+
+// locateMessages 列出對話中符合這次條件、沒有提供的訊息。
+func (s *importScan) locateMessages(src ImportSource, item sourceItem) {
 	unit := "行"
-	if item.stamp == "" {
+	if item.order > 0 {
 		unit = "則"
 	}
 	add := s.hiddenIn(src, item)
-	for _, m := range item.messages {
-		if m.own || m.more || m.hidden == (hideReason{}) {
-			continue
-		}
-		if total++; !s.covers(m.time) {
+	for _, m := range item.hiddenMessages() {
+		if !s.covers(m.time) {
 			continue
 		}
 		reason, who := m.hidden, "AI"
@@ -164,39 +172,57 @@ func (s *importScan) locateMessages(src ImportSource, item sourceItem) (total in
 		}
 		add(fmt.Sprintf("第 %d %s（%s，%s）", m.at, unit, cmp.Or(day(m.time), "日期不明"), who), reason.text(unit))
 	}
-	return total
 }
 
 // hiddenIn 回傳記下一處位置的函式，同一個項目的原處只需判斷一次。
 func (s *importScan) hiddenIn(src ImportSource, item sourceItem) func(at, reason string) {
-	place, source := hiddenPlace(src, item), fmt.Sprintf("%s（識別 %s）", src.Name(), src.ID())
+	place, find := hiddenPlace(src, item)
+	source := fmt.Sprintf("%s（識別 %s）", src.Name(), src.ID())
 	return func(at, reason string) {
-		s.report.HiddenParts = append(s.report.HiddenParts, HiddenPart{source, place, at, reason})
+		s.report.HiddenParts = append(s.report.HiddenParts, HiddenPart{source, place, at, reason, find})
 	}
 }
 
 // chatUUID 是平台產生的隨機識別，其他形式的識別可能是任何文字。
 var chatUUID = regexp.MustCompile(`^` + uuidPattern + `$`)
 
+// UnknownPlace 在找到檔案的指令中代替提到標示詞而不顯示的來源位置。
+const UnknownPlace = "<來源位置>"
+
 // hiddenPlace 是使用者能找到原處的說明。只由使用者授權時指定的位置、平台固定的名稱、UUID 與順序組成，
-// 不引用來源中的其他名稱，因此不需判斷它是否與被遮蔽的內容有關。
-func hiddenPlace(src ImportSource, item sourceItem) string {
-	place := src.Path
+// 不引用來源中的其他名稱，因此不需判斷它是否與被遮蔽的內容有關。含有順序時，find 是印出完整路徑的指令。
+func hiddenPlace(src ImportSource, item sourceItem) (place, find string) {
+	place = src.Path
+	root := "'" + strings.ReplaceAll(place, "'", `'\''`) + "'"
 	if name := filepath.Base(place); CheckSecret(name, false) != nil || CheckSecret(plainText(name), false) != nil {
-		place = filepath.Join(filepath.Dir(place), "（名稱未顯示）")
+		place, root = filepath.Join(filepath.Dir(place), "（名稱未顯示）"), UnknownPlace
 	}
-	if item.stamp != "" { // 對話檔的名稱含有對話的 UUID
-		return place + "，對話檔 " + item.conversation + ".jsonl"
+	if importFormats[src.Format].chats && item.order == 0 { // 對話檔的名稱含有對話的 UUID
+		return place + "，對話檔 " + item.conversation + ".jsonl", ""
 	}
-	folder := realPath(src.Path)
+	folder, ordered := realPath(src.Path), false
 	if rel, err := filepath.Rel(folder, realPath(item.path)); err == nil && rel != "." {
+		steps := []string{"cd " + root}
 		for part := range strings.SplitSeq(rel, string(filepath.Separator)) {
-			name := part
+			name, step := part, part
 			if !slices.Contains([]string{"memory", "MEMORY.md", "conversations.json"}, part) {
 				siblings, _ := os.ReadDir(folder)
-				name = fmt.Sprintf("（依名稱排序第 %d 個）", 1+slices.IndexFunc(siblings, func(e fs.DirEntry) bool { return e.Name() == part }))
+				at := slices.IndexFunc(siblings, func(e fs.DirEntry) bool { return e.Name() == part })
+				line := 1 // 名稱可能含有換行，在 ls 的輸出中占多行
+				for _, e := range siblings[:max(at, 0)] {
+					line += 1 + strings.Count(e.Name(), "\n")
+				}
+				name = fmt.Sprintf("（依名稱排序第 %d 個）", at+1)
+				step = fmt.Sprintf(`$(LC_ALL=C command ls -A | sed -n '%d,%dp')`, line, line+strings.Count(part, "\n"))
+				ordered = true
 			}
+			steps = append(steps, `cd "./`+step+`"`)
 			place, folder = filepath.Join(place, name), filepath.Join(folder, part)
+		}
+		if ordered {
+			last := len(steps) - 1
+			steps[last] = `printf '%s\n' "$PWD/` + strings.TrimPrefix(steps[last], `cd "./`)
+			find = "(" + strings.Join(steps, " && ") + ")"
 		}
 	}
 	switch {
@@ -206,7 +232,7 @@ func hiddenPlace(src ImportSource, item sourceItem) string {
 	default:
 		place += fmt.Sprintf("，第 %d 個對話", item.order)
 	}
-	return place
+	return place, find
 }
 
 // importKeyFile 是這台電腦的隨機金鑰，位於 Runtime Root，不同步。

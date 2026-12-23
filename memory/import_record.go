@@ -21,9 +21,10 @@ const importRecordFile = "import-record.json"
 type importedItem struct {
 	Seen     string `json:"seen,omitempty"`     // 已分類的版本，沒有保存的項目也算。對話是已分類的位置範圍，見 spans
 	Indexed  string `json:"indexed,omitempty"`  // 對話已建索引的版本
-	Stamp    string `json:"stamp,omitempty"`    // 對話檔案與相關設定的摘要，相同時不需重讀
+	Stamp    string `json:"stamp,omitempty"`    // 對話各份副本的內容與相關設定的摘要，相同時不需重讀
 	Hidden   int    `json:"hidden,omitempty"`   // 對話中疑似含憑證而沒有提供的訊息數，不重讀時仍能告知
-	Masked   bool   `json:"masked,omitempty"`   // 建立索引時對話有內容被遮蔽，改變時須重建標題
+	Masked   bool   `json:"masked,omitempty"`   // 對話有內容被遮蔽，索引標題只能由程式產生
+	Title    string `json:"title,omitempty"`    // 程式產生的索引標題的雜湊，不同時表示使用者修改過
 	Excluded bool   `json:"excluded,omitempty"` // 不論內容是否改變都不再匯入，遺忘時由此防止同源項目回來
 }
 
