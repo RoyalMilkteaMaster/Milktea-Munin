@@ -141,14 +141,14 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 
 			check(result, exitOK, "專案：登入密碼（"+f.idA+"）|位置："+hidden+"|概覽："+hidden+"|甲簡介", "project-show", "--dir", f.a)
 			check(result, exitOK, "未提供|版本：", "project-show", "--project", f.idB)
-			check(next, exitNeedsConfirm, "登入密碼（"+f.idA+"）|概覽註解無法解析，不能排除是同一專案："+hidden+"|加上 --project", "project-show", "--dir", c)
+			check(next, exitNeedsConfirm, "登入密碼（"+f.idA+"）|概覽無法讀取或註解無法解析，不能排除是同一專案："+hidden+"|加上 --project", "project-show", "--dir", c)
 			check(id, exitUsage, hidden, "project-show", "--project", secret)
 			check(failure, exitFailed, "失敗", "project-show", "--dir", filepath.Join(home, "不存在"))
 			check(flags, exitUsage, badWants, "project-show", bad)
 
 			check(result, exitOK, "無變化|位置："+hidden, "project-update", "--dir", f.a)
 			check(result, exitNeedsConfirm, "概覽尚未變更|未提供", "project-update", "--dir", f.b, "--progress", "新")
-			check(next, exitNeedsConfirm, "登入密碼（"+f.idA+"）|概覽註解無法解析", "project-update", "--dir", c)
+			check(next, exitNeedsConfirm, "登入密碼（"+f.idA+"）|概覽無法讀取或註解無法解析", "project-update", "--dir", c)
 			check(id, exitUsage, "輸入不符", "project-update", "--dir", c, "--project", secret)
 			check(failure, exitUsage, "任何參數都不能放行", "project-update", "--dir", f.a, "--seen", seen(t, f.a), "--summary", secret)
 			check(failure, exitUsage, "輸入不符", "project-update", "--dir", f.a, "--doc", filepath.Join(home, "x.md"))
@@ -249,4 +249,50 @@ func TestMaskingKeepsOrdinaryOutput(t *testing.T) {
 	out += munin(t, exitOK, "memory-read")
 	wantContains(t, out, "重設密碼（p-", "密碼存在管理員", "Token 用量")
 	wantLacks(t, out, memory.Hidden)
+}
+
+// B12：私鑰跨行時，整個區塊都不顯示。前後的內容照常顯示，沒有結尾時也不會遮蔽後面的一般輸出。
+func TestMaskingCoversTheWholePEMBlock(t *testing.T) {
+	const (
+		begin = "-----BEGIN " + "PRIVATE KEY-----"
+		end   = "-----END PRIVATE KEY-----"
+		body  = "U1lOVEhFVElDVEVTVA=="
+	)
+	home := newUser(t)
+	memoryInit(t, exitOK)
+	for name, lines := range map[string][]string{
+		"完整":       {begin, body, body, end},
+		"CRLF":     {begin + "\r", body + "\r", end + "\r"},
+		"縮排":       {"    " + begin, "    " + body, "    " + end},
+		"Tab 縮排":   {"\t" + begin, "\t" + body, "\t" + end},
+		"引用區塊":     {"> " + begin, "> " + body, "> " + end},
+		"巢狀引用與清單":  {"> - " + begin, "> >   " + body, "> >   " + end},
+		"註解與行號":    {"# 1: " + begin, "# 2: " + body, "# 3: " + end},
+		"程式碼區塊":    {"```", begin, body, end, "```"},
+		"含標頭欄位":    {begin, "Proc-Type: 4,ENCRYPTED", "", body, end},
+		"正文很短":     {begin, "QUJD", end},
+		"兩個區塊":     {begin, body, end, begin, body, end},
+		"沒有結尾":     {begin, body, "QUJDREVG"},
+		"沒有結尾的引用":  {"> " + begin + "\r", "> Proc-Type: 4,ENCRYPTED\r", ">\r", "> " + body + "\r", "> QUJDREVG"},
+		"全形與看不見的字": {strings.ReplaceAll(begin, "-", "－"), body, strings.Replace(end, "END", "E\u200bND", 1)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			block := strings.Join(lines, "\n")
+			secret := []string{body, "QUJD", "BEGIN", "END", "ENCRYPTED"}
+			out := memory.MaskSecrets("前文\n位置：/x/" + block + "\n- 進度：done\nmunin memory-read\n後文")
+			wantLacks(t, out, secret...)
+			wantContains(t, out, "前文\n位置："+map[bool]string{true: "/x/```\n"}[lines[0] == "```"]+memory.Hidden+"\n", "\n- 進度：done\nmunin memory-read\n後文")
+
+			dir := filepath.Join(home, name, block)
+			if os.MkdirAll(dir, 0o700) != nil {
+				t.Skip("檔案系統不接受這個名稱")
+			}
+			id := idIn(t, munin(t, exitOK, "project-update", "--dir", dir, "--name", "樣本"))
+			for _, args := range [][]string{{"project-update", "--dir", dir}, {"project-show", "--dir", dir}, {"project-show", "--project", id}} {
+				out := munin(t, exitOK, args...)
+				wantLacks(t, out, secret...)
+				wantContains(t, out, "位置：", memory.Hidden, "\n概覽：", "- 狀態：進行中")
+			}
+		})
+	}
 }

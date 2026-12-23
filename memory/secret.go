@@ -40,11 +40,16 @@ const (
 	value   = `[^\s"'` + "`" + `*_~\\()\[\]<>「」『』【】“”‘’|,，.。;；、-]`
 )
 
+// pemBlock 是整個 PEM 區塊，到結尾行為止，每行前可有縮排、引用或註解標記。
+// 沒有結尾時，算到標頭欄位與長行之後的那一行，不包含後面的一般文字。
+const pemBlock = `-----BEGIN(?:(?s:.*?)-----END[^\n]*` +
+	`|[^\n]*(?:(?:\n` + opening + `[a-z][\w-]*:[^\n]*)*(?:\n` + opening + `[a-z0-9+/=]{16,}[^\n]*)+(?:\n` + opening + `[a-z0-9+/=][^\n]*)?)?)`
+
 const rewordAdvice = "若是憑證請移除。若只是說明文字，請拿掉標示詞後面的冒號、等號、箭頭，或「是、為、is」等連接詞，再執行一次"
 
 // fixedCredential 是不需標示詞就能認出的格式，記憶與可攜需求共用這一份。
 // npm_ 與 hf_ 後面只有連續英數字，npm_config_userconfig 與 HF_HUB_ENABLE_HF_TRANSFER 這類設定名稱不算。
-var fixedCredential = regexp.MustCompile(`(?i)-----BEGIN|://[^/\s@]+:[^/\s@]*@|\beyJ[\w-]{10,}\.` +
+var fixedCredential = regexp.MustCompile(`(?i)` + pemBlock + `|://[^/\s@]+:[^/\s@]*@|\beyJ[\w-]{10,}\.` +
 	`|\b(?:(?:gh[pousr]_|github_pat_|glpat-|xox[abeprs]-|sk-|AKIA|AIza)[\w-]{12,}|(?:npm_|hf_)[A-Za-z0-9]{16,})` +
 	`|bearer(?:\s+|` + closing + `(?:` + assign + `|is|are|was|是|為|为)` + opening + `)(?:\S*\d|[A-Za-z0-9._~+/=-]{16,})`)
 
@@ -106,7 +111,7 @@ func explicitSecret(text, next string) *SecretError {
 const Hidden = "（疑似含憑證，未顯示）"
 
 // MaskSecrets 遮蔽文字中一律拒絕的憑證，其他內容不變。這是輸出前的共同出口，不需要知道文字由哪些欄位組成。
-// 值可能在標示詞的下一行，因此以全文比對，遮蔽相符內容經過的每一行。該行在相符處以前的最後一個「：」以前保留，
+// 私鑰區塊有多行，值也可能在標示詞的下一行，因此以全文比對，遮蔽相符內容經過的每一行。該行在相符處以前的最後一個「：」以前保留，
 // 使用者才知道是哪一項。
 func MaskSecrets(text string) string {
 	normal := normalizeWidth(text) // 換行不變，因此行數與原文相同

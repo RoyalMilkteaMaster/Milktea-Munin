@@ -35,9 +35,8 @@ func judge(file markdown, e Entry) Entry {
 	} else if statusNamesZH[e.Status] == "" {
 		e.unclear = unclearStatus
 	}
-	// 概覽檔案內的其他條目同樣只適用該專案。概覽本身以自己的範圍為準，檔案可以改名。
-	own := e.Kind == "overview" && projectOf(e) != ""
-	if target := locate(file.real); target.Kind == "overview" && !own && !narrower(e.Scope, target.Scope) {
+	// 概覽檔案內的條目只適用該專案。
+	if target := locate(file.real); target.Kind == "overview" && !narrower(e.Scope, target.Scope) {
 		e.Scope = append(slices.DeleteFunc(slices.Clone(e.Scope), func(tag string) bool { return foldTag(tag) == "global" }), target.Scope...)
 	}
 	return e
@@ -90,22 +89,26 @@ func (e Entry) unresolved() string {
 }
 
 // fileAt 是 path 在記憶庫內的名稱與實際位置，path 可以尚未建立。
-// readable 為 false 表示實際位置在記憶庫以外或不供讀取。
-func fileAt(dataRoot, path string) (file markdown, readable bool) {
-	file.real, readable = locationIn(realPath(dataRoot), realPath(path))
+// 實際位置在記憶庫以外或不供讀取時為錯誤，呼叫端不讀取也不寫入。
+func fileAt(dataRoot, path string) (file markdown, err error) {
+	real, readable := locationIn(realPath(dataRoot), realPath(path))
+	file.real = real
 	name, err := filepath.Rel(dataRoot, path)
 	if file.name = filepath.ToSlash(name); err != nil || !filepath.IsLocal(name) {
 		file.name = file.real
 	}
-	return file, readable
+	if !readable {
+		return file, fmt.Errorf("實際位置在記憶庫以外或不供讀取，保存後讀不到，未變更。請使用者檢查連結：%s", file.name)
+	}
+	return file, nil
 }
 
 // checkPlace 確認 e 寫到 path 後，讀取的判定與寫入時相同。
 // 否則會回報已保存，卻沒有對話讀得到，或被當成封存、歷史或其他專案的內容。
 func checkPlace(dataRoot, path string, e Entry) error {
-	file, readable := fileAt(dataRoot, path)
-	if !readable {
-		return fmt.Errorf("實際位置在記憶庫以外或不供讀取，保存後讀不到，未變更。請使用者檢查連結：%s", file.name)
+	file, err := fileAt(dataRoot, path)
+	if err != nil {
+		return err
 	}
 	want, got := judge(markdown{file.name, file.name}, e), judge(file, e)
 	if reason := got.unresolved(); reason != "" {

@@ -229,6 +229,9 @@ func TestInvalidEncodingIsNeverWritten(t *testing.T) {
 	library := newMemory(t)
 	remember(t, exitOK, "--basis", "requested", "--kind", "rule", "--scope", "global", "--title", "規則甲", "--body", "先備份")
 	before := snapshot(t, library)
+	// B20：兩個欄位各自無效、相接後才有效時，檔案仍會無法讀取。
+	wantContains(t, remember(t, exitUsage, "--basis", "requested", "--kind", "rule", "--scope", "global", "--title", "second\xc3", "--body", "\xa9after"), "UTF-8")
+	wantSame(t, before, snapshot(t, library))
 	for _, field := range []string{"--title", "--body", "--source"} {
 		args := append([]string{"--basis", "requested", "--kind", "rule", "--scope", "global", "--title", "規則乙", "--body", "內容"}, field, "user:\xff\xfe")
 		if field == "--source" { // JSON 編碼會換成替代字元，檔案仍可讀取
@@ -279,19 +282,6 @@ func TestProjectCommandsJudgeEntriesLikeReading(t *testing.T) {
 		t.Errorf("進度應併入既有摘要，實際由 %d 筆變成 %d 筆", total, n)
 	}
 
-	// 概覽檔改名後，保存的內容仍讀得到，也只提供給所屬專案。
-	renamed := filepath.Join(f.library, "project-overviews", "friendly.md")
-	if err := os.Rename(overview, renamed); err != nil {
-		t.Fatal(err)
-	}
-	munin(t, exitOK, "project-update", "--dir", f.a, "--seen", seen(t, f.a), "--summary", "改名後的簡介")
-	wantContains(t, munin(t, exitOK, "memory-read"), "改名後的簡介")
-	wantLacks(t, munin(t, exitOK, "memory-search", "--deep", "--project", f.idB, "簡介"), "改名後的簡介", "friendly")
-	munin(t, exitOK, "project-update", "--dir", f.a, "--seen", seen(t, f.a), "--summary", "新簡介")
-	if err := os.Rename(renamed, overview); err != nil {
-		t.Fatal(err)
-	}
-
 	edit("project-overviews/"+f.idA+".md", `"active"`, `"actve"`)
 	version := seen(t, f.a)
 	before := snapshot(t, f.home)
@@ -299,6 +289,130 @@ func TestProjectCommandsJudgeEntriesLikeReading(t *testing.T) {
 	wantSame(t, before, snapshot(t, f.home))
 	munin(t, exitOK, "project-update", "--dir", f.a, "--seen", version, "--state", "進行中") // 指定狀態後即可寫入
 	wantContains(t, munin(t, exitOK, "memory-read"), "新簡介")
+}
+
+// B18：概覽與記憶使用相同的讀取範圍。連到不供讀取的位置時不顯示內容，也不另建一份可同步的概覽。
+func TestProjectCommandsReadOnlyWhatMemoryCanRead(t *testing.T) {
+	const outside = "ONLY-OUTSIDE"
+	for name, c := range map[string]struct{ from, to string }{ // 相對於家目錄，@ 是專案識別
+		"庫外檔案":     {"agents-memory/project-overviews/@.md", "外部.md"},
+		"庫外檔案大寫":   {"agents-memory/project-overviews/@.MD", "外部.md"},
+		"可攜需求":     {"agents-memory/project-overviews/@.md", "agents-memory/environment/x.md"},
+		"點開頭的項目":   {"agents-memory/project-overviews/@.md", "agents-memory/.trash/x.md"},
+		"庫外目錄":     {"agents-memory/project-overviews", "外部檔名"},
+		"庫外的本機限定":  {"agents-memory/private/project-overviews", "外部檔名"},
+		"整個本機限定目錄": {"agents-memory/private", "外部檔名"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReadFixture(t)
+			at := func(name string) string {
+				return filepath.Join(f.home, filepath.FromSlash(strings.ReplaceAll(name, "@", f.idA)))
+			}
+			overview := at("agents-memory/project-overviews/@.md")
+			data, _ := os.ReadFile(overview)
+			from, to := at(c.from), at(c.to)
+			target := to
+			switch {
+			case strings.HasSuffix(c.from, "/private"):
+				target = filepath.Join(to, "project-overviews", "外部檔名.md")
+			case !strings.Contains(c.from, "@"):
+				target = filepath.Join(to, "外部檔名.md")
+			}
+			write(t, target, strings.Replace(string(data), "甲簡介", outside, 1))
+			os.Remove(overview)
+			if c.from == "agents-memory/project-overviews" {
+				os.RemoveAll(from)
+			}
+			os.MkdirAll(filepath.Dir(from), 0o700)
+			if os.Symlink(to, from) != nil {
+				t.Skip("無法建立符號連結")
+			}
+			other := newProject(t, filepath.Join(f.home, "丙"), "丙")
+			out := munin(t, exitOK, "project-show", "--project", f.idA) + munin(t, exitOK, "project-show", "--dir", f.a) + munin(t, exitOK, "memory-read")
+			var asked strings.Builder
+			code := run([]string{"project-show", "--dir", other}, &asked, &asked)
+			wantLacks(t, out+asked.String(), outside, "外部檔名", "甲進度")
+			if strings.HasSuffix(from, ".MD") { // 副檔名不是 .md 的檔案不當成概覽
+				return
+			}
+			if code != exitNeedsConfirm {
+				t.Errorf("不能確認是否為既有專案時應詢問，結束碼 %d", code)
+			}
+			wantContains(t, asked.String(), "無法讀取", from)
+			before := snapshot(t, f.home)
+			for _, args := range [][]string{{"--progress", "next"}, {"--summary", "新簡介"}, {"--new", "--summary", "新簡介"}} {
+				wantLacks(t, munin(t, exitFailed, append([]string{"project-update", "--dir", f.a}, args...)...), outside)
+			}
+			wantSame(t, before, snapshot(t, f.home))
+			if strings.Contains(c.from, "private") { // 使用者指明的新專案與連結無關
+				munin(t, exitOK, "project-update", "--dir", other, "--new")
+			}
+		})
+	}
+}
+
+// B19：概覽與每日摘要的檢查全部通過才寫入，失敗時對照、摘要與概覽都不變。
+func TestProjectUpdateWritesNothingWhenAnyCheckFails(t *testing.T) {
+	const overview, daily = "project-overviews/@.md", "daily/2026-02-03.md"
+	broken := func(t *testing.T, path string) {
+		data, _ := os.ReadFile(path)
+		write(t, path, string(data)+"\n## manual\n\xff\n")
+	}
+	linked := func(to string) func(*testing.T, string) {
+		return func(t *testing.T, path string) {
+			data, _ := os.ReadFile(path)
+			target := filepath.Join(filepath.Dir(path), filepath.FromSlash(to))
+			write(t, target, string(data))
+			os.Remove(path)
+			if os.Symlink(target, path) != nil {
+				t.Skip("無法建立符號連結")
+			}
+		}
+	}
+	for name, c := range map[string]struct {
+		file string
+		edit func(*testing.T, string)
+	}{
+		"概覽編碼錯誤":   {overview, broken},
+		"摘要編碼錯誤":   {daily, broken},
+		"概覽連到庫外":   {overview, linked("../../外部.md")},
+		"摘要連到庫外":   {daily, linked("../../外部.md")},
+		"概覽連到封存":   {overview, linked("../archive/x.md")},
+		"摘要連到封存":   {daily, linked("../archive/x.md")},
+		"摘要連到可攜需求": {daily, linked("../environment/x.md")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			onDay(t, "2026-02-03")
+			f := newReadFixture(t)
+			version := seen(t, f.a)
+			moved := f.a + "-搬移" // 原位置改名，成功時會更新本機對照
+			if err := os.Rename(f.a, moved); err != nil {
+				t.Fatal(err)
+			}
+			c.edit(t, filepath.Join(f.library, filepath.FromSlash(strings.ReplaceAll(c.file, "@", f.idA))))
+			before := snapshot(t, f.home)
+			for _, id := range [][]string{{"--project", f.idA}, {"--new"}} {
+				var out strings.Builder
+				args := append([]string{"project-update", "--dir", moved, "--seen", version, "--progress", "next"}, id...)
+				if c.file == overview && id[0] == "--new" {
+					continue // 新專案不使用這份概覽
+				}
+				if id[0] == "--new" {
+					args = append([]string{"project-update", "--dir", moved, "--progress", "next"}, id...)
+				}
+				if code := run(args, &out, &out); code == exitOK {
+					t.Errorf("%v 應失敗：\n%s", args, out.String())
+				}
+				wantLacks(t, out.String(), "已保存")
+				wantSame(t, before, snapshot(t, f.home))
+			}
+			wantLacks(t, munin(t, exitOK, "memory-search", "--project", f.idA, "next"), "- next")
+			if name == "概覽編碼錯誤" { // 與 memory-read 相同，不提供其中的內容
+				wantContains(t, munin(t, exitOK, "memory-read", "--project", f.idA), f.idA+".md：無法讀取")
+				wantLacks(t, munin(t, exitUsage, "project-show", "--project", f.idA), "甲簡介", "甲進度")
+			}
+		})
+	}
 }
 
 // 窮舉欄位與位置的組合：讀取視為紅燈或要求先確認的內容，未經本人確認不能更正；回報已保存的內容一定讀得到。

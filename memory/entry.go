@@ -217,9 +217,6 @@ func (d *Document) Remove(id string) {
 // markdown 產生條目文字，並確認重新讀取後仍是同一筆且不影響後面的內容。
 // 所有條目寫入都經過這裡，因此在此拒絕明確的憑證，寫入功能不需各自檢查。待確認的情況由各命令詢問。
 func (e Entry) markdown() (string, error) {
-	if !utf8.ValidString(e.Title + e.Body) { // 會讓整個檔案無法讀取
-		return "", errors.New("標題或正文不是有效的 UTF-8 文字")
-	}
 	if e.Scope == nil {
 		e.Scope = []string{}
 	}
@@ -239,6 +236,9 @@ func (e Entry) markdown() (string, error) {
 	}
 	body := strings.Trim(toLF(e.Body), blank)
 	text := strings.TrimRight("## "+e.Title+"\n"+commentStart+string(meta)+commentEnd+"\n"+body, blank)
+	if !utf8.ValidString(text) { // 會讓整個檔案無法讀取。檢查實際寫入的文字，無效的欄位相接後可能變成有效
+		return "", errors.New("標題或正文不是有效的 UTF-8 文字")
+	}
 	if err := explicitSecret(e.plain()+"\n"+text, ""); err != nil { // JSON 會跳脫部分字元，原文也要檢查
 		return "", err
 	}
@@ -271,10 +271,20 @@ func lockLibrary(runtimeRoot string) (unlock func(), err error) {
 }
 
 func saveEntry(dataRoot, path, seen string, e Entry) error {
-	if err := checkPlace(dataRoot, path, e); err != nil {
+	write, err := prepareEntry(dataRoot, path, seen, e)
+	if err != nil {
 		return err
 	}
-	return editDocument(dataRoot, path, func(doc *Document) error {
+	return write()
+}
+
+// prepareEntry 執行 saveEntry 的全部檢查，通過才回傳寫入動作。
+// 需要寫入多個檔案時先逐一檢查，失敗才不會只寫入一部分。
+func prepareEntry(dataRoot, path, seen string, e Entry) (write func() error, err error) {
+	if err := checkPlace(dataRoot, path, e); err != nil {
+		return nil, err
+	}
+	return prepareEdit(dataRoot, path, func(doc *Document) error {
 		current := ""
 		for _, existing := range doc.Entries() {
 			if existing.ID == e.ID {
@@ -290,27 +300,38 @@ func saveEntry(dataRoot, path, seen string, e Entry) error {
 
 // editDocument 重新讀取並改寫一個檔案，須持有記憶庫鎖。內容相同時不寫入。
 func editDocument(dataRoot, path string, edit func(*Document) error) error {
-	if err := checkPrivatePath(dataRoot, path); err != nil {
-		return err
-	}
-	data, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	doc, err := parseText(path, data)
+	write, err := prepareEdit(dataRoot, path, edit)
 	if err != nil {
 		return err
 	}
+	return write()
+}
+
+// prepareEdit 執行 editDocument 寫入以前的步驟，通過才回傳寫入動作。
+func prepareEdit(dataRoot, path string, edit func(*Document) error) (write func() error, err error) {
+	if err := checkPrivatePath(dataRoot, path); err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	doc, err := parseText(path, data)
+	if err != nil {
+		return nil, err
+	}
 	if err := edit(doc); err != nil {
-		return err
+		return nil, err
 	}
-	if string(doc.Bytes()) == string(data) {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	return WriteFileAtomic(realPath(path), doc.Bytes()) // 保留使用者設定的符號連結
+	return func() error {
+		if string(doc.Bytes()) == string(data) {
+			return nil
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return err
+		}
+		return WriteFileAtomic(realPath(path), doc.Bytes()) // 保留使用者設定的符號連結
+	}, nil
 }
 
 // checkPrivatePath 要求 private/ 下的檔案從 private/ 起每一層都不是連結。

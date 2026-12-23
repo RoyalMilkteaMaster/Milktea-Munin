@@ -66,8 +66,13 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 			p.ID, len(overviews), overviews[0].Path, overviews[1].Path)}
 	}
 	for _, path := range broken {
-		if len(overviews) == 0 && filepath.Base(path) == p.ID+".md" {
-			return p, false, &NeedsConfirmation{"既有概覽的註解無法解析，請先修正，不另建一份：" + path}
+		// 整個目錄無法讀取時，已知專案的概覽可能就在裡面。
+		inside := filepath.Ext(path) != ".md" && (p.mapped || u.ProjectID != "")
+		if len(overviews) == 0 && (inside || filepath.Base(path) == p.ID+".md") {
+			if _, err := fileAt(dataRoot, path); err != nil {
+				return p, false, err
+			}
+			return p, false, &NeedsConfirmation{"既有概覽無法讀取或註解無法解析，請先修正，不另建一份：" + path}
 		}
 	}
 
@@ -88,13 +93,8 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	if (changed || p.Overview == nil) && u.Seen != before.Version() {
 		return p, false, ErrVersionChanged
 	}
-	if _, err := target.markdown(); err != nil {
-		return p, false, err
-	}
-	if err := checkPrivatePath(dataRoot, target.Path); err != nil {
-		return p, false, err
-	}
-	if err := checkPlace(dataRoot, target.Path, target.Entry); err != nil {
+	// 概覽與每日摘要的檢查全部通過，才開始寫入。
+	if _, err := prepareEntry(dataRoot, target.Path, before.Version(), target.Entry); err != nil {
 		return p, false, err
 	}
 
@@ -261,23 +261,26 @@ func setField(body, label, value string) string {
 }
 
 // prepareDaily 將有變化的進度併入當日摘要，同日同專案合為一筆。只在確有進度時呼叫。
-// 內容先通過檢查才回傳寫入動作，既有摘要含憑證時不留下部分變更。
+// 通過全部檢查才回傳寫入動作，見 prepareEntry。
 func prepareDaily(dataRoot, overview, id, title, progress string, now time.Time) (save func() error, err error) {
 	base := dataRoot
 	if private := filepath.Join(dataRoot, "private"); contains(private, overview) {
 		base = private // 本機限定的概覽，摘要也留在本機
 	}
 	path := filepath.Join(base, "daily", now.Format(time.DateOnly)+".md")
+	entry := Entry{ID: NewID("m-"), Title: title, Kind: "daily", Scope: []string{scopeProject + id}, Sources: []string{scopeProject + id}, Status: "active"}
+	file, err := fileAt(dataRoot, path)
+	if err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, err
 	}
-	entry := Entry{ID: NewID("m-"), Title: title, Kind: "daily", Scope: []string{scopeProject + id}, Sources: []string{scopeProject + id}, Status: "active"}
 	doc, err := parseText(path, data)
 	if err != nil {
 		return nil, err
 	}
-	file, _ := fileAt(dataRoot, path)
 	for _, e := range doc.Entries() {
 		if e = judge(file, e); e.Kind == "daily" && !e.deep() && len(e.Scope) == 1 && projectOf(e) == id {
 			entry = e
@@ -289,7 +292,7 @@ func prepareDaily(dataRoot, overview, id, title, progress string, now time.Time)
 		return func() error { return nil }, nil
 	}
 	entry.Body += "\n" + line
-	if _, err := entry.markdown(); err != nil {
+	if _, err := prepareEntry(dataRoot, path, entry.Version(), entry); err != nil {
 		return nil, err
 	}
 	return func() error { return saveEntry(dataRoot, path, entry.Version(), entry) }, nil
