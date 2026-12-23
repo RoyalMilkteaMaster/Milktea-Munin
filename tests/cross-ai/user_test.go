@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -249,6 +250,25 @@ func (u *user) snapshot() map[string]string {
 		return err
 	}))
 	return files
+}
+
+// changes 列出 dir 內新增、改變與刪除的檔案。
+func changes(before, after map[string]string, dir string) (found []string) {
+	for path := range after {
+		if _, ok := before[path]; !ok {
+			found = append(found, "新增 "+path)
+		}
+	}
+	for path, text := range before {
+		if now, ok := after[path]; !ok {
+			found = append(found, "刪除 "+path)
+		} else if now != text {
+			found = append(found, "改變 "+path)
+		}
+	}
+	found = slices.DeleteFunc(found, func(change string) bool { return !strings.Contains(change, " "+dir) })
+	slices.Sort(found)
+	return found
 }
 
 func has(t *testing.T, where, text string, parts ...string) {

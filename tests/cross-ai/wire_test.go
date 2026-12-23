@@ -216,6 +216,10 @@ plugins = false
 			if n := strings.Count(input, backgroundMark); n != 2 {
 				t.Errorf("明確重讀後背景出現 %d 次，應為 2 次", n)
 			}
+			// 前一步的衝突輸出也含新值，因此只看這次重讀的輸出。
+			reread := input[max(0, strings.LastIndex(input, backgroundMark)):]
+			has(t, "明確重讀", reread, newValue, limitA, redLight)
+			lacks(t, "明確重讀", reread, oldValue, staleValue)
 
 			fresh, input := m.turn(u, ai, "", "下一步是什麼"+read)
 			if fresh == session {

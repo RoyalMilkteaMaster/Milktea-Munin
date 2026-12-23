@@ -1,13 +1,20 @@
 package crossai
 
 import (
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func TestChangesIncludeDeletedFiles(t *testing.T) {
+	got := changes(map[string]string{"/a/same": "1", "/a/edited": "1", "/a/gone": "1", "/b/gone": "1"},
+		map[string]string{"/a/same": "1", "/a/edited": "2", "/a/new": "1"}, "/a/")
+	if want := []string{"刪除 /a/gone", "改變 /a/edited", "新增 /a/new"}; !slices.Equal(got, want) {
+		t.Errorf("得到 %q，預期 %q", got, want)
+	}
+}
 
 // A02、A17：單裝、並用與重跑都只有一份私人庫，只啟用 Memory，原有內容不變。
 func TestInstallingEitherOrBothKeepsOneLibrary(t *testing.T) {
@@ -26,13 +33,8 @@ func TestInstallingEitherOrBothKeepsOneLibrary(t *testing.T) {
 			for _, ai := range order {
 				u.install(ai)
 			}
-			after := u.snapshot()
-			if !maps.Equal(filled, after) {
-				for path, text := range after {
-					if filled[path] != text {
-						t.Errorf("重跑改變了 %s", path)
-					}
-				}
+			if got := changes(filled, u.snapshot(), u.home); got != nil {
+				t.Errorf("重跑改變了檔案：%q", got)
 			}
 
 			if got := u.libraries(); !slices.Equal(got, []string{u.library()}) {

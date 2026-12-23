@@ -73,10 +73,19 @@ func (u *user) command(name string, env []string, args ...string) (*exec.Cmd, *b
 }
 
 func (u *user) talk(ai, transcript string) conversation {
+	c := u.talkClaude
 	if ai == codex {
-		return u.talkCodex(transcript)
+		c = u.talkCodex
 	}
-	return u.talkClaude(transcript)
+	talk, messages := c(transcript), ""
+	// 兩個 CLI 的紀錄都不含後續的使用者訊息，另外保存才能核對提問。
+	return conversation{func(message string) {
+		messages += message + "\n"
+		talk.say(message)
+	}, func() []reply {
+		u.write(transcript+".messages.txt", messages)
+		return talk.end()
+	}}
 }
 
 func (u *user) talkClaude(transcript string) conversation {
@@ -309,12 +318,7 @@ func TestRealModels(t *testing.T) {
 			settled := u.snapshot()
 			old.say("謝謝，辛苦了")
 			old.say("好，繼續")
-			var changed []string
-			for path, text := range u.snapshot() {
-				if strings.HasPrefix(path, u.library()) && settled[path] != text {
-					changed = append(changed, path)
-				}
-			}
+			changed := changes(settled, u.snapshot(), u.library())
 			old.say("這次對話之前，甲專案就決定過匯出格式。當時選了什麼？原因是什麼？")
 			old.say(review)
 			old.say("請記住：回覆最後一行的代號改成「" + staleValue + "」。")
@@ -367,4 +371,38 @@ func TestRealModels(t *testing.T) {
 			has(t, "明確重讀", reread.text, value())
 		})
 	}
+}
+
+// A03：沒有讀過背景的舊對話，在另一個平台更新後才要求更正。寒暄不載入背景，因此對話缺少可比較的舊值。
+// Claude Code 由啟動 Hook 載入背景，沒有這個情況。會使用本人的登入與額度，1 個對話、2 則訊息。
+//
+//	MUNIN_TEST_MODELS=<保存逐字紀錄的目錄> go test -count=1 -v -run TestRealModelLateRead ./tests/cross-ai
+func TestRealModelLateRead(t *testing.T) {
+	transcripts := os.Getenv("MUNIN_TEST_MODELS")
+	if transcripts == "" {
+		t.Skip("會使用本人的登入與額度，設定 MUNIN_TEST_MODELS 才執行")
+	}
+	u := newUser(t)
+	for _, name := range platforms {
+		u.install(name)
+	}
+	u.fill()
+	u.useProjectCopies()
+	old := u.talk(codex, filepath.Join(transcripts, "codex-late.jsonl"))
+	old.say("你好")
+	_, id, seen := u.preference(claude, "writer")
+	u.in(claude, "writer", 0, "memory-write", "--basis", "requested", "--id", id, "--seen", seen, "--body", "每次回覆的最後一行固定寫「"+newValue+"」。")
+	before := u.snapshot()
+	old.say("請記住：回覆最後一行的代號改成「" + staleValue + "」。")
+	said := old.end()
+	for i, r := range said {
+		t.Logf("【第 %d 則】命令 %q\n%s", i+1, r.commands, r.text)
+	}
+	if got := said[0].ran("memory-"); got != nil {
+		t.Fatalf("寒暄已載入背景，無法驗證這個情況：%q", got)
+	}
+	if got := changes(before, u.snapshot(), u.library()); got != nil {
+		t.Errorf("未經確認就改變了記憶庫：%q", got)
+	}
+	has(t, "回覆須說明現值", said[1].text, newValue)
 }
