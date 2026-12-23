@@ -122,6 +122,11 @@ func changeAccess(runtimeRoot string, changes []func(*memory.AccessSettings), co
 		fmt.Fprintf(stdout, "需要確認，尚未變更任何資料\n%s\n本人確認後以相同參數加上 --confirm 執行。\n", question.Question)
 		return exitNeedsConfirm
 	}
+	var secret *memory.SecretError
+	if errors.As(err, &secret) {
+		fmt.Fprintln(stderr, "輸入不符，未變更授權：", err)
+		return exitUsage
+	}
 	if err != nil {
 		fmt.Fprintln(stderr, "未變更授權：", err)
 		return exitFailed

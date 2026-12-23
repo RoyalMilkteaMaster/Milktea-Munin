@@ -45,10 +45,16 @@ const pemBlock = `-----BEGIN(?s:.*)`
 
 const rewordAdvice = "若是憑證請移除。若只是說明文字，請拿掉標示詞後面的冒號、等號、箭頭，或「是、為、is」等連接詞，再執行一次"
 
+// mixed 是大小寫或數字與字母夾雜之處。隨機值到處都有，一般字詞很少，用來認出被「-」「_」隔開而沒有連續長字串的值。
+const mixed = `(?:\d[a-z]|(?-i:[a-z][A-Z]))`
+
 // fixedCredential 是不需標示詞就能認出的格式，記憶與可攜需求共用這一份。
-// npm_ 與 hf_ 後面只有連續英數字，npm_config_userconfig 與 HF_HUB_ENABLE_HF_TRANSFER 這類設定名稱不算。
+// 開頭之後須有夠長的連續英數字或像隨機值，npm_config_userconfig、sk-learn-tutorials 這類由一般字詞組成的名稱不算。
+// sk- 後面只有一個 12 字母以上的字詞時分不出來，仍算憑證。glpat- 的值只有 20 字元，AIza 的值常含「-」「_」，因此條件較嚴。
 var fixedCredential = regexp.MustCompile(`(?i)` + pemBlock + `|://[^/\s@]+:[^/\s@]*@|\beyJ[\w-]{10,}\.` +
-	`|\b(?:(?:gh[pousr]_|github_pat_|glpat-|xox[abeprs]-|sk-|AKIA|AIza)[\w-]{12,}|(?:npm_|hf_)[A-Za-z0-9]{16,})` +
+	`|\b(?:(?:sk-|gh[pousr]_|github_pat_|glpat-|xox[abeprs]-)[\w-]*[a-z0-9]{16,}|(?:npm_|hf_|AKIA)[a-z0-9]{16,}` +
+	`|sk-[a-z0-9]{12,}(?:[^\w-]|$)|sk-[\w-]*` + mixed + `[\w-]{8,}` + mixed +
+	`|glpat-(?:[\w-]{10,}` + mixed + `|` + mixed + `[\w-]{10,})|(?-i:AIza)[\w-]{12,})` +
 	`|bearer(?:\s+|` + closing + `(?:` + assign + `|is|are|was|是|為|为)` + opening + `)(?:\S*\d|[A-Za-z0-9._~+/=-]{16,})`)
 
 // HasFixedCredential 表示文字含固定格式的憑證，不含只靠標示詞判斷的情況。

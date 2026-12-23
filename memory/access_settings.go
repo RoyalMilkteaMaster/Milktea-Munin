@@ -73,6 +73,20 @@ func UpdateAccessSettings(runtimeRoot string, confirmed bool, change func(*Acces
 		if err := s.validate(); err != nil {
 			return err
 		}
+		var added []string // 只檢查新增的項目，既有的仍可調整或移除
+		for target := range s.Limits {
+			if _, ok := current.Limits[target]; !ok {
+				added = append(added, target)
+			}
+		}
+		for _, dir := range s.EphemeralDirs {
+			if !slices.Contains(current.EphemeralDirs, dir) {
+				added = append(added, dir)
+			}
+		}
+		if err := explicitSecret(strings.Join(added, "\n"), "它在授權對象或目錄中，請改用不含憑證的識別或目錄"); err != nil {
+			return err
+		}
 		if !confirmed && s.widens(current) {
 			return &NeedsConfirmation{"這項變更會放寬記憶的存取範圍，是否由你本人確認？"}
 		}

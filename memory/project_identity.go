@@ -61,8 +61,25 @@ type Project struct {
 }
 
 // IdentifyProject 判斷 dir 屬於哪個專案，不變更任何資料，不判斷存取授權。
-// 其他模組一律由此取得專案識別。
+// 其他模組一律由此取得專案識別。名稱與位置都由路徑衍生，拆開後就認不出憑證，因此路徑含明確的憑證時為 *SecretError。
 func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
+	p, err := identifyProject(runtimeRoot, dir)
+	if err != nil {
+		return nil, err
+	}
+	entered, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	// 經連結或工作樹進入時，實際位置也要檢查。
+	if err := explicitSecret(strings.Join([]string{entered, p.Root, p.at.Git}, "\n"), "它在專案目錄的路徑中，請使用者更改目錄名稱後再執行"); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// identifyProject 不檢查路徑，只供不使用名稱與位置的讀取，必讀的規則才不會因目錄名稱而缺少。
+func identifyProject(runtimeRoot, dir string) (*Project, error) {
 	config, dataRoot, err := openLibrary(runtimeRoot)
 	if err != nil {
 		return nil, err

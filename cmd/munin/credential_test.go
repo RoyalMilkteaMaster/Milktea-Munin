@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -17,6 +21,20 @@ var fixedCredentials = []string{
 	"xoxb-abcdefghijklmnop", "xoxe-abcdefghijklmnop", "sk-abcdefghijkl", "npm_abcdefghijklmnop", "hf_abcdefghijklmnop",
 	"AKIA" + "ABCDEFGHIJKLMNOP", "AIzaabcdefghijklmnop", "eyJhbGciOiJIUzI1NiJ9.e30.x",
 	"https://u:pw@example.invalid/x", "https://u:@example.invalid/x", "Bearer abc123", "Ｂearer\u200b abc123",
+	// 前段之後才是長字串，或值含「-」「_」而沒有連續 16 個英數字。
+	"sk-" + "a1b2c3d4e5f60718293a4b5c6d7e8f90", "sk-proj-" + "abcdefghijklmnop", "sk-proj-" + "aB3dE5f_gH7jK9m-nP2qR4s_tU6vW8x",
+	"sk-ant-api03-" + "Zx9Cv8Bn7Mq-aS6dF5gH4j_kL3qW2eR1t", "sk-or-v1-" + "0a1b2c3d4e5f60718293a4b5c6d7e8f9", "sk-aB3dE5f_gH7jK9m-nP2qR4",
+	"sk-lf-" + "0a1b2c3d-4e5f-4a7b-8c9d-0e1f2a3b4c5d", "glpat-" + "aB3dE5f_gH7jK9m-nP2q", "glpat-" + "abcdefgh_ijk-lmnop3Q", "glpat-" + "aQ-bcdefgh_ijklmnopq", "AIza" + "SyaB3dE5f_gH7jK9m-nP2qR4s_tU6vW8xY0",
+	"ghs_1234567_" + "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9", "github_pat_" + "11ABCDEFG0abcdefghijkl_mnopqrstuvwxyz", "xoxb-" + "123456789012-1234567890123-aB3dE5fgH7jK9mnP2qR4sTuV",
+}
+
+// ordinaryNames 與固定格式的開頭相同，但後面是一般字詞，都須放行。拆開字面值的原因同上。
+var ordinaryNames = []string{
+	"npm_config_cache", "npm_config_userconfig", "HF_HUB_ENABLE_HF_TRANSFER", "hf_home", "glpat-", "sk-learn", "https://example.invalid/a@b", "task-management-overview",
+	"sk-learn-tutorials", "sk-web-app", "sk-learn-visualization", "sk-visualization-tools", "sk-Learn-Web-App", "sk-learn_model_zoo",
+	"sk-proj-" + "management-dashboard", "sk-learn-2024-tutorials", "sk-learn-python3-notes", "sk-image-3d-viewer", "sk-MyWebApp-notes",
+	"ghr_runner_config_file", "GHO_IMPORT_SETTINGS", "github_pat_rotation_schedule", "glpat-rotation-schedule", "xoxb-rotation-schedule",
+	"akiachak-school-site", "aizawa-lab-website",
 }
 
 // 固定格式的憑證只有一份清單，記憶與可攜需求的結果須一致。
@@ -36,7 +54,7 @@ func TestFixedCredentialsAreTheSameEverywhere(t *testing.T) {
 			wantLacks(t, out, text)
 		})
 	}
-	for _, text := range []string{"npm_config_cache", "npm_config_userconfig", "HF_HUB_ENABLE_HF_TRANSFER", "hf_home", "glpat-", "sk-learn", "https://example.invalid/a@b", "task-management-overview"} {
+	for _, text := range ordinaryNames {
 		t.Run(text, func(t *testing.T) {
 			apply(t, exitOK, text)
 			newMemory(t)
@@ -54,8 +72,9 @@ func TestReadingWithholdsExplicitCredentials(t *testing.T) {
 		"memory-search": {"memory-search", "--budget", "2000", "部署"},
 	}
 	for name, args := range commands {
-		for _, secret := range append([]string{"密碼：hunter", "token 是 abc123"}, fixedCredentials...) {
-			t.Run(name+"/"+secret, func(t *testing.T) {
+		for i, secret := range append([]string{"密碼：hunter", "token 是 abc123"}, fixedCredentials...) {
+			t.Run(fmt.Sprintf("%s/%d", name, i), func(t *testing.T) { // 名稱會成為專案的路徑，不能含憑證
+				t.Log(secret)
 				f := newReadFixture(t)
 				f.add(t, "lessons/red/data.md", lesson(50, "red", "部署紅燈", `"global"`, "正文甲 "+secret))
 				before := snapshot(t, f.library)
@@ -191,8 +210,9 @@ func TestReadingWithholdsExplicitCredentials(t *testing.T) {
 
 // 一律拒絕的內容在共用寫入處擋下。各路徑都不能寫入任何檔案，包含本機設定。
 func TestNoWritePathStoresExplicitCredentials(t *testing.T) {
-	for _, secret := range append([]string{"密碼：hunter", "token 是 abc123"}, fixedCredentials...) {
-		t.Run(strings.TrimLeft(secret, "-"), func(t *testing.T) { // 名稱會成為暫存目錄的路徑，有起始標記時位置以後都不顯示
+	for i, secret := range append([]string{"密碼：hunter", "token 是 abc123"}, fixedCredentials...) {
+		t.Run(fmt.Sprint(i), func(t *testing.T) { // 名稱會成為專案的路徑，不能含憑證
+			t.Log(secret)
 			f := newReadFixture(t)
 			other := newProject(t, filepath.Join(f.home, "丙"), "丙")
 			private := newProject(t, filepath.Join(f.home, "丁"), "丁")
@@ -258,6 +278,125 @@ func TestNoWritePathStoresExplicitCredentials(t *testing.T) {
 	munin(t, exitOK, "project-update", "--dir", f.a, "--seen", seen(t, f.a), "--progress", "Token 500 以內")
 }
 
+// B12：值裡的「/」會把路徑拆開，片段沒有標示就認不出來，因此衍生或保存以前要檢查完整的輸入。
+// 命令與參數由程式列舉，新增的命令沒有列入時測試失敗，新增的參數自動受檢。
+func TestNoInputIsDerivedOrSavedUnchecked(t *testing.T) {
+	base := map[string][]string{ // 讓命令走到保存的最少參數，受檢的參數加在後面
+		"memory-init": {"--confirm"}, "memory-access": {"--confirm"}, "memory-read": nil, "memory-check": nil, "memory-search": {"例"},
+		"memory-write": preference("例", "正文"), "memory-pending": nil, "memory-policy": {"--strategy", "auto", "--layer", "project"},
+		"project-show": nil, "project-update": nil,
+	}
+	option := regexp.MustCompile(`(?m)^  -([a-z-]+) \S`) // 沒有值的開關不列入
+	for kind, secret := range map[string]string{"私鑰": "-----BEGIN " + "PRIVATE KEY-----\nU1lOVEh/VElDVEVTVA==", "標示詞": "password=U1lOVEh/VElDVEVTVA"} {
+		// 測試名稱會成為暫存目錄的路徑，不含憑證標示詞才不會影響結果。
+		t.Run(kind, func(t *testing.T) {
+			for name := range commands {
+				if !maskSecrets(name) {
+					continue
+				}
+				args, listed := base[name]
+				if !listed {
+					t.Errorf("%s 沒有列入檢查", name)
+				}
+				options := option.FindAllStringSubmatch(munin(t, exitUsage, name, "-h"), -1)
+				if len(options) == 0 && name != "memory-read" {
+					t.Errorf("%s 沒有列出參數", name)
+				}
+				var tries [][]string
+				for _, m := range options {
+					for _, form := range []string{"%s", "project:%s", "account:%s=read-only"} {
+						tries = append(tries, append(slices.Clone(args), "--"+m[1], fmt.Sprintf(form, secret)))
+					}
+				}
+				home := newUser(t)
+				t.Setenv("MUNIN_EPHEMERAL", "0")
+				if name != "memory-init" {
+					memoryInit(t, exitOK)
+				}
+				work := t.TempDir()
+				if os.MkdirAll(filepath.Join(work, secret), 0o700) != nil {
+					t.Skip("檔案系統不接受這個名稱")
+				}
+				check := func(args []string) {
+					t.Helper()
+					var out bytes.Buffer
+					code := run(args, &out, &out)
+					for path, content := range snapshot(t, home) {
+						if text := path + content; strings.Contains(text, "U1lO") || strings.Contains(text, "VElD") {
+							t.Fatalf("%q 結束碼 %d，憑證寫入 %s", args, code, path)
+						}
+					}
+					if strings.Contains(out.String(), "U1lO") || strings.Contains(out.String(), "VElD") {
+						t.Fatalf("%q 結束碼 %d，輸出含憑證：\n%s", args, code, out.String())
+					}
+				}
+				t.Chdir(work)
+				for _, try := range tries {
+					check(append([]string{name}, try...))
+				}
+				t.Chdir(filepath.Join(work, secret)) // 沒有指定路徑時使用目前的工作目錄
+				check(append([]string{name}, args...))
+				if name == "memory-init" || name == "memory-access" {
+					check(append(append([]string{name}, args...), map[string]string{"memory-init": "--data-root", "memory-access": "--ephemeral-dir"}[name], "sub"))
+				}
+			}
+		})
+	}
+}
+
+// B12：被擋下時說明原因，不變更任何資料。解析連結與工作樹後才出現的路徑也算。讀取與保存記憶不使用路徑的內容，照常執行。
+func TestRefusedPathsExplainWhy(t *testing.T) {
+	home := newUser(t)
+	t.Setenv("MUNIN_EPHEMERAL", "0")
+	memoryInit(t, exitOK)
+	remember(t, exitOK, "--basis", "requested", "--kind", "rule", "--scope", "global", "--title", "部署規則", "--body", "先備份")
+	secret := filepath.Join(t.TempDir(), "password=U1lOVEh", "VElDVEVTVA")
+	repo := newRepo(t, secret, "甲", "https://git.example.invalid/team/a.git")
+	id := idIn(t, munin(t, exitOK, "project-update", "--dir", copyDir(t, repo, filepath.Join(t.TempDir(), "甲"))))
+	remember(t, exitOK, "--basis", "requested", "--kind", "rule", "--scope", "project:"+id, "--title", "部署順序", "--body", "先通知")
+	links, worktree := t.TempDir(), filepath.Join(t.TempDir(), "tree")
+	link, plain, named := filepath.Join(links, "link"), filepath.Join(links, "plain"), filepath.Join(links, "password=U1lOVEh")
+	for link, target := range map[string]string{
+		link: repo, plain: newProject(t, filepath.Join(filepath.Dir(secret), "無 Git"), "乙"), named: newProject(t, filepath.Join(links, "乙"), "乙"),
+	} {
+		if os.Symlink(target, link) != nil {
+			t.Skip("無法建立符號連結")
+		}
+	}
+	gitIn(t, repo, "worktree", "add", "-q", "-b", "feature", worktree)
+
+	before := snapshot(t, home)
+	for _, args := range [][]string{
+		{"project-show", "--dir", repo}, {"project-show", "--dir", link}, {"project-show", "--dir", worktree},
+		{"project-show", "--dir", plain}, {"project-show", "--dir", named},
+		{"project-update", "--dir", repo}, {"project-update", "--dir", link}, {"project-update", "--dir", worktree, "--new", "--name", "甲"},
+		{"memory-access", "--ephemeral-dir", repo}, {"memory-access", "--limit", "account:password=U1lOVEh=isolated"},
+		{"memory-policy", "--strategy", "auto", "--layer", "project", "--project", "password=U1lOVEh"},
+	} {
+		out := munin(t, exitUsage, args...)
+		wantContains(t, out, "輸入不符", "未變更", "任何參數都不能放行", "「password」")
+		wantLacks(t, out, "U1lO", "VElD")
+	}
+	wantSame(t, before, snapshot(t, home))
+
+	t.Chdir(repo)
+	munin(t, exitUsage, "project-show")
+	munin(t, exitUsage, "project-update")
+	wantSame(t, before, snapshot(t, home))
+	for _, args := range [][]string{{"memory-read"}, {"memory-check", "部署"}, {"memory-search", "部署"}} {
+		wantContains(t, munin(t, exitOK, args...), "先備份", "先通知") // 仍認得專案，不缺少它的規則
+	}
+	remember(t, exitOK, preference("例", "正文")...)
+
+	// 目錄名稱只是開頭與固定格式相同時照常使用，真正的形狀仍被拒。
+	wantContains(t, munin(t, exitOK, "project-update", "--dir", newProject(t, filepath.Join(links, "sk-learn-tutorials"), "丙")), "專案：sk-learn-tutorials（")
+	munin(t, exitUsage, "project-update", "--dir", newProject(t, filepath.Join(links, "sk-proj-"+"aB3dE5f_gH7jK9m-nP2qR4s_tU6vW8x"), "丁"))
+
+	other := newUser(t)
+	wantContains(t, memoryInit(t, exitUsage, "--data-root", filepath.Join(secret, "庫"), "--confirm"), "輸入不符", "未變更", "任何參數都不能放行")
+	wantSame(t, map[string]string{}, snapshot(t, other))
+}
+
 // 手動寫進概覽或當日摘要的憑證，project-show 不顯示，project-update 不沿用也不留下部分變更。
 func TestProjectCommandsHideHandEditedCredentials(t *testing.T) {
 	f := newReadFixture(t)
@@ -282,11 +421,17 @@ func TestProjectCommandsHideHandEditedCredentials(t *testing.T) {
 			out := munin(t, exitNeedsConfirm, "project-update", "--dir", f.a, "--progress", "新進度") // 未提供版本時列出現況
 			out += munin(t, exitUsage, "project-update", "--dir", f.a, "--seen", seen(t, f.a), "--progress", "新進度")
 			wantContains(t, out, "既有概覽")
-			// 另一個同名目錄的歸屬詢問會引用概覽標題。
-			copyOf := newProject(t, filepath.Join(t.TempDir(), "甲 密碼：hunter"), "甲")
+			// 原位置不存在時，另一個目錄的歸屬詢問會引用概覽標題。
+			copyOf := newProject(t, filepath.Join(t.TempDir(), "丙"), "丙")
 			out += munin(t, exitNeedsConfirm, "project-update", "--dir", f.a, "--new")
 			if name == "標題" {
+				if err := os.Rename(f.a, f.a+"-moved"); err != nil {
+					t.Fatal(err)
+				}
 				question := munin(t, exitNeedsConfirm, "project-show", "--dir", copyOf)
+				if err := os.Rename(f.a+"-moved", f.a); err != nil {
+					t.Fatal(err)
+				}
 				wantContains(t, question, f.idA)
 				_, candidates, _ := strings.Cut(question, "可能是：") // 前面是使用者自己的目錄
 				out += candidates

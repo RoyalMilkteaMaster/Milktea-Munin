@@ -50,11 +50,11 @@
 
 ## 專案識別與概覽
 
-專案識別為 `p-` 加 16 位隨機十六進位字元，與資料夾名稱、路徑無關。各模組以 `memory.IdentifyProject` 由目錄取得，它只辨識歸屬，不判斷授權。
+專案識別為 `p-` 加 16 位隨機十六進位字元，與資料夾名稱、路徑無關。各模組以 `memory.IdentifyProject` 由目錄取得，它只辨識歸屬，不判斷授權。路徑含[一律拒絕](memory-write.md#憑證規則)等級的憑證時回傳 `*memory.SecretError`。
 
 | 位置 | 內容 |
 |---|---|
-| `project-overviews/<專案識別>.md` | 一筆 `overview` 條目，正文只有簡介、狀態與進度各一行。使用者可移到 `private/project-overviews/` 改為本機限定，後續更新與每日摘要都留在 `private/`。讀取看得到的概覽若不是這兩處的條目（例如副檔名為 `.MD`、移到其他目錄或刪除註解），`project-update` 會停止並請使用者修正，不另建一份 |
+| `project-overviews/<專案識別>.md` | 一筆 `overview` 條目，正文只有簡介、狀態與進度各一行。使用者可移到 `private/project-overviews/` 改為本機限定，後續更新與每日摘要都留在 `private/`。讀取看得到的概覽若不是這兩處的條目（例如副檔名為 `.MD`、移到其他目錄或刪除註解），`project-update` 會停止並請使用者修正，不另建一份。可同步與本機限定的概覽同時存在時也會停止，由使用者決定保留哪一份 |
 | `daily/<日期>.md` | 進度有變化時才寫入，同日同專案合為一筆 `daily` 條目 |
 | `config.json` 的 `project_locations` | 本機路徑、Git 目錄與專案識別的對照，不進記憶庫 |
 

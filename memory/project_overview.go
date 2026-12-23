@@ -1,7 +1,9 @@
 package memory
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -42,6 +44,9 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	if err != nil {
 		return nil, false, err
 	}
+	if _, err := IdentifyProject(u.RuntimeRoot, u.Dir); err != nil { // 被擋下時連寫入鎖的檔案也不建立
+		return nil, false, err
+	}
 	unlock, err := lockLibrary(u.RuntimeRoot)
 	if err != nil {
 		return nil, false, err
@@ -75,15 +80,6 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 			return p, false, &NeedsConfirmation{"既有概覽無法讀取或註解無法解析，請先修正，不另建一份：" + path}
 		}
 	}
-	if len(overviews) == 0 && (p.mapped || u.ProjectID != "") { // 新產生的識別不會有既有概覽
-		path, err := overviewElsewhere(dataRoot, p.ID)
-		if err != nil {
-			return p, false, err
-		}
-		if path != "" {
-			return p, false, &NeedsConfirmation{"這個專案已有概覽，但不是 project-overviews/ 或 private/project-overviews/ 內 <專案識別>.md 的有效條目，請先修正，不另建一份：" + path}
-		}
-	}
 
 	target := Overview{
 		Entry: Entry{ID: NewID("m-"), Title: p.Name, Kind: "overview", Scope: []string{scopeProject + p.ID}, Status: "active"},
@@ -94,6 +90,18 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 		p.Overview = &overviews[0]
 	} else if u.State == "" {
 		u.State = "進行中"
+	}
+	if p.Overview != nil || p.mapped || u.ProjectID != "" { // 新產生的識別不會有既有概覽
+		path, err := otherOverview(dataRoot, p.ID, target.Path, p.Overview != nil)
+		switch {
+		case err != nil:
+			return p, false, err
+		case path != "" && p.Overview != nil:
+			return p, false, &NeedsConfirmation{fmt.Sprintf("專案 %s 同時有可同步與本機限定的概覽，不能確定進度該留在哪裡。請先決定保留哪一份，並移除另一份：%s、%s",
+				p.ID, target.Path, path)}
+		case path != "":
+			return p, false, &NeedsConfirmation{"這個專案已有概覽，但不是 project-overviews/ 或 private/project-overviews/ 內 <專案識別>.md 的有效條目，請先修正，不另建一份：" + path}
+		}
 	}
 	before := target.Entry
 	progressed := u.apply(p, &target.Entry)
@@ -131,28 +139,41 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	return p, true, err
 }
 
-// overviewElsewhere 以讀取的列舉與判定，找出 loadOverviews 以外的既有概覽，沒有時為空字串。
-// 它可能是本機限定的，另建一份會讓進度進入可同步的位置。手寫、損壞或不能讀取的檔案由位置判定。
-func overviewElsewhere(dataRoot, id string) (string, error) {
-	full := func(name string) string { return filepath.Join(dataRoot, filepath.FromSlash(name)) }
+// otherOverview 以讀取的列舉與判定，找出這個專案在 target 以外的概覽，沒有時為空字串。
+// 它可能是本機限定的，忽略它會讓進度進入可同步的位置。手寫、損壞或不能讀取的檔案由位置判定。
+// exists 表示 target 已有概覽，這時只找保存範圍不同的，同一範圍的舊副本不影響進度留在哪裡。
+func otherOverview(dataRoot, id, target string, exists bool) (string, error) {
+	current, err := fileAt(dataRoot, target)
+	if err != nil {
+		return "", err
+	}
+	local := func(f markdown) bool { return namedPrivate(f.name) || namedPrivate(f.real) }
 	ours := func(e Entry) bool { return e.Kind == "overview" && narrower(e.Scope, []string{scopeProject + id}) }
 
 	files, unreadable, blocked := markdownFiles(dataRoot)
 	for _, name := range append(unreadable, blocked...) {
-		if ours(locate(name)) {
-			return full(name), nil
-		}
+		files = append(files, markdown{name, name})
 	}
 	for _, file := range files {
-		if file.name == "project-overviews/"+id+".md" {
-			continue // 就是要寫入的檔案
+		if file.real == current.real || exists && local(file) == local(current) {
+			continue
 		}
-		data, err := os.ReadFile(full(file.name))
+		path := filepath.Join(dataRoot, filepath.FromSlash(file.name))
+		if ours(placeOf(file)) {
+			return path, nil
+		}
+		if slices.Contains(blocked, file.name) {
+			continue // 連到不供讀取的位置
+		}
+		data, err := os.ReadFile(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // 失效的連結沒有內容
+		}
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("無法確認這個專案在其他位置是否已有概覽，未變更任何資料。請使用者檢查下列檔案或目錄的讀取權限，修正後再執行：%w", err)
 		}
-		if ours(placeOf(file)) || slices.ContainsFunc(ParseDocument(data).Entries(), func(e Entry) bool { return ours(judge(file, e)) }) {
-			return full(file.name), nil
+		if slices.ContainsFunc(ParseDocument(data).Entries(), func(e Entry) bool { return ours(judge(file, e)) }) {
+			return path, nil
 		}
 	}
 	return "", nil

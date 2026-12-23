@@ -53,6 +53,11 @@ func runMemoryInit(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "使用者決定後執行：munin memory-init --data-root <路徑> --confirm")
 		return exitNeedsConfirm
 	}
+	var secret *memory.SecretError
+	if errors.As(err, &secret) {
+		fmt.Fprintln(stderr, "輸入不符，未變更任何資料：", err)
+		return exitUsage
+	}
 	if err != nil {
 		fmt.Fprintf(stderr, "初始化未完成：%v\n既有內容未被覆寫，排除問題後可重新執行。\n", err)
 		return exitFailed

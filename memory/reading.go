@@ -112,7 +112,7 @@ func identify(runtimeRoot, dir string) string {
 	if dir == "" {
 		return ""
 	}
-	p, err := IdentifyProject(runtimeRoot, dir)
+	p, err := identifyProject(runtimeRoot, dir)
 	if err != nil || p.ID == "" && len(p.Candidates) > 0 {
 		return ""
 	}
