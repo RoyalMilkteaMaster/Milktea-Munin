@@ -585,8 +585,7 @@ func (s *importScan) considerNote(src ImportSource, item sourceItem, o origin) e
 	ref := item.id + "@" + version
 	var at []string
 	if strings.Contains(item.place+item.text, Hidden) {
-		place, _ := hiddenPlace(src, item)
-		at = []string{place}
+		at = []string{hiddenPlace(src, item)}
 		if item.line > 0 {
 			at[0] += fmt.Sprintf(" 第 %d 行", item.line)
 		}
@@ -636,13 +635,16 @@ func (s *importScan) considerChat(c chatCopy) error {
 		finish(true)
 		return nil
 	}
-	if !old {
-		fresh := known.Indexed != strconv.FormatInt(item.end(), 10)
+	fresh := !old && known.Indexed != strconv.FormatInt(item.end(), 10)
+	if !old || item.masked { // 較舊的副本後來有內容被遮蔽時，先前的標題同樣不能留下
 		s.chats = append(s.chats, indexedChat{item: item, origin: o, name: src.Name(), fresh: fresh})
-		if fresh {
-			known.Indexed = strconv.FormatInt(item.end(), 10)
+		if fresh || known.Masked != item.masked {
 			s.report.Indexed++
 		}
+		known.Masked = item.masked
+	}
+	if fresh {
+		known.Indexed = strconv.FormatInt(item.end(), 10)
 	}
 	if mode != HistoryFull {
 		finish(true)
@@ -864,10 +866,9 @@ func (s *importScan) writeIndex(w *writer) error {
 				e := Entry{ID: NewID("m-"), Title: c.title(w), Kind: "history", Sources: []string{c.item.id}, Status: "active"}
 				for _, existing := range doc.Entries() {
 					if slices.Contains(existing.Sources, c.item.id) {
-						title := e.Title
-						if e = existing; c.item.quotes(e.Title) { // 建立索引之後才被遮蔽的內容
-							e.Title = title
-						}
+						title := e.Title // 一律由目前去敏後的內容重建，先前的標題可能引用後來才遮蔽的內容
+						e = existing
+						e.Title = title
 					}
 				}
 				messages := slices.DeleteFunc(slices.Clone(c.item.messages), func(m message) bool { return m.own })
@@ -893,8 +894,7 @@ func (s *importScan) writeIndex(w *writer) error {
 	return nil
 }
 
-// title 取平台的標題或第一則使用者訊息的開頭。含疑似憑證或本機路徑時改用日期。
-// 出現遮蔽的內容之後，訊息可能引用它，因此不使用。
+// title 只取去敏後的內容：沒有任何遮蔽時的平台標題，或第一處遮蔽之前的使用者訊息開頭。其他情況與含本機路徑時改用來源與日期。
 func (c indexedChat) title(w *writer) string {
 	text := safeTitle(c.item.title)
 	for _, m := range c.item.messages {

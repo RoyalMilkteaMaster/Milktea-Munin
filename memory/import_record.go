@@ -23,6 +23,7 @@ type importedItem struct {
 	Indexed  string `json:"indexed,omitempty"`  // 對話已建索引的版本
 	Stamp    string `json:"stamp,omitempty"`    // 對話檔案與相關設定的摘要，相同時不需重讀
 	Hidden   int    `json:"hidden,omitempty"`   // 對話中疑似含憑證而沒有提供的訊息數，不重讀時仍能告知
+	Masked   bool   `json:"masked,omitempty"`   // 建立索引時對話有內容被遮蔽，改變時須重建標題
 	Excluded bool   `json:"excluded,omitempty"` // 不論內容是否改變都不再匯入，遺忘時由此防止同源項目回來
 }
 

@@ -33,7 +33,8 @@ type sourceItem struct {
 	line         int          // 正文開始的行，不分行時為 0
 	lines        []int        // 屬於這一項的行，包含所在的標題
 	hidden       []hideReason // 整份檔案各行遮蔽的原因，同一個檔案的項目共用
-	secret       []string     // 遮蔽前的原文，只用來判斷名稱是否引用了它
+	order        int          // 匯出檔中的第幾個對話
+	masked       bool         // 有任何內容被遮蔽，此時不使用說明整份內容的名稱
 	partial      bool         // 對話有一部分不在授權範圍內
 
 	conversation string
@@ -173,7 +174,7 @@ func readClaudeMemory(r *sourceReader) error {
 		item.id = r.tag + ":" + shortHash(realPath(path))
 		shown, masked := item.redactFile(text)
 		if names := namesOf(path, head); len(names) > 1 {
-			if item.place = plainText(names[1]); item.quotes(item.place) {
+			if item.place = plainText(names[1]); item.masked { // 名稱沒有經過去敏，可能引用被遮蔽的內容
 				item.place = Hidden
 			}
 		}
@@ -209,7 +210,7 @@ func (i *sourceItem) redactFile(text string) (shown, masked string) {
 	masked, i.hidden = r.clean(text, shown)
 	for n, line := range strings.Split(shown, "\n") {
 		if i.hidden[n] != (hideReason{}) {
-			i.secret = append(i.secret, line)
+			i.masked = true
 		} else if strings.TrimSpace(line) == "" {
 			i.hidden[n].kind = blankLine
 		}
@@ -395,7 +396,7 @@ func (i *sourceItem) add(m message) {
 	m.own = fromMunin(plainText(text))
 	m.after = i.redact.asked || i.redact.sealed
 	if text, m.hidden = i.redact.say(m.user, m.at, raw, shown); m.hidden != (hideReason{}) {
-		i.secret = append(i.secret, shown)
+		i.masked = true
 	}
 	parts := split(strings.Trim(text, blank))
 	end := m.pos
@@ -442,16 +443,15 @@ func (i *sourceItem) setTitle(title string) {
 	}
 }
 
-// settle 核對標題與內容。標題提到標示詞時遮蔽整個對話，與檔名相同。標題取自內容，有任何遮蔽時就可能引用了值，不再使用。
+// settle 核對標題與內容。標題提到標示詞時遮蔽整個對話，與檔名相同。標題沒有經過去敏，有任何遮蔽時就不使用。
 // 平台可能在對話開始後才寫入標題，因此最後才處理。
 func (i *sourceItem) settle() {
 	if i.named {
-		i.secret = append(i.secret, i.title)
 		for at := range i.messages {
 			i.messages[at].text, i.messages[at].hidden = Hidden, hideReason{kind: hiddenTitle}
 		}
 	}
-	if i.redact.sealed || len(i.secret) > 0 {
+	if i.masked = i.masked || i.named || i.redact.sealed; i.masked {
 		i.title = ""
 	}
 }
@@ -567,13 +567,13 @@ func (r *sourceReader) export(read func(raw json.RawMessage) (sourceItem, bool))
 		if start, err := in.Token(); err != nil || start != json.Delim('[') {
 			return errors.New("內容不是可辨識的匯出格式")
 		}
-		for in.More() {
+		for order := 1; in.More(); order++ {
 			var raw json.RawMessage
 			if err := in.Decode(&raw); err != nil {
 				return errors.New("匯出檔不完整或格式不符")
 			}
 			item, ok := read(raw)
-			item.path = path
+			item.path, item.order = path, order
 			if !ok || len(item.messages) == 0 {
 				r.unknown++
 				continue

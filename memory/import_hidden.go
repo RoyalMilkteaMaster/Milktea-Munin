@@ -13,10 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 )
 
 // HiddenPart 是疑似含憑證而沒有提供的一處，只含位置與原因，不含內容。
@@ -172,69 +169,44 @@ func (s *importScan) locateMessages(src ImportSource, item sourceItem) (total in
 
 // hiddenIn 回傳記下一處位置的函式，同一個項目的原處只需判斷一次。
 func (s *importScan) hiddenIn(src ImportSource, item sourceItem) func(at, reason string) {
-	place, order := hiddenPlace(src, item)
-	source := fmt.Sprintf("%s（識別 %s）", src.Name(), src.ID())
-	if len(order) > 0 {
-		source += "，未顯示的名稱是同一層依名稱排序的第 " + strings.Join(order, "、") + " 個"
-	}
+	place, source := hiddenPlace(src, item), fmt.Sprintf("%s（識別 %s）", src.Name(), src.ID())
 	return func(at, reason string) {
 		s.report.HiddenParts = append(s.report.HiddenParts, HiddenPart{source, place, at, reason})
 	}
 }
 
-// generated 是平台自己產生的名稱，只有日期與隨機識別。
-var generated = regexp.MustCompile(`^(?:20\d\d|\d\d|(?:rollout-[\dT-]+-)?` + uuidPattern + `(?:\.jsonl)?)$`)
+// chatUUID 是平台產生的隨機識別，其他形式的識別可能是任何文字。
+var chatUUID = regexp.MustCompile(`^` + uuidPattern + `$`)
 
-// hiddenPlace 是使用者能找到原處的說明，order 是未顯示的名稱在同一層的順序。
-// 使用者授權時指定的位置以外，名稱都來自來源，提到標示詞或引用被遮蔽的內容時不顯示。
-func hiddenPlace(src ImportSource, item sourceItem) (place string, order []string) {
-	chat := importFormats[src.Format].chats
-	parts := []string{filepath.Base(src.Path)}
-	dir, inside := filepath.Dir(src.Path), false
-	if rel, err := filepath.Rel(realPath(src.Path), realPath(item.path)); err == nil && rel != "." {
-		dir, inside, parts = src.Path, true, strings.Split(rel, string(filepath.Separator))
+// hiddenPlace 是使用者能找到原處的說明。只由使用者授權時指定的位置、平台固定的名稱、UUID 與順序組成，
+// 不引用來源中的其他名稱，因此不需判斷它是否與被遮蔽的內容有關。
+func hiddenPlace(src ImportSource, item sourceItem) string {
+	place := src.Path
+	if name := filepath.Base(place); CheckSecret(name, false) != nil || CheckSecret(plainText(name), false) != nil {
+		place = filepath.Join(filepath.Dir(place), "（名稱未顯示）")
 	}
-	shown, folder := []string{dir}, realPath(dir)
-	for _, part := range parts {
-		name := part
-		if !(chat && generated.MatchString(part)) && (unsafeName(part) || item.quotes(strings.TrimSuffix(part, filepath.Ext(part)))) {
-			name = "（名稱未顯示）"
-			if inside { // 位置以外的目錄沒有授權，不列出
+	if item.stamp != "" { // 對話檔的名稱含有對話的 UUID
+		return place + "，對話檔 " + item.conversation + ".jsonl"
+	}
+	folder := realPath(src.Path)
+	if rel, err := filepath.Rel(folder, realPath(item.path)); err == nil && rel != "." {
+		for part := range strings.SplitSeq(rel, string(filepath.Separator)) {
+			name := part
+			if !slices.Contains([]string{"memory", "MEMORY.md", "conversations.json"}, part) {
 				siblings, _ := os.ReadDir(folder)
-				at := slices.IndexFunc(siblings, func(e fs.DirEntry) bool { return e.Name() == part })
-				order = append(order, strconv.Itoa(at+1))
+				name = fmt.Sprintf("（依名稱排序第 %d 個）", 1+slices.IndexFunc(siblings, func(e fs.DirEntry) bool { return e.Name() == part }))
 			}
+			place, folder = filepath.Join(place, name), filepath.Join(folder, part)
 		}
-		shown, folder = append(shown, name), filepath.Join(folder, part)
 	}
-	place = filepath.Join(shown...)
-	if chat && item.stamp == "" { // 匯出檔含有多個對話。標題取自內容，不顯示
-		id := item.conversation
-		if !generated.MatchString(id) && (unsafeName(id) || item.quotes(id)) {
-			id = item.id
-		}
-		place += "，對話 " + id
+	switch {
+	case !importFormats[src.Format].chats:
+	case chatUUID.MatchString(item.conversation):
+		place += "，對話 " + item.conversation
+	default:
+		place += fmt.Sprintf("，第 %d 個對話", item.order)
 	}
-	return strings.ReplaceAll(plainText(place), "\n", " "), order
-}
-
-func unsafeName(name string) bool {
-	return CheckSecret(name, false) != nil || CheckSecret(plainText(name), false) != nil
-}
-
-// quotes 表示名稱與被遮蔽的原文有共同的詞。短詞須完全相同，較長的只要其中一個包含另一個。
-func (i *sourceItem) quotes(name string) bool {
-	split := func(text string) []string {
-		return strings.FieldsFunc(foldText(normalizeWidth(plainText(text))), func(c rune) bool { return !unicode.IsLetter(c) && !unicode.IsDigit(c) })
-	}
-	names := split(name)
-	return slices.ContainsFunc(i.secret, func(text string) bool {
-		return slices.ContainsFunc(split(text), func(word string) bool {
-			return slices.ContainsFunc(names, func(n string) bool {
-				return n == word || min(utf8.RuneCountInString(n), utf8.RuneCountInString(word)) >= 4 && (strings.Contains(n, word) || strings.Contains(word, n))
-			})
-		})
-	})
+	return place
 }
 
 // importKeyFile 是這台電腦的隨機金鑰，位於 Runtime Root，不同步。

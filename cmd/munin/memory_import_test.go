@@ -1305,7 +1305,7 @@ func TestHiddenPlacesCanAlwaysBeFound(t *testing.T) {
 	claudeChat(t, root, 1, f.a, said{"user", "2025-12-30", "密碼是什麼？"}, said{"assistant", "2026-01-02", "ExampleOnlyPass42"},
 		said{"user", "2026-01-03", "先寫測試"}, said{"user", "2026-01-03", "版本用 1.27"})
 	allow(t, "claude-sessions", root, "--since", "2026-01-01")
-	write(t, f.path("claude.json"), `[{"uuid":"c-1","name":"Token 用量討論","chat_messages":[
+	write(t, f.path("claude.json"), `[{"uuid":"`+conversation(7)+`","name":"Token 用量討論","chat_messages":[
 		{"sender":"human","text":"縮短說明","created_at":"2026-01-02T12:00:00Z"},{"sender":"assistant","text":"好的","created_at":"2026-01-02T12:01:00Z"}]}]`)
 	allow(t, "claude-export", f.path("claude.json"))
 
@@ -1319,7 +1319,7 @@ func TestHiddenPlacesCanAlwaysBeFound(t *testing.T) {
 			f.path("docs", "m.md")+"\n  第 2 行，提到「Token」\n  第 3 行，在第 2 行提到「Token」之後\n  第 6 行，在第 2 行提到「Token」之後\n  第 8 行，符合憑證的固定格式\n",
 			f.path("docs")+"/（名稱未顯示）\n  第 1 至 2 行，檔名或說明提到「密碼」\n",
 			conversation(1)+".jsonl\n  第 2 行（2026-01-02，AI），授權範圍以外的訊息提到標示詞\n  第 4 行（2026-01-03，使用者），授權範圍以外的訊息提到標示詞\n",
-			"claude.json，對話 c-1\n  第 1 則（2026-01-02，使用者），對話的標題提到標示詞\n  第 2 則（2026-01-02，AI），對話的標題提到標示詞\n")
+			"claude.json，對話 "+conversation(7)+"\n  第 1 則（2026-01-02，使用者），對話的標題提到標示詞\n  第 2 則（2026-01-02，AI），對話的標題提到標示詞\n")
 		wantLacks(t, out, append(secrets, "plain.md", "使用繁體", "先寫測試")...)
 		wantSame(t, before, snapshot(t, f.home)) // 只查看，不寫入
 	}
@@ -1385,18 +1385,24 @@ func TestNamesDoNotQuoteHiddenValues(t *testing.T) {
 			allow(t, "claude-memory", root)
 		}
 	}
+	at := func(folder, file int) string {
+		return fmt.Sprintf("/projects/（依名稱排序第 %d 個）/memory/（依名稱排序第 %d 個）\n", folder, file)
+	}
 	for name, c := range map[string]struct {
 		set  func(*testing.T, importFixture)
 		want []string
 	}{
-		"對話標題":     {export("cross", "設定 "+value), []string{"claude.json，對話 cross\n  第 1 則（2025-12-30，AI），提到「密碼」\n  第 2 則（2026-01-01，使用者），在第 1 則提到「密碼」之後\n"}},
-		"換了寫法的標題":  {export("cross", "設定 example-only alpha"), []string{"對話 cross\n"}},
-		"對話識別":     {export(value, ""), []string{"claude.json，對話 claude-chat:"}},
-		"後續訊息當成標題": {export("cross", "", "好的", "就用這一組"), []string{"對話 cross\n"}},
-		"檔名":       {note("x", value+".md", ""), []string{"同一層依名稱排序的第 1 個", "/x/memory/（名稱未顯示）\n  第 3 行，提到「密碼」\n"}},
-		"檔名含有值":    {note("x", "old"+value+"2.md", ""), []string{"/x/memory/（名稱未顯示）\n"}},
-		"資料夾":      {note("work-"+value, "n.md", ""), []string{"同一層依名稱排序的第 1 個", "/（名稱未顯示）/memory/n.md\n  第 3 行"}},
-		"說明":       {note("x", "n.md", "---\ndescription: 登入 "+value+"\n---\n"), []string{"/x/memory/n.md\n  第 6 行，提到「密碼」\n"}},
+		"對話標題":     {export(conversation(7), "設定 "+value), []string{"claude.json，對話 " + conversation(7) + "\n  第 1 則（2025-12-30，AI），提到「密碼」\n  第 2 則（2026-01-01，使用者），在第 1 則提到「密碼」之後\n"}},
+		"換了寫法的標題":  {export("cross", "設定 example-only alpha"), []string{"claude.json，第 1 個對話\n"}},
+		"對話識別":     {export(value, ""), []string{"claude.json，第 1 個對話\n"}},
+		"後續訊息當成標題": {export("cross", "", "好的", "就用這一組"), []string{"claude.json，第 1 個對話\n"}},
+		"檔名":       {note("x", value+".md", ""), []string{at(1, 1) + "  第 3 行，提到「密碼」\n"}},
+		"檔名含有值":    {note("x", "old"+value+"2.md", ""), []string{at(1, 2)}},
+		"檔名含句點":    {note("x", "n."+value+".md", ""), []string{at(1, 2)}},
+		"資料夾":      {note("work-"+value, "n.md", ""), []string{at(1, 2) + "  第 3 行"}},
+		"資料夾含句點":   {note("work."+value, "n.md", ""), []string{at(1, 2) + "  第 3 行"}},
+		"說明":       {note("x", "n.md", "---\ndescription: 登入 "+value+"\n---\n"), []string{at(1, 2) + "  第 6 行，提到「密碼」\n"}},
+		"拆開的說明":    {note("x", "n.md", "---\ndescription: Example Only Alpha\n---\n"), []string{at(1, 2)}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newImport(t)
@@ -1422,27 +1428,92 @@ func TestNamesDoNotQuoteHiddenValues(t *testing.T) {
 			}
 		})
 	}
-	t.Run("索引建立後才遮蔽", func(t *testing.T) {
-		f := newImport(t)
-		root := f.path(".claude", "projects")
-		path := claudeChat(t, root, 1, f.a, said{"user", "2026-01-02", "開始"})
-		write(t, path, readFile(t, path)+jsonLine(map[string]any{"type": "ai-title", "aiTitle": "設定 " + value}))
-		allow(t, "claude-sessions", root)
-		index := func() string {
-			munin(t, exitOK, "memory-import")
-			return readFile(t, filepath.Join(f.library, "history", "2026-01.md"))
-		}
-		wantContains(t, index(), "## 設定 "+value)
-		write(t, path, readFile(t, path)+claudeLines(f.a, said{"assistant", "2026-01-02", "密碼是什麼？"}, said{"user", "2026-01-02", value}))
-		wantLacks(t, index(), value)
-	})
-	t.Run("無關的名稱保留", func(t *testing.T) {
+	// 名稱與被遮蔽的內容無關時同樣不引用，因此不需判斷有沒有關聯。
+	t.Run("來源中的任何名稱", func(t *testing.T) {
 		f := newImport(t)
 		prefer(t, "history_import=full")
-		note("x", "deploy.md", "---\ndescription: 部署流程\n---\n")(t, f)
-		out, _ := waiting(t)
-		wantContains(t, out, "，部署流程，", "/x/memory/deploy.md")
+		root := f.path(".claude", "projects")
+		text := "先備份\n\n密碼\n\n" + value + "\n"
+		write(t, filepath.Join(root, "QuuxA.b", "memory", "QuuxC.d", "QuuxE.md"), "---\nname: QuuxF\ndescription: QuuxG\n---\n"+text)
+		write(t, filepath.Join(root, "QuuxA.b", "memory", "MEMORY.md"), text)
+		write(t, filepath.Join(root, "QuuxH.i", conversation(1)+".jsonl"), claudeLines(f.a, said{"user", "2026-01-02", "密碼是什麼？"})+jsonLine(map[string]any{"type": "ai-title", "aiTitle": "QuuxJ"}))
+		write(t, f.path("codex", "QuuxK", "rollout-QuuxL-"+conversation(2)+".jsonl"), jsonLine(map[string]any{"type": "event_msg", "timestamp": "2026-01-02T12:00:00Z",
+			"payload": map[string]any{"type": "user_message", "message": "密碼是什麼？"}}))
+		write(t, f.path("export", "conversationsQuuxM.json"), `[{"uuid":"QuuxN","name":"QuuxO","chat_messages":[{"sender":"human","text":"密碼是什麼？"}]}]`)
+		allow(t, "claude-memory", root)
+		allow(t, "claude-sessions", root)
+		allow(t, "codex-sessions", f.path("codex"))
+		allow(t, "claude-export", f.path("export"))
+		out := munin(t, exitOK, "memory-import", "--hidden")
+		wantContains(t, out, "/projects/（依名稱排序第 1 個）/memory/MEMORY.md\n", "/projects/（依名稱排序第 1 個）/memory/（依名稱排序第 2 個）/（依名稱排序第 1 個）\n",
+			"/projects，對話檔 "+conversation(1)+".jsonl\n", "/codex，對話檔 "+conversation(2)+".jsonl\n", "/export/（依名稱排序第 1 個），第 1 個對話\n")
+		wantLacks(t, out, "Quux")
+		out, _ = waiting(t)
+		wantLacks(t, out, "Quux")
+		for name, content := range snapshot(t, f.library) {
+			wantLacks(t, name+content, "Quux")
+		}
 	})
+	t.Run("沒有遮蔽時仍顯示說明", func(t *testing.T) {
+		f := newImport(t)
+		root := f.path(".claude", "projects")
+		write(t, filepath.Join(root, "x", "memory", "deploy.md"), "---\ndescription: 部署流程\n---\n先備份\n")
+		allow(t, "claude-memory", root)
+		out, _ := waiting(t)
+		wantContains(t, out, "，部署流程，")
+	})
+}
+
+// B10：建立索引之後才被遮蔽的對話，索引標題一律由目前去敏後的內容重建，由 Keeper 處理時也一樣。
+func TestIndexesAreRebuiltWhenContentBecomesHidden(t *testing.T) {
+	const value = "ExampleOnlyBeta"
+	title := func(text string) string { return jsonLine(map[string]any{"type": "ai-title", "aiTitle": text}) }
+	first := claudeLines("", said{"user", "2026-02-01", value})
+	opening := claudeLines("", said{"user", "2026-02-01", "開始"})
+	marker := jsonLine(map[string]any{"type": "user", "message": map[string]any{"content": []any{map[string]any{"type": "tool_result", "content": "-----BEGIN " + "PRIVATE KEY-----"}}}})
+	for name, c := range map[string]struct{ before, after, want string }{
+		"後補敏感標題":   {first, first + title("資料庫密碼"), "## Claude Code 對話 2026-02-01\n"},
+		"敏感標題又被改名": {first, first + title("資料庫密碼") + title("一般名稱"), "## Claude Code 對話 2026-02-01\n"},
+		"標題引用後來的值": {opening + title("設定 "+value), opening + title("設定 "+value) + claudeLines("", said{"assistant", "2026-02-01", "密碼是什麼？"}, said{"user", "2026-02-01", value}), "## 開始\n"},
+		"後來才出現私鑰":  {opening + title("設定 "+value), opening + title("設定 "+value) + marker, "## 開始\n"},
+		"換成較短的副本":  {first + claudeLines("", said{"user", "2026-02-02", "後續"}), first + title("資料庫密碼"), "## Claude Code 對話 2026-02-01\n"},
+	} {
+		for _, by := range []string{"使用者", "Keeper"} {
+			t.Run(name+by, func(t *testing.T) {
+				f := newImport(t)
+				root := f.path(".claude", "projects")
+				path := filepath.Join(root, "x", conversation(1)+".jsonl")
+				write(t, path, c.before)
+				allow(t, "claude-sessions", root)
+				munin(t, exitOK, "memory-import")
+				index := filepath.Join(f.library, "history", "2026-02.md")
+				wantContains(t, readFile(t, index), value)
+				write(t, path, c.after)
+				if by == "Keeper" {
+					job := keeperJobs["history-index"]
+					if changed, err := job.Check(t.Context()); err != nil || !changed {
+						t.Fatalf("應視為有變動：%v %v", changed, err)
+					}
+					if _, err := job.Run(t.Context()); err != nil {
+						t.Fatal(err)
+					}
+					if changed, err := job.Check(t.Context()); err != nil || changed {
+						t.Errorf("重建後不應仍有變動：%v %v", changed, err)
+					}
+				} else {
+					munin(t, exitOK, "memory-import")
+				}
+				wantContains(t, readFile(t, index), c.want)
+				if n := strings.Count(readFile(t, index), "munin memory-history claude-chat:"); n != 1 {
+					t.Errorf("應只有一筆索引，共 %d 筆", n)
+				}
+				for name, content := range snapshot(t, f.library) {
+					wantLacks(t, name+content, value)
+				}
+				wantLacks(t, munin(t, exitOK, "memory-search", "--deep", "Beta"), value)
+			})
+		}
+	}
 }
 
 // B11：已排除的項目，連同它的遮蔽位置、標示詞與它造成的原因，都不再由同一份文件的其他項目帶出。
