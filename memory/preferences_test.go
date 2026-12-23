@@ -1,6 +1,7 @@
 package memory_test
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -195,26 +196,39 @@ func TestConcurrentPreferencesAreKept(t *testing.T) {
 	}
 }
 
-// 等待鎖的期間位置或授權可能改變，取得鎖後要以當下狀態重新核對。
+// 等待鎖的期間位置、授權或記憶庫可能改變，取得鎖後要以當下狀態重新核對。
 func TestPreferenceIsRecheckedAfterWaiting(t *testing.T) {
+	// 鎖由測試持有，直接改檔模擬前一個持有者的寫入。
+	rewrite := func(t *testing.T, root, key string, value any) {
+		t.Helper()
+		path := filepath.Join(root, "config.json")
+		data, err := os.ReadFile(path)
+		config := map[string]any{}
+		if err := errors.Join(err, json.Unmarshal(data, &config)); err != nil {
+			t.Fatal(err)
+		}
+		config[key] = value
+		data, _ = json.Marshal(config)
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	switched := func(t *testing.T, root, _, _ string) { rewrite(t, root, "data_root", t.TempDir()) }
+	limited := func(t *testing.T, root, _, _ string) {
+		rewrite(t, root, "access_limits", map[string]string{"project:p-a": "read-only"})
+	}
 	for _, c := range []struct {
 		name   string
 		layer  memory.PreferenceLayer
-		lock   string
 		change func(t *testing.T, root, data, outside string)
 	}{
-		{"連結改指庫外", memory.GlobalPreference, "settings.json.lock", func(t *testing.T, _, data, outside string) {
+		{"連結改指庫外", memory.GlobalPreference, func(t *testing.T, _, data, outside string) {
 			symlink(t, outside, filepath.Join(data, "settings.json"))
 		}},
-		{"共用偏好的授權收緊", memory.ProjectPreference, "settings.json.lock", func(t *testing.T, root, _, _ string) {
-			configure(t, root, limit("project:p-a", memory.ReadOnly))
-		}},
-		{"本機偏好的授權收緊", memory.LocalPreference, "config.json.lock", func(t *testing.T, root, _, _ string) {
-			// 鎖由測試持有，直接改檔模擬前一個程序的寫入。
-			if err := os.WriteFile(filepath.Join(root, "config.json"), []byte(`{"access_limits": {"project:p-a": "isolated"}}`), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}},
+		{"共用偏好的授權收緊", memory.ProjectPreference, limited},
+		{"本機偏好的授權收緊", memory.LocalPreference, limited},
+		{"全域偏好的記憶庫切換", memory.GlobalPreference, switched},
+		{"專案偏好的記憶庫切換", memory.ProjectPreference, switched},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			root, data := library(t)
@@ -223,7 +237,7 @@ func TestPreferenceIsRecheckedAfterWaiting(t *testing.T) {
 				t.Fatal(err)
 			}
 			a := open(t, root, work)
-			unlock, err := memory.Lock(filepath.Join(root, c.lock))
+			unlock, err := memory.Lock(filepath.Join(root, "config.json.lock"))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -246,4 +260,52 @@ func TestPreferenceIsRecheckedAfterWaiting(t *testing.T) {
 			}
 		})
 	}
+}
+
+// 切換記憶庫完成後，先前取得的授權不能再寫入舊庫，也不能誤寫新庫。
+func TestPreferenceNeverReachesDisconnectedLibrary(t *testing.T) {
+	refused := 0
+	for i := range 60 {
+		root, dataA := library(t)
+		home := filepath.Dir(root)
+		dataB := filepath.Join(home, "other")
+		if err := os.Mkdir(dataB, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dataB, "MEMORY.md"), []byte("合成索引\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a := open(t, root, work)
+		layer := []memory.PreferenceLayer{memory.GlobalPreference, memory.ProjectPreference}[i%2]
+		// 錯開兩者的起點，讓切換落在寫入流程的不同階段。
+		offset := time.Duration(i-30) * 20 * time.Microsecond
+		result := make(chan error, 1)
+		go func() {
+			time.Sleep(offset)
+			result <- a.SetPreference(layer, "density", "full")
+		}()
+		time.Sleep(-offset)
+		if _, err := memory.Init(memory.InitOptions{Home: home, RuntimeRoot: root, DataRoot: dataB, Confirmed: true}); err != nil {
+			t.Fatal(err)
+		}
+		before, _ := os.ReadFile(filepath.Join(dataA, "settings.json"))
+		err := <-result
+		after, _ := os.ReadFile(filepath.Join(dataA, "settings.json"))
+		if string(before) != string(after) {
+			t.Errorf("第 %d 次：切換完成後舊庫仍被改寫（%v）", i, err)
+		}
+		if saved := len(after) > 0; saved != (err == nil) {
+			t.Errorf("第 %d 次：回報 %v，但舊庫已寫入=%v", i, err, saved)
+		}
+		if _, statErr := os.Stat(filepath.Join(dataB, "settings.json")); statErr == nil {
+			t.Errorf("第 %d 次：寫入了未經核對的新庫", i)
+		}
+		var restricted *memory.Restricted
+		if errors.As(err, &restricted) {
+			refused++
+		} else if err != nil {
+			t.Errorf("第 %d 次：非預期錯誤 %v", i, err)
+		}
+	}
+	t.Logf("60 次中有 %d 次因記憶庫已切換而拒絕", refused)
 }
