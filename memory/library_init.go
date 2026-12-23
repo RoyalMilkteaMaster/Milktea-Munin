@@ -103,6 +103,9 @@ func chooseDataRoot(o InitOptions) (root string, exists bool, err error) {
 		case connectedExists && !exists:
 			return "", false, &NeedsConfirmation{fmt.Sprintf(
 				"已接入記憶庫 %s，不另建第二份。要更換位置，請先將該目錄移到 %s 再重新執行。", connected, root)}
+		case !o.Confirmed && !same && !exists:
+			return "", false, &NeedsConfirmation{fmt.Sprintf(
+				"先前接入的記憶庫 %s 不存在或沒有內容，%s 也沒有資料。要接回既有記憶庫，請核對路徑。確認後會在 %s 建立新的空白記憶庫。", connected, root, root)}
 		case !o.Confirmed && same:
 			return "", false, &NeedsConfirmation{fmt.Sprintf(
 				"先前接入的記憶庫 %s 不存在或沒有內容。它是否已移動、尚未掛載，或要在原處重新建立？", connected)}
@@ -162,6 +165,10 @@ func realPath(path string) string {
 }
 
 func addMissingFiles(root string, report *InitReport) error {
+	// 先處理可能拒絕的 .gitignore，失敗時不留下只補了一半的記憶庫。
+	if err := excludePrivate(root, report); err != nil {
+		return err
+	}
 	files, err := templates.AgentsMemory.ReadDir("agents-memory")
 	if err != nil {
 		return err
@@ -181,7 +188,7 @@ func addMissingFiles(root string, report *InitReport) error {
 			report.Kept = append(report.Kept, file.Name())
 		}
 	}
-	return excludePrivate(root, report)
+	return nil
 }
 
 // createIfMissing 不覆寫任何既有檔案。
@@ -212,9 +219,12 @@ func createIfMissing(path string, content []byte) (bool, error) {
 	return true, nil
 }
 
-// excludePrivate 確保 .gitignore 排除 private/，保留既有規則。
+// excludePrivate 確保 .gitignore 最終排除 private/，保留既有規則。
 func excludePrivate(root string, report *InitReport) error {
 	path := filepath.Join(root, ".gitignore")
+	if info, err := os.Lstat(path); err == nil && info.Mode()&fs.ModeSymlink != 0 {
+		return fmt.Errorf("%s 是符號連結，Git 不會採用，補寫規則還會改到庫外檔案。請改成一般檔案", path)
+	}
 	added, err := createIfMissing(path, []byte("# 本機限定記憶不進 Git\n"+privateRule+"\n"))
 	if err != nil {
 		return err
@@ -227,10 +237,17 @@ func excludePrivate(root string, report *InitReport) error {
 	if err != nil {
 		return err
 	}
-	lines := strings.Split(string(data), "\n")
-	if slices.ContainsFunc(lines, func(line string) bool {
-		return strings.Trim(strings.TrimSpace(line), "/") == "private"
-	}) {
+	// 後面的規則優先，排除之後若還有反向規則，就在末尾重新排除。
+	excluded := false
+	for line := range strings.Lines(string(data)) {
+		switch rule := strings.TrimRight(line, " \r\n"); {
+		case slices.Contains([]string{"private", "private/", "/private", privateRule}, rule):
+			excluded = true
+		case strings.HasPrefix(rule, "!"):
+			excluded = false
+		}
+	}
+	if excluded {
 		report.Kept = append(report.Kept, ".gitignore")
 		return nil
 	}

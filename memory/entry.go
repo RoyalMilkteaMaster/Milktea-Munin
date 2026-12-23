@@ -1,0 +1,316 @@
+package memory
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// ErrVersionChanged 表示條目在讀取後已被修改、新增或移除，寫入未執行。
+var ErrVersionChanged = errors.New("條目與所見版本不同，未變更")
+
+const (
+	commentStart = "<!-- munin "
+	commentEnd   = " -->"
+	blank        = " \t\r\n"
+)
+
+// Entry 是一筆有穩定識別的記憶條目，格式見 docs/memory-format.md。
+// Body 一律使用 LF 換行。
+type Entry struct {
+	Title string `json:"-"`
+	Body  string `json:"-"`
+
+	ID         string   `json:"id"`
+	Kind       string   `json:"kind"`
+	Scope      []string `json:"scope"`
+	Sources    []string `json:"sources"`
+	Status     string   `json:"status"`
+	Level      string   `json:"level,omitempty"`
+	Reason     string   `json:"reason,omitempty"`
+	Time       string   `json:"time,omitempty"`
+	Exceptions []string `json:"exceptions,omitempty"`
+
+	extra map[string]json.RawMessage // 不認得的欄位，改寫時保留
+	raw   string
+}
+
+// Version 回傳讀取當時的版本，之後修改欄位不影響結果。不是由檔案讀出的條目為空字串。
+func (e Entry) Version() string {
+	if e.raw == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(strings.TrimRight(toLF(e.raw), blank)))
+	return hex.EncodeToString(sum[:])
+}
+
+// Document 是一個記憶檔案。沒有改到的部分逐位元組保留。
+type Document struct{ sections []section }
+
+type section struct {
+	raw    string
+	entry  *Entry // nil 表示使用者手寫內容
+	broken bool   // 有 munin 註解但無法解析，視同手寫內容保留
+}
+
+// ParseDocument 將檔案切成手寫內容與條目，不會失敗。
+func ParseDocument(data []byte) *Document {
+	doc := &Document{}
+	text := string(data)
+	bom := ""
+	if strings.HasPrefix(text, "\ufeff") {
+		bom, text = text[:3], text[3:]
+	}
+	lines := strings.SplitAfter(text, "\n")
+	start, fence := 0, ""
+	for i, line := range lines {
+		if isHeading(line) && (fence == "" || strings.HasPrefix(commentAfter(lines, i), commentStart)) {
+			doc.add(bom + strings.Join(lines[start:i], ""))
+			start, fence, bom = i, "", ""
+			continue
+		}
+		fence = nextFence(fence, line)
+	}
+	doc.add(bom + strings.Join(lines[start:], ""))
+	return doc
+}
+
+func (d *Document) add(raw string) {
+	if raw == "" {
+		return
+	}
+	s := section{raw: raw}
+	lines := strings.SplitAfter(raw, "\n")
+	if comment := commentAfter(lines, 0); isHeading(lines[0]) && strings.HasPrefix(comment, commentStart) {
+		s.entry = parseEntry(raw, lines[0], comment)
+		s.broken = s.entry == nil
+	}
+	d.sections = append(d.sections, s)
+}
+
+func parseEntry(raw, heading, comment string) *Entry {
+	content, closed := strings.CutSuffix(comment[len(commentStart):], commentEnd)
+	e := &Entry{raw: raw, Title: strings.TrimSpace(heading[2:])}
+	if !closed || json.Unmarshal([]byte(content), e) != nil || e.ID == "" || json.Unmarshal([]byte(content), &e.extra) != nil {
+		return nil
+	}
+	for _, key := range []string{"id", "kind", "scope", "sources", "status", "level", "reason", "time", "exceptions"} {
+		delete(e.extra, key)
+	}
+	_, body, _ := strings.Cut(raw, comment)
+	e.Body = strings.Trim(toLF(body), blank)
+	return e
+}
+
+func isHeading(line string) bool {
+	return strings.HasPrefix(line, "## ") || strings.HasPrefix(line, "##\t") || strings.TrimRight(line, blank) == "##"
+}
+
+// commentAfter 回傳標題後第一個非空白行，容許格式化工具在標題後插入空行。
+func commentAfter(lines []string, heading int) string {
+	for _, line := range lines[heading+1:] {
+		if line = strings.TrimSpace(line); line != "" {
+			return line
+		}
+	}
+	return ""
+}
+
+// nextFence 回傳讀過 line 之後仍開啟的程式碼區塊標記。
+func nextFence(open, line string) string {
+	text := strings.TrimLeft(line, " ")
+	if len(line)-len(text) > 3 || text == "" || (text[0] != '`' && text[0] != '~') {
+		return open
+	}
+	rest := strings.TrimLeft(text, text[:1])
+	marker := text[:len(text)-len(rest)]
+	switch {
+	case open == "" && len(marker) >= 3 && !(marker[0] == '`' && strings.Contains(rest, "`")):
+		return marker
+	case open != "" && strings.HasPrefix(marker, open) && strings.TrimRight(rest, blank) == "":
+		return ""
+	}
+	return open
+}
+
+func toLF(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
+
+// Entries 依檔案順序回傳所有條目的副本。
+func (d *Document) Entries() []Entry {
+	var entries []Entry
+	for _, s := range d.sections {
+		if s.entry != nil {
+			entries = append(entries, *s.entry)
+		}
+	}
+	return entries
+}
+
+// Broken 表示檔案含有無法解析的 munin 註解。
+func (d *Document) Broken() bool {
+	return slices.ContainsFunc(d.sections, func(s section) bool { return s.broken })
+}
+
+func (d *Document) Bytes() []byte {
+	var out strings.Builder
+	for _, s := range d.sections {
+		out.WriteString(s.raw)
+	}
+	return []byte(out.String())
+}
+
+// Put 依識別取代條目，沒有同一識別時加在結尾。
+func (d *Document) Put(e Entry) error {
+	text, err := e.markdown()
+	if err != nil {
+		return err
+	}
+	at := -1
+	for i, s := range d.sections {
+		if s.entry != nil && s.entry.ID == e.ID {
+			if at >= 0 {
+				return fmt.Errorf("檔案內有多筆條目使用識別 %s，未變更", e.ID)
+			}
+			at = i
+		}
+	}
+	whole := string(d.Bytes())
+	newline := "\n"
+	if strings.Contains(whole, "\r\n") {
+		newline = "\r\n"
+	}
+	text = strings.ReplaceAll(text, "\n", newline)
+	if at >= 0 {
+		raw := d.sections[at].raw
+		d.sections[at] = ParseDocument([]byte(text + raw[len(strings.TrimRight(raw, blank)):])).sections[0]
+		return nil
+	}
+	if whole != "" {
+		gap := ""
+		for !strings.HasSuffix(toLF(whole+gap), "\n\n") {
+			gap += newline
+		}
+		d.sections[len(d.sections)-1].raw += gap
+	}
+	d.sections = append(d.sections, ParseDocument([]byte(text + newline)).sections[0])
+	return nil
+}
+
+// markdown 產生條目文字，並確認重新讀取後仍是同一筆且不影響後面的內容。
+func (e Entry) markdown() (string, error) {
+	if e.Scope == nil {
+		e.Scope = []string{}
+	}
+	if e.Sources == nil {
+		e.Sources = []string{}
+	}
+	meta, err := json.Marshal(e)
+	if err != nil {
+		return "", err
+	}
+	if len(e.extra) > 0 {
+		extra, err := json.Marshal(e.extra)
+		if err != nil {
+			return "", err
+		}
+		meta = append(append(meta[:len(meta)-1], ','), extra[1:]...)
+	}
+	body := strings.Trim(toLF(e.Body), blank)
+	text := strings.TrimRight("## "+e.Title+"\n"+commentStart+string(meta)+commentEnd+"\n"+body, blank)
+	check := ParseDocument([]byte(text + "\n## 後續內容\n")).sections
+	if len(check) != 2 || check[0].entry == nil || check[0].entry.Title != e.Title || check[0].entry.Body != body {
+		return "", errors.New("條目的標題或正文會破壞檔案結構：標題須為單行，正文不得含二級標題或未關閉的程式碼區塊")
+	}
+	return text, nil
+}
+
+// SaveEntry 在記憶庫鎖內將一筆條目寫入檔案，檔案不存在時建立。path 須在已接入的記憶庫內。
+// seen 是呼叫端讀到的版本，新增條目時為空字串，與現況不符時回傳 ErrVersionChanged。
+func SaveEntry(runtimeRoot, path, seen string, e Entry) error {
+	_, dataRoot, err := openLibrary(runtimeRoot)
+	if err != nil {
+		return err
+	}
+	unlock, err := lockLibrary(runtimeRoot)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return saveEntry(dataRoot, path, seen, e)
+}
+
+// lockLibrary 取得記憶庫的跨程序寫入鎖，持有者內部改用 saveEntry。需要同時改設定時，先取得本鎖。
+// shortcut: 只協調使用同一個 Runtime Root 的程序，不同 Runtime Root 共用實體記憶庫時由 Ticket 08 的單一執行者處理。
+func lockLibrary(runtimeRoot string) (unlock func(), err error) {
+	return Lock(filepath.Join(runtimeRoot, "library.lock"))
+}
+
+func saveEntry(dataRoot, path, seen string, e Entry) error {
+	if err := checkPrivatePath(dataRoot, path); err != nil {
+		return err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	doc := ParseDocument(data)
+	current := ""
+	for _, existing := range doc.Entries() {
+		if existing.ID == e.ID {
+			current = existing.Version()
+		}
+	}
+	if current != seen {
+		return ErrVersionChanged
+	}
+	if err := doc.Put(e); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return WriteFileAtomic(realPath(path), doc.Bytes()) // 保留使用者設定的符號連結
+}
+
+// checkPrivatePath 要求 private/ 下的檔案從 private/ 起每一層都不是連結。
+// 不推論連結去向：連結可經任意層繞回同步範圍，private 本身是連結時 .gitignore 的 /private/ 也不適用。
+func checkPrivatePath(dataRoot, path string) error {
+	rel, err := filepath.Rel(dataRoot, path)
+	if err != nil {
+		return err
+	}
+	parts := strings.Split(rel, string(filepath.Separator))
+	if !strings.EqualFold(parts[0], "private") { // Windows 與 macOS 預設不分大小寫
+		return nil
+	}
+	at := dataRoot
+	for _, part := range parts {
+		at = filepath.Join(at, part)
+		info, err := os.Lstat(at)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			return fmt.Errorf("%s 是連結或特殊檔案，本機限定內容可能因此被同步，未寫入。private/ 內請使用真正的目錄與檔案", at)
+		}
+	}
+	return nil
+}
+
+// NewID 產生穩定識別，前綴 m- 用於條目，p- 用於專案。
+func NewID(prefix string) string {
+	b := make([]byte, 8)
+	rand.Read(b)
+	return prefix + hex.EncodeToString(b)
+}
