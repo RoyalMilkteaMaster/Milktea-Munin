@@ -275,13 +275,13 @@ func TestReportsActualSyncState(t *testing.T) {
 
 	write(t, filepath.Join(library, "private", "合成 內容.md"), "本機限定\n")
 	git("add", ".")
-	if out := memoryInit(t, exitOK); strings.Contains(out, "被 Git 追蹤") {
+	if out := memoryInit(t, exitOK); strings.Contains(out, "追蹤") {
 		t.Errorf("private/ 應由 .gitignore 排除：\n%s", out)
 	}
 	git("add", "-f", "private")
 	git("remote", "add", "origin", "https://user:synthetic-token@example.invalid/repo.git")
 	out := memoryInit(t, exitOK)
-	wantContains(t, out, "已設定遠端 origin，本次未執行同步", "private/ 已有 1 個檔案被 Git 追蹤")
+	wantContains(t, out, "已設定遠端 origin，本次未執行同步", "private/ 已有 1 個檔案被 Git 儲存庫 "+library+" 追蹤")
 	if strings.Contains(out, "synthetic-token") {
 		t.Errorf("報告洩露遠端憑證：\n%s", out)
 	}
@@ -395,14 +395,14 @@ func TestReportsLibraryInsideAnotherRepository(t *testing.T) {
 	gitIn(t, home, "remote", "add", "outer-remote", "https://example.invalid/dotfiles.git")
 	out := memoryInit(t, exitOK)
 	wantContains(t, out, "位於其他 Git 儲存庫 "+home)
-	for _, wrong := range []string{"純本機", "outer-remote", "被 Git 追蹤"} {
+	for _, wrong := range []string{"純本機", "outer-remote", "追蹤"} {
 		if strings.Contains(out, wrong) {
 			t.Errorf("輸出不應包含 %q：\n%s", wrong, out)
 		}
 	}
 	write(t, filepath.Join(home, "agents-memory", "private", "local.md"), "本機限定\n")
 	gitIn(t, home, "add", "-f", "agents-memory/private")
-	wantContains(t, memoryInit(t, exitOK), "private/ 已有 1 個檔案被 Git 追蹤")
+	wantContains(t, memoryInit(t, exitOK), "private/ 已有 1 個檔案被 Git 儲存庫 "+home+" 追蹤")
 
 	t.Setenv("PATH", "")
 	wantContains(t, memoryInit(t, exitOK), "位於其他 Git 儲存庫 "+home, "無法確認 private/")
@@ -419,4 +419,39 @@ func TestExplainsWhenANewEmptyLibraryWouldBeCreated(t *testing.T) {
 	}
 	out := memoryInit(t, exitNeedsConfirm, "--data-root", filepath.Join(home, "mvoed"))
 	wantContains(t, out, filepath.Join(home, "mvoed"), "沒有資料", "新的空白記憶庫")
+}
+
+// 記憶庫有自己的 Git，也不會解除任何一層上層儲存庫的既有追蹤。
+func TestReportsEveryRepositoryTrackingPrivateFiles(t *testing.T) {
+	home := newUser(t)
+	middle := filepath.Join(home, "notes [abc]")
+	library := filepath.Join(middle, "agents-memory")
+	memoryInit(t, exitOK, "--data-root", library)
+	write(t, filepath.Join(library, "private", "local.md"), "本機限定\n")
+	for _, outer := range []string{home, middle} {
+		gitIn(t, outer, "init", "-q")
+	}
+	gitIn(t, middle, "add", "-f", "agents-memory/private")
+	// 外層以索引直接追蹤，因為 git add 不會進入內層儲存庫。
+	blob := strings.TrimSpace(gitIn(t, home, "hash-object", "-w", filepath.Join(library, "private", "local.md")))
+	gitIn(t, home, "update-index", "--add", "--cacheinfo", "100644,"+blob+",notes [abc]/agents-memory/private/local.md")
+	gitIn(t, library, "init", "-q")
+
+	out := memoryInit(t, exitOK)
+	wantContains(t, out, "同步狀態：使用本機 Git，未設定遠端")
+	for _, outer := range []string{home, middle} {
+		wantContains(t, out, "位於其他 Git 儲存庫 "+outer+" 內", "private/ 已有 1 個檔案被 Git 儲存庫 "+outer+" 追蹤")
+	}
+	if strings.Contains(out, "儲存庫 "+library+" 追蹤") {
+		t.Errorf("記憶庫自己的 Git 沒有追蹤 private/：\n%s", out)
+	}
+
+	// 解除追蹤後不再回報，上層只記錄內層的 commit 時也不算追蹤。
+	gitIn(t, home, "rm", "-rq", "--cached", ".")
+	gitIn(t, middle, "rm", "-rq", "--cached", ".")
+	gitIn(t, library, "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-q", "--allow-empty", "-m", "synthetic")
+	gitIn(t, middle, "add", "agents-memory")
+	if out := memoryInit(t, exitOK); strings.Contains(out, "追蹤") {
+		t.Errorf("沒有 private/ 檔案被追蹤：\n%s", out)
+	}
 }
