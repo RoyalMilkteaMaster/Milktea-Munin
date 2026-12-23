@@ -2,13 +2,16 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
+	"testing/quick"
 
 	"milktea-munin/memory"
 )
@@ -193,24 +196,25 @@ func TestMaskingDoesNotDependOnTheCommand(t *testing.T) {
 			fmt.Fprint(stdout, "hunter\n第三行 token：\n\npassword:\nhunter\n第七行\n")
 			fmt.Fprintln(stderr, "失敗： open", args[0])
 			fmt.Fprint(stdout, "最後一行\r\n")
-			for _, text := range fixedCredentials {
-				fmt.Fprintf(stderr, "項目：%s 後文\n", text)
-			}
+			fmt.Fprintf(stderr, "項目：%s 後文\n", args[1])
 			return exitFailed
 		}}
 		defer delete(commands, name)
-		var stdout, stderr, both bytes.Buffer
-		if code := run([]string{name, "/x/ghp_abcdefghijklmnop.md"}, &stdout, &stderr); code != exitFailed {
-			t.Errorf("結束碼 %d", code)
-		}
 		const h = memory.Hidden
-		if want := "第一行\n" + h + "\n" + h + "\n" + h + "\n" + h + "\n" + h + "\n第七行\n最後一行\r\n"; stdout.String() != want {
-			t.Errorf("實際 %q\n預期 %q", stdout.String(), want)
+		for _, text := range fixedCredentials { // 逐一執行，私鑰的起始標記才不會連帶遮蔽其他項目
+			var stdout, stderr bytes.Buffer
+			if code := run([]string{name, "/x/ghp_abcdefghijklmnop.md", text}, &stdout, &stderr); code != exitFailed {
+				t.Errorf("結束碼 %d", code)
+			}
+			if want := "第一行\n" + h + "\n" + h + "\n" + h + "\n" + h + "\n" + h + "\n第七行\n最後一行\r\n"; stdout.String() != want {
+				t.Errorf("實際 %q\n預期 %q", stdout.String(), want)
+			}
+			if want := "失敗：" + h + "\n項目：" + h + "\n"; stderr.String() != want {
+				t.Errorf("%s\n實際 %q\n預期 %q", text, stderr.String(), want)
+			}
 		}
-		if want := "失敗：" + h + "\n" + strings.Repeat("項目："+h+"\n", len(fixedCredentials)); stderr.String() != want {
-			t.Errorf("實際 %q\n預期 %q", stderr.String(), want)
-		}
-		run([]string{name, "x"}, &both, &both) // 共用同一個輸出時保留先後順序
+		var both bytes.Buffer
+		run([]string{name, "x", "y"}, &both, &both) // 共用同一個輸出時保留先後順序
 		if out := both.String(); strings.Index(out, "失敗： open x") > strings.Index(out, "最後一行") {
 			t.Errorf("順序改變：\n%s", out)
 		}
@@ -251,7 +255,27 @@ func TestMaskingKeepsOrdinaryOutput(t *testing.T) {
 	wantLacks(t, out, memory.Hidden)
 }
 
-// B12：私鑰跨行時，整個區塊都不顯示。前後的內容照常顯示，沒有結尾時也不會遮蔽後面的一般輸出。
+// B12：私鑰的起始標記之後，不論接著什麼內容、有沒有結尾，到這段文字結束都不顯示，也不保存。
+// 遮蔽結果只由行數決定，與內容無關，因此沒有能洩漏的寫法。標記以前的內容照常顯示。
+func TestNothingAfterThePEMMarkerIsShownOrSaved(t *testing.T) {
+	pieces := []string{"\n", "\n", "\r\n", "\n# ", "\n> ", "\n\t", " ", "U1lOVEhF", "VA==", "/", "：", "\u200b", "後文", "\n- 進度：done",
+		"-----END PRIVATE KEY-----", "-----BEGIN " + "PRIVATE KEY-----", "password=x", "ghp_abcdefghijklmnop"}
+	property := func(any string, picks []uint8) bool {
+		rest := any
+		for _, i := range picks {
+			rest += pieces[int(i)%len(pieces)]
+		}
+		text := "-----BEGIN " + "PRIVATE KEY-----" + rest + "尾" // 最後一行一定有看得見的內容
+		want := "前文\n位置：" + memory.Hidden + strings.Repeat("\n"+memory.Hidden, strings.Count(rest, "\n"))
+		var explicit *memory.SecretError
+		return memory.MaskSecrets("前文\n位置：/x/# "+text) == want && errors.As(memory.CheckSecret(text, true), &explicit)
+	}
+	if err := quick.Check(property, &quick.Config{MaxCount: 2000, Rand: rand.New(rand.NewSource(1))}); err != nil {
+		t.Error(err)
+	}
+}
+
+// B12：各種寫法的私鑰區塊，經由共同出口與專案命令都只看得到標記以前的內容。
 func TestMaskingCoversTheWholePEMBlock(t *testing.T) {
 	const (
 		begin = "-----BEGIN " + "PRIVATE KEY-----"
@@ -274,14 +298,16 @@ func TestMaskingCoversTheWholePEMBlock(t *testing.T) {
 		"兩個區塊":     {begin, body, end, begin, body, end},
 		"沒有結尾":     {begin, body, "QUJDREVG"},
 		"沒有結尾的引用":  {"> " + begin + "\r", "> Proc-Type: 4,ENCRYPTED\r", ">\r", "> " + body + "\r", "> QUJDREVG"},
+		"沒有結尾的註解":  {"# " + begin, "# " + body},
+		"沒有結尾的短行":  {begin, "U1lOVEhF", "VElDVEVT", "VA=="},
 		"全形與看不見的字": {strings.ReplaceAll(begin, "-", "－"), body, strings.Replace(end, "END", "E\u200bND", 1)},
 	} {
 		t.Run(name, func(t *testing.T) {
 			block := strings.Join(lines, "\n")
-			secret := []string{body, "QUJD", "BEGIN", "END", "ENCRYPTED"}
+			secret := []string{body, "QUJD", "BEGIN", "END", "ENCRYPTED", "U1lO", "VElD", "VA=="}
 			out := memory.MaskSecrets("前文\n位置：/x/" + block + "\n- 進度：done\nmunin memory-read\n後文")
-			wantLacks(t, out, secret...)
-			wantContains(t, out, "前文\n位置："+map[bool]string{true: "/x/```\n"}[lines[0] == "```"]+memory.Hidden+"\n", "\n- 進度：done\nmunin memory-read\n後文")
+			wantLacks(t, out, append(secret, "done", "memory-read", "後文")...)
+			wantContains(t, out, "前文\n位置："+map[bool]string{true: "/x/```\n"}[lines[0] == "```"]+memory.Hidden+"\n")
 
 			dir := filepath.Join(home, name, block)
 			if os.MkdirAll(dir, 0o700) != nil {
@@ -290,8 +316,8 @@ func TestMaskingCoversTheWholePEMBlock(t *testing.T) {
 			id := idIn(t, munin(t, exitOK, "project-update", "--dir", dir, "--name", "樣本"))
 			for _, args := range [][]string{{"project-update", "--dir", dir}, {"project-show", "--dir", dir}, {"project-show", "--project", id}} {
 				out := munin(t, exitOK, args...)
-				wantLacks(t, out, secret...)
-				wantContains(t, out, "位置：", memory.Hidden, "\n概覽：", "- 狀態：進行中")
+				wantLacks(t, out, append(secret, "概覽：", "狀態")...)
+				wantContains(t, out, "專案：樣本（"+id+"）\n位置：", memory.Hidden)
 			}
 		})
 	}

@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -332,7 +333,10 @@ func TestProjectCommandsReadOnlyWhatMemoryCanRead(t *testing.T) {
 			var asked strings.Builder
 			code := run([]string{"project-show", "--dir", other}, &asked, &asked)
 			wantLacks(t, out+asked.String(), outside, "外部檔名", "甲進度")
-			if strings.HasSuffix(from, ".MD") { // 副檔名不是 .md 的檔案不當成概覽
+			if strings.HasSuffix(from, ".MD") { // 副檔名不是 .md 的檔案不當成概覽，但同樣不另建一份
+				before := snapshot(t, f.home)
+				wantLacks(t, munin(t, exitNeedsConfirm, "project-update", "--dir", f.a, "--progress", "next"), outside)
+				wantSame(t, before, snapshot(t, f.home))
 				return
 			}
 			if code != exitNeedsConfirm {
@@ -349,6 +353,70 @@ func TestProjectCommandsReadOnlyWhatMemoryCanRead(t *testing.T) {
 			}
 		})
 	}
+}
+
+// B21：讀取看得到、但專案更新不會使用的既有概覽，不論位置與寫法，都不另建一份可同步的概覽。
+func TestProjectUpdateNeverDuplicatesAnOverviewReadingCanSee(t *testing.T) {
+	comment := regexp.MustCompile(`<!-- munin .* -->\n`)
+	same := func(text string) string { return text }
+	byHand := func(text string) string { return comment.ReplaceAllString(text, "") }
+	for name, c := range map[string]struct {
+		at    string // 相對於記憶庫，@ 是專案識別
+		edit  func(string) string
+		shows string // 讀取顯示的內容，看不到正文時是缺口
+	}{
+		"副檔名大寫":    {"private/project-overviews/@.MD", same, "甲簡介"},
+		"可同步的位置":   {"project-overviews/@.MD", same, "甲簡介"},
+		"目錄大小寫":    {"private/Project-Overviews/@.md", same, "甲簡介"},
+		"其他目錄":     {"private/notes/x.md", same, "甲簡介"},
+		"範圍大小寫":    {"private/notes/x.md", func(text string) string { return strings.Replace(text, `["project:`, `["Project: `, 1) }, "甲簡介"},
+		"已封存":      {"private/archive/x.md", same, "甲簡介"},
+		"手寫":       {"private/project-overviews/@.md", byHand, "甲簡介"},
+		"手寫且副檔名大寫": {"private/project-overviews/@.MD", byHand, "甲簡介"},
+		"註解損壞":     {"private/project-overviews/@.MD", func(text string) string { return strings.Replace(text, `"kind"`, `kind`, 1) }, "條目註解無法解析"},
+		"編碼錯誤":     {"private/project-overviews/@.MD", func(text string) string { return text + "\xff\n" }, "無法讀取"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReadFixture(t)
+			standard := filepath.Join(f.library, "project-overviews", f.idA+".md")
+			data, err := os.ReadFile(standard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			os.Remove(standard)
+			moved := filepath.Join(f.library, filepath.FromSlash(strings.ReplaceAll(c.at, "@", f.idA)))
+			write(t, moved, c.edit(string(data)))
+			wantContains(t, munin(t, exitOK, "memory-read")+munin(t, exitOK, "memory-search", "--deep", "--budget", "2000", "甲簡介"), c.shows)
+
+			other := newProject(t, filepath.Join(f.home, "丙"), "丙")
+			before := snapshot(t, f.home)
+			for _, args := range [][]string{{"--dir", f.a}, {"--dir", f.a, "--new"}, {"--dir", other, "--project", f.idA}} {
+				out := munin(t, exitNeedsConfirm, append([]string{"project-update", "--progress", "只留本機"}, args...)...)
+				wantContains(t, out, "尚未變更", "不另建一份", moved)
+			}
+			wantSame(t, before, snapshot(t, f.home))
+
+			// 移回可使用的位置後即可更新，新專案不受影響。
+			os.Remove(moved)
+			write(t, filepath.Join(f.library, "private", "project-overviews", f.idA+".md"), string(data))
+			munin(t, exitOK, "project-update", "--dir", f.a, "--seen", seen(t, f.a), "--progress", "只留本機")
+			for name, content := range snapshot(t, f.library) {
+				if !strings.HasPrefix(name, "private/") && strings.Contains(content, "只留本機") {
+					t.Errorf("本機限定的進度出現在 %s", name)
+				}
+			}
+			munin(t, exitOK, "project-update", "--dir", other, "--progress", "開始")
+		})
+	}
+
+	// 標準位置的手寫內容就在要寫入的檔案，沒有另建一份，照常更新並保留。
+	f := newReadFixture(t)
+	standard := filepath.Join(f.library, "project-overviews", f.idA+".md")
+	data, _ := os.ReadFile(standard)
+	write(t, standard, byHand(string(data)))
+	munin(t, exitOK, "project-update", "--dir", f.a, "--summary", "新簡介")
+	data, _ = os.ReadFile(standard)
+	wantContains(t, string(data), "甲簡介", "新簡介")
 }
 
 // B19：概覽與每日摘要的檢查全部通過才寫入，失敗時對照、摘要與概覽都不變。

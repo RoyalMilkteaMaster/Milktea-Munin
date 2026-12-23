@@ -75,6 +75,15 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 			return p, false, &NeedsConfirmation{"既有概覽無法讀取或註解無法解析，請先修正，不另建一份：" + path}
 		}
 	}
+	if len(overviews) == 0 && (p.mapped || u.ProjectID != "") { // 新產生的識別不會有既有概覽
+		path, err := overviewElsewhere(dataRoot, p.ID)
+		if err != nil {
+			return p, false, err
+		}
+		if path != "" {
+			return p, false, &NeedsConfirmation{"這個專案已有概覽，但不是 project-overviews/ 或 private/project-overviews/ 內 <專案識別>.md 的有效條目，請先修正，不另建一份：" + path}
+		}
+	}
 
 	target := Overview{
 		Entry: Entry{ID: NewID("m-"), Title: p.Name, Kind: "overview", Scope: []string{scopeProject + p.ID}, Status: "active"},
@@ -120,6 +129,33 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	}
 	p, err = IdentifyProject(u.RuntimeRoot, u.Dir)
 	return p, true, err
+}
+
+// overviewElsewhere 以讀取的列舉與判定，找出 loadOverviews 以外的既有概覽，沒有時為空字串。
+// 它可能是本機限定的，另建一份會讓進度進入可同步的位置。手寫、損壞或不能讀取的檔案由位置判定。
+func overviewElsewhere(dataRoot, id string) (string, error) {
+	full := func(name string) string { return filepath.Join(dataRoot, filepath.FromSlash(name)) }
+	ours := func(e Entry) bool { return e.Kind == "overview" && narrower(e.Scope, []string{scopeProject + id}) }
+
+	files, unreadable, blocked := markdownFiles(dataRoot)
+	for _, name := range append(unreadable, blocked...) {
+		if ours(locate(name)) {
+			return full(name), nil
+		}
+	}
+	for _, file := range files {
+		if file.name == "project-overviews/"+id+".md" {
+			continue // 就是要寫入的檔案
+		}
+		data, err := os.ReadFile(full(file.name))
+		if err != nil {
+			return "", err
+		}
+		if ours(placeOf(file)) || slices.ContainsFunc(ParseDocument(data).Entries(), func(e Entry) bool { return ours(judge(file, e)) }) {
+			return full(file.name), nil
+		}
+	}
+	return "", nil
 }
 
 func (u *ProjectUpdate) validate(p *Project) error {

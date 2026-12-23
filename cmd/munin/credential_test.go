@@ -192,7 +192,7 @@ func TestReadingWithholdsExplicitCredentials(t *testing.T) {
 // 一律拒絕的內容在共用寫入處擋下。各路徑都不能寫入任何檔案，包含本機設定。
 func TestNoWritePathStoresExplicitCredentials(t *testing.T) {
 	for _, secret := range append([]string{"密碼：hunter", "token 是 abc123"}, fixedCredentials...) {
-		t.Run(secret, func(t *testing.T) {
+		t.Run(strings.TrimLeft(secret, "-"), func(t *testing.T) { // 名稱會成為暫存目錄的路徑，有起始標記時位置以後都不顯示
 			f := newReadFixture(t)
 			other := newProject(t, filepath.Join(f.home, "丙"), "丙")
 			private := newProject(t, filepath.Join(f.home, "丁"), "丁")
