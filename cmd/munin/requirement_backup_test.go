@@ -612,3 +612,63 @@ keep: [apt:ripgrep, git-config:pull.rebase]
 	wantContains(t, m.backup(exitOK), "必要 0、選用 2")
 	wantContains(t, m.read(commonFile), `value: "true"`) // 維持需求的值
 }
+
+// 同一項在不同環境各有變動時，一次確認要套用全部變動，否則未套用的部分必須維持待決。
+func TestSimultaneousChangesOfOneItem(t *testing.T) {
+	const id = "git-config:core.autocrlf"
+	wsl, windows := gitSetting("core.autocrlf", "wsl", "input"), gitSetting("core.autocrlf", "windows", "false")
+	start := func(items ...environment.Item) *machine {
+		m := newMachine(t, gitSetting("core.autocrlf", "windows", "true"))
+		m.apply(exitOK, "items: [{id: "+id+", purpose: 換行, category: required}]\n")
+		m.items = items
+		wantContains(t, m.backup(exitNeedsConfirm), "有 2 項待決", "設定值 input", "設定值 false")
+		return m
+	}
+	for _, order := range [][]environment.Item{{wsl, windows}, {windows, wsl}} {
+		m := start(order...)
+		m.apply(exitOK, "items: [{id: "+id+", scope: common}]\n")
+		wantContains(t, m.read(commonFile), `values: {windows: "false", wsl: input}`)
+		m.backup(exitOK)
+
+		// 只確認其中一個環境時，另一個仍待決。
+		m = start(order...)
+		wantContains(t, m.apply(exitOK, "items: [{id: "+id+", scope: common, environments: [windows]}]\n"), "仍有 1 項待決", "設定值 input")
+		wantContains(t, m.read(commonFile), `value: "false"`, "environments: [windows]")
+
+		m = start(order...)
+		m.apply(exitOK, "keep: ["+id+"]\n")
+		wantContains(t, m.read(commonFile), `value: "true"`, "environments: [windows]")
+		m.backup(exitOK)
+	}
+}
+
+// 來源只有一個欄位，任一環境的來源不同時都不能代為選擇。
+func TestSimultaneousSourceChanges(t *testing.T) {
+	const a, b, c = "https://a.example.invalid", "https://b.example.invalid", "https://c.example.invalid"
+	confirm := "items: [{id: claude-mcp:notes, scope: common}]\n"
+	start := func(items ...environment.Item) *machine {
+		m := newMachine(t, items...)
+		m.apply(exitOK, "items: [{id: claude-mcp:notes, purpose: 筆記, category: required}]\n")
+		return m
+	}
+	for _, reversed := range []bool{false, true} {
+		m := start(mcp("notes", "windows", a))
+		m.items = []environment.Item{mcp("notes", "wsl", b), mcp("notes", "windows", c)}
+		if reversed {
+			slices.Reverse(m.items)
+		}
+		wantContains(t, m.apply(exitFailed, confirm), "缺少 source")
+
+		// 兩個環境改成同一個來源時可以直接確認。
+		m.items[0].Source, m.items[1].Source = b, b
+		m.apply(exitOK, confirm)
+		wantContains(t, m.read(commonFile), "source: "+b, "windows, wsl")
+		m.backup(exitOK)
+	}
+
+	// 只有一個環境改變時，不能讓仍使用原來源的環境一併改掉。
+	m := start(mcp("notes", "wsl", a), mcp("notes", "windows", a))
+	m.items[1].Source = b
+	wantContains(t, m.backup(exitNeedsConfirm), "環境 windows", "來源 "+b, "需求為 "+a)
+	wantContains(t, m.apply(exitFailed, confirm), "缺少 source")
+}

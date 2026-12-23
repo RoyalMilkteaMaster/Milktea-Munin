@@ -290,29 +290,38 @@ func (c *comparison) run(requirements []Requirement) {
 			c.checkInstalled(r)
 		}
 	}
-	c.pending = slices.DeleteFunc(c.pending, func(p Pending) bool { return c.kept[p.Reason+" "+p.Item.ID] })
 	c.mergeUserList(requirements)
 	c.findSimilar(requirements)
 }
 
-// add 把同一項在各環境的情況合併成一筆待決，建議內容從已確認的需求開始。
+// add 記錄一項變動。同一項的建議內容由所有待決原因共用，一次確認才會包含每個環境的變動。
 func (c *comparison) add(reason string, current *Requirement, item Item) {
 	id := item.ID
 	if current != nil {
 		id = current.ID
 	}
-	i := slices.IndexFunc(c.pending, func(p Pending) bool { return p.Reason == reason && p.Item.ID == id })
-	first := i < 0
-	if first {
-		p := Pending{Reason: reason, Current: current, Item: Requirement{ID: id, Name: item.Name, Kind: item.Kind, Source: item.Source}}
-		if current != nil {
-			p.Item = *current
-			p.Item.Environments = slices.Clone(current.Environments)
-		}
-		c.pending = append(c.pending, p)
-		i = len(c.pending) - 1
+	if c.kept[reason+" "+id] {
+		return
 	}
-	p := &c.pending[i]
+	suggestion := Requirement{ID: id, Name: item.Name, Kind: item.Kind, Source: item.Source}
+	if current != nil {
+		suggestion = *current
+		suggestion.Environments = slices.Clone(current.Environments)
+	}
+	at := -1
+	for i, p := range c.pending {
+		if p.Item.ID == id {
+			suggestion = p.Item
+			if p.Reason == reason {
+				at = i
+			}
+		}
+	}
+	if at < 0 {
+		at = len(c.pending)
+		c.pending = append(c.pending, Pending{Reason: reason, Current: current, Item: suggestion})
+	}
+	p := &c.pending[at]
 	p.Items = append(p.Items, item)
 	p.Environments = append(p.Environments, item.Environment)
 	if item.Version != "" && !slices.Contains(p.Versions, item.Version) {
@@ -321,18 +330,51 @@ func (c *comparison) add(reason string, current *Requirement, item Item) {
 	if reason == RemovedItem {
 		return
 	}
-	if reason != Changed && !slices.Contains(p.Item.Environments, item.Environment) {
-		p.Item.Environments = append(p.Item.Environments, item.Environment)
+	if reason != Changed && !slices.Contains(suggestion.Environments, item.Environment) {
+		suggestion.Environments = append(suggestion.Environments, item.Environment)
 	}
 	if item.Value != "" {
-		p.Item.setValue(item.Environment, item.Value)
+		suggestion.setValue(item.Environment, item.Value)
 	}
-	switch {
-	case reason == Changed && first && item.Source != item.ID:
-		p.Item.Source = item.Source
-	case item.Source != p.Item.Source && item.Source != item.ID && (item.Source != "" || reason != NewEnvironment):
-		p.Item.Source = "" // 各環境來源不同，由使用者指明
+	if source, ok := c.localSource(id, current); ok {
+		suggestion.Source = source
 	}
+	for i := range c.pending {
+		if c.pending[i].Item.ID == id {
+			c.pending[i].Item = suggestion
+		}
+	}
+}
+
+// localSource 從各環境的變動得出建議來源。來源不一致時為空字串，由使用者指明。ok 為 false 表示沒有來源變動。
+func (c *comparison) localSource(id string, current *Requirement) (source string, ok bool) {
+	var sources, replaced []string
+	for _, p := range c.pending {
+		if p.Item.ID != id || p.Reason == RemovedItem {
+			continue
+		}
+		for _, item := range p.Items {
+			// 套件的來源就是識別。新環境的來源不明時，沿用需求的來源。
+			if item.Source == item.ID || item.Source == "" && p.Reason == NewEnvironment {
+				continue
+			}
+			sources = append(sources, item.Source)
+			if p.Reason == Changed {
+				replaced = append(replaced, item.Environment)
+			}
+		}
+	}
+	if len(sources) == 0 {
+		return "", false
+	}
+	// 需求仍適用於來源沒有改變的環境時，原來源也要列入比較。
+	if current != nil && (len(current.Environments) == 0 || slices.ContainsFunc(current.Environments, func(e string) bool { return !slices.Contains(replaced, e) })) {
+		sources = append(sources, current.Source)
+	}
+	if slices.ContainsFunc(sources, func(s string) bool { return s != sources[0] }) {
+		return "", true
+	}
+	return sources[0], true
 }
 
 // checkInstalled 分辨「曾在這台電腦、現在沒有」與「從未在這台電腦」。
