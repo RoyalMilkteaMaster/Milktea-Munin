@@ -1,0 +1,115 @@
+package keeper
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+
+	"milktea-munin/memory"
+)
+
+// Device 識別這個執行環境。Windows 與 WSL 各有自己的 Runtime Root，視為兩台設備。
+type Device struct {
+	ID   string `json:"id"`   // 隨機產生，不含主機資訊
+	Name string `json:"name"` // 供本人辨認，只留在本機
+}
+
+const (
+	deviceFile  = "device.json"
+	managerFile = "keeper.json"
+)
+
+var deviceIDPattern = regexp.MustCompile(`^d-[0-9a-f]{16}$`)
+
+// LocalDevice 讀取設備識別，尚未建立時產生。
+func LocalDevice(runtimeRoot string) (Device, error) {
+	path := filepath.Join(runtimeRoot, deviceFile)
+	// 已建立時不取鎖，唯讀環境中的 AI 也能查詢狀態。
+	if device, err := readDevice(path); !errors.Is(err, fs.ErrNotExist) {
+		return device, err
+	}
+	unlock, err := memory.Lock(path + ".lock")
+	if err != nil {
+		return Device{}, err
+	}
+	defer unlock()
+	device, err := readDevice(path) // 等待期間可能已由另一個程序建立
+	if !errors.Is(err, fs.ErrNotExist) {
+		return device, err
+	}
+	random := make([]byte, 8)
+	rand.Read(random)
+	device.ID = "d-" + hex.EncodeToString(random)
+	device.Name, _ = os.Hostname()
+	data, err := json.MarshalIndent(device, "", "  ")
+	if err != nil {
+		return Device{}, err
+	}
+	return device, memory.WriteFileAtomic(path, append(data, '\n'))
+}
+
+func readDevice(path string) (device Device, err error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Device{}, err
+	}
+	if err := json.Unmarshal(data, &device); err != nil || !deviceIDPattern.MatchString(device.ID) {
+		return Device{}, fmt.Errorf("設備識別 %s 無效，未變更", path)
+	}
+	return device, nil
+}
+
+// manager 回傳記憶庫指定的管理電腦識別，尚未指定時為空字串。
+// 指定結果放在記憶庫，所有接入同一份庫的設備才會看到同一台。
+func manager(dataRoot string) (string, error) {
+	path := filepath.Join(dataRoot, managerFile)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var file struct {
+		Manager string `json:"manager"`
+	}
+	if err := json.Unmarshal(data, &file); err != nil || !deviceIDPattern.MatchString(file.Manager) {
+		return "", fmt.Errorf("%s 無效，可能有未處理的同步衝突", path)
+	}
+	return file.Manager, nil
+}
+
+// SetManager 指定這台為管理電腦。取代其他設備前，呼叫端須先取得使用者確認。
+func (k *Keeper) SetManager() error {
+	dataRoot, enabled, err := k.library()
+	if err != nil {
+		return err
+	}
+	if !enabled {
+		return errors.New("尚未啟用 Memory，沒有需要管理電腦處理的共用整理")
+	}
+	device, err := LocalDevice(k.RuntimeRoot)
+	if err != nil {
+		return err
+	}
+	// 讀不懂時可能是同步衝突，不覆寫，由使用者先處理該檔案。
+	if current, err := manager(dataRoot); err != nil || current == device.ID {
+		return err
+	}
+	return memory.WriteFileAtomic(filepath.Join(dataRoot, managerFile), []byte("{\"manager\": \""+device.ID+"\"}\n"))
+}
+
+// library 回傳記憶庫位置，以及是否已啟用 Memory。
+func (k *Keeper) library() (dataRoot string, memoryEnabled bool, err error) {
+	if dataRoot, err = memory.ConnectedDataRoot(k.RuntimeRoot); err != nil {
+		return "", false, err
+	}
+	err = memory.ReadConfigKey(k.RuntimeRoot, "memory_enabled", &memoryEnabled)
+	return dataRoot, memoryEnabled && dataRoot != "", err
+}

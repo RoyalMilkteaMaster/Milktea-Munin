@@ -16,11 +16,8 @@ import (
 	"milktea-munin/memory"
 )
 
-// 盤點來源與時間可在測試中替換。
-var (
-	scanEnvironment = environment.ScanMachine
-	currentTime     = time.Now
-)
+// scanEnvironment 供測試替換盤點來源。
+var scanEnvironment = environment.ScanMachine
 
 func init() {
 	commands["requirement-backup"] = command{"盤點工作環境，保存確認過的可攜需求", runRequirementBackup}
@@ -50,7 +47,7 @@ func runRequirementBackup(args []string, stdout, stderr io.Writer) int {
 		}
 		o := environment.Options{
 			Location: memory.InitOptions{Home: home, RuntimeRoot: runtimeRoot, Confirmed: *confirm},
-			Now:      currentTime(), Scan: scanEnvironment, Mode: *mode, Profile: *profile,
+			Now:      now(), Scan: scanEnvironment, Mode: *mode, Profile: *profile,
 		}
 		if *dataRoot != "" {
 			if o.Location.DataRoot, err = filepath.Abs(*dataRoot); err != nil {
@@ -96,7 +93,7 @@ var pendingTitles = []struct{ reason, title string }{
 
 func printBackupReport(w io.Writer, r *environment.Report) {
 	if r.Saved {
-		fmt.Fprintf(w, "已保存本機基準：%s\n", currentTime().Format(time.DateOnly))
+		fmt.Fprintf(w, "已保存本機基準：%s\n", now().Format(time.DateOnly))
 		if len(r.Pending) > 0 {
 			fmt.Fprintf(w, "仍有 %d 項待決，下次會再列出\n", len(r.Pending))
 		}

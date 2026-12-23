@@ -15,6 +15,8 @@ import (
 	"strings"
 
 	"go.yaml.in/yaml/v3"
+
+	"milktea-munin/memory"
 )
 
 const formatVersion = 1
@@ -400,19 +402,10 @@ func (d *document) save() error {
 	return writeFile(d.path, out.Bytes())
 }
 
-// writeFile 先寫暫存檔再更名，中斷時保留原檔。
+// writeFile 建立所需目錄後，以不中斷原檔的方式寫入。
 func writeFile(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	temp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(temp.Name())
-	_, err = temp.Write(data)
-	if err := errors.Join(err, temp.Close()); err != nil {
-		return err
-	}
-	return os.Rename(temp.Name(), path)
+	return memory.WriteFileAtomic(path, data)
 }

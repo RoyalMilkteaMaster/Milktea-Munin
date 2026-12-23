@@ -84,7 +84,7 @@ func Backup(o Options) (*Report, error) {
 	}
 	runtimeRoot := o.Location.RuntimeRoot
 	var saved Settings
-	if err := memory.LocalSetting(runtimeRoot, settingsKey, &saved); err != nil {
+	if err := memory.ReadConfigKey(runtimeRoot, settingsKey, &saved); err != nil {
 		return nil, err
 	}
 	settings, l, err := chooseLists(dataRoot, saved, o.Mode, o.Profile)
@@ -140,7 +140,11 @@ func Backup(o Options) (*Report, error) {
 		}
 	}
 	if saved != settings {
-		if err := memory.SaveLocalSettings(runtimeRoot, map[string]any{settingsKey: settings}); err != nil {
+		err := memory.UpdateConfig(runtimeRoot, func(config map[string]json.RawMessage) (err error) {
+			config[settingsKey], err = json.Marshal(settings)
+			return err
+		})
+		if err != nil {
 			return nil, err
 		}
 	}

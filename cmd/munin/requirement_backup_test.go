@@ -31,9 +31,9 @@ func newMachine(t *testing.T, items ...environment.Item) *machine {
 func (m *machine) use() {
 	m.t.Helper()
 	useHome(m.t, m.home)
-	scan, now := scanEnvironment, currentTime
-	m.t.Cleanup(func() { scanEnvironment, currentTime = scan, now })
-	currentTime = func() time.Time { return time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC) }
+	scan, clock := scanEnvironment, now
+	m.t.Cleanup(func() { scanEnvironment, now = scan, clock })
+	now = func() time.Time { return time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC) }
 	scanEnvironment = func() environment.Inventory {
 		inventory := environment.Inventory{Items: slices.Clone(m.items)}
 		for _, source := range []string{"apt", "npm", "command", "git-config", "claude-mcp", "winget", "windows-app"} {
@@ -448,6 +448,21 @@ func TestBackupRespectsDataOwnershipAndMemory(t *testing.T) {
 	wantContains(t, memoryInit(t, exitOK), "已連接既有記憶庫："+m.path("agents-memory"))
 	m.backup(exitOK)
 	wantContains(t, m.read(".munin/config.json"), `"memory_enabled": true`, `"mode": "layered"`)
+}
+
+// 只啟用 Requirement 時已有記憶庫位置，記憶功能仍不得寫入，啟用 Memory 後才可使用。
+func TestRequirementAloneDoesNotOpenMemory(t *testing.T) {
+	m := newMachine(t, apt("ripgrep", "14.1.0"), apt("noise", "1.0"), winget("Synthetic.Editor", "Editor"))
+	m.apply(exitOK, firstDecisions)
+	project := newProject(t, m.path("甲"), "甲")
+	before := snapshot(t, m.home)
+	for _, command := range []string{"project-show", "project-update"} {
+		wantContains(t, munin(t, exitFailed, command, "--dir", project), "尚未啟用 Memory", "memory-init")
+	}
+	wantSame(t, before, snapshot(t, m.home))
+
+	memoryInit(t, exitOK)
+	munin(t, exitOK, "project-update", "--dir", project, "--summary", "甲簡介")
 }
 
 func mcp(name, env, source string) environment.Item {
