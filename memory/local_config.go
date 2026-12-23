@@ -11,13 +11,19 @@ import (
 
 // 本機設定 config.json 由各模組共用，各自使用自己的鍵。
 const (
-	configFile       = "config.json"
-	keyDataRoot      = "data_root"
-	keyMemoryEnabled = "memory_enabled"
+	configFile         = "config.json"
+	keyDataRoot        = "data_root"
+	keyMemoryEnabled   = "memory_enabled"
+	keyAccessLimits    = "access_limits"
+	keyEphemeralAccess = "ephemeral_access"
+	keyEphemeralDirs   = "ephemeral_dirs"
 )
 
 func readConfig(runtimeRoot string) (map[string]json.RawMessage, error) {
-	path := filepath.Join(runtimeRoot, configFile)
+	return readJSON(filepath.Join(runtimeRoot, configFile))
+}
+
+func readJSON(path string) (map[string]json.RawMessage, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return map[string]json.RawMessage{}, nil
@@ -25,11 +31,11 @@ func readConfig(runtimeRoot string) (map[string]json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	var config map[string]json.RawMessage
-	if err := json.Unmarshal(data, &config); err != nil || config == nil {
-		return nil, fmt.Errorf("本機設定 %s 無法解析，未變更：%v", path, err)
+	var content map[string]json.RawMessage
+	if err := json.Unmarshal(data, &content); err != nil || content == nil {
+		return nil, fmt.Errorf("設定 %s 無法解析，未變更：%v", path, err)
 	}
-	return config, nil
+	return content, nil
 }
 
 // ConnectedDataRoot 回傳本機已接入的記憶庫位置，尚未接入時為空字串。
@@ -60,12 +66,16 @@ func connect(runtimeRoot, dataRoot string) error {
 	}
 	config[keyDataRoot] = location
 	config[keyMemoryEnabled] = json.RawMessage("true")
-	data, err := json.MarshalIndent(config, "", "  ")
+	return writeJSON(filepath.Join(runtimeRoot, configFile), config)
+}
+
+// writeJSON 先寫暫存檔再更名，中斷時保留原內容。
+func writeJSON(path string, content map[string]json.RawMessage) error {
+	data, err := json.MarshalIndent(content, "", "  ")
 	if err != nil {
 		return err
 	}
-	// 先寫暫存檔再更名，中斷時保留原設定。
-	temp, err := os.CreateTemp(runtimeRoot, configFile+".*")
+	temp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
 	if err != nil {
 		return err
 	}
@@ -74,5 +84,5 @@ func connect(runtimeRoot, dataRoot string) error {
 	if err := errors.Join(err, temp.Close()); err != nil {
 		return err
 	}
-	return os.Rename(temp.Name(), filepath.Join(runtimeRoot, configFile))
+	return os.Rename(temp.Name(), path)
 }

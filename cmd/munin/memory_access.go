@@ -1,0 +1,154 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"milktea-munin/memory"
+)
+
+func init() {
+	commands["memory-access"] = command{"查看目前對話的記憶授權，或限制帳號、專案、環境與隨拋聊天", runMemoryAccess}
+}
+
+// contextFlags 登記平台提供的存取情境，讀寫記憶的命令共用同一組參數。
+// 工作目錄與隨拋標識直接取自環境，不接受參數，避免對話自行宣告。
+func contextFlags(flags *flag.FlagSet) *memory.Context {
+	c := &memory.Context{Ephemeral: os.Getenv(memory.EphemeralEnv)}
+	c.Dir, _ = os.Getwd() // 取不到時留空，由核心從嚴處理
+	flags.StringVar(&c.AI, "ai", "", "平台，例如 codex、claude")
+	flags.StringVar(&c.Account, "account", "", "平台接入時設定的帳號識別")
+	flags.StringVar(&c.Project, "project", "", "專案識別，確認不屬於任何專案時為 none")
+	flags.StringVar(&c.Environment, "environment", "", "環境識別，例如 wsl")
+	flags.StringVar(&c.Conversation, "conversation", "", "平台提供的對話識別")
+	return c
+}
+
+func runMemoryAccess(args []string, stdout, stderr io.Writer) int {
+	flags := flag.NewFlagSet("memory-access", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+	context := contextFlags(flags)
+	list := flags.Bool("list", false, "列出目前的授權設定")
+	confirm := flags.Bool("confirm", false, "使用者本人已確認放寬授權")
+	var changes []func(*memory.AccessSettings)
+	flags.Func("limit", "`對象=等級`，對象為 account:、project:、environment: 或 ai: 加識別，等級為 isolated、read-only 或 read-write，可重複", func(value string) error {
+		// 帳號識別可能含等號，以最後一個為準。
+		i := strings.LastIndex(value, "=")
+		if i < 0 {
+			return errors.New("格式為 對象=等級")
+		}
+		target := strings.TrimSpace(value[:i])
+		var level memory.Level
+		if err := level.UnmarshalText([]byte(value[i+1:])); err != nil {
+			return err
+		}
+		changes = append(changes, func(s *memory.AccessSettings) {
+			if level == memory.ReadWrite {
+				delete(s.Limits, target)
+			} else {
+				s.Limits[target] = level
+			}
+		})
+		return nil
+	})
+	flags.Func("ephemeral", "隨拋聊天的`等級`", func(value string) error {
+		var level memory.Level
+		if err := level.UnmarshalText([]byte(value)); err != nil {
+			return err
+		}
+		changes = append(changes, func(s *memory.AccessSettings) { s.Ephemeral = level })
+		return nil
+	})
+	editDir := func(edit func(dirs []string, dir string) []string) func(string) error {
+		return func(value string) error {
+			if value == "" || strings.HasPrefix(value, "~") {
+				return errors.New("請提供完整路徑")
+			}
+			dir, err := filepath.Abs(value)
+			changes = append(changes, func(s *memory.AccessSettings) { s.EphemeralDirs = edit(s.EphemeralDirs, dir) })
+			return err
+		}
+	}
+	without := func(dirs []string, dir string) []string {
+		return slices.DeleteFunc(slices.Clone(dirs), func(d string) bool { return d == dir })
+	}
+	flags.Func("ephemeral-dir", "把`目錄`內的對話都視為隨拋聊天，可重複", editDir(func(dirs []string, dir string) []string {
+		return append(without(dirs, dir), dir)
+	}))
+	flags.Func("remove-ephemeral-dir", "不再把`目錄`視為隨拋聊天", editDir(without))
+	if err := flags.Parse(args); err != nil {
+		return exitUsage
+	}
+	if flags.NArg() > 0 || (*confirm && len(changes) == 0) {
+		fmt.Fprintln(stderr, "--confirm 只能與變更授權的參數一起使用，其他參數見 munin memory-access -h")
+		return exitUsage
+	}
+
+	_, runtimeRoot, err := localRoots()
+	if err != nil {
+		fmt.Fprintln(stderr, "失敗：", err)
+		return exitFailed
+	}
+	if len(changes) > 0 {
+		if code := changeAccess(runtimeRoot, changes, *confirm, stdout, stderr); code != exitOK || !*list {
+			return code
+		}
+	}
+	if *list {
+		settings, err := memory.ReadAccessSettings(runtimeRoot)
+		if err != nil {
+			fmt.Fprintln(stderr, "失敗：", err)
+			return exitFailed
+		}
+		printAccessSettings(stdout, settings)
+		return exitOK
+	}
+	access, err := memory.OpenAccess(runtimeRoot, *context)
+	if err != nil {
+		fmt.Fprintln(stderr, "失敗：", err)
+		return exitFailed
+	}
+	fmt.Fprintf(stdout, "目前授權：%s\n", access.Level)
+	for _, gap := range access.Gaps {
+		fmt.Fprintf(stdout, "  - %s\n", gap)
+	}
+	return exitOK
+}
+
+func changeAccess(runtimeRoot string, changes []func(*memory.AccessSettings), confirmed bool, stdout, stderr io.Writer) int {
+	settings, err := memory.ReadAccessSettings(runtimeRoot)
+	if err == nil {
+		for _, change := range changes {
+			change(&settings)
+		}
+		err = memory.SaveAccessSettings(runtimeRoot, settings, confirmed)
+	}
+	var question *memory.NeedsConfirmation
+	if errors.As(err, &question) {
+		fmt.Fprintf(stdout, "需要確認，尚未變更任何資料\n%s\n本人確認後以相同參數加上 --confirm 執行。\n", question.Question)
+		return exitNeedsConfirm
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, "未變更授權：", err)
+		return exitFailed
+	}
+	fmt.Fprintln(stdout, "已更新這台電腦的授權設定，之後每次存取都會套用。")
+	fmt.Fprintln(stdout, "已送入既有對話的內容、Git 歷史與其他設備的副本不會因此收回。")
+	return exitOK
+}
+
+func printAccessSettings(w io.Writer, s memory.AccessSettings) {
+	fmt.Fprintln(w, "未列出的帳號、專案與環境可讀寫")
+	for _, target := range slices.Sorted(maps.Keys(s.Limits)) {
+		fmt.Fprintf(w, "  %s=%s\n", target, s.Limits[target])
+	}
+	fmt.Fprintf(w, "隨拋聊天：%s\n", s.Ephemeral)
+	fmt.Fprintf(w, "隨拋工作目錄：%s\n", listOrNone(s.EphemeralDirs))
+}
