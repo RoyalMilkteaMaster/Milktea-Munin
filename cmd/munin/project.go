@@ -114,7 +114,7 @@ func projectFailure(err error, p *memory.Project, stdout, stderr io.Writer) int 
 		fmt.Fprintf(stderr, "輸入不符，未變更：%v\n這次輸入沒有憑證時，它在既有概覽或當日摘要中：以新內容取代概覽的該欄位，或由使用者自行開啟檔案移除。\n", err)
 		return exitUsage
 	case errors.As(err, &invalid):
-		fmt.Fprintln(stderr, "輸入不符，未變更：", visible(err.Error(), true))
+		fmt.Fprintln(stderr, "輸入不符，未變更：", err)
 		return exitUsage
 	}
 	fmt.Fprintln(stderr, "失敗：", err)
@@ -130,7 +130,7 @@ func printProject(w io.Writer, p *memory.Project) {
 	if withheld == "" {
 		fmt.Fprintf(w, "專案：%s（%s）\n", p.Overview.Title, p.ID)
 	} else {
-		fmt.Fprintf(w, "專案：%s\n", visible(p.ID, true))
+		fmt.Fprintf(w, "專案：%s\n", p.ID)
 	}
 	if p.Root == "" {
 		fmt.Fprintln(w, "位置：此電腦找不到，在專案目錄執行 munin project-update 可重新連接")
@@ -138,7 +138,7 @@ func printProject(w io.Writer, p *memory.Project) {
 		fmt.Fprintf(w, "位置：%s\n", p.Root)
 	}
 	if withheld != "" {
-		fmt.Fprintf(w, "概覽：%s\n版本：%s\n%s\n", visible(p.Overview.Path, true), p.Overview.Version(), withheld)
+		fmt.Fprintf(w, "概覽：%s\n版本：%s\n%s\n", p.Overview.Path, p.Overview.Version(), withheld)
 		return
 	}
 	fmt.Fprintf(w, "概覽：%s\n版本：%s\n%s\n", p.Overview.Path, p.Overview.Version(), p.Overview.Body)

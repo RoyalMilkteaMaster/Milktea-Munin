@@ -63,6 +63,10 @@ func snapshot(t *testing.T, root string) map[string]string {
 			files[rel+"/"] = ""
 			return nil
 		}
+		if info, err := os.Stat(path); err == nil && info.IsDir() { // 連到目錄的連結
+			files[rel], err = os.Readlink(path)
+			return err
+		}
 		data, err := os.ReadFile(path)
 		files[rel] = string(data)
 		return err

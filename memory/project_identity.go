@@ -41,14 +41,11 @@ func (o Overview) Withheld() string {
 
 // label 是供使用者辨識的名稱與識別，含憑證的概覽不顯示名稱。
 func (o Overview) label() string {
-	title, id := o.Title, projectOf(o.Entry)
+	title := o.Title
 	if o.Withheld() != "" {
-		title = "（疑似含憑證，未顯示）"
+		title = Hidden
 	}
-	if explicitSecret(id, "") != nil {
-		id = "未顯示"
-	}
-	return title + "（" + id + "）"
+	return title + "（" + projectOf(o.Entry) + "）"
 }
 
 // Project 是一個路徑或工作樹的辨識結果。
@@ -135,7 +132,7 @@ func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
 			reason = "此位置先前屬於它，但 Git 紀錄已不同"
 		}
 		if reason != "" {
-			p.Candidates = append(p.Candidates, o.label()+"："+reason)
+			p.Candidates = append(p.Candidates, reason+"："+o.label())
 		}
 	}
 	if len(matches) == 1 {
@@ -143,7 +140,7 @@ func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
 		return p, nil
 	}
 	for _, path := range broken {
-		p.Candidates = append(p.Candidates, path+"：概覽註解無法解析，不能排除是同一專案")
+		p.Candidates = append(p.Candidates, "概覽註解無法解析，不能排除是同一專案："+path)
 	}
 	return p, nil
 }
@@ -422,7 +419,7 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 			return nil, nil, err
 		}
 		for _, file := range files {
-			if file.IsDir() || filepath.Ext(file.Name()) != ".md" {
+			if file.IsDir() || !strings.EqualFold(filepath.Ext(file.Name()), ".md") {
 				continue
 			}
 			path := filepath.Join(dir, file.Name())
@@ -434,7 +431,9 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 			if doc.Broken() {
 				broken = append(broken, path)
 			}
+			at, _ := fileAt(dataRoot, path)
 			for _, e := range doc.Entries() {
+				e.Kind = judge(at, e).Kind
 				if e.Kind == "overview" && projectOf(e) != "" {
 					overviews = append(overviews, Overview{e, path})
 				}

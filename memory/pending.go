@@ -97,7 +97,7 @@ func Decide(d Decision) (*WriteResult, error) {
 	}
 	next := current.Entry
 	next.Title, next.Body, next.Level, next.Reason = proposal.Title, proposal.Body, proposal.Level, proposal.Reason
-	next.Time, next.Exceptions = proposal.Time, proposal.Exceptions
+	next.Time, next.Exceptions, next.unclear = proposal.Time, proposal.Exceptions, proposal.unclear
 	next.Sources = mergeSources(mergeSources(next.Sources, proposal.Sources...), "user:"+d.Now.Format(time.DateOnly))
 	path := w.destination(next, current, d.Now)
 	if err := w.checkWrite(path, next, proposal); err != nil { // 本機限定的候選不能寫入可同步的現值
@@ -120,7 +120,7 @@ func (w *writer) currentOf(proposal StoredEntry) *StoredEntry {
 		return w.find(proposal.Entry, proposal.Path, w.isPrivate(proposal.Path), sameTopic)
 	}
 	i := slices.IndexFunc(w.entries, func(e StoredEntry) bool {
-		return e.ID == proposal.Replaces && e.Status == "active" && e.Kind == proposal.Kind && sameScope(e.Entry, proposal.Entry)
+		return e.ID == proposal.Replaces && !e.deep() && e.Kind == proposal.Kind && sameScope(e.Entry, proposal.Entry)
 	})
 	if i < 0 || w.access.Check(Read, Resource{Path: w.entries[i].Path, Scope: w.entries[i].Scope}) != nil {
 		return nil

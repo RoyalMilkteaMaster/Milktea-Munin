@@ -94,6 +94,9 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	if err := checkPrivatePath(dataRoot, target.Path); err != nil {
 		return p, false, err
 	}
+	if err := checkPlace(dataRoot, target.Path, target.Entry); err != nil {
+		return p, false, err
+	}
 
 	saveDaily := func() error { return nil }
 	if progressed {
@@ -202,7 +205,7 @@ func (u *ProjectUpdate) resolveProject(p *Project) error {
 
 // Question 說明歸屬不明的原因與可能的專案。
 func (p *Project) Question() string {
-	return fmt.Sprintf("無法確定 %s 屬於哪個專案，不按資料夾名稱自行合併。可能是：\n  - %s\n"+
+	return fmt.Sprintf("無法確定屬於哪個專案，不按資料夾名稱自行合併：%s\n可能是：\n  - %s\n"+
 		"使用者決定後執行 munin project-update，加上 --project <專案識別>（同一專案）或 --new（另一個專案）。",
 		p.Root, strings.Join(p.Candidates, "\n  - "))
 }
@@ -270,8 +273,13 @@ func prepareDaily(dataRoot, overview, id, title, progress string, now time.Time)
 		return nil, err
 	}
 	entry := Entry{ID: NewID("m-"), Title: title, Kind: "daily", Scope: []string{scopeProject + id}, Sources: []string{scopeProject + id}, Status: "active"}
-	for _, e := range ParseDocument(data).Entries() {
-		if e.Kind == "daily" && e.Status == "active" && len(e.Scope) == 1 && projectOf(e) == id {
+	doc, err := parseText(path, data)
+	if err != nil {
+		return nil, err
+	}
+	file, _ := fileAt(dataRoot, path)
+	for _, e := range doc.Entries() {
+		if e = judge(file, e); e.Kind == "daily" && !e.deep() && len(e.Scope) == 1 && projectOf(e) == id {
 			entry = e
 			break
 		}

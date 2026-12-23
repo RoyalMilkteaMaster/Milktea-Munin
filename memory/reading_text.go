@@ -77,17 +77,21 @@ func (r *ReadResult) header() string {
 		b.WriteString("- 缺口：" + gap + "\n")
 	}
 	if len(r.Items) == 0 && r.known == 0 && r.left == 0 {
+		found, applies := "沒有找到", "沒有"
+		if len(r.Gaps) > 0 { // 缺口內可能就有適用的內容，不能說成沒有
+			found, applies = "除上列缺口外，沒有找到其他", "除上列缺口外，沒有其他"
+		}
 		switch {
 		case r.cramped:
 			b.WriteString("額度不足，這次無法顯示內容。先處理列出的缺口，再以相同命令續讀。\n")
 		case r.continued:
 			b.WriteString("沒有可續讀的內容：可能已讀完、已改變，或專案、平台等參數與先前不同。請以關鍵詞重新查找。\n")
 		case r.stage == Lookup:
-			b.WriteString("沒有找到相符的有效記憶。不要推測過去的決定，需要時詢問使用者。\n")
+			b.WriteString(found + "相符的有效記憶。不要推測過去的決定，需要時詢問使用者。\n")
 		case r.stage == BeforeAction:
-			b.WriteString("沒有適用的紅燈、橘燈或相符的共同規則。\n")
+			b.WriteString(applies + "適用的紅燈、橘燈或相符的共同規則。\n")
 		default:
-			b.WriteString("沒有適用的背景。\n")
+			b.WriteString(applies + "適用的背景。\n")
 		}
 	}
 	return b.String()

@@ -7,6 +7,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"unicode"
 
 	"milktea-munin/memory"
 )
@@ -32,10 +33,10 @@ func parseFlags(flags *flag.FlagSet, args []string, stderr io.Writer) error {
 	return err
 }
 
-// visible 供輸出記憶內容、路徑與錯誤訊息使用，疑似含憑證時改為說明。
+// visible 在內容提到標示詞、尚待使用者確認時改為說明。明確的憑證另由 maskedOutput 統一遮蔽。
 func visible(text string, notSecret bool) string {
 	if memory.CheckSecret(text, notSecret) != nil {
-		return "（疑似含憑證，未顯示）"
+		return memory.Hidden
 	}
 	return text
 }
@@ -240,6 +241,13 @@ func printBothSides(w io.Writer, current, proposal *memory.StoredEntry, currentO
 		fmt.Fprintln(w, "使用者確認後，以相同參數加上 --confirm 執行。")
 		return
 	}
+	unsafe := func(c rune) bool {
+		return !unicode.IsLetter(c) && !unicode.IsDigit(c) && !strings.ContainsRune("-_.:", c)
+	}
+	if memory.CheckSecret(proposal.ID, false) != nil || strings.ContainsFunc(proposal.ID, unsafe) { // 手動改過的識別不能直接寫進命令
+		fmt.Fprintln(w, "識別疑似含憑證或含有特殊字元，無法以命令決定。請使用者自行開啟檔案，將識別改為其他不重複的文字，再執行 munin memory-pending。")
+		return
+	}
 	base := fmt.Sprintf("munin memory-pending --id %s --seen %s", proposal.ID, proposal.Version())
 	both := base
 	if current != nil {
@@ -258,7 +266,7 @@ func printEntry(w io.Writer, label string, e *memory.StoredEntry, notSecret bool
 	unclear = withheld == "" && memory.CheckSecret(all, notSecret) != nil
 	title := e.Title
 	if withheld != "" || unclear {
-		title = "（疑似含憑證，未顯示）"
+		title = memory.Hidden
 	}
 	fmt.Fprintf(w, "%s：%s（%s）\n", label, title, visible(e.Path, notSecret))
 	if e.ID != "" {

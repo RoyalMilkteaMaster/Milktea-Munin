@@ -36,7 +36,7 @@ func TestFixedCredentialsAreTheSameEverywhere(t *testing.T) {
 			wantLacks(t, out, text)
 		})
 	}
-	for _, text := range []string{"npm_config_cache", "hf_home", "glpat-", "sk-learn", "https://example.invalid/a@b", "task-management-overview"} {
+	for _, text := range []string{"npm_config_cache", "npm_config_userconfig", "HF_HUB_ENABLE_HF_TRANSFER", "hf_home", "glpat-", "sk-learn", "https://example.invalid/a@b", "task-management-overview"} {
 		t.Run(text, func(t *testing.T) {
 			apply(t, exitOK, text)
 			newMemory(t)
@@ -128,6 +128,37 @@ func TestReadingWithholdsExplicitCredentials(t *testing.T) {
 			out := munin(t, exitOK, append([]string{"memory-search"}, args...)...)
 			wantContains(t, out, "archive/x.md", "移除")
 			wantLacks(t, out, "hunter", "部署紀錄")
+		}
+	})
+
+	t.Run("封存、待確認與歷史內容沒有要求追溯時只計入筆數", func(t *testing.T) {
+		for name, text := range map[string]string{
+			"archive/x.md":     lesson(50, "red", "部署紀錄", `"global"`, "密碼：hunter"),
+			"history/x.md":     lesson(50, "red", "部署紀錄", `"global"`, "密碼：hunter"),
+			"lessons/red/x.md": strings.Replace(lesson(50, "red", "部署紀錄", `"global"`, "密碼：hunter"), `"active"`, `"archived"`, 1),
+			"lessons/red/y.md": strings.Replace(lesson(50, "red", "部署紀錄", `"global"`, "密碼：hunter"), `"active"`, `"pending"`, 1),
+			"archive/z.md":     lesson(50, "red", "部署紀錄", `"projct:p-x"`, "正文"), // 適用範圍無法辨識
+		} {
+			f := newReadFixture(t)
+			f.add(t, name, text)
+			out := munin(t, exitOK, "memory-search", "部署紀錄")
+			wantContains(t, out, "1 筆在封存、待確認或歷史索引中相符", "沒有找到相符的有效記憶")
+			wantLacks(t, out, "缺口", name, "m-0000000000000032", "必讀", ask, "hunter")
+			out = munin(t, exitOK, "memory-search", "--deep", "部署紀錄") // 追溯時說明缺口，但不是現在的必要規則
+			wantContains(t, out, "缺口", "未提供", "除上列缺口外")
+			wantLacks(t, out, "必讀", ask, "hunter")
+		}
+	})
+
+	t.Run("有缺口時不說沒有適用的規則", func(t *testing.T) {
+		newMemory(t)
+		library := os.Getenv("HOME") + "/agents-memory"
+		write(t, library+"/lessons/red/x.md", lesson(50, "red", "部署", `"global"`, "密碼：hunter"))
+		os.Remove(library + "/PREFERENCES.md")
+		for _, args := range commands {
+			out := munin(t, exitOK, args...)
+			wantContains(t, out, "必讀的紅燈教訓未提供", ask, "除上列缺口外，沒有")
+			wantLacks(t, out, "\n沒有適用", "\n沒有找到")
 		}
 	})
 

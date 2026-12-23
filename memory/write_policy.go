@@ -80,6 +80,8 @@ func (p WritePolicy) question(r WriteRequest, old *StoredEntry, next Entry) stri
 	switch {
 	case r.Confirmed:
 		return ""
+	case old != nil && old.unclear == unclearLevel:
+		return "這筆的等級無法辨識，可能是重大禁止（紅燈），變更須由使用者本人確認"
 	case next.Level == "red" || old != nil && old.Level == "red":
 		return "新增或變更重大禁止（紅燈）須由使用者本人確認"
 	case r.Basis == Requested:

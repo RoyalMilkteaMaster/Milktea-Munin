@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // ErrVersionChanged 表示條目在讀取後已被修改、新增或移除，寫入未執行。
@@ -42,6 +43,9 @@ type Entry struct {
 
 	extra map[string]json.RawMessage // 不認得的欄位，改寫時保留
 	raw   string
+
+	past    bool   // 位於歷史目錄，由 judge 判定
+	unclear string // judge 無法辨識的欄位
 }
 
 // Version 回傳讀取當時的版本，之後修改欄位不影響結果。不是由檔案讀出的條目為空字串。
@@ -213,6 +217,9 @@ func (d *Document) Remove(id string) {
 // markdown 產生條目文字，並確認重新讀取後仍是同一筆且不影響後面的內容。
 // 所有條目寫入都經過這裡，因此在此拒絕明確的憑證，寫入功能不需各自檢查。待確認的情況由各命令詢問。
 func (e Entry) markdown() (string, error) {
+	if !utf8.ValidString(e.Title + e.Body) { // 會讓整個檔案無法讀取
+		return "", errors.New("標題或正文不是有效的 UTF-8 文字")
+	}
 	if e.Scope == nil {
 		e.Scope = []string{}
 	}
@@ -264,6 +271,9 @@ func lockLibrary(runtimeRoot string) (unlock func(), err error) {
 }
 
 func saveEntry(dataRoot, path, seen string, e Entry) error {
+	if err := checkPlace(dataRoot, path, e); err != nil {
+		return err
+	}
 	return editDocument(dataRoot, path, func(doc *Document) error {
 		current := ""
 		for _, existing := range doc.Entries() {
@@ -287,7 +297,10 @@ func editDocument(dataRoot, path string, edit func(*Document) error) error {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	doc := ParseDocument(data)
+	doc, err := parseText(path, data)
+	if err != nil {
+		return err
+	}
 	if err := edit(doc); err != nil {
 		return err
 	}

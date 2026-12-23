@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -209,7 +210,7 @@ func (w *writer) correct(r WriteRequest, policy WritePolicy, words string) (*Wri
 	if r.Private && !w.isPrivate(target.Path) {
 		return nil, InvalidInput("更正不會搬移條目。這筆位於可同步的位置，不能以 --private 改為本機限定")
 	}
-	if !sameContent(target.Entry, next) {
+	if !sameContent(target.Entry, next) || target.unclear != "" { // 即使內容相同，也要把判定結果寫回檔案
 		next.Sources = mergeSources(next.Sources, r.defaultSource())
 	} else if len(next.Sources) == len(target.Sources) {
 		return w.unchanged(target), nil
@@ -305,61 +306,56 @@ func openWriter(runtimeRoot string, c Context) (w *writer, unlock func(), err er
 	return w, unlock, nil
 }
 
-// loadEntries 讀取記憶庫的所有條目，broken 是含有無法解析註解，或經連結指向不供讀取的位置而未讀取的檔案。
-// 哪些位置算記憶、哪些已封存，與 ReadMemory 一致，否則會以對話讀不到的內容當成現值。
+// loadEntries 讀取記憶庫的所有條目，broken 是未能讀取或含有無法解析註解的檔案。
+// 列舉的檔案與每一筆的判定都與 ReadMemory 相同，否則會以對話讀不到的內容當成現值。
 // shortcut: 每次寫入都讀取整個記憶庫，條目多到寫入變慢時再加上可重建的索引。
 func loadEntries(dataRoot string) (entries []StoredEntry, broken []string, err error) {
-	root := realPath(dataRoot) // WalkDir 不進入本身是連結的起點
-	seen := map[string]bool{}
-	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+	files, unreadable, broken := markdownFiles(dataRoot)
+	for _, name := range unreadable {
+		// 失效的連結沒有內容。其他情況可能藏有同主題的現值，不能繼續。
+		if info, err := os.Lstat(filepath.Join(dataRoot, filepath.FromSlash(name))); err != nil || name == "" || info.Mode()&fs.ModeSymlink == 0 {
+			return nil, nil, errors.New("無法讀取，不能確認既有內容：" + cmp.Or(name, dataRoot))
+		}
+		broken = append(broken, name)
+	}
+	names := map[string][]markdown{} // 同一個檔案可由連結以多個名稱讀到
+	var order []string
+	for _, f := range files {
+		if names[f.real] == nil {
+			order = append(order, f.real)
+		}
+		names[f.real] = append(names[f.real], f)
+	}
+	for _, real := range order {
+		path := names[real][0].name
+		if slices.Contains(names[real], markdown{real, real}) {
+			path = real
+		}
+		data, err := os.ReadFile(filepath.Join(dataRoot, filepath.FromSlash(path)))
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
-		rel, err := filepath.Rel(root, path)
-		switch {
-		case err != nil:
-			return err
-		case d.IsDir() && neverRead(filepath.ToSlash(rel)):
-			return filepath.SkipDir
-		case d.IsDir() || !strings.EqualFold(filepath.Ext(path), ".md") || neverRead(filepath.ToSlash(rel)):
-			return nil
+		doc, err := parseText(path, data)
+		if err != nil || doc.Broken() {
+			broken = append(broken, path)
 		}
-		if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
-			return nil // 失效的連結，或連到目錄的連結
-		}
-		real, ok := insideLibrary(root, path)
-		if !ok {
-			broken = append(broken, rel)
-			return nil
-		}
-		if seen[real] || retired(rel) && !retired(real) {
-			return nil // 已由另一個路徑讀過，或封存目錄內指向有效檔案的連結，原檔會另外讀到
-		}
-		seen[real] = true
-		data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(real))) // 讀取核對過的實際位置
 		if err != nil {
-			return err
+			continue
 		}
-		doc := ParseDocument(data)
-		if doc.Broken() {
-			broken = append(broken, rel)
-		}
-		for _, e := range doc.Entries() {
-			e.Kind, e.Level, e.Status = foldTag(e.Kind), foldTag(e.Level), foldTag(e.Status)
-			if retired(real) {
-				e.Status = "archived"
+		for _, entry := range doc.Entries() {
+			e := judge(names[real][0], entry)
+			for _, f := range names[real][1:] {
+				if other := judge(f, entry); other.strictness() > e.strictness() {
+					e = other
+				}
 			}
-			entries = append(entries, StoredEntry{e, rel})
+			if e.past {
+				e.Status = "archived" // 對寫入而言，歷史目錄內的條目與封存相同
+			}
+			entries = append(entries, StoredEntry{e, filepath.FromSlash(path)})
 		}
-		return nil
-	})
-	return entries, broken, err
-}
-
-// retired 表示位置在 archive/ 或 history/，其中的條目不是現值。
-func retired(rel string) bool {
-	place := locate(filepath.ToSlash(rel))
-	return place.Status == "archived" || place.Kind == "history"
+	}
+	return entries, broken, nil
 }
 
 // byID 找出使用中的條目。
@@ -376,7 +372,7 @@ func (w *writer) byID(id string) (*StoredEntry, error) {
 	}
 	switch {
 	case found == nil && len(w.broken) > 0:
-		return nil, InvalidInput(fmt.Sprintf("找不到條目 %s。下列檔案含無法解析的註解，或經連結指向記憶庫以外等不供讀取的位置，請先檢查：%s", id, strings.Join(w.broken, "、")))
+		return nil, InvalidInput(fmt.Sprintf("找不到條目 %s。下列檔案含無法解析的註解、不是 UTF-8 文字，或經連結指向記憶庫以外等不供讀取的位置，請先檢查：%s", id, strings.Join(w.broken, "、")))
 	case found == nil:
 		return nil, InvalidInput(fmt.Sprintf("找不到條目 %s，可能已被移除。要重新保存請省略識別", id))
 	}
@@ -387,7 +383,7 @@ func (w *writer) byID(id string) (*StoredEntry, error) {
 func (w *writer) find(next Entry, path string, private bool, match func(existing, next StoredEntry) bool) *StoredEntry {
 	at := StoredEntry{next, path}
 	for i, e := range w.entries {
-		if e.Status == "active" && e.Kind == next.Kind && e.ID != next.ID && w.isPrivate(e.Path) == private &&
+		if !e.deep() && e.Kind == next.Kind && e.ID != next.ID && w.isPrivate(e.Path) == private &&
 			e.day() == at.day() && match(e, at) &&
 			w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
 			return &w.entries[i]
@@ -550,14 +546,14 @@ func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResul
 		}
 		return nil
 	}
-	settle := func(doc *Document) error {
+	settle := func(path string, doc *Document) {
+		place, _ := fileAt(w.dataRoot, filepath.Join(w.dataRoot, path))
 		for _, e := range doc.Entries() {
-			if e.Status == "pending" && e.ID != next.ID && sameContent(e, next) && sameTopic(StoredEntry{e, path}, StoredEntry{next, path}) &&
+			if e = judge(place, e); e.Status == "pending" && e.ID != next.ID && sameContent(e, next) && sameTopic(StoredEntry{e, path}, StoredEntry{next, path}) &&
 				(e.Replaces == "" || e.Replaces == next.ID) && len(missingSources(next.Sources, e.Sources)) == 0 {
 				doc.Remove(e.ID)
 			}
 		}
-		return nil
 	}
 	remove := func(doc *Document) error { doc.Remove(next.ID); return nil }
 
@@ -570,7 +566,7 @@ func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResul
 			return err
 		}
 		if !moved {
-			settle(doc)
+			settle(path, doc)
 		}
 		return doc.Put(next)
 	}, next.ID)
@@ -583,14 +579,14 @@ func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResul
 			if err := expect(doc, seen); err != nil {
 				return err
 			}
-			settle(doc)
+			settle(target.Path, doc)
 			return remove(doc)
 		}, "")
 		if err != nil {
 			_, undo := w.edit(path, remove, "") // 不留下兩筆相同識別
 			return nil, errors.Join(err, undo)
 		}
-		if _, err := w.edit(path, settle, ""); err != nil {
+		if _, err := w.edit(path, func(doc *Document) error { settle(path, doc); return nil }, ""); err != nil {
 			result.Notes = append(result.Notes, "已保存，但內容相同的待確認項未能移除，請稍後捨棄")
 		}
 	}
@@ -733,10 +729,14 @@ func normalizeScope(e *Entry) error {
 func (r *WriteRequest) applyTo(target Entry) (Entry, error) {
 	e, next := r.Entry, target
 	switch {
+	case target.unclear == unclearStatus:
+		return next, InvalidInput(target.unresolved())
 	case target.Status == "pending":
 		return next, InvalidInput("這是待確認的內容，請使用 munin memory-pending 決定")
-	case target.Status != "active":
+	case target.deep():
 		return next, InvalidInput("這筆已不是使用中的內容，未更正")
+	case target.unclear == unclearKind:
+		return next, InvalidInput(target.unresolved())
 	case !slices.Contains(entryKinds, target.Kind):
 		return next, InvalidInput("這種條目由其他功能維護，專案概覽請使用 munin project-update")
 	case e.Kind != "" && e.Kind != target.Kind:
@@ -810,8 +810,11 @@ func (e Entry) plain() string {
 }
 
 // checkContent 是保存任何內容前的共同檢查，候選與手動改過的候選也要經過。
-// 拒絕會破壞檔案結構的內容與憑證，並避免把這台電腦的路徑寫進可同步的檔案。
+// 拒絕會破壞檔案結構的內容、憑證與讀不到的位置，並避免把這台電腦的路徑寫進可同步的檔案。
 func (w *writer) checkContent(e Entry, path string) error {
+	if reason := e.unresolved(); reason != "" {
+		return InvalidInput(reason)
+	}
 	text, err := e.markdown() // 檢查實際會寫入的全文，包含不認得的欄位
 	var secret *SecretError
 	if errors.As(err, &secret) {
@@ -822,6 +825,9 @@ func (w *writer) checkContent(e Entry, path string) error {
 	}
 	raw := e.plain()
 	if err := CheckSecret(raw+"\n"+text, w.notSecret); err != nil {
+		return err
+	}
+	if err := checkPlace(w.dataRoot, filepath.Join(w.dataRoot, path), e); err != nil {
 		return err
 	}
 	if w.isPrivate(path) {

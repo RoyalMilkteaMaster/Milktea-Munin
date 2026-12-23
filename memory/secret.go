@@ -4,8 +4,10 @@ import (
 	"fmt"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // 憑證規則的完整定義與不涵蓋的情況見 docs/memory-write.md。結果只有兩種：
@@ -41,9 +43,9 @@ const (
 const rewordAdvice = "若是憑證請移除。若只是說明文字，請拿掉標示詞後面的冒號、等號、箭頭，或「是、為、is」等連接詞，再執行一次"
 
 // fixedCredential 是不需標示詞就能認出的格式，記憶與可攜需求共用這一份。
-// npm_ 與 hf_ 後面要求較長，避免誤判 npm_config_cache 這類設定名稱。
+// npm_ 與 hf_ 後面只有連續英數字，npm_config_userconfig 與 HF_HUB_ENABLE_HF_TRANSFER 這類設定名稱不算。
 var fixedCredential = regexp.MustCompile(`(?i)-----BEGIN|://[^/\s@]+:[^/\s@]*@|\beyJ[\w-]{10,}\.` +
-	`|\b(?:(?:gh[pousr]_|github_pat_|glpat-|xox[abeprs]-|sk-|AKIA|AIza)[\w-]{12,}|(?:npm_|hf_)[\w-]{16,})` +
+	`|\b(?:(?:gh[pousr]_|github_pat_|glpat-|xox[abeprs]-|sk-|AKIA|AIza)[\w-]{12,}|(?:npm_|hf_)[A-Za-z0-9]{16,})` +
 	`|bearer(?:\s+|` + closing + `(?:` + assign + `|is|are|was|是|為|为)` + opening + `)(?:\S*\d|[A-Za-z0-9._~+/=-]{16,})`)
 
 // HasFixedCredential 表示文字含固定格式的憑證，不含只靠標示詞判斷的情況。
@@ -98,6 +100,53 @@ func explicitSecret(text, next string) *SecretError {
 		}
 	}
 	return nil
+}
+
+// Hidden 取代不能輸出的文字。
+const Hidden = "（疑似含憑證，未顯示）"
+
+// MaskSecrets 遮蔽文字中一律拒絕的憑證，其他內容不變。這是輸出前的共同出口，不需要知道文字由哪些欄位組成。
+// 值可能在標示詞的下一行，因此以全文比對，遮蔽相符內容經過的每一行。該行在相符處以前的最後一個「：」以前保留，
+// 使用者才知道是哪一項。
+func MaskSecrets(text string) string {
+	normal := normalizeWidth(text) // 換行不變，因此行數與原文相同
+	var starts []int               // 各行在 normal 中的起點
+	for i, line := 0, ""; i <= len(normal); i += len(line) + 1 {
+		starts = append(starts, i)
+		line, _, _ = strings.Cut(normal[i:], "\n")
+	}
+	hits := map[int]int{} // 行號對應該行最先相符的位置
+	for _, e := range explicit {
+		for from := 0; from < len(normal); {
+			at := e.pattern.FindStringIndex(normal[from:])
+			if at == nil {
+				break
+			}
+			begin, end := from+at[0], from+at[1]
+			for i := sort.SearchInts(starts, begin+1) - 1; i < len(starts) && starts[i] < end; i++ {
+				column := max(0, begin-starts[i])
+				if old, ok := hits[i]; !ok || column < old {
+					hits[i] = column
+				}
+			}
+			_, size := utf8.DecodeRuneInString(normal[begin:])
+			from = begin + size // 相符的範圍內可能還有另一個標示詞，值在更後面
+		}
+	}
+	lines := strings.Split(text, "\n")
+	for i, column := range hits {
+		keep, width := 0, 0
+		for at, c := range lines[i] {
+			if width += len(normalizeWidth(string(c))); width > column {
+				break
+			}
+			if c == '：' {
+				keep = at + len("：")
+			}
+		}
+		lines[i] = lines[i][:keep] + Hidden
+	}
+	return strings.Join(lines, "\n")
 }
 
 // Withheld 是不能輸出這筆內容的原因，可以輸出時為空字串。所有輸出條目內容的功能都以此判斷，不引用標題與正文。
