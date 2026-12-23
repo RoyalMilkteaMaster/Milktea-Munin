@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -467,7 +468,11 @@ func TestLongEntriesAreReadInFullWithoutOpeningTheFile(t *testing.T) {
 
 	// 沒有換行的長內容同樣能讀完。
 	f.add(t, "decisions/one.md", item(215, "單行", "rule", inA, "active", "", "單行開頭"+strings.Repeat("文", 1500)+"單行結尾"))
-	wantContains(t, readToEnd(t, munin(t, exitOK, "memory-search", "單行")), "單行開頭", "單行結尾")
+	all := readToEnd(t, munin(t, exitOK, "memory-search", "單行"))
+	wantContains(t, all, "單行開頭", "已到結尾")
+	if n := strings.Count(all, "文"); n != 1500 { // 片段可能切在任何字之間，以字數確認沒有遺漏或重複
+		t.Errorf("讀到 %d 字，應為 1500", n)
+	}
 }
 
 func TestOversizedCautionLessonCanBeReadInFull(t *testing.T) {
@@ -557,4 +562,208 @@ func TestManyBackgroundCandidatesStayFast(t *testing.T) {
 	if large > 40*small && large > time.Second {
 		t.Errorf("1,000 筆 %v，10,000 筆 %v", small, large)
 	}
+}
+
+// 續讀與一般查找套用同一套限制：同一筆內容在查找中看不到，照先前的續讀命令也看不到。
+func TestContinuingFollowsTheSameLimitsAsSearching(t *testing.T) {
+	const text = "試驗正文"
+	start := filepath.Join("decisions", "item.md")
+	for name, c := range map[string]struct {
+		scope, status string
+		to            string   // 取得續讀命令後移到這裡
+		limit         bool     // 取得續讀命令後隔離甲專案，改在乙讀取
+		context       []string // 之後讀取時的情境參數
+		plain, deep   bool     // 一般與 --deep 是否應提供
+	}{
+		"未變更":     {scope: "global", plain: true, deep: true},
+		"移入歷史":    {scope: "global", to: "history/item.md", deep: true},
+		"移入封存":    {scope: "global", to: "archive/item.md", deep: true},
+		"移入本機歷史":  {scope: "global", to: "private/history/item.md", deep: true},
+		"移入本機封存":  {scope: "global", to: "private/archive/item.md", deep: true},
+		"移入本機限定":  {scope: "global", to: "private/decisions/item.md", plain: true, deep: true},
+		"移入不供讀取":  {scope: "global", to: ".trash/item.md"},
+		"移入乙的概覽":  {scope: "global", to: "project-overviews/乙.md"},
+		"待確認":     {scope: "global", status: "pending", deep: true},
+		"已封存":     {scope: "global", status: "archived", deep: true},
+		"隔離":      {scope: "甲", limit: true},
+		"隔離的本機限定": {scope: "甲", limit: true, to: "private/decisions/item.md"},
+		"其他平台":    {scope: "ai:codex", context: []string{"--ai", "claude"}},
+		"其他領域":    {scope: "domain:web", context: []string{"--domain", "video"}},
+		"不屬於任何專案": {scope: "global", context: []string{"--project", "none"}, plain: true, deep: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReadFixture(t)
+			scope, status := c.scope, c.status
+			if scope == "甲" {
+				scope = "project:" + f.idA
+			}
+			if status == "" {
+				status = "active"
+			}
+			f.add(t, start, item(300, "試驗決策", "decision", `"`+scope+`"`, status, "", strings.Join(numbered(text, 120), "\n")))
+			first := munin(t, exitOK, "memory-search", "--deep", "試驗決策")
+			next := continuation.FindStringSubmatch(first)
+			if next == nil {
+				t.Fatalf("沒有續讀命令：\n%s", first)
+			}
+			if c.to != "" {
+				to := filepath.Join(f.library, filepath.FromSlash(c.to))
+				if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(filepath.Join(f.library, start), to); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if c.limit {
+				memoryAccess(t, exitOK, "--limit", scope+"=isolated")
+				munin(t, exitFailed, "memory-search", "--continue", next[1])
+				t.Chdir(f.b)
+			}
+			for _, mode := range []struct {
+				flags []string
+				want  bool
+			}{{nil, c.plain}, {[]string{"--deep"}, c.deep}} {
+				args := slices.Concat([]string{"memory-search"}, c.context, mode.flags)
+				for _, out := range []string{
+					munin(t, exitOK, append(slices.Clone(args), "試驗決策")...),
+					munin(t, exitOK, append(slices.Clone(args), "--continue", next[1])...),
+				} {
+					if strings.Contains(out, text) != mode.want {
+						t.Errorf("%v 是否提供正文應為 %v：\n%s", args, mode.want, out)
+					}
+					// 需要 --deep 的內容，續讀命令也要帶上，照抄才能讀完。
+					if mode.want && strings.Contains(out, "memory-search --deep --continue") == c.plain {
+						t.Errorf("續讀命令的 --deep 應為 %v：\n%s", !c.plain, out)
+					}
+				}
+			}
+			if c.deep && !c.plain {
+				wantContains(t, munin(t, exitOK, "memory-search", "--continue", next[1]), "需要追溯時加上 --deep", "重新查找")
+			}
+		})
+	}
+}
+
+// 歷史目錄連到有效教訓時，不可讓教訓本身從一般查找消失。
+func TestHistoryCopyDoesNotHideTheActiveEntry(t *testing.T) {
+	f := newReadFixture(t)
+	f.add(t, "lessons/red/copy.md", lesson(310, "red", "共用紅燈", `"global"`, "共用紅燈正文"))
+	data, _ := os.ReadFile(filepath.Join(f.library, "lessons", "red", "copy.md"))
+	write(t, filepath.Join(f.library, "history", "copy.md"), string(data))
+	wantContains(t, munin(t, exitOK, "memory-search", "共用紅燈"), "共用紅燈正文", "檔案 lessons/red/copy.md")
+	if out := munin(t, exitOK, "memory-search", "--deep", "共用紅燈"); strings.Count(out, "共用紅燈正文") != 1 {
+		t.Errorf("同一筆重複提供：\n%s", out)
+	}
+}
+
+func TestContinuingExplainsWhyNothingIsShown(t *testing.T) {
+	f := newReadFixture(t)
+	f.add(t, "decisions/item.md", item(320, "試驗決策", "decision", `"project:`+f.idA+`"`, "active", "", strings.Join(numbered("試驗正文", 120), "\n")))
+	t.Chdir(f.home)
+	out := munin(t, exitOK, "memory-search", "--project", f.idA, "試驗決策")
+	wantContains(t, out, "沿用相同參數")
+	next := continuation.FindStringSubmatch(out)[1]
+	wantContains(t, munin(t, exitOK, "memory-search", "--continue", next), "參數與先前不同")
+	wantContains(t, munin(t, exitOK, "memory-search", "--project", f.idA, "--continue", next), "試驗正文")
+
+	for i := range 40 {
+		write(t, filepath.Join(f.library, "decisions", fmt.Sprintf("broken%d.md", i)), "## 壞\n<!-- munin {\"id\": -->\n")
+	}
+	out = munin(t, exitOK, "memory-search", "--project", f.idA, "--continue", next)
+	wantContains(t, out, "額度不足", "先處理")
+	wantLacks(t, out, "已讀完")
+}
+
+// 使用者確認並存後，本機限定的內容在這台電腦優先。可同步那筆日期較新，確認不是靠日期排序得到結果。
+func TestPrivateContentWinsOnTheSameTopic(t *testing.T) {
+	const winner, loser, mark = "本機值四格", "可同步值兩格", "同主題以本機限定的內容優先"
+	red := `,"level":"red","time":"2026-02-02"`
+	orange := `,"level":"orange","time":"2026-02-02"`
+	for name, c := range map[string]struct {
+		file, kind, scope, extra string
+		command                  []string
+	}{
+		"全域偏好": {"PREFERENCES.md", "preference", "global", "", []string{"memory-read"}},
+		"專案偏好": {"preferences/a.md", "preference", "甲", "", []string{"memory-read"}},
+		"共同規則": {"RULES.md", "rule", "甲", "", []string{"memory-read"}},
+		"專案橘燈": {"lessons/orange/a.md", "lesson", "甲", orange, []string{"memory-check"}},
+		"操作規則": {"RULES.md", "rule", "global", "", []string{"memory-check", "縮排"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReadFixture(t)
+			scope := `"` + strings.Replace(c.scope, "甲", "project:"+f.idA, 1) + `"`
+			shared := strings.Replace(item(400, "縮排", c.kind, scope, "active", c.extra, loser), "2026-01-05", "2026-03-03", 1)
+			f.add(t, c.file, shared)
+			f.add(t, "private/"+c.file, item(401, " 縮排", c.kind, scope, "active", strings.Replace(c.extra, "02-02", "01-01", 1), winner))
+			before := snapshot(t, f.library)
+			out := munin(t, exitOK, c.command...)
+			wantContains(t, out, winner, "本機限定")
+			wantLacks(t, out, loser)
+
+			// 查找可追溯兩筆，本機限定在前。關鍵詞只出現在可同步那筆時也一樣。
+			for _, term := range []string{"縮排", loser} {
+				out = munin(t, exitOK, "memory-search", "--budget", "1000", term)
+				wantContains(t, out, winner, loser, mark)
+				if strings.Index(out, winner) > strings.Index(out, loser) {
+					t.Errorf("本機限定應在前：\n%s", out)
+				}
+			}
+			// 只看到可同步那筆時仍要標示。
+			known := versionID.FindString(out)
+			out = munin(t, exitOK, "memory-search", "--known", known, "縮排")
+			wantContains(t, out, loser, mark)
+			wantLacks(t, out, winner)
+			wantSame(t, before, snapshot(t, f.library))
+
+			// 授權不因此放寬。
+			if c.scope == "甲" {
+				memoryAccess(t, exitOK, "--limit", "project:"+f.idA+"=isolated")
+				t.Chdir(f.b)
+				for _, args := range [][]string{c.command, {"memory-search", "--deep", "縮排"}} {
+					wantLacks(t, munin(t, exitOK, args...), winner, loser, mark)
+				}
+			}
+			memoryAccess(t, exitOK, "--limit", "account:codex/x=isolated")
+			for _, args := range [][]string{append(slices.Clone(c.command[:1]), "--account", "codex/x"), {"memory-search", "--account", "codex/x", "縮排"}} {
+				wantLacks(t, munin(t, exitFailed, args...), winner, loser, mark)
+			}
+		})
+	}
+
+	t.Run("可同步的紅燈仍然必讀", func(t *testing.T) {
+		f := newReadFixture(t)
+		f.add(t, "lessons/red/a.md", item(410, "縮排", "lesson", `"global"`, "active", red, loser))
+		f.add(t, "private/lessons/orange/a.md", item(411, "縮排", "lesson", `"global"`, "active", orange, winner))
+		for _, name := range []string{"memory-read", "memory-check"} {
+			wantContains(t, munin(t, exitOK, name, "--budget", "1000"), winner, loser, mark)
+		}
+	})
+
+	t.Run("不是同一主題或無效時不取代", func(t *testing.T) {
+		f := newReadFixture(t)
+		add := func(id int, title, scope, status string) {
+			f.add(t, "PREFERENCES.md", item(id, title, "preference", `"global"`, "active", "", "可同步"+title))
+			f.add(t, "private/PREFERENCES.md", item(id+1, title, "preference", `"`+scope+`"`, status, "", "本機"+title))
+		}
+		add(420, "範圍不同", "project:"+f.idA, "active")
+		add(422, "待確認", "global", "pending")
+		add(424, "已封存", "global", "archived")
+		add(426, "別的專案", "project:"+f.idB, "active")
+		f.add(t, "PREFERENCES.md", item(428, "歷史副本", "preference", `"global"`, "active", "", "可同步歷史副本"))
+		f.add(t, "private/history/a.md", item(429, "歷史副本", "preference", `"global"`, "active", "", "本機歷史副本"))
+		out := munin(t, exitOK, "memory-read", "--budget", "2000")
+		wantContains(t, out, "可同步範圍不同", "本機範圍不同", "可同步待確認", "可同步已封存", "可同步別的專案", "可同步歷史副本")
+		wantLacks(t, out, "本機待確認", "本機已封存", "本機別的專案", "本機歷史副本", mark)
+
+		// 手寫檔案的標題只是分類，不當成同一主題。
+		write(t, filepath.Join(f.library, "PREFERENCES.md"), "# 長期偏好\n可同步手寫\n")
+		write(t, filepath.Join(f.library, "private", "PREFERENCES.md"), "# 長期偏好\n本機手寫\n")
+		wantContains(t, munin(t, exitOK, "memory-read"), "可同步手寫", "本機手寫", "本機限定")
+
+		// 每日摘要只與同一天比較。
+		f.add(t, "daily/2026-01-05.md", item(430, "進度", "daily", `"global"`, "active", "", "可同步進度"))
+		f.add(t, "private/daily/2026-01-06.md", item(431, "進度", "daily", `"global"`, "active", "", "本機進度"))
+		wantLacks(t, munin(t, exitOK, "memory-search", "進度"), mark)
+	})
 }

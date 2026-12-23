@@ -50,7 +50,11 @@ type Found struct {
 	hits    int
 	inTitle bool
 	past    bool // 位於 history/
-	unsure  bool // 缺少領域、平台、帳號或環境，無法確認是否適用
+	fits    int  // 適用程度，見 match
+
+	local      bool // 本機限定
+	superseded bool // 可同步的內容，本機限定位置另有同主題的有效內容
+	leads      bool // 本機限定的內容，取代了初載會提供正文的同主題內容
 
 	start, next, length int // 節錄的起點、續讀位置與正文總長
 }
@@ -66,7 +70,7 @@ type ReadResult struct {
 	stage                  ReadStage
 	dataRoot               string
 	known, partial, hidden int
-	continued              bool
+	continued, cramped     bool    // 續讀，以及續讀時額度放不下
 	left                   int     // 還沒供應的筆數
 	first                  []Found // 其中最優先的幾筆，供列出標題
 }
@@ -118,9 +122,8 @@ func identify(runtimeRoot, dir string) string {
 
 // collect 讀取全部 Markdown，只留下已授權、適用且符合這次讀取時機的內容。
 func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Found {
-	var found []Found
+	var all, found []Found
 	withheld, otherDomain := 0, 0
-	seen := map[string]bool{}
 	hidesProjects := slices.ContainsFunc(limitKinds, func(kind string) bool { return access.settings.limitOf(kind, "") == Isolated })
 	problem := func(name, reason string) {
 		if dir := path.Dir(name); hidesProjects && dir != "." {
@@ -210,21 +213,30 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				e.Level = place.Level
 			}
 
-			f := Found{Entry: e, Path: name, past: past, unsure: fits == matchUnknown}
+			f := Found{Entry: e, Path: name, past: past, fits: fits, local: namedPrivate(name) || namedPrivate(file.real)}
 			f.countHits(terms)
-			if !f.wanted(q) {
-				continue
-			}
-			if fits == matchHidden {
-				withheld++
-				r.RulesMissing = r.RulesMissing || e.Kind == "rule" || e.Level == "red" || e.Level == "orange"
-				continue
-			}
-			// 同一筆可能經連結讀到兩次。
-			if key := e.ID + "\n" + e.Kind + e.Level + e.Status + f.Version(); !seen[key] {
-				seen[key] = true
-				found = append(found, f)
-			}
+			all = append(all, f)
+		}
+	}
+	preferLocal(all, q)
+	seen := map[string]int{}
+	for _, f := range all {
+		// 紅燈必讀，即使本機限定的內容優先也不略過。查找須能追溯兩筆。
+		if !f.wanted(q) || f.superseded && f.Level != "red" && q.Stage != Lookup {
+			continue
+		}
+		if f.fits == matchHidden {
+			withheld++
+			r.RulesMissing = r.RulesMissing || f.Kind == "rule" || f.Level == "red" || f.Level == "orange"
+			continue
+		}
+		// 同一筆可能經連結或副本讀到兩次。
+		key := f.ID + "\n" + f.Kind + f.Level + f.Status + f.Version()
+		if i, ok := seen[key]; !ok {
+			seen[key] = len(found)
+			found = append(found, f)
+		} else if found[i].past && !f.past {
+			found[i] = f // 歷史目錄內的副本不可取代日常內容
 		}
 	}
 	for _, name := range unreadable {
@@ -244,9 +256,52 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 	return found
 }
 
+// preferLocal 找出可同步與本機限定都有的同主題有效內容。本機限定者優先，見 docs/memory-reading.md。
+// all 只含已授權的內容，因此讀不到的本機限定內容不影響結果。
+func preferLocal(all []Found, q ReadRequest) {
+	local := map[string][]int{}
+	for i, f := range all {
+		if f.local && f.ID != "" && !f.deep() {
+			local[f.topic()] = append(local[f.topic()], i)
+		}
+	}
+	if len(local) == 0 {
+		return
+	}
+	for i := range all {
+		f := &all[i]
+		if f.local || f.ID == "" || f.deep() {
+			continue
+		}
+		for _, j := range local[f.topic()] {
+			winner := &all[j]
+			f.superseded = true
+			// 只有可同步的那筆符合這次讀取時，也要帶出優先的那筆。
+			winner.hits, winner.inTitle = max(winner.hits, f.hits), winner.inTitle || f.inTitle
+			winner.leads = winner.leads || f.wanted(q) && !f.contextual()
+		}
+	}
+}
+
+// topic 相同表示種類、標題與適用範圍都相同。每日摘要另須為同一天。
+func (f Found) topic() string {
+	var scope []string
+	for _, tag := range f.Scope {
+		if tag = canonicalTag(tag); !strings.HasPrefix(tag, "global:") {
+			scope = append(scope, tag)
+		}
+	}
+	slices.Sort(scope)
+	day := ""
+	if f.Kind == "daily" {
+		day = path.Base(f.Path)
+	}
+	return strings.Join(append([]string{f.Kind, day, strings.ToLower(strings.Join(strings.Fields(f.Title), " "))}, slices.Compact(scope)...), "\n")
+}
+
 // choose 依優先順序放入額度內的內容。紅燈不受額度限制，也不節錄。
 func (r *ReadResult) choose(found []Found, q ReadRequest, terms []string, budget int) {
-	if q.Stage == Lookup && q.Continue == "" {
+	if q.Stage == Lookup { // 續讀沒有關鍵詞，同樣須經過這裡的深度限制
 		best := 0
 		for _, f := range found {
 			if q.Deep || !f.deep() {
@@ -321,7 +376,9 @@ func (r *ReadResult) choose(found []Found, q ReadRequest, terms []string, budget
 		}
 	}
 	if q.Continue != "" {
-		skipped = nil // 起點超過結尾，由 header 說明
+		// 沒有供應時由 header 說明是額度不足，還是已讀到結尾
+		r.cramped = len(skipped) > 0 && q.Offset < utf8.RuneCountInString(skipped[0].Body)
+		skipped = nil
 	}
 	r.Omitted, r.left, r.first = skipped, len(skipped), skipped[:min(titlesShown, len(skipped))]
 }
@@ -429,6 +486,8 @@ func (f Found) wanted(q ReadRequest) bool {
 		return f.hits > 0
 	case f.deep():
 		return false
+	case f.leads:
+		return true
 	case q.Stage == BeforeAction:
 		return red || f.Level == "orange" || f.Kind == "rule" && f.hits > 0
 	}
@@ -438,10 +497,10 @@ func (f Found) wanted(q ReadRequest) bool {
 // contextual 是無法確認是否相關的背景，初載只列標題：preferences/ 內沒有限定範圍的情境偏好，
 // 以及缺少領域、平台、帳號或環境而無法判斷的內容。規則與紅燈漏掉會有風險，仍標明範圍後提供。
 func (f Found) contextual() bool {
-	if f.Level == "red" || f.Kind == "rule" {
+	if f.Level == "red" || f.Kind == "rule" || f.leads {
 		return false
 	}
-	return f.unsure || f.Kind == "preference" && strings.HasPrefix(strings.ToLower(strings.TrimPrefix(f.Path, "private/")), "preferences/") &&
+	return f.fits == matchUnknown || f.Kind == "preference" && strings.HasPrefix(strings.ToLower(strings.TrimPrefix(f.Path, "private/")), "preferences/") &&
 		!slices.ContainsFunc(f.Scope, func(tag string) bool { kind, _ := splitTag(tag); return kind != "global" })
 }
 
@@ -460,7 +519,7 @@ func (f Found) rank(stage ReadStage) []int {
 		return 1
 	}
 	general := 2
-	if strings.HasPrefix(f.Path, "private/") {
+	if f.local {
 		general = 1
 	}
 	if projectOf(f.Entry) != "" {
@@ -468,11 +527,11 @@ func (f Found) rank(stage ReadStage) []int {
 	}
 	switch stage {
 	case Lookup:
-		return []int{is(f.Level == "red"), is(f.inTitle), is(!f.deep()), slices.Index(lookupOrder, f.Kind)}
+		return []int{is(f.Level == "red"), is(f.inTitle), is(!f.deep()), slices.Index(lookupOrder, f.Kind), is(!f.superseded)}
 	case BeforeAction:
-		return []int{is(f.Level == "red"), -f.hits, general}
+		return []int{is(f.Level == "red"), -f.hits, general, is(!f.superseded)}
 	}
-	return []int{is(f.Level == "red"), slices.Index(backgroundOrder, f.Kind), is(!f.contextual()), is(!f.unsure), general}
+	return []int{is(f.Level == "red"), slices.Index(backgroundOrder, f.Kind), is(!f.contextual()), is(f.fits == matchYes), general, is(!f.superseded)}
 }
 
 var datePattern = regexp.MustCompile(`\d{4}-\d{2}-\d{2}`)

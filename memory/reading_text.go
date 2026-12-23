@@ -78,8 +78,10 @@ func (r *ReadResult) header() string {
 	}
 	if len(r.Items) == 0 && r.known == 0 && r.left == 0 {
 		switch {
+		case r.cramped:
+			b.WriteString("額度不足，這次無法顯示內容。先處理列出的缺口，再以相同命令續讀。\n")
 		case r.continued:
-			b.WriteString("這筆內容已讀完、改變或無法提供，請以關鍵詞重新查找。\n")
+			b.WriteString("沒有可續讀的內容：可能已讀完、已改變，或專案、平台等參數與先前不同。請以關鍵詞重新查找。\n")
 		case r.stage == Lookup:
 			b.WriteString("沒有找到相符的有效記憶。不要推測過去的決定，需要時詢問使用者。\n")
 		case r.stage == BeforeAction:
@@ -137,12 +139,16 @@ func (r *ReadResult) describe(f Found) string {
 		b.WriteString(f.Body + "\n")
 	}
 	if f.Excerpt {
-		advice := "續讀"
+		advice := "沿用相同參數續讀"
 		if f.Kind == "rule" || f.Level == "orange" {
-			advice = "操作前續讀完"
+			advice = "操作前沿用相同參數續讀完"
+		}
+		deep := ""
+		if f.deep() {
+			deep = "--deep "
 		}
 		at := func(label string, offset int) string {
-			return fmt.Sprintf("%s：munin memory-search --continue %s:%d", label, f.Version()[:8], offset)
+			return fmt.Sprintf("%s：munin memory-search %s--continue %s:%d", label, deep, f.Version()[:8], offset)
 		}
 		fmt.Fprintf(&b, "（節錄第 %d–%d 字，共 %d 字", f.start+1, f.next, f.length)
 		if f.next < f.length {
@@ -181,6 +187,12 @@ func (r *ReadResult) describe(f Found) string {
 		b.WriteString("；手寫，未標示來源")
 	} else {
 		field("來源", strings.Join(sources, "、"))
+	}
+	if f.local {
+		b.WriteString("；本機限定")
+	}
+	if f.superseded {
+		b.WriteString("；同主題以本機限定的內容優先")
 	}
 	if f.ID != "" && (f.Kind == "lesson" || f.Level != "") {
 		field("原因", f.Reason)
