@@ -204,6 +204,9 @@ func runNotices(args []string, stdout, stderr io.Writer) int {
 	if err := flags.Parse(args); err != nil || flags.NArg() > 0 {
 		return exitUsage
 	}
+	if os.Getenv(keeper.UnattendedEnv) != "" {
+		return exitOK
+	}
 	home, runtimeRoot, err := localRoots()
 	if err != nil {
 		fmt.Fprintln(stderr, "失敗：", err)

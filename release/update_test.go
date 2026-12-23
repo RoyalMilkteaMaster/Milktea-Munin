@@ -42,6 +42,8 @@ func published(t *testing.T, version string) string {
 	}
 	root := checkout(t)
 	write(t, filepath.Join(root, skillFile), skillText(version))
+	entry := filepath.Join(root, "ai-platforms", "codex", "entry.md")
+	write(t, entry, read(t, entry)+"入口外殼 "+version+"\n")
 	return build(t, root, buildDir, version, server.URL)
 }
 
@@ -642,8 +644,10 @@ func TestPlatformInstallCanUpdateAndIsNotDowngraded(t *testing.T) {
 		}
 	}
 	wantNew()
+	// 舊下載檔保留新版程式，入口也由新版產生，不混用兩個版本。
 	execute(t, filepath.Join(download, exeName), home, 0, "codex-install")
 	wantNew()
+	wantContains(t, read(t, filepath.Join(home, ".codex", skillFile)), "入口外殼 v1.0.1")
 
 	other := t.TempDir()
 	write(t, filepath.Join(other, ".codex", "config.toml"), "")

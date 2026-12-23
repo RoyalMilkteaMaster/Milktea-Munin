@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"milktea-munin/memory"
 )
 
 var entries = []string{"munin-make-a-requirement-backup", "munin-memory-init", "munin-newpc-requirement-setup", "munin-settings"}
@@ -17,12 +19,13 @@ var entries = []string{"munin-make-a-requirement-backup", "munin-memory-init", "
 type codexUser struct {
 	t                     *testing.T
 	home, download, codex string
+	env                   []string // 例如模擬在某個帳號的 Codex 對話內執行
 }
 
 func newCodexUser(t *testing.T) *codexUser {
 	t.Helper()
 	home := t.TempDir()
-	u := &codexUser{t, home, filepath.Join(home, "下載 munin"), filepath.Join(home, ".codex")}
+	u := &codexUser{t: t, home: home, download: filepath.Join(home, "下載 munin"), codex: filepath.Join(home, ".codex")}
 	for line := range strings.Lines(readFile(t, "../../release/package-files.txt")) {
 		if name := strings.TrimSpace(line); name != "" && !strings.HasPrefix(name, "#") {
 			write(t, filepath.Join(u.download, name), readFile(t, filepath.Join("..", "..", name)))
@@ -49,7 +52,7 @@ func (u *codexUser) run(exe string, wantCode int, args ...string) string {
 	u.t.Helper()
 	cmd := exec.Command(exe, args...)
 	cmd.Dir = u.home
-	cmd.Env = []string{"HOME=" + u.home, "USERPROFILE=" + u.home, "PATH=" + os.Getenv("PATH")}
+	cmd.Env = append([]string{"HOME=" + u.home, "USERPROFILE=" + u.home, "PATH=" + os.Getenv("PATH")}, u.env...)
 	out, err := cmd.CombinedOutput()
 	if cmd.ProcessState == nil {
 		u.t.Fatal(err)
@@ -58,6 +61,14 @@ func (u *codexUser) run(exe string, wantCode int, args ...string) string {
 		u.t.Fatalf("munin %v\n結束碼 %d，預期 %d\n%s", args, code, wantCode, out)
 	}
 	return string(out)
+}
+
+// inCodex 模擬 Codex 執行工具時提供的環境。
+func (u *codexUser) inCodex(folder string, wantCode int, args ...string) string {
+	u.t.Helper()
+	u.env = []string{"CODEX_THREAD_ID=synthetic-thread", "CODEX_HOME=" + folder}
+	defer func() { u.env = nil }()
+	return u.run(u.app(), wantCode, args...)
 }
 
 func (u *codexUser) install(wantCode int, args ...string) string {
@@ -96,7 +107,7 @@ func TestCodexInstallAddsOnlyFourManualEntries(t *testing.T) {
 	}
 	for _, name := range entries {
 		wantContains(t, after["skills/"+name+"/agents/openai.yaml"], "allow_implicit_invocation: false")
-		wantContains(t, after["skills/"+name+"/SKILL.md"], "name: "+name+"\n", u.app(), "尚未接入")
+		wantContains(t, after["skills/"+name+"/SKILL.md"], "name: "+name+"\n", u.app())
 	}
 	// 首次安裝只放程式，不啟用任何模組。
 	if got := names(snapshot(t, filepath.Join(u.home, ".munin"))); slices.ContainsFunc(got, func(name string) bool { return !strings.HasPrefix(name, "app/") }) {
@@ -148,8 +159,9 @@ func TestCodexConnectAddsOneSectionPerAccount(t *testing.T) {
 	if !strings.HasPrefix(guidance, original) {
 		t.Errorf("既有指令未完整保留：%q", guidance)
 	}
-	wantContains(t, guidance, "--ai codex --account codex/work --environment ", u.app(), "memory-read", "memory-write", "notices", "update --auto")
-	wantContains(t, readFile(t, filepath.Join(u.codex, "skills", "munin-settings", "SKILL.md")), "--account codex/work")
+	wantContains(t, guidance, "--ai codex", u.app(), "memory-read", "memory-write", "notices", "update --auto")
+	// 識別由程式依環境判斷，不寫進可能與其他帳號共用的指引。
+	wantLacks(t, guidance, "codex/work")
 
 	// 只有接入的帳號列為已接入。
 	out := u.run(u.app(), exitOK, "memory-init")
@@ -158,7 +170,7 @@ func TestCodexConnectAddsOneSectionPerAccount(t *testing.T) {
 		t.Errorf("未接入的帳號被改變：%q", got)
 	}
 	u.install(exitOK, "--codex-home", second, "--connect", "home")
-	wantContains(t, readFile(t, filepath.Join(second, "AGENTS.md")), "--account codex/home")
+	wantContains(t, u.inCodex(second, exitOK, "memory-access"), "read-write")
 
 	// 重複安裝不產生第二份，不需重新指定帳號，區段後方的使用者內容也保留。
 	write(t, filepath.Join(u.codex, "AGENTS.md"), guidance+"後來加的指令\n")
@@ -214,6 +226,16 @@ func TestCodexInstallRefusesToTouchUnclearContent(t *testing.T) {
 	}
 	u := newCodexUser(t)
 	wantContains(t, u.install(exitFailed, "--codex-home", filepath.Join(u.home, "打錯")), "找不到")
+
+	u.run(u.app(), exitOK, "memory-init")
+	os.Remove(filepath.Join(u.codex, "AGENTS.md"))
+	if err := os.Symlink(filepath.Join(u.home, "不存在"), filepath.Join(u.codex, "AGENTS.md")); err != nil {
+		t.Skip("無法建立符號連結")
+	}
+	wantContains(t, u.install(exitFailed, "--connect", "work"), "不存在")
+	if _, err := os.Stat(filepath.Join(u.codex, "skills", "munin-settings")); err == nil {
+		t.Error("檢查未通過卻已寫入入口")
+	}
 }
 
 func TestCodexInstallKeepsLinkAndPermissions(t *testing.T) {
@@ -238,7 +260,7 @@ func TestCodexInstallKeepsLinkAndPermissions(t *testing.T) {
 	if info, err := os.Stat(real); err != nil || info.Mode().Perm() != 0o644 {
 		t.Errorf("權限改變：%v %v", info.Mode(), err)
 	}
-	wantContains(t, readFile(t, real), "由 dotfiles 管理", "codex/work")
+	wantContains(t, readFile(t, real), "由 dotfiles 管理", "munin:begin")
 }
 
 func TestCodexInstallWarnsAboutShadowedSetup(t *testing.T) {
@@ -247,8 +269,104 @@ func TestCodexInstallWarnsAboutShadowedSetup(t *testing.T) {
 	u.run(u.app(), exitOK, "memory-init")
 	u.install(exitOK, "--connect", "work")
 	write(t, filepath.Join(u.codex, "AGENTS.override.md"), "覆寫\n")
-	write(t, filepath.Join(u.home, ".agents", "skills", "munin-settings", "SKILL.md"), "另一份\n")
-	wantContains(t, u.install(exitOK), "AGENTS.override.md", filepath.Join(".agents", "skills", "munin-settings"))
+	wantContains(t, u.install(exitOK), "AGENTS.override.md")
+
+	// Codex 不傳 CODEX_HOME 給工具時，非預設帳號會被當成預設帳號。
+	second := filepath.Join(u.home, "codex2")
+	write(t, filepath.Join(second, "config.toml"), "[shell_environment_policy]\ninherit = \"core\"\n")
+	wantContains(t, u.install(exitOK, "--codex-home", second), "CODEX_HOME")
+	write(t, filepath.Join(second, "config.toml"), "[shell_environment_policy]\ninherit = \"core\"\nset = { CODEX_HOME = \"x\" }\n")
+	wantLacks(t, u.install(exitOK, "--codex-home", second), "CODEX_HOME")
+}
+
+// 兩個帳號共用同一份指引檔時，只有本人接入的帳號取得授權，參數不能改用別人的識別。
+func TestCodexSharedGuidanceDoesNotShareAuthorization(t *testing.T) {
+	u := newCodexUser(t)
+	second := filepath.Join(u.home, "codex2")
+	u.account(second)
+	shared := filepath.Join(u.home, "dotfiles", "AGENTS.md")
+	write(t, shared, "共用指令\n")
+	for _, folder := range []string{u.codex, second} {
+		os.Remove(filepath.Join(folder, "AGENTS.md"))
+		if err := os.Symlink(shared, filepath.Join(folder, "AGENTS.md")); err != nil {
+			t.Skip("無法建立符號連結")
+		}
+	}
+	u.install(exitOK)
+	u.run(u.app(), exitOK, "memory-init")
+	write(t, filepath.Join(u.home, "agents-memory", "PREFERENCES.md"), item(1, "回覆語言", "preference", `"global"`, "active", "", "合成偏好"))
+	u.install(exitOK, "--connect", "work")
+
+	wantContains(t, u.install(exitOK, "--codex-home", second), "尚未接入", "AGENTS.md")
+	wantContains(t, u.inCodex(u.codex, exitOK, "memory-read", "--ai", "codex"), "合成偏好")
+	for _, claim := range [][]string{nil, {"--ai", "codex"}, {"--ai", "codex", "--account", "codex/work"}, {"--account", "codex/work", "--ai", "codex"}, {"--ai", "claude", "--account", "claude/work"}} {
+		wantLacks(t, u.inCodex(second, exitFailed, append([]string{"memory-read"}, claim...)...), "合成偏好")
+	}
+	out := u.run(u.app(), exitOK, "memory-init")
+	wantContains(t, out, "已接入 AI：Codex（"+u.codex+"）")
+	wantLacks(t, out, second+"）、", "、Codex（"+second)
+
+	// 各自接入後分別限制。同一識別不能給兩個帳號。
+	wantContains(t, u.install(exitNeedsConfirm, "--codex-home", second, "--connect", "WORK"), "codex/work")
+	u.install(exitOK, "--codex-home", second, "--connect", "home")
+	u.run(u.app(), exitOK, "memory-access", "--limit", "account:codex/home=isolated")
+	u.inCodex(second, exitFailed, "memory-read", "--ai", "codex", "--account", "codex/work")
+	u.inCodex(u.codex, exitOK, "memory-read", "--ai", "codex")
+}
+
+// Codex 不合併同名 Skill，已有同名全域入口時不建立第二份。
+func TestCodexInstallDoesNotDuplicateExistingEntries(t *testing.T) {
+	const skill = "---\nname: munin-settings\ndescription: 合成\n---\n"
+	for name, path := range map[string]string{
+		"共用位置":      ".agents/skills/munin-settings/SKILL.md",
+		"共用位置的其他目錄": ".agents/skills/other/SKILL.md",
+		"同一帳號的其他目錄": ".codex/skills/other/SKILL.md",
+	} {
+		t.Run(name, func(t *testing.T) {
+			u := newCodexUser(t)
+			write(t, filepath.Join(u.home, filepath.FromSlash(path)), skill)
+			before := snapshot(t, u.codex)
+			wantContains(t, u.install(exitNeedsConfirm), filepath.Join(u.home, filepath.FromSlash(path)), "尚未變更")
+			wantSame(t, before, snapshot(t, u.codex))
+		})
+	}
+	// skills 整個連到共用位置時是同一份，不算重複。
+	u := newCodexUser(t)
+	if err := os.Rename(filepath.Join(u.codex, "skills"), filepath.Join(u.home, "skills")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(u.home, ".agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if os.Rename(filepath.Join(u.home, "skills"), filepath.Join(u.home, ".agents", "skills")) != nil ||
+		os.Symlink(filepath.Join(u.home, ".agents", "skills"), filepath.Join(u.codex, "skills")) != nil {
+		t.Skip("無法建立符號連結")
+	}
+	u.install(exitOK)
+	u.install(exitOK)
+}
+
+// 無法記錄隨拋對話時維持停止存取，一般對話不受影響。
+func TestCodexEphemeralChatNeedsWritableState(t *testing.T) {
+	home := newUser(t)
+	memoryInit(t, exitOK)
+	t.Setenv("CODEX_THREAD_ID", "synthetic-thread")
+	write(t, filepath.Join(home, ".codex", "AGENTS.md"), "<!-- munin:begin -->\n<!-- munin:end -->\n")
+	if err := memory.ConnectAccount(filepath.Join(home, ".munin"), filepath.Join(home, ".codex", "AGENTS.md"), "codex/work"); err != nil {
+		t.Fatal(err)
+	}
+	// 等同唯讀沙箱：讀得到狀態，但不能建立紀錄。
+	state := filepath.Join(home, ".munin")
+	if err := os.Chmod(state, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(state, 0o700) })
+	if os.WriteFile(filepath.Join(state, "probe"), nil, 0o600) == nil {
+		t.Skip("目前的身分不受目錄權限限制")
+	}
+	munin(t, exitOK, "memory-read", "--ai", "codex")
+	t.Setenv("MUNIN_EPHEMERAL", "1")
+	wantContains(t, munin(t, exitFailed, "memory-read", "--ai", "codex"), "無法記錄隨拋對話")
 }
 
 // Codex 以環境變數提供對話識別，隨拋對話因此不需另外指定就能留下紀錄。
@@ -256,23 +374,22 @@ func TestCodexConversationComesFromEnvironment(t *testing.T) {
 	home := newUser(t)
 	memoryInit(t, exitOK)
 	t.Setenv("MUNIN_EPHEMERAL", "1")
-	t.Setenv("CODEX_THREAD_ID", "synthetic-thread")
 	records := func() int {
 		entries, _ := os.ReadDir(filepath.Join(home, ".munin", "ephemeral-chats"))
 		return len(entries)
 	}
-	// 其他平台可能由 Codex 啟動而繼承同一變數，不得採用。
-	wantContains(t, munin(t, exitOK, "memory-access", "--ai", "claude"), "平台未提供對話識別")
-	if n := records(); n != 0 {
-		t.Errorf("其他平台採用了 Codex 的對話識別：%d", n)
-	}
-	wantLacks(t, munin(t, exitOK, "memory-access", "--ai", "codex"), "平台未提供對話識別")
-	munin(t, exitOK, "memory-access", "--conversation", "synthetic-thread", "--ai", "codex")
+	wantContains(t, munin(t, exitOK, "memory-access", "--ai", "codex"), "平台未提供對話識別")
+	t.Setenv("CODEX_THREAD_ID", "synthetic-thread")
+	wantLacks(t, munin(t, exitOK, "memory-access"), "平台未提供對話識別")
+	// 參數不能換掉偵測到的識別，否則可以避開這個對話的紀錄。
+	munin(t, exitOK, "memory-access", "--conversation", "other", "--ai", "codex")
 	if n := records(); n != 1 {
 		t.Errorf("同一對話應只有一筆紀錄，實際 %d", n)
 	}
-	munin(t, exitOK, "memory-access", "--conversation", "explicit", "--ai", "codex")
-	if n := records(); n != 2 {
-		t.Errorf("明確指定的識別應優先，紀錄數 %d", n)
+	// 首次存取就改填其他平台時，除了自稱的對話，實際對話也要留下紀錄。
+	t.Setenv("CODEX_THREAD_ID", "second-thread")
+	munin(t, exitOK, "memory-access", "--ai", "claude", "--conversation", "other")
+	if n := records(); n != 3 {
+		t.Errorf("應另有自稱與實際對話各一筆，共 3 筆，實際 %d", n)
 	}
 }

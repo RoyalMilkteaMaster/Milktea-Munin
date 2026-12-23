@@ -530,3 +530,16 @@ func TestSettingsTaskListIgnoresEmptyItems(t *testing.T) {
 	wantContains(t, settings(t, exitOK, set("keeper.tasks=git-sync, tool-inventory")...), "keeper.tasks = git-sync,tool-inventory")
 	wantContains(t, settings(t, exitOK, set("keeper.tasks=,")...), "keeper.tasks = （未指定）")
 }
+
+// Keeper 啟動的 AI 沒有使用者可告知，不取用也不標記通知，留給下一個對話。
+func TestUnattendedConversationLeavesNotices(t *testing.T) {
+	home := newUser(t)
+	memoryInit(t, exitOK)
+	taskState(t, home, `"tool-inventory":{"result":"pending","decisions":1}`)
+	t.Setenv("MUNIN_UNATTENDED", "1")
+	if out := munin(t, exitOK, "notices"); out != "" {
+		t.Errorf("無人值守的對話取用了通知：%s", out)
+	}
+	t.Setenv("MUNIN_UNATTENDED", "")
+	wantContains(t, munin(t, exitOK, "notices"), "tool-inventory 1 項")
+}

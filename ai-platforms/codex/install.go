@@ -3,6 +3,7 @@
 package codex
 
 import (
+	"cmp"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -28,8 +29,8 @@ var (
 	guidance string
 
 	accountName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@-]*$`)
+	skillName   = regexp.MustCompile(`(?m)\A---\n(?:.*\n)*?name:[ \t]*["']?([^"'\n]*?)["']?[ \t]*$`)
 	plainPath   = regexp.MustCompile(`^[A-Za-z0-9_./:-]+$`)
-	accountFlag = regexp.MustCompile(`--account codex/([A-Za-z0-9][A-Za-z0-9._@-]*)`)
 )
 
 const (
@@ -44,12 +45,10 @@ var Entries = []string{memoryInit, "munin-make-a-requirement-backup", "munin-new
 
 // Options 指定要安裝的 Codex 帳號。路徑必須是絕對路徑。
 type Options struct {
-	Home        string // 使用者家目錄
-	Folder      string // Codex 設定目錄，不同帳號各有一個
-	App         string // 已安裝的發行包，含執行檔與 skills/
-	Executable  string
-	Environment string
-	Connect     string // 要接入的帳號名稱，空字串表示維持現狀
+	Home, RuntimeRoot string
+	Folder            string // Codex 設定目錄，不同帳號各有一個
+	Executable        string // 安裝後的執行檔，同一目錄須有 skills/
+	Connect           string // 要接入的帳號名稱，空字串表示維持現狀
 }
 
 // Report 說明安裝後的狀態。
@@ -58,10 +57,18 @@ type Report struct {
 	Warnings []string
 }
 
-// ValidAccount 限制帳號名稱，它會寫進命令列與授權設定。
+// ValidAccount 限制帳號名稱，它會用在授權設定。
 func ValidAccount(name string) bool { return accountName.MatchString(name) }
 
-type file struct{ path, content string }
+// Folder 回傳目前的 Codex 設定目錄，判斷方式與 Codex 相同。
+func Folder(home string) string {
+	return cmp.Or(os.Getenv("CODEX_HOME"), filepath.Join(home, ".codex"))
+}
+
+// Account 回傳目前設定目錄已接入的帳號識別，其他情況一律為 memory.Unconnected。
+func Account(home, runtimeRoot string) string {
+	return cmp.Or(memory.ConnectedAccount(runtimeRoot, filepath.Join(Folder(home), "AGENTS.md")), memory.Unconnected)
+}
 
 // Install 安裝或更新四個入口，已接入時一併更新指引區段。全部檢查通過才寫入，不改動其他內容。
 func Install(o Options) (*Report, error) {
@@ -69,100 +76,136 @@ func Install(o Options) (*Report, error) {
 		return nil, fmt.Errorf("找不到 Codex 設定目錄 %s，請先啟動一次 Codex，或以 --codex-home 指定", o.Folder)
 	}
 	agents := filepath.Join(o.Folder, "AGENTS.md")
-	existing, err := readOptional(agents)
+	guide, err := open(agents)
 	if err != nil {
 		return nil, err
 	}
-	before, section, after, err := splitSection(existing)
+	before, section, after, err := splitSection(guide.content)
 	if err != nil {
 		return nil, fmt.Errorf("%s：%w", agents, err)
 	}
-	account := ""
-	if match := accountFlag.FindStringSubmatch(section); match != nil {
-		account = match[1]
-	}
-	if section != "" && account == "" && o.Connect == "" {
-		return nil, fmt.Errorf("%s 的 Munin 區段沒有帳號識別，請以 --connect 指定", agents)
-	}
-	override, err := readOptional(filepath.Join(o.Folder, "AGENTS.override.md"))
+	override, err := open(filepath.Join(o.Folder, "AGENTS.override.md"))
 	if err != nil {
 		return nil, err
 	}
-	shadowed := strings.TrimSpace(override) != ""
+	config, err := open(filepath.Join(o.Folder, "config.toml"))
+	if err != nil {
+		return nil, err
+	}
+	shadowed := strings.TrimSpace(override.content) != ""
+	report := &Report{Account: memory.ConnectedAccount(o.RuntimeRoot, agents)}
 	if o.Connect != "" {
-		if account != "" && account != o.Connect {
+		id := "codex/" + strings.ToLower(o.Connect) // 授權設定不分大小寫
+		if report.Account != "" && report.Account != id {
 			return nil, &memory.NeedsConfirmation{Question: fmt.Sprintf(
-				"這個 Codex 帳號已接入為 codex/%s。改名會讓原識別的授權限制失效，確定要改時，請本人先移除 %s 的 Munin 區段再重新接入。", account, agents)}
+				"這個 Codex 帳號已接入為 %s。改名會讓原識別的授權限制失效，確定要改時，請本人先移除 %s 的 Munin 區段再重新接入。", report.Account, agents)}
 		}
 		if shadowed {
 			return nil, &memory.NeedsConfirmation{Question: fmt.Sprintf(
 				"%s 內有 AGENTS.override.md，Codex 不會讀取 AGENTS.md，接入不會生效。請先合併或移除該檔案。", o.Folder)}
 		}
-		account = o.Connect
+		report.Account = id
 	}
-
-	report := &Report{}
-	context := fmt.Sprintf("--ai codex --environment %s", o.Environment)
-	status := "這個 Codex 帳號尚未接入共同記憶，不填 `--account`，也不借用其他帳號識別。"
-	if account != "" {
-		report.Account = "codex/" + account
-		context = fmt.Sprintf("--ai codex --account %s --environment %s", report.Account, o.Environment)
-		status = "不改用其他帳號識別。"
-		if shadowed {
-			report.Warnings = append(report.Warnings, "AGENTS.override.md 取代了 AGENTS.md，新對話不會載入 Munin 指引，請合併或移除該檔案")
-		}
+	switch {
+	case report.Account == "" && section != "":
+		report.Warnings = append(report.Warnings, agents+" 已有 Munin 指引，可能與其他帳號共用。這個帳號尚未接入，不能讀寫共同記憶")
+	case report.Account != "" && shadowed:
+		report.Warnings = append(report.Warnings, "AGENTS.override.md 取代了 AGENTS.md，新對話不會載入 Munin 指引，請合併或移除該檔案")
+	}
+	if !samePath(o.Folder, filepath.Join(o.Home, ".codex")) &&
+		strings.Contains(config.content, "shell_environment_policy") && !strings.Contains(config.content, "CODEX_HOME") {
+		report.Warnings = append(report.Warnings, "config.toml 調整了傳給工具的環境變數。若因此缺少 CODEX_HOME，Munin 會把這個帳號當成預設帳號，請在 shell_environment_policy.set 加入 CODEX_HOME")
 	}
 
 	var files []file
+	add := func(path, content string) error {
+		f, err := open(path)
+		if err == nil && f.content != content {
+			f.content = content
+			files = append(files, f)
+		}
+		return err
+	}
+	app := filepath.Dir(o.Executable)
 	for _, name := range Entries {
-		flow := filepath.Join(o.App, "skills", name, "SKILL.md")
+		flow, folder := filepath.Join(app, "skills", name, "SKILL.md"), filepath.Join(o.Folder, "skills", name)
 		header, err := frontmatter(flow)
 		if err != nil {
 			return nil, err
 		}
-		folder := filepath.Join(o.Folder, "skills", name)
 		skill := filepath.Join(folder, "SKILL.md")
-		if current, err := readOptional(skill); err != nil {
+		current, err := open(skill)
+		if err != nil {
 			return nil, err
-		} else if current != "" && !strings.Contains(current, entryMark) {
+		}
+		if current.content != "" && !strings.Contains(current.content, entryMark) {
 			return nil, fmt.Errorf("%s 不是由 Munin 安裝，為避免覆寫已停止。請先移走或改名", skill)
 		}
+		if other := duplicate(o, name, skill); other != "" {
+			return nil, &memory.NeedsConfirmation{Question: fmt.Sprintf(
+				"已有同名的 Skill：%s。Codex 不會合併，會列出兩份。請本人確認後移走或改名，再重新安裝。", other)}
+		}
 		body := entry
-		if name == memoryInit && account == "" {
+		if name == memoryInit {
 			body += connectStep
 		}
-		files = append(files,
-			file{skill, header + "\n" + o.fill(body, "{{flow}}", flow, "{{context}}", context, "{{account}}", status, "{{agents}}", agents)},
-			file{filepath.Join(folder, "agents", "openai.yaml"), manualOnly})
-
-		// Codex 不合併同名 Skill，兩處都會列出。
-		if shared := filepath.Join(o.Home, ".agents", "skills", name); exists(shared) {
-			report.Warnings = append(report.Warnings, shared+" 有同名 Skill，Codex 會重複列出，確認不需要後請自行移除")
+		err = errors.Join(
+			add(skill, header+"\n"+o.fill(body, "{{flow}}", flow, "{{agents}}", agents, "{{home}}", o.Folder)),
+			add(filepath.Join(folder, "agents", "openai.yaml"), manualOnly))
+		if err != nil {
+			return nil, err
 		}
 	}
-	if account != "" {
-		if section == "" && before != "" {
-			if !strings.HasSuffix(before, "\n") {
+	if report.Account != "" {
+		if section == "" {
+			if before != "" && !strings.HasSuffix(before, "\n") {
 				before += "\n"
 			}
-			before += "\n"
-		}
-		if section == "" {
+			if before != "" {
+				before += "\n"
+			}
 			after = "\n"
 		}
-		text := strings.TrimSpace(lf(templates.MemoryGuidance)) + "\n" + o.fill(guidance, "{{context}}", context,
-			"{{settings}}", filepath.Join(o.App, "skills", "munin-settings", "SKILL.md"))
-		files = append(files, file{agents, before + begin + "\n" + text + end + after})
+		text := strings.TrimSpace(lf(templates.MemoryGuidance)) + "\n" + o.fill(guidance, "{{settings}}", filepath.Join(app, "skills", "munin-settings", "SKILL.md"))
+		if err := add(agents, before+begin+"\n"+text+end+after); err != nil {
+			return nil, err
+		}
+		// 寫入標記前只是登記，尚不算接入。先登記才能在變更平台設定前發現名稱衝突。
+		if err := memory.ConnectAccount(o.RuntimeRoot, agents, report.Account); err != nil {
+			return nil, err
+		}
 	}
 	for _, f := range files {
 		if err := f.write(); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("只完成一部分，排除問題後可直接重跑：%w", err)
 		}
 	}
 	return report, nil
 }
 
-// fill 代入路徑與參數。
+// duplicate 找出另一處同名的全域 Skill。名稱以 Skill 自己的說明為準，沒有時為資料夾名稱。
+func duplicate(o Options, name, own string) string {
+	for _, root := range []string{filepath.Join(o.Folder, "skills"), filepath.Join(o.Home, ".agents", "skills"), "/etc/codex/skills"} {
+		entries, _ := os.ReadDir(root) // 不存在或無法讀取時 Codex 同樣不會載入
+		for _, e := range entries {
+			path := filepath.Join(root, e.Name(), "SKILL.md")
+			data, err := os.ReadFile(path)
+			if err != nil || samePath(path, own) {
+				continue
+			}
+			found := e.Name()
+			if match := skillName.FindStringSubmatch(lf(string(data))); match != nil {
+				found = match[1]
+			}
+			if found == name {
+				return path
+			}
+		}
+	}
+	return ""
+}
+
+// fill 代入路徑。
 func (o Options) fill(text string, pairs ...string) string {
 	pairs = append(pairs, "{{munin}}", command(o.Executable), "{{folder}}", quote(o.Folder))
 	return strings.NewReplacer(pairs...).Replace(lf(text))
@@ -217,39 +260,42 @@ func frontmatter(path string) (string, error) {
 // lf 統一換行，Windows 取出的原始碼可能是 CRLF。
 func lf(text string) string { return strings.ReplaceAll(text, "\r\n", "\n") }
 
-func readOptional(path string) (string, error) {
-	data, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return "", nil
+func samePath(a, b string) bool {
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
+}
+
+// file 是要寫入的檔案。path 已解析符號連結，因為更名寫入會取代連結本身。
+type file struct {
+	path, content string
+	mode          fs.FileMode
+}
+
+// open 讀取現有內容，不存在時為空。連結的目標不存在時回報錯誤，不猜測要寫到哪裡。
+func open(path string) (file, error) {
+	f := file{path: path, mode: 0o644}
+	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+		return f, nil
 	}
-	return string(data), err
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return f, fmt.Errorf("%s 是失效的連結或無法讀取，請先修正：%w", path, err)
+	}
+	info, err := os.Stat(real)
+	if err != nil {
+		return f, err
+	}
+	data, err := os.ReadFile(real)
+	return file{real, string(data), info.Mode().Perm()}, err
 }
 
-func exists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
-}
-
-// write 只在內容不同時寫入，並保留符號連結與原權限。
 func (f file) write() error {
-	path, mode := f.path, fs.FileMode(0o644)
-	if info, err := os.Lstat(path); err == nil {
-		if path, err = filepath.EvalSymlinks(path); err != nil {
-			return err
-		}
-		if info, err = os.Stat(path); err != nil {
-			return err
-		}
-		mode = info.Mode().Perm()
-	}
-	if current, err := os.ReadFile(path); err == nil && string(current) == f.content {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(f.path), 0o755); err != nil {
 		return err
 	}
-	if err := memory.WriteFileAtomic(path, []byte(f.content)); err != nil {
+	if err := memory.WriteFileAtomic(f.path, []byte(f.content)); err != nil {
 		return err
 	}
-	return os.Chmod(path, mode)
+	return os.Chmod(f.path, f.mode)
 }

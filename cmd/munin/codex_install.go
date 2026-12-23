@@ -12,17 +12,29 @@ import (
 	"milktea-munin/ai-platforms/codex"
 	"milktea-munin/environment"
 	"milktea-munin/memory"
-	"milktea-munin/release"
 )
 
 func init() {
 	commands["codex-install"] = command{"在一個 Codex 帳號安裝或更新四個管理入口，指定 --connect 才接入共同記憶", runCodexInstall}
 }
 
+// codexContext 回傳目前 Codex 對話的識別，不在 Codex 內執行時為 false。
+func codexContext() (memory.Context, bool) {
+	thread := os.Getenv("CODEX_THREAD_ID")
+	if thread == "" {
+		return memory.Context{}, false
+	}
+	c := memory.Context{AI: "codex", Account: memory.Unconnected, Environment: environment.Current(), Conversation: thread}
+	if home, runtimeRoot, err := localRoots(); err == nil {
+		c.Account = codex.Account(home, runtimeRoot)
+	}
+	return c, true
+}
+
 func runCodexInstall(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("codex-install", flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	folder := flags.String("codex-home", "", "Codex 設定目錄，省略時依 CODEX_HOME，再來是家目錄下的 .codex")
+	folder := flags.String("codex-home", "", "Codex 設定`目錄`，省略時依 CODEX_HOME，再來是家目錄下的 .codex")
 	connect := flags.String("connect", "", "使用者同意讓這個帳號讀寫共同記憶，並指定`帳號名稱`，例如 work")
 	if err := flags.Parse(args); err != nil {
 		return exitUsage
@@ -35,7 +47,24 @@ func runCodexInstall(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "帳號名稱只能使用英數字與 . _ @ -，並以英數字開頭")
 		return exitUsage
 	}
-	report, err := installCodex(*folder, *connect)
+	home, runtimeRoot, err := localRoots()
+	var executable string
+	if err == nil && *connect != "" {
+		err = requireMemory(runtimeRoot, "$munin-memory-init")
+	}
+	if err == nil {
+		var installed bool
+		if executable, installed, err = installApp(runtimeRoot); err == nil && !installed {
+			return runInstalled(executable, append([]string{"codex-install"}, args...), stdout, stderr)
+		}
+	}
+	var report *codex.Report
+	if err == nil {
+		*folder, err = filepath.Abs(cmp.Or(*folder, codex.Folder(home)))
+	}
+	if err == nil {
+		report, err = codex.Install(codex.Options{Home: home, RuntimeRoot: runtimeRoot, Folder: *folder, Executable: executable, Connect: *connect})
+	}
 	var question *memory.NeedsConfirmation
 	if errors.As(err, &question) {
 		fmt.Fprintf(stdout, "需要處理，這個 Codex 帳號尚未變更\n%s\n", question.Question)
@@ -59,36 +88,4 @@ func runCodexInstall(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, "未啟用 Memory 或 Keeper，未變更其他指令、Skills 與工具設定。")
 	return exitOK
-}
-
-func installCodex(folder, connect string) (*codex.Report, error) {
-	home, runtimeRoot, err := localRoots()
-	if err != nil {
-		return nil, err
-	}
-	if folder, err = filepath.Abs(cmp.Or(folder, os.Getenv("CODEX_HOME"), filepath.Join(home, ".codex"))); err != nil {
-		return nil, err
-	}
-	if connect != "" {
-		var enabled bool
-		if err := memory.ReadConfigKey(runtimeRoot, "memory_enabled", &enabled); err != nil {
-			return nil, err
-		}
-		if !enabled {
-			return nil, &memory.NeedsConfirmation{Question: "Memory 尚未啟用，請先由使用者執行 $munin-memory-init。"}
-		}
-	}
-	executable, err := os.Executable()
-	if err == nil {
-		executable, err = filepath.EvalSymlinks(executable)
-	}
-	if err != nil {
-		return nil, err
-	}
-	app := filepath.Join(runtimeRoot, "app")
-	if executable, err = release.Install(executable, version, app); err != nil {
-		return nil, err
-	}
-	return codex.Install(codex.Options{Home: home, Folder: folder, App: app, Executable: executable,
-		Environment: environment.Current(), Connect: connect})
 }

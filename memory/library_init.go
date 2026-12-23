@@ -32,7 +32,7 @@ type InitReport struct {
 	Created   bool
 	Added     []string
 	Kept      []string
-	Connected []string // 已有 Munin 指引區段的 AI
+	Connected []string // 已接入的 AI 帳號
 	Sync      string
 	Gaps      []string
 
@@ -65,7 +65,7 @@ func Init(o InitOptions) (*InitReport, error) {
 		return nil, err
 	}
 	checkAccess(root, report)
-	checkPlatforms(o.Home, report)
+	checkPlatforms(o.Home, o.RuntimeRoot, report)
 	checkSync(root, report)
 	return report, nil
 }
@@ -77,7 +77,7 @@ func Inspect(home, runtimeRoot string) (*InitReport, error) {
 		return nil, err
 	}
 	report := &InitReport{DataRoot: root, Sync: "尚未接入記憶庫"}
-	checkPlatforms(home, report)
+	checkPlatforms(home, runtimeRoot, report)
 	if root == "" {
 		return report, nil
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,22 +19,53 @@ func init() {
 	commands["memory-access"] = command{"查看目前對話的記憶授權，或限制帳號、專案、環境與隨拋聊天", runMemoryAccess}
 }
 
+// detectPlatforms 依環境變數列出這個命令所在的 AI 平台。由另一個 AI 啟動時可能不只一個。
+func detectPlatforms() (found []memory.Context) {
+	if c, ok := codexContext(); ok {
+		found = append(found, c)
+	}
+	return found
+}
+
 // contextFlags 登記平台提供的存取情境，讀寫記憶的命令共用同一組參數。
 // 工作目錄與隨拋標識直接取自環境，不接受參數，避免對話自行宣告。
 func contextFlags(flags *flag.FlagSet) *memory.Context {
 	c := &memory.Context{Ephemeral: os.Getenv(memory.EphemeralEnv)}
 	c.Dir, _ = os.Getwd() // 取不到時留空，由核心從嚴處理
-	flags.Func("ai", "`平台`，例如 codex、claude", func(value string) error {
-		c.AI = value
-		if value == "codex" && c.Conversation == "" {
-			c.Conversation = os.Getenv("CODEX_THREAD_ID") // 只在 Codex 採用，由它啟動的其他平台也會繼承這個變數
+	said, detected := *c, detectPlatforms()
+	// 參數順序不固定，每讀到一項就重新合併。偵測到的識別優先，自稱其他平台時仍受 Via 限制。
+	merge := func() {
+		*c = said
+		if len(detected) == 0 {
+			return
 		}
-		return nil
-	})
-	flags.StringVar(&c.Account, "account", "", "平台接入時設定的帳號識別")
-	flags.StringVar(&c.Project, "project", "", "專案識別，確認不屬於任何專案時為 none")
-	flags.StringVar(&c.Environment, "environment", "", "環境識別，例如 wsl")
-	flags.StringVar(&c.Conversation, "conversation", "", "平台提供的對話識別，codex 可省略")
+		i := slices.IndexFunc(detected, func(d memory.Context) bool {
+			return said.AI == "" || strings.EqualFold(strings.TrimSpace(said.AI), d.AI)
+		})
+		if i >= 0 {
+			c.AI, c.Account = detected[i].AI, detected[i].Account
+			c.Conversation = cmp.Or(detected[i].Conversation, said.Conversation)
+		}
+		c.Environment, c.Via = detected[0].Environment, detected
+	}
+	merge()
+	const ignored = "。能由環境判斷時不採用這個值"
+	for _, f := range []struct {
+		name, usage string
+		target      *string
+	}{
+		{"ai", "`平台`，例如 codex、claude", &said.AI},
+		{"account", "平台接入時設定的`帳號識別`" + ignored, &said.Account},
+		{"project", "`專案識別`，確認不屬於任何專案時為 none", &said.Project},
+		{"environment", "`環境識別`，例如 wsl" + ignored, &said.Environment},
+		{"conversation", "平台提供的`對話識別`" + ignored, &said.Conversation},
+	} {
+		flags.Func(f.name, f.usage, func(value string) error {
+			*f.target = value
+			merge()
+			return nil
+		})
+	}
 	return c
 }
 

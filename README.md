@@ -23,18 +23,21 @@
 
 ## 取得 Munin
 
-可以請能操作本機的 AI 依本頁完成。公開庫網址尚未公布，以下以 `<公開庫網址>` 代表。
+可以請能操作本機的 AI 依本頁完成。公開庫網址尚未公布，以下以 `<公開庫網址>` 代表。兩種來源擇一，完成後都會在目前資料夾得到執行檔 `munin`（Windows 為 `munin.exe`）。
 
-- **發行包**：從 `<公開庫網址>` 的 Releases 下載符合系統的 ZIP，解壓到任一資料夾。
-- **原始碼**：需要 Go 1.27 以上。原始碼版本不會自動更新。
+**發行包，不需要開發工具。** 從 `<公開庫網址>` 的 Releases 下載符合系統的 ZIP，解壓後進入該資料夾。檔名為 `munin_<版本>_<系統>_<架構>.zip`。
 
-  ```bash
-  git clone <公開庫網址> munin-source
-  cd munin-source
-  go build -o munin ./cmd/munin     # Windows 為 -o munin.exe
-  ```
+**原始碼，需要 Go 1.27 以上。** 用 Git 複製，或下載原始碼 ZIP 解壓。原始碼不含執行檔，須先在根目錄建置：
 
-以下命令都在該資料夾執行，Windows 以 `.\munin.exe` 代替 `./munin`。安裝會把程式複製到家目錄的 `.munin/app/`，完成後可以刪除下載的資料夾。
+```bash
+git clone <公開庫網址> munin-source    # 下載原始碼 ZIP 時改為解壓
+cd munin-source
+go build -buildvcs=false -o munin ./cmd/munin    # Windows 改為 -o munin.exe
+```
+
+沒有 Go 時請改用發行包。自行建置的版本不會自動更新。
+
+接著依使用的 AI 安裝。安裝命令在上述資料夾執行，Windows 以 `.\munin.exe` 代替 `./munin`。它會把程式複製到家目錄的 `.munin/app/`，完成後可以刪除下載的資料夾。
 
 ## Codex
 
@@ -61,7 +64,7 @@ Codex 使用 `$`，輸入 `/munin-settings` 不會啟動入口。
 
 接入會在該帳號的 `AGENTS.md` 加入一段 Munin 指引，從新對話開始生效。
 
-**多個帳號。** 每個 Codex 設定目錄分別安裝，需要共用記憶的才接入：
+**多個帳號。** 每個 Codex 設定目錄分別安裝，需要共用記憶的才接入，各取不同的名稱：
 
 ```bash
 ~/.munin/app/munin codex-install --codex-home <另一個設定目錄> --connect home

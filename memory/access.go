@@ -39,6 +39,10 @@ func (l *Level) UnmarshalText(text []byte) error {
 // None 表示已確認不屬於任何帳號、專案、AI 或環境。空字串則是無法辨識，會套用該類最嚴的限制。
 const None = "none"
 
+// Unconnected 作為 Account 時，表示平台接入已確認這個帳號尚未接入，不能讀寫記憶內容。
+// 其他模組的設定與狀態不受影響，帳號限制依無法辨識處理。
+const Unconnected = "unconnected"
+
 // EphemeralEnv 是啟動隨拋聊天的平台或啟動設定所提供的環境變數。
 // 未設定表示未提供，0 或 false 表示一般對話，其他值一律視為隨拋。
 const EphemeralEnv = "MUNIN_EPHEMERAL"
@@ -50,6 +54,14 @@ type Context struct {
 	Conversation string // 平台提供的對話識別
 	Dir          string // 對話的工作目錄或工作樹，須為本機絕對路徑
 	Ephemeral    string // 隨拋標識的原值，見 EphemeralEnv。空字串表示未提供
+
+	// Via 是由環境偵測到的 AI 平台，包含啟動這個對話的其他 AI，只需平台、帳號、環境與對話識別。
+	// 結果會回到啟動者，因此它們的限制一併套用，宣告的識別只能收緊、不能放寬。
+	Via []Context
+}
+
+func (c Context) unconnected() bool {
+	return c.Account == Unconnected || slices.ContainsFunc(c.Via, Context.unconnected)
 }
 
 // Operation 是要對記憶進行的動作。
@@ -109,17 +121,27 @@ func openAccess(runtimeRoot string, config map[string]json.RawMessage, c Context
 	}
 	a := &Access{context: c, settings: settings, runtimeRoot: runtimeRoot, dataRoot: dataRoot}
 	a.Level = a.contextLevel(c, settings.Ephemeral)
-	ephemeral := a.isEphemeral(c)
-	_, recorded := a.recordedLevel(c.Conversation)
-	switch {
-	case recorded, ephemeral && c.Conversation != "":
-		if err := a.recordChat(c.Conversation); err != nil {
+	ephemeral, known, unidentified := a.isEphemeral(c), false, false
+	// 啟動者的對話也要記錄，否則改填識別後，實際對話遺失標識就會恢復授權。
+	for _, chat := range c.chain() {
+		_, recorded := a.recordedLevel(chat.Conversation)
+		known = known || recorded
+		unidentified = unidentified || chat.Conversation == ""
+		if chat.Conversation == "" || !recorded && !ephemeral {
+			continue
+		}
+		if err := a.recordChat(chat.Conversation, a.contextLevel(chat, settings.Ephemeral)); err != nil {
 			return nil, fmt.Errorf("無法記錄隨拋對話，稍後匯入將無從辨識，已停止存取：%w", err)
 		}
-	case ephemeral:
+	}
+	switch {
+	case ephemeral && unidentified:
 		a.Gaps = append(a.Gaps, "平台未提供對話識別，無法記錄這個隨拋聊天，稍後匯入只能依工作目錄辨識")
-	case strings.TrimSpace(c.Ephemeral) == "":
+	case !ephemeral && !known && strings.TrimSpace(c.Ephemeral) == "":
 		a.Gaps = append(a.Gaps, "環境未提供隨拋標識，無法確認是否為隨拋聊天，依一般對話處理")
+	}
+	if c.unconnected() {
+		a.Gaps = append(a.Gaps, "這個 AI 帳號或啟動它的 AI 帳號尚未接入，不能讀寫共同記憶")
 	}
 	for _, d := range c.dimensions() {
 		if d.id == "" && settings.limitOf(d.kind, "") < ReadWrite {
@@ -132,15 +154,31 @@ func openAccess(runtimeRoot string, config map[string]json.RawMessage, c Context
 type dimension struct{ kind, name, id string }
 
 func (c Context) dimensions() []dimension {
+	if c.Account == Unconnected {
+		c.Account = ""
+	}
 	return []dimension{
 		{"ai", " AI", c.AI}, {"account", "帳號", c.Account},
 		{"project", "專案", c.Project}, {"environment", "環境", c.Environment},
 	}
 }
 
+// chain 回傳 c 與啟動它的各平台對話，後者沿用 c 的專案、工作目錄與隨拋標識。
+func (c Context) chain() []Context {
+	chats := []Context{c}
+	for _, via := range c.Via {
+		via.Project, via.Dir, via.Ephemeral = c.Project, c.Dir, c.Ephemeral
+		chats = append(chats, via)
+	}
+	return chats
+}
+
 // contextLevel 計算對話或來源的等級。unrecorded 用於辨識為隨拋但沒有紀錄的對話。
 func (a *Access) contextLevel(c Context, unrecorded Level) Level {
 	level := ReadWrite
+	for _, via := range c.chain()[1:] {
+		level = min(level, a.contextLevel(via, unrecorded))
+	}
 	for _, d := range c.dimensions() {
 		_, id := splitTag(d.kind + ":" + d.id)
 		level = min(level, a.settings.limitOf(d.kind, id))
@@ -178,9 +216,9 @@ func (a *Access) chatFile(conversation string, level Level) string {
 	return filepath.Join(a.runtimeRoot, "ephemeral-chats", fmt.Sprintf("%x.%s", sha256.Sum256([]byte(conversation)), level))
 }
 
-// recordChat 記下目前實際生效的等級，已包含帳號、專案等限制。
-func (a *Access) recordChat(conversation string) error {
-	path := a.chatFile(conversation, a.Level)
+// recordChat 記下對話實際生效的等級，已包含帳號、專案等限制。
+func (a *Access) recordChat(conversation string, level Level) error {
+	path := a.chatFile(conversation, level)
 	if _, err := os.Stat(path); err == nil {
 		return nil
 	}
@@ -214,6 +252,9 @@ func (a *Access) Check(op Operation, r Resource) error {
 	need := ReadWrite
 	if op == Read {
 		need = ReadOnly
+	}
+	if a.context.unconnected() && r.Path != LocalState && r.Path != settingsFile {
+		return &Restricted{"這個 AI 帳號或啟動它的 AI 帳號尚未接入 Munin，須由使用者本人接入"}
 	}
 	if a.Level < need {
 		return &Restricted{"目前對話的授權不允許這項操作"}
