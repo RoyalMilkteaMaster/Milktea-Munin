@@ -52,29 +52,31 @@ func checkPlatforms(home string, report *InitReport) {
 
 // checkSync 只讀取 Git 狀態，不提交、不連線。
 func checkSync(root string, report *InitReport) {
-	_, gitErr := exec.LookPath("git")
-	if _, err := os.Lstat(filepath.Join(root, ".git")); err != nil {
-		report.Sync = "純本機，未跨設備同步"
-		if gitErr != nil {
+	repository := enclosingRepository(root)
+	if repository != realPath(root) {
+		if _, err := exec.LookPath("git"); err != nil {
 			report.Gaps = append(report.Gaps, "找不到 Git，無法使用版本管理與同步")
 		} else {
 			report.Gaps = append(report.Gaps, "記憶庫尚未使用 Git 版本管理")
 		}
-		return
-	}
-	remotes, err := git(root, "remote")
-	if err != nil {
+		if repository == "" {
+			report.Sync = "純本機，未跨設備同步"
+			return
+		}
+		// 上層儲存庫不是記憶庫的 Git，它的遠端不當成同步遠端。
+		report.Sync = "記憶庫沒有自己的 Git，是否隨上層儲存庫同步無法確認"
+		report.Gaps = append(report.Gaps, fmt.Sprintf(
+			"記憶庫位於其他 Git 儲存庫 %s 內，可能被一併提交或推送，請確認該儲存庫已排除記憶庫", repository))
+	} else if remotes, err := git(root, repository, "remote"); err != nil {
 		report.Sync = "無法確認"
 		report.Gaps = append(report.Gaps, "無法讀取記憶庫的 Git 狀態")
-		return
-	}
-	if len(remotes) == 0 {
+	} else if len(remotes) == 0 {
 		report.Sync = "使用本機 Git，未設定遠端，未跨設備同步"
 	} else {
 		// 只列名稱，遠端網址可能含憑證。
 		report.Sync = fmt.Sprintf("已設定遠端 %s，本次未執行同步，無法確認是否最新", strings.Join(remotes, "、"))
 	}
-	tracked, err := git(root, "ls-files", "--", "private")
+	tracked, err := git(root, repository, "ls-files", "--", "private")
 	if err != nil {
 		report.Gaps = append(report.Gaps, "無法確認 private/ 是否已被 Git 追蹤")
 	} else if len(tracked) > 0 {
@@ -83,13 +85,31 @@ func checkSync(root string, report *InitReport) {
 	}
 }
 
-func git(root string, args ...string) ([]string, error) {
+// enclosingRepository 回傳包含 root 的最近 Git 儲存庫，沒有則為空字串。
+func enclosingRepository(root string) string {
+	for dir := realPath(root); ; dir = filepath.Dir(dir) {
+		// 工作樹的 .git 是檔案，一般儲存庫則有 HEAD。空的 .git 目錄不算。
+		marker := filepath.Join(dir, ".git")
+		if info, err := os.Stat(marker); err == nil && info.Mode().IsRegular() {
+			return dir
+		}
+		if _, err := os.Lstat(filepath.Join(marker, "HEAD")); err == nil {
+			return dir
+		}
+		if dir == filepath.Dir(dir) {
+			return ""
+		}
+	}
+}
+
+// git 在 root 執行唯讀命令，只使用指定的 repository。
+func git(root, repository string, args ...string) ([]string, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = root
-	// 避免外層 Git 環境或上層目錄的儲存庫被誤認為記憶庫。
+	// 避免採用外層 Git 環境或更上層的儲存庫。
 	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(v string) bool {
 		return strings.HasPrefix(v, "GIT_")
-	}), "GIT_CEILING_DIRECTORIES="+filepath.Dir(realPath(root)))
+	}), "GIT_CEILING_DIRECTORIES="+filepath.Dir(repository))
 	out, err := cmd.Output()
 	if len(out) == 0 {
 		return nil, err

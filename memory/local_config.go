@@ -42,6 +42,10 @@ func ConnectedDataRoot(runtimeRoot string) (string, error) {
 	if err := json.Unmarshal(config[keyDataRoot], &dataRoot); err != nil {
 		return "", fmt.Errorf("本機設定的 %s 無效：%w", keyDataRoot, err)
 	}
+	// 相對路徑會隨執行目錄改變，可能把當下的專案當成記憶庫。
+	if !filepath.IsAbs(dataRoot) {
+		return "", fmt.Errorf("本機設定的 %s 必須是完整路徑，目前為 %q。請修正 %s", keyDataRoot, dataRoot, filepath.Join(runtimeRoot, configFile))
+	}
 	return dataRoot, nil
 }
 

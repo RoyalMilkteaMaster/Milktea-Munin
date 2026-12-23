@@ -311,3 +311,112 @@ func TestStorageFailureIsNotReportedAsSuccess(t *testing.T) {
 	}
 	wantSame(t, before, snapshot(t, library))
 }
+
+func gitIn(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("需要 git")
+	}
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %v：%v\n%s", args, err, out)
+	}
+	return string(out)
+}
+
+func TestGitignoreLinkNeverChangesOutsideFile(t *testing.T) {
+	home := newUser(t)
+	library, outside := filepath.Join(home, "agents-memory"), filepath.Join(home, "instructions")
+	write(t, outside, "既有指令\n")
+	write(t, filepath.Join(library, "MEMORY.md"), "既有\n")
+	if err := os.Symlink(outside, filepath.Join(library, ".gitignore")); err != nil {
+		t.Skip("無法建立符號連結：", err)
+	}
+	before := snapshot(t, library)
+	wantContains(t, memoryInit(t, exitFailed, "--data-root", library, "--confirm"), ".gitignore", "符號連結")
+	wantSame(t, before, snapshot(t, library))
+	if data, _ := os.ReadFile(outside); string(data) != "既有指令\n" {
+		t.Errorf("庫外檔案被修改：%q", data)
+	}
+}
+
+// 以 Git 實際暫存結果確認，不論既有規則如何，private/ 都不會被加入。
+func TestPrivateStaysOutOfGitWhateverTheExistingRules(t *testing.T) {
+	for _, rules := range []string{
+		"", "/private/\n!/private/\n", "private\r\n!private\r\n", "/private/\n!*\n", " /private/\n", "!private/", "/private/\n*.tmp\n",
+	} {
+		t.Run(rules, func(t *testing.T) {
+			library := filepath.Join(newUser(t), "agents-memory")
+			write(t, filepath.Join(library, ".gitignore"), rules)
+			write(t, filepath.Join(library, "private", "local.md"), "本機限定\n")
+			gitIn(t, library, "init", "-q")
+			memoryInit(t, exitOK, "--data-root", library, "--confirm")
+			gitIn(t, library, "add", ".")
+			if tracked := gitIn(t, library, "ls-files", "--", "private"); tracked != "" {
+				t.Errorf("private/ 進入 Git：%s", tracked)
+			}
+			before := snapshot(t, library)
+			wantContains(t, memoryInit(t, exitOK), "新增：無")
+			wantSame(t, before, snapshot(t, library))
+		})
+	}
+}
+
+func TestRelativeLocationsAreRejected(t *testing.T) {
+	home := newUser(t)
+	project := filepath.Join(home, "project")
+	write(t, filepath.Join(project, "README"), "既有專案\n")
+	t.Chdir(project)
+	for _, location := range []string{`"."`, `"agents-memory"`, `""`, `null`} {
+		write(t, filepath.Join(home, ".munin", "config.json"), `{"data_root":`+location+`}`)
+		before := snapshot(t, home)
+		wantContains(t, memoryInit(t, exitFailed), "data_root", "完整路徑")
+		wantSame(t, before, snapshot(t, home))
+	}
+	before := snapshot(t, home)
+	t.Setenv("MUNIN_RUNTIME_ROOT", "runtime")
+	memoryInit(t, exitFailed)
+	t.Setenv("MUNIN_RUNTIME_ROOT", filepath.Join(home, "runtime"))
+	t.Setenv("HOME", ".")
+	t.Setenv("USERPROFILE", ".")
+	memoryInit(t, exitFailed)
+	wantSame(t, before, snapshot(t, home))
+}
+
+func TestReportsLibraryInsideAnotherRepository(t *testing.T) {
+	home := newUser(t)
+	if err := os.Mkdir(filepath.Join(home, ".git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wantContains(t, memoryInit(t, exitOK), "同步狀態：純本機")
+	gitIn(t, home, "init", "-q")
+	gitIn(t, home, "remote", "add", "outer-remote", "https://example.invalid/dotfiles.git")
+	out := memoryInit(t, exitOK)
+	wantContains(t, out, "位於其他 Git 儲存庫 "+home)
+	for _, wrong := range []string{"純本機", "outer-remote", "被 Git 追蹤"} {
+		if strings.Contains(out, wrong) {
+			t.Errorf("輸出不應包含 %q：\n%s", wrong, out)
+		}
+	}
+	write(t, filepath.Join(home, "agents-memory", "private", "local.md"), "本機限定\n")
+	gitIn(t, home, "add", "-f", "agents-memory/private")
+	wantContains(t, memoryInit(t, exitOK), "private/ 已有 1 個檔案被 Git 追蹤")
+
+	t.Setenv("PATH", "")
+	wantContains(t, memoryInit(t, exitOK), "位於其他 Git 儲存庫 "+home, "無法確認 private/")
+}
+
+func TestExplainsWhenANewEmptyLibraryWouldBeCreated(t *testing.T) {
+	home := newUser(t)
+	wantContains(t, memoryInit(t, exitOK), "未搜尋其他位置", "--data-root")
+	if out := memoryInit(t, exitOK); strings.Contains(out, "未搜尋其他位置") {
+		t.Errorf("重跑不需再提示：\n%s", out)
+	}
+	if err := os.Rename(filepath.Join(home, "agents-memory"), filepath.Join(home, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	out := memoryInit(t, exitNeedsConfirm, "--data-root", filepath.Join(home, "mvoed"))
+	wantContains(t, out, filepath.Join(home, "mvoed"), "沒有資料", "新的空白記憶庫")
+}
