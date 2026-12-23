@@ -600,7 +600,8 @@ func (s *importScan) considerChat(c chatCopy) error {
 	var texts []string
 	var part span // 這次連續提供的範圍
 	used, ended, outside := 0, false, false
-	for _, m := range item.messages {
+	for at, m := range item.messages {
+		ended = ended || part.to > 0 && !item.follows(at)
 		if m.own || done.covers(span{m.from, m.pos}) {
 			continue
 		}
@@ -1014,10 +1015,10 @@ func (i *imported) accept(src ImportSource, item sourceItem, o origin) error {
 	if isChat(item.id) {
 		key, want = keyHistoryImport, HistoryFull
 		for _, part := range parseSpans(version) {
-			begins := false
-			for _, m := range item.messages {
-				if begins = begins || m.from == part.from; m.pos == part.to {
-					current, at = begins, m.time
+			whole := false // 從開頭到這一則都在目前的授權範圍內
+			for n, m := range item.messages {
+				if whole = m.from == part.from || whole && item.follows(n); m.pos == part.to {
+					current, at = whole, m.time
 				}
 			}
 		}

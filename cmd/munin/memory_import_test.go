@@ -852,13 +852,134 @@ func TestDateRangeDoesNotHideTheQuestionBeforeAnAnswer(t *testing.T) {
 	write(t, f.path("claude.json"), `[{"uuid":"c-1","name":"年底的討論","chat_messages":[
 		{"sender":"assistant","text":"密碼是什麼？","created_at":"2025-12-30T12:00:00Z"},
 		{"sender":"human","text":"ExampleOnlyPass42","created_at":"2026-01-02T12:00:00Z"},
-		{"sender":"human","text":"部署前先備份","created_at":"2026-01-02T12:01:00Z"}]}]`)
+		{"sender":"assistant","text":"部署前先備份","created_at":"2026-01-02T12:01:00Z"}]}]`)
 	allow(t, "claude-export", f.path("claude.json"), "--since", "2026-01-01")
 	out, _ := wantWaiting(t, 1)
-	wantContains(t, out, "使用者：部署前先備份", "部分內容疑似含憑證")
+	wantContains(t, out, "AI：部署前先備份", "部分內容疑似含憑證") // 回答結束後的討論仍提供
 	wantLacks(t, out, "ExampleOnlyPass42", "年底的討論")
 	for name, content := range snapshot(t, f.library) {
 		wantLacks(t, name+content, "ExampleOnlyPass42", "年底的討論") // 平台的標題涵蓋未授權的部分
+	}
+}
+
+var syntheticValue = regexp.MustCompile(`ExampleOnly\w+?Pass`)
+
+// B01：標示詞以什麼形式出現、與值隔了什麼、問題是否在授權日期內，都不影響去敏。
+// 以組合產生，每一組另有不含標示詞的對照，確認值不是因為其他原因消失。
+func TestAnswersAreHiddenHoweverTheQuestionAppears(t *testing.T) {
+	forms := map[string]string{
+		"段落": "%s是什麼？", "清單": "- %s是什麼？", "編號清單": "1. %s是什麼？", "標題": "## %s是什麼？", "深層標題": "###### %s", "底線標題": "%s\n===",
+		"表格": "| 主機 | %s |\n|---|---|", "引用": "> %s是什麼？", "引用內的標題": "> ## %s", "程式碼": "```\n%s\n```", "粗體": "**%s**", "連結": "[%s](a.md)", "HTML": "<b>%s</b>",
+	}
+	const buried = "先看設定。\n\n## %s是什麼？\n\n## 其他\n\n另外也請說明部署方式。"
+	answers := map[string]string{
+		"文字": "%s", "句子": "答案就是 %s 這一組", "清單": "- %s", "編號清單": "1. %s", "標題": "## %s", "引用": "> %s", "表格": "| 甲 | %s |", "程式碼": "```\n%s\n```", "引號": "「%s」",
+	}
+	near := map[string]string{"下一行": "\n", "空行": "\n\n", "分隔線": "\n\n---\n\n", "標題": "\n\n## 回答\n\n"}
+	far := map[string]string{"說明": "\n\n請勿外流。\n\n", "標題與說明": "\n\n# 回答\n\n請勿外流。\n\n", "清單": "\n\n- 請勿外流\n- 只在內部使用\n\n另見說明。\n\n"}
+	replies := map[string][]said{ // 最後一則含有值
+		"下一則":      {{"human", "", "%s"}},
+		"提問者又說了一句": {{"assistant", "", "我先檢查設定。"}, {"human", "", "%s"}},
+		"回答前有說明":   {{"human", "", "好的。\n\n請勿外流。\n\n%s"}},
+		"分成兩則回答":   {{"human", "", "好的。"}, {"human", "", "%s"}},
+	}
+	roundTrip := []said{{"human", "", "稍等。"}, {"assistant", "", "好的。"}, {"human", "", "%s"}}
+
+	f := newImport(t)
+	prefer(t, "history_import=full")
+	cases, notes := map[string]string{}, f.path(".claude", "projects", "x", "memory") // 值對應組合的名稱
+	each := func(name string, digits bool, add func(value, label string)) {
+		label := []string{"密碼", "API token"}[len(cases)/2%2]
+		for _, label := range []string{label, "版本"} {
+			id := fmt.Sprint(len(cases))
+			if !digits {
+				id = strings.Map(func(c rune) rune { return c - '0' + 'a' }, id)
+			}
+			value := "ExampleOnly" + id + "Pass"
+			cases[value] = label + "／" + name
+			add(value, label)
+		}
+	}
+	var chats []any
+	chat := func(title string, messages ...said) {
+		var list []any
+		for _, m := range messages {
+			day := strings.Replace(m.day, "2026-01", fmt.Sprintf("2026-%02d", len(chats)%12+1), 1) // 索引依月份分檔，同一檔過大時測試很慢
+			list = append(list, map[string]string{"sender": m.who, "text": m.text, "created_at": day + "T12:00:00Z"})
+		}
+		chats = append(chats, map[string]any{"uuid": fmt.Sprint("c-", len(chats)), "name": title, "chat_messages": list})
+	}
+	note := func(text string) {
+		write(t, filepath.Join(notes, fmt.Sprint("n", len(cases), ".md")), text+"\n\n另見後文。\n")
+	} // 只有標題時不成一項
+	reply := func(name, form, answer string, digits bool, gap []said) {
+		for _, day := range []string{"2025-12-30", "2026-01-02"} { // 問題在授權日期之前或之內
+			each("對話／"+day+"／"+name, digits, func(value, label string) {
+				messages := []said{{"assistant", day, fmt.Sprintf(form, label)}}
+				for i, m := range gap {
+					if m.day = day; i == len(gap)-1 {
+						m.day, m.text = "2026-01-02", fmt.Sprintf(m.text, fmt.Sprintf(answer, value))
+					}
+					messages = append(messages, m)
+				}
+				chat("", messages...)
+			})
+		}
+	}
+	for answerName, answer := range answers {
+		for formName, form := range forms {
+			name := formName + "／" + answerName + "／"
+			for gapName, gap := range near {
+				each("文件／"+name+gapName, false, func(value, label string) { note(fmt.Sprintf(form, label) + gap + fmt.Sprintf(answer, value)) })
+			}
+			for gapName, gap := range far {
+				each("文件／"+name+gapName, true, func(value, label string) { note(fmt.Sprintf(form, label) + gap + fmt.Sprintf(answer, value)) })
+				each("同一則／"+name+gapName, false, func(value, label string) {
+					chat("", said{"assistant", "2026-01-02", fmt.Sprintf(form, label) + gap + fmt.Sprintf(answer, value)})
+				})
+			}
+			for gapName, gap := range replies {
+				reply(name+gapName, form, answer, false, gap)
+			}
+			reply(name+"往返後才回答", form, answer, true, roundTrip)
+		}
+		for gapName, gap := range replies {
+			reply("夾在其他內容中／"+answerName+"／"+gapName, buried, answer, false, gap)
+		}
+		each("對話標題／"+answerName, false, func(value, label string) {
+			chat(label+"是什麼", said{"human", "2026-01-02", fmt.Sprintf(answer, value)})
+		})
+	}
+	write(t, f.path("claude.json"), jsonLine(chats))
+	allow(t, "claude-export", f.path("claude.json"), "--since", "2026-01-01")
+	allow(t, "claude-memory", f.path(".claude", "projects"))
+
+	report, err := memory.Import(memory.ImportRequest{RuntimeRoot: f.path(".munin"), Here: "linux",
+		Context: memory.Context{AI: memory.None, Account: memory.None, Project: memory.None, Environment: "linux", Ephemeral: "0"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	offered := map[string]bool{}
+	for _, c := range report.Candidates {
+		for _, value := range syntheticValue.FindAllString(c.Place+"\n"+c.Text, -1) {
+			offered[value] = true
+		}
+	}
+	var wrong []string
+	for value, name := range cases {
+		if offered[value] != strings.HasPrefix(name, "版本") {
+			wrong = append(wrong, name)
+		}
+	}
+	if slices.Sort(wrong); len(wrong) > 0 {
+		t.Errorf("%d 組中有 %d 組不符，含標示詞的應遮蔽，對照應保留：\n%s", len(cases), len(wrong), strings.Join(wrong[:min(60, len(wrong))], "\n"))
+	}
+	for name, content := range snapshot(t, f.library) {
+		for _, value := range syntheticValue.FindAllString(content, -1) {
+			if !strings.HasPrefix(cases[value], "版本") {
+				t.Errorf("%s 含有值：%s", name, cases[value])
+			}
+		}
 	}
 }
 
@@ -951,6 +1072,111 @@ func TestMessagesOutsideTheDatesStayUnprocessed(t *testing.T) {
 	wantContains(t, out, early.text, middle.text)
 	wantLacks(t, out, "使用者："+late.text)
 	apply(t, exitOK, items[0], "--skip")
+}
+
+// B06：授權範圍中間有沒有提供的訊息時，前後兩段不能記成連續的範圍。放寬後每一則都恰好提供一次。
+func TestGapsInsideTheAuthorizedRangeStayUnprocessed(t *testing.T) {
+	const in, before, unknown = "2026-01-02", "2025-01-01", ""
+	for name, days := range map[string][]string{
+		"日期不明": {in, unknown, in}, "早於範圍": {in, before, in}, "多處缺口": {in, unknown, in, before, unknown, in, in}, "開頭與結尾": {unknown, in, unknown, in, unknown},
+	} {
+		for _, format := range []string{"claude-export", "claude-sessions"} {
+			t.Run(name+format, func(t *testing.T) {
+				f := newImport(t)
+				prefer(t, "history_import=full")
+				root := f.path("source.json")
+				var list, lines []any
+				text := func(i int) string { return fmt.Sprintf("第%d則內容", i) }
+				for i, day := range days {
+					at := day
+					if at != "" {
+						at += "T12:00:00Z"
+					}
+					list = append(list, map[string]string{"sender": "human", "text": text(i), "created_at": at})
+					lines = append(lines, map[string]any{"type": "user", "cwd": f.a, "timestamp": at, "message": map[string]string{"content": text(i)}})
+				}
+				if format == "claude-export" {
+					write(t, root, jsonLine([]any{map[string]any{"uuid": "c-1", "chat_messages": list}}))
+				} else {
+					root = f.path("sessions")
+					var all string
+					for _, line := range lines {
+						all += jsonLine(line)
+					}
+					write(t, filepath.Join(root, "synthetic", conversation(1)+".jsonl"), all)
+				}
+
+				seen := make([]int, len(days))
+				process := func() {
+					t.Helper()
+					for range len(days) + 1 {
+						out, items := waiting(t)
+						for i := range days {
+							seen[i] += strings.Count(out, "："+text(i))
+						}
+						if len(items) == 0 {
+							return
+						}
+						apply(t, exitOK, items[0], "--skip")
+					}
+					t.Fatal("沒有處理完畢")
+				}
+				allow(t, format, root, "--since", "2026-01-01")
+				process()
+				for i, day := range days {
+					if want := map[bool]int{true: 1}[day == in]; seen[i] != want {
+						t.Errorf("限定日期時第 %d 則（%q）提供了 %d 次，應為 %d 次", i, day, seen[i], want)
+					}
+				}
+				allow(t, format, root) // 放寬為全部日期
+				process()
+				for i, day := range days {
+					if seen[i] != 1 {
+						t.Errorf("放寬後第 %d 則（%q）共提供了 %d 次，應為 1 次", i, day, seen[i])
+					}
+				}
+			})
+		}
+	}
+}
+
+// B01：平台可能在對話開始後才寫入標題，標題提到標示詞時同樣影響先前的訊息。
+func TestTitlesWrittenLaterStillHideTheConversation(t *testing.T) {
+	f := newImport(t)
+	prefer(t, "history_import=full")
+	root := f.path(".claude", "projects")
+	for n, title := range []string{"資料庫密碼", "資料庫版本"} {
+		path := claudeChat(t, root, n, f.a, said{"user", "2026-01-02", "SyntheticValue" + title})
+		write(t, path, strings.ReplaceAll(readFile(t, path), title, []string{"One", "Two"}[n])+
+			jsonLine(map[string]any{"type": "ai-title", "aiTitle": title})+jsonLine(map[string]any{"type": "custom-title", "customTitle": "改過的名稱"}))
+	}
+	allow(t, "claude-sessions", root)
+	out, _ := wantWaiting(t, 1)
+	wantContains(t, out, "SyntheticValueTwo", "全部疑似含憑證 1 項")
+	wantLacks(t, out, "SyntheticValueOne")
+	for name, content := range snapshot(t, f.library) {
+		wantLacks(t, name+content, "SyntheticValueOne")
+	}
+
+	// 標題引用了對話中的值。
+	path := claudeChat(t, root, 5, f.a, said{"assistant", "2026-03-02", "密碼是什麼？"}, said{"user", "2026-03-02", "ExampleOnlyPass42"}, said{"assistant", "2026-03-02", "部署前先備份"})
+	write(t, path, readFile(t, path)+jsonLine(map[string]any{"type": "ai-title", "aiTitle": "設定 ExampleOnlyPass42"}))
+	out, _ = wantWaiting(t, 2)
+	wantContains(t, out, "部署前先備份")
+	wantLacks(t, out+readFile(t, filepath.Join(f.library, "history", "2026-03.md")), "ExampleOnlyPass42")
+}
+
+// B06：列出之後縮小授權，代號涵蓋的範圍已有未授權的部分，不能再套用。
+func TestReferencesDoNotSpanWhatIsNoLongerAuthorized(t *testing.T) {
+	f := newImport(t)
+	prefer(t, "history_import=full")
+	root := f.path(".claude", "projects")
+	claudeChat(t, root, 1, f.a, said{"user", "2026-01-02", "第一則"}, said{"user", "2025-01-01", "第二則"}, said{"user", "2026-01-03", "第三則"})
+	allow(t, "claude-sessions", root)
+	_, items := wantWaiting(t, 1)
+	allow(t, "claude-sessions", root, "--since", "2026-01-01")
+	wantContains(t, apply(t, exitUsage, items[0], "--skip"), "來源內容已改變")
+	wantWaiting(t, 1)
 }
 
 // B02：等待寫入期間撤回授權或改變設定時，不寫入也不提供內容。

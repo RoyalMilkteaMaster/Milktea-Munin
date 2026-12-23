@@ -36,6 +36,7 @@ type sourceItem struct {
 	keeper       bool // 由 Keeper 喚醒的維護對話
 
 	redact   redactor
+	named    bool   // 對話的標題提到標示詞
 	previous string // 前一則的說話者與原文，用來略過重複的紀錄
 }
 
@@ -321,6 +322,7 @@ func (r *sourceReader) sessions(name *regexp.Regexp, line func(item *sourceItem,
 			r.unknown++
 		}
 		if !item.side {
+			item.settle()
 			r.yield(item)
 		}
 	})
@@ -342,7 +344,7 @@ func (i *sourceItem) add(m message) {
 	i.previous = same
 	i.keeper = i.keeper || m.user && strings.HasPrefix(text, KeeperPrompt)
 	m.own = fromMunin(plainText(text))
-	parts := split(strings.Trim(i.redact.clean(raw, shown), blank))
+	parts := split(strings.Trim(i.redact.say(m.user, raw, shown), blank))
 	end := m.pos
 	for at, part := range parts {
 		// 一段文字在檔案中至少占一個位元組，因此這些位置仍在這則訊息之內。
@@ -368,12 +370,37 @@ func (i *sourceItem) seal(raw []byte) {
 	i.redact.sealed = i.redact.sealed || bytes.Contains(raw, pemMarker)
 }
 
+// follows 表示這一則緊接著前一則。中間有未授權或日期不明的訊息時不算，兩者不能記成連續的範圍。
+func (i *sourceItem) follows(at int) bool {
+	return at == 0 || i.messages[at].from == i.messages[at-1].pos+1
+}
+
 // end 是最後一則訊息的位置。
 func (i *sourceItem) end() int64 {
 	if len(i.messages) == 0 {
 		return 0
 	}
 	return i.messages[len(i.messages)-1].pos
+}
+
+func (i *sourceItem) setTitle(title string) {
+	if title != i.title {
+		i.title, i.named = title, i.named || SecretWords(title) != "" || SecretWords(plainText(title)) != ""
+	}
+}
+
+// settle 核對標題與內容。標題提到標示詞時遮蔽整個對話，與檔名相同。內容提到標示詞時，標題也可能引用了值。
+// 平台可能在對話開始後才寫入標題，因此最後才處理。
+func (i *sourceItem) settle() {
+	if i.redact.asked && answers(i.title) {
+		i.title = ""
+	}
+	if !i.named {
+		return
+	}
+	for at := range i.messages {
+		i.messages[at].text = Hidden
+	}
 }
 
 func (i *sourceItem) addDir(dir string) {
@@ -395,7 +422,7 @@ func readClaudeSessions(r *sourceReader) error {
 			return
 		}
 		item.addDir(line.CWD)
-		item.title = cmp.Or(line.CustomTitle, line.AITitle, item.title, line.Summary)
+		item.setTitle(cmp.Or(line.CustomTitle, line.AITitle, item.title, line.Summary))
 		if (line.Type == "user" || line.Type == "assistant") && !line.IsMeta && !line.IsSidechain && !line.IsCompactSummary {
 			add(message{user: line.Type == "user", text: contentText(line.Message.Content), time: parseTime(line.Timestamp)})
 		}
@@ -510,6 +537,7 @@ func (r *sourceReader) export(read func(raw json.RawMessage) (sourceItem, bool))
 				m.pos = max(m.pos, m.from)
 			}
 			item.id = r.tag + ":" + shortHash(strings.ToLower(item.conversation))
+			item.settle()
 			r.yield(item)
 		}
 	}
@@ -529,7 +557,8 @@ func readClaudeExport(r *sourceReader) error {
 		if json.Unmarshal(raw, &chat) != nil || chat.UUID == "" {
 			return item, false
 		}
-		item.conversation, item.title = chat.UUID, chat.Name
+		item.conversation = chat.UUID
+		item.setTitle(chat.Name)
 		for _, m := range chat.Messages {
 			if m.Sender == "human" || m.Sender == "assistant" {
 				item.add(message{user: m.Sender == "human", text: cmp.Or(m.Text, contentText(m.Content)), time: parseTime(m.Created)})
@@ -565,7 +594,8 @@ func readChatGPTExport(r *sourceReader) error {
 		if json.Unmarshal(raw, &chat) != nil || cmp.Or(chat.Conversation, chat.ID) == "" {
 			return item, false
 		}
-		item.conversation, item.title = cmp.Or(chat.Conversation, chat.ID), chat.Title
+		item.conversation = cmp.Or(chat.Conversation, chat.ID)
+		item.setTitle(chat.Title)
 		var branch []node // 只取目前的分支，由最後一則往回走
 		for id := chat.Current; id != "" && len(branch) <= len(chat.Mapping); id = chat.Mapping[id].Parent {
 			branch = append(branch, chat.Mapping[id])
