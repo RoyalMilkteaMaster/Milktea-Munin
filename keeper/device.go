@@ -25,6 +25,7 @@ type Device struct {
 const (
 	deviceFile  = "device.json"
 	managerFile = "keeper.json"
+	applyLock   = "apply.lock"
 	enabledDir  = "keeper-devices" // 各設備自己的啟用紀錄，分檔才不會產生同步衝突
 )
 
@@ -108,11 +109,44 @@ func (k *Keeper) SetManager() error {
 	return memory.WriteFileAtomic(filepath.Join(dataRoot, managerFile), []byte("{\"manager\": \""+device.ID+"\"}\n"))
 }
 
+// SyncRecord 依目前設定補寫或移除記憶庫中的啟用紀錄，用於當時未能更新的情況，例如記憶庫離線。
+// 必須持有 Apply 的鎖並在鎖內重讀設定，否則停用前開始的喚醒會寫回舊狀態。
+func (k *Keeper) SyncRecord() error {
+	device, err := readDevice(filepath.Join(k.RuntimeRoot, deviceFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // 從未使用 Keeper
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Join(k.RuntimeRoot, stateDir), 0o700); err != nil {
+		return err
+	}
+	unlock, err := memory.TryLock(k.statePath(applyLock))
+	if errors.Is(err, memory.ErrLocked) {
+		return nil // 另一個程序正在套用設定，會自行更新紀錄
+	}
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	settings, err := k.Settings()
+	if err != nil {
+		return err
+	}
+	return k.recordEnabled(device.ID, settings)
+}
+
 // recordEnabled 在記憶庫記下這台設備啟用 Keeper 時可攜的設定，停用時移除，供換機時判斷是否接回。
-// 內容相同時不寫入。尚未接入記憶庫時沒有可攜的位置，接入後由下次喚醒補上。
+// 內容相同時不寫入。尚未接入記憶庫時沒有可攜的位置，接入後由 SyncRecord 補上。
+// 呼叫端須持有 Apply 的鎖，s 須為目前設定。
 func (k *Keeper) recordEnabled(id string, s Settings) error {
 	dataRoot, err := memory.ConnectedDataRoot(k.RuntimeRoot)
 	if err != nil || dataRoot == "" {
+		return err
+	}
+	// 記憶庫不存在時（例如尚未掛載）必須失敗，不可另建一份，也不可當成紀錄已移除。
+	if _, err := os.Stat(dataRoot); err != nil {
 		return err
 	}
 	path := filepath.Join(dataRoot, enabledDir, id+".json")
@@ -131,7 +165,6 @@ func (k *Keeper) recordEnabled(id string, s Settings) error {
 	if current, err := os.ReadFile(path); err == nil && bytes.Equal(current, data) {
 		return nil
 	}
-	// 記憶庫不存在時（例如尚未掛載）必須失敗，不可另建一份。
 	if err := os.Mkdir(filepath.Dir(path), 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
 		return err
 	}

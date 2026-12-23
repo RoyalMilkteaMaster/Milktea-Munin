@@ -272,8 +272,8 @@ func (s *setup) status(environment, source string) string {
 func (s *setup) compare(requirements []Requirement) (steps []Step) {
 	for _, r := range requirements {
 		// 可攜需求可以手動編輯，寫入時的檢查不一定適用。任何內容進入報告前先檢查。
-		if slices.ContainsFunc(r.texts(), credential.MatchString) {
-			steps = append(steps, Step{Requirement: Requirement{ID: "（識別已隱藏）", Category: r.Category}, State: Manual, Detail: "需求疑似含憑證，請先從可攜需求移除"})
+		if r.suspicious() {
+			steps = append(steps, Step{Requirement: Requirement{ID: "（疑似含憑證，已隱藏）", Category: r.Category}, State: Manual, Detail: "需求疑似含憑證，請先從可攜需求移除"})
 			continue
 		}
 		if r.Category == Project || r.Category == Ignored {

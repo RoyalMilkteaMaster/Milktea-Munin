@@ -68,6 +68,37 @@ type Report struct {
 	Unjudged     []string // 來源本次無法盤點，不能判斷是否已移除
 	Sources      []SourceStatus
 	Requirements []Requirement
+	Suspicious   []string // 疑似含憑證的可攜需求
+}
+
+// hideCredentials 只處理要顯示的內容，比對與寫入使用原值。
+func (r *Report) hideCredentials() {
+	for _, requirement := range r.Requirements {
+		if requirement.suspicious() {
+			r.Suspicious = append(r.Suspicious, shown(requirement.ID))
+		}
+	}
+	for _, list := range [][]Requirement{r.Requirements, r.Missing} {
+		for i := range list {
+			list[i] = list[i].forDisplay()
+		}
+	}
+	r.Updated, r.Unjudged = allShown(r.Updated), allShown(r.Unjudged)
+	r.Pending = slices.Clone(r.Pending)
+	for i := range r.Pending {
+		p := &r.Pending[i]
+		p.Item, p.Versions, p.Similar, p.Items = p.Item.forDisplay(), allShown(p.Versions), allShown(p.Similar), slices.Clone(p.Items)
+		if p.Current != nil {
+			current := p.Current.forDisplay()
+			p.Current = &current
+		}
+		for j := range p.Items {
+			item := &p.Items[j]
+			for _, text := range []*string{&item.ID, &item.Name, &item.Version, &item.Value, &item.Source} {
+				*text = shown(*text)
+			}
+		}
+	}
 }
 
 type baseline struct {
@@ -118,6 +149,7 @@ func Backup(o Options) (*Report, error) {
 	}
 	report.Pending, report.Updated, report.Missing, report.Unjudged = c.pending, c.updated, c.missing, c.unjudged
 	report.Requirements = l.effective(settings.Mode)
+	report.hideCredentials()
 	if len(c.pending) > 0 && o.Decisions == nil {
 		return report, nil
 	}

@@ -130,12 +130,36 @@ var (
 		`(token|password|passwd|secret|api[_-]?key)["']?\s*[=:]\s*\S{6,}`)
 )
 
-// shownID 避免把識別中的憑證印到畫面。
-func shownID(id string) string {
-	if credential.MatchString(id) {
-		return "（識別已隱藏）"
+// shown 避免把手動編輯或盤點內容中的憑證印到畫面。
+func shown(text string) string {
+	if credential.MatchString(text) {
+		return "（疑似含憑證，已隱藏）"
 	}
-	return id
+	return text
+}
+
+func allShown(texts []string) []string {
+	result := slices.Clone(texts)
+	for i := range result {
+		result[i] = shown(result[i])
+	}
+	return result
+}
+
+// forDisplay 逐欄隱藏疑似憑證，欄位須與 texts 一致。
+func (r Requirement) forDisplay() Requirement {
+	for _, text := range []*string{&r.ID, &r.Source, &r.Name, &r.Kind, &r.Purpose, &r.Value, &r.Version} {
+		*text = shown(*text)
+	}
+	r.Environments, r.Aliases, r.Values = allShown(r.Environments), allShown(r.Aliases), maps.Clone(r.Values)
+	for e, value := range r.Values {
+		r.Values[e] = shown(value)
+	}
+	return r
+}
+
+func (r Requirement) suspicious() bool {
+	return slices.ContainsFunc(r.texts(), credential.MatchString)
 }
 
 // texts 是所有會寫入或顯示的內容。
@@ -175,7 +199,7 @@ func (r Requirement) check() error {
 		return nil
 	}
 	slices.Sort(problems)
-	return fmt.Errorf("%s：%s", shownID(r.ID), strings.Join(slices.Compact(problems), "；"))
+	return fmt.Errorf("%s：%s", shown(r.ID), strings.Join(slices.Compact(problems), "；"))
 }
 
 // Settings 是這台電腦的清單選擇，存在 config.json 的 environment 鍵。
@@ -284,10 +308,10 @@ func loadDocument(path string) (*document, error) {
 	seen := map[string]bool{}
 	for _, r := range content.Items {
 		if r.ID == "" || seen[r.ID] {
-			return fail(fmt.Sprintf("id 空白或重複：%q", shownID(r.ID)))
+			return fail(fmt.Sprintf("id 空白或重複：%q", shown(r.ID)))
 		}
 		if !slices.Contains(categories, r.Category) {
-			return fail(shownID(r.ID) + " 的 category 無效")
+			return fail(shown(r.ID) + " 的 category 無效")
 		}
 		seen[r.ID] = true
 	}

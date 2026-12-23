@@ -94,7 +94,7 @@ func (k *Keeper) Apply(s Settings) (warnings []string, err error) {
 	if err := os.MkdirAll(filepath.Join(k.RuntimeRoot, stateDir), 0o700); err != nil {
 		return nil, err
 	}
-	unlock, err := memory.Lock(filepath.Join(k.RuntimeRoot, stateDir, "apply.lock"))
+	unlock, err := memory.Lock(k.statePath(applyLock))
 	if err != nil {
 		return nil, err
 	}

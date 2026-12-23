@@ -79,6 +79,14 @@ func runRequirementBackup(args []string, stdout, stderr io.Writer) int {
 	if !report.Saved {
 		return exitNeedsConfirm
 	}
+	// 換機會依記憶庫的紀錄判斷是否接回 Keeper，備份時一併核對。
+	k, err := newKeeper("")
+	if err == nil {
+		err = k.SyncRecord()
+	}
+	if err != nil {
+		fmt.Fprintf(stdout, "缺口：需求已保存，但 Keeper 的啟用紀錄未能更新，換機時可能無法正確判斷是否接回：%v\n", err)
+	}
 	return exitOK
 }
 
@@ -137,6 +145,7 @@ func printBackupReport(w io.Writer, r *environment.Report) {
 			fmt.Fprintf(w, "%s：\n  - %s\n", title, strings.Join(lines, "\n  - "))
 		}
 	}
+	section("可攜需求疑似含憑證，會隨私人資料同步，請移除", r.Suspicious)
 	section("版本有變，不影響需求", r.Updated)
 	var missing, gaps []string
 	for _, item := range r.Missing {

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -826,4 +827,93 @@ func TestEnabledStateIsPortable(t *testing.T) {
 	if _, err := os.Stat(missing); err == nil {
 		t.Error("不應建立記憶庫")
 	}
+}
+
+// 停用後，舊喚醒、中斷或離線都不能讓啟用紀錄復活。
+func TestDisabledStateIsNotRevived(t *testing.T) {
+	enabled := func(library string) bool {
+		t.Helper()
+		s, err := EnabledElsewhere(library)
+		must(t, err)
+		return s != nil
+	}
+	setup := func() (*computer, string) {
+		c, library := newComputer(t), t.TempDir()
+		c.connect(library, false)
+		c.apply(Settings{Enabled: true})
+		return c, library
+	}
+
+	t.Run("喚醒途中停用", func(t *testing.T) {
+		c, library := setup()
+		c.Now = func() time.Time { // 喚醒已讀取啟用中的設定
+			c.apply(Settings{})
+			return c.now
+		}
+		c.wake()
+		if enabled(library) {
+			t.Error("舊喚醒寫回了啟用紀錄")
+		}
+	})
+	t.Run("喚醒途中改設定", func(t *testing.T) {
+		c, library := setup()
+		c.Now = func() time.Time {
+			c.apply(Settings{Enabled: true, Frequency: "low"})
+			return c.now
+		}
+		c.wake()
+		if s, err := EnabledElsewhere(library); err != nil || s.Frequency != "low" {
+			t.Errorf("舊喚醒寫回了舊設定：%+v %v", s, err)
+		}
+	})
+	t.Run("套用設定途中喚醒", func(t *testing.T) {
+		c, library := setup()
+		unlock, err := memory.Lock(c.statePath(applyLock))
+		must(t, err)
+		must(t, os.RemoveAll(filepath.Join(library, enabledDir)))
+		c.wake()
+		unlock()
+		if enabled(library) {
+			t.Error("另一個程序套用設定時不應寫入")
+		}
+	})
+	t.Run("記憶庫離線時停用", func(t *testing.T) {
+		c, library := setup()
+		offline := library + "-offline"
+		must(t, os.Rename(library, offline))
+		if warnings, err := c.Apply(Settings{}); err != nil || len(warnings) != 1 {
+			t.Errorf("應告知紀錄尚未移除：%v %v", warnings, err)
+		}
+		status, err := c.Status()
+		must(t, err)
+		if !strings.Contains(strings.Join(status.Gaps, "\n"), "啟用紀錄") {
+			t.Errorf("應列為缺口：%v", status.Gaps)
+		}
+		must(t, os.Rename(offline, library))
+		if !enabled(library) {
+			t.Fatal("測試前提不成立")
+		}
+		_, err = c.Status()
+		must(t, err)
+		if enabled(library) {
+			t.Error("恢復後應補做移除")
+		}
+	})
+	t.Run("並行", func(t *testing.T) {
+		c, library := setup()
+		var wait sync.WaitGroup
+		for range 8 {
+			wait.Go(func() {
+				for range 20 {
+					c.Run(context.Background(), "orca")
+					c.Run(context.Background(), "crontab")
+				}
+			})
+		}
+		c.apply(Settings{})
+		wait.Wait()
+		if enabled(library) {
+			t.Error("並行喚醒寫回了啟用紀錄")
+		}
+	})
 }

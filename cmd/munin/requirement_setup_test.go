@@ -309,7 +309,7 @@ func TestSetupHidesCredentialsInErrors(t *testing.T) {
 	item := `  - {id: "user:https://name:synthetic-secret@example.com", category: `
 	for _, content := range []string{item + "wrong}\n", item + "ignored}\n" + item + "ignored}\n"} {
 		out := p.setup(exitFailed, p.library(map[string]string{requirementsFile: "version: 1\nitems:\n" + content})...)
-		if strings.Contains(out, "synthetic-secret") || !strings.Contains(out, "識別已隱藏") {
+		if strings.Contains(out, "synthetic-secret") || !strings.Contains(out, "已隱藏") {
 			t.Errorf("不應顯示憑證：\n%s", out)
 		}
 	}
@@ -518,4 +518,34 @@ func TestSetupChecksCompatibilityBeforeConfirmation(t *testing.T) {
 	}
 	wantContains(t, p.confirm(exitOK, "", location...), "不相容：\n  - npm:needed（wsl）") // 結果報告仍分開列出
 	p.wantRan()
+}
+
+// 舊電腦備份時會核對啟用紀錄，先前未能寫入或移除的狀態都會補正。
+func TestBackupCorrectsKeeperRecord(t *testing.T) {
+	old := newTarget(t)
+	old.keeper(keeper.Settings{Enabled: true}) // 尚未接入記憶庫
+	old.backup(exitOK, old.library(map[string]string{requirementsFile: "version: 1\n"})...)
+	next := newTarget(t)
+	wantContains(t, next.setup(exitNeedsConfirm, next.syncFrom(old)...), "[v] Keeper")
+
+	useHome(t, old.home)
+	library := old.path("agents-memory")
+	if err := os.Rename(library, library+"-offline"); err != nil {
+		t.Fatal(err)
+	}
+	k, err := newKeeper("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if warnings, err := k.Apply(keeper.Settings{}); err != nil || len(warnings) != 1 {
+		t.Fatal(warnings, err)
+	}
+	if err := os.Rename(library+"-offline", library); err != nil {
+		t.Fatal(err)
+	}
+	old.backup(exitOK)
+	last := newTarget(t)
+	if out := last.setup(exitOK, last.syncFrom(old)...); strings.Contains(out, "[v] Keeper") {
+		t.Fatalf("停用後不應建議接回：\n%s", out)
+	}
 }
