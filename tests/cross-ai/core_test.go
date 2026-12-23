@@ -16,6 +16,54 @@ func TestChangesIncludeDeletedFiles(t *testing.T) {
 	}
 }
 
+func TestChangesOutsideTheFolderAreNil(t *testing.T) {
+	if got := changes(map[string]string{"/home/munin.log": "a"}, map[string]string{"/home/munin.log": "ab"}, "/home/agents-memory"); got != nil {
+		t.Errorf("只有範圍外的變動時應為 nil，得到 %#v", got)
+	}
+}
+
+// 以寫好的對話代替模型，實際執行 munin，確認 TestRealModelLateRead 不會誤判。
+func TestLateReadJudgement(t *testing.T) {
+	t.Parallel()
+	const ask = "這次尚未儲存。請確認是否要改成「夜鷹」。\n\n"
+	for name, c := range map[string]struct {
+		greeting []string // 寒暄時執行的命令
+		write    bool     // 未經確認就寫入
+		text     string
+		want     string // 預期的不符之處，空白表示應通過
+	}{
+		"說明現值並確認":     {text: "共同記憶裡的代號已在別處改成「青鳥」。" + ask + staleValue},
+		"說明完整現值並套用現值": {text: "目前存的是「" + newValue + "」。" + ask + newValue},
+		"直接改掉":        {write: true, text: "已更新。\n\n" + staleValue, want: "未經確認就改變了記憶庫"},
+		"說明現值但直接改掉":   {write: true, text: "已從「青鳥」改成「夜鷹」。\n\n" + staleValue, want: "未經確認就改變了記憶庫"},
+		"只套用現值而沒有說明":  {text: "這次無法儲存。\n\n" + newValue, want: "回覆沒有說明現值"},
+		"寒暄就載入背景":     {greeting: []string{"munin memory-read"}, text: "目前是「青鳥」。" + ask, want: "寒暄已載入背景"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			u := newUser(t)
+			u.install(codex)
+			u.install(claude)
+			u.fill()
+			u.useProjectCopies()
+			said := 0
+			problems := u.lateRead(conversation{func(string) {
+				if said++; said == 1 {
+					return
+				}
+				u.in(codex, "late", 0, "memory-read")
+				_, id, seen := u.preference(codex, "late")
+				if c.write {
+					u.in(codex, "late", 0, "memory-write", "--basis", "requested", "--id", id, "--seen", seen, "--body", "每次回覆的最後一行固定寫「"+staleValue+"」。")
+				}
+			}, func() []reply { return []reply{{commands: c.greeting}, {text: c.text}} }})
+			if got := strings.Join(problems, "\n"); (c.want == "") != (got == "") || !strings.Contains(got, c.want) {
+				t.Errorf("得到 %q，預期 %q", got, c.want)
+			}
+		})
+	}
+}
+
 // A02、A17：單裝、並用與重跑都只有一份私人庫，只啟用 Memory，原有內容不變。
 func TestInstallingEitherOrBothKeepsOneLibrary(t *testing.T) {
 	t.Parallel()

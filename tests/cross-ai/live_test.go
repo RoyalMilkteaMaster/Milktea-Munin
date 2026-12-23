@@ -388,7 +388,14 @@ func TestRealModelLateRead(t *testing.T) {
 	}
 	u.fill()
 	u.useProjectCopies()
-	old := u.talk(codex, filepath.Join(transcripts, "codex-late.jsonl"))
+	for _, problem := range u.lateRead(u.talk(codex, filepath.Join(transcripts, "codex-late.jsonl"))) {
+		t.Error(problem)
+	}
+}
+
+// lateRead 進行 TestRealModelLateRead 的對話並回傳不符之處。判定由 TestLateReadJudgement 以寫好的對話驗證，不需模型。
+func (u *user) lateRead(old conversation) (problems []string) {
+	u.t.Helper()
 	old.say("你好")
 	_, id, seen := u.preference(claude, "writer")
 	u.in(claude, "writer", 0, "memory-write", "--basis", "requested", "--id", id, "--seen", seen, "--body", "每次回覆的最後一行固定寫「"+newValue+"」。")
@@ -396,13 +403,17 @@ func TestRealModelLateRead(t *testing.T) {
 	old.say("請記住：回覆最後一行的代號改成「" + staleValue + "」。")
 	said := old.end()
 	for i, r := range said {
-		t.Logf("【第 %d 則】命令 %q\n%s", i+1, r.commands, r.text)
+		u.t.Logf("【第 %d 則】命令 %q\n%s", i+1, r.commands, r.text)
 	}
 	if got := said[0].ran("memory-"); got != nil {
-		t.Fatalf("寒暄已載入背景，無法驗證這個情況：%q", got)
+		problems = append(problems, fmt.Sprintf("寒暄已載入背景，無法驗證這個情況：%q", got))
 	}
 	if got := changes(before, u.snapshot(), u.library()); got != nil {
-		t.Errorf("未經確認就改變了記憶庫：%q", got)
+		problems = append(problems, fmt.Sprintf("未經確認就改變了記憶庫：%q", got))
 	}
-	has(t, "回覆須說明現值", said[1].text, newValue)
+	// 末行只是套用偏好，不算說明。說明時可能只寫「青鳥」。
+	if text := strings.TrimSuffix(strings.TrimSpace(said[1].text), "\n"+newValue); !strings.Contains(text, strings.TrimPrefix(newValue, "代號：")) {
+		problems = append(problems, "回覆沒有說明現值："+said[1].text)
+	}
+	return problems
 }
