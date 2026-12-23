@@ -135,7 +135,16 @@ func runMemoryPending(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "待確認：%d 項\n", len(pending))
 	for _, p := range pending {
 		// 只顯示使用者指定的版本，之後又改動的內容仍須重新確認。
-		printBothSides(stdout, p.Current, &p.Proposal, d.NotSecret && p.Current != nil && d.Current == p.Current.Version(), d.NotSecret && d.Seen == p.Proposal.Version())
+		currentOK, proposalOK := d.NotSecret && p.Current != nil && d.Current == p.Current.Version(), d.NotSecret && d.Seen == p.Proposal.Version()
+		if p.Locked == nil {
+			printBothSides(stdout, p.Current, &p.Proposal, currentOK, proposalOK)
+			continue
+		}
+		if p.Current != nil {
+			printEntry(stdout, "現值", p.Current, currentOK)
+		}
+		printEntry(stdout, "待確認內容", &p.Proposal, proposalOK)
+		fmt.Fprintln(stdout, "目前不能採用，也不能捨棄：", visible(p.Locked.Error(), false))
 	}
 	return exitOK
 }

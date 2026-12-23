@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 type PendingEntry struct {
 	Proposal StoredEntry
 	Current  *StoredEntry // 不更新既有條目，或原條目已不存在時為 nil
+	Locked   error        // 不能採用也不能捨棄的原因，可以決定時為 nil
 }
 
 // Pending 列出目前對話可讀的待確認內容，不變更任何資料。
@@ -33,7 +35,7 @@ func Pending(runtimeRoot string, c Context) ([]PendingEntry, error) {
 	for _, e := range w.entries {
 		// 正文含標記的候選不能採用也不能捨棄，由所在的檔案代表。
 		if e.Status == "pending" && !hasPEM(e.raw) && w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
-			pending = append(pending, PendingEntry{e, w.currentOf(e)})
+			pending = append(pending, PendingEntry{e, w.currentOf(e), w.lockedOverview(e)})
 		}
 	}
 	for _, path := range w.maskedFiles(nil) {
@@ -68,6 +70,30 @@ func CheckAccept(current, proposal *StoredEntry) error {
 	return nil
 }
 
+// lockedOverview 提早說明候選為何因概覽的保護而不能採用也不能捨棄，並依授權決定能否提供位置。寫入時另由 guardOverviews 檢查。
+func (w *writer) lockedOverview(e StoredEntry) error {
+	path := e.Path
+	if !slices.ContainsFunc(w.masked, func(m StoredEntry) bool { return m.Path == path && m.Kind == "overview" }) { // 不在概覽目錄內含標記的檔案
+		if e.Kind != "overview" {
+			return nil
+		}
+		overviews, _, err := loadOverviews(w.dataRoot)
+		if err != nil {
+			return err
+		}
+		if path, err = maskedOverview(w.dataRoot, projectOf(e.Entry), overviews); path == "" {
+			return err
+		}
+		if path, err = filepath.Rel(w.dataRoot, path); err != nil {
+			return err
+		}
+	}
+	if !slices.Contains(w.maskedFiles(nil), path) {
+		path = unlisted
+	}
+	return maskedError(path)
+}
+
 // Decide 採用或捨棄待確認內容。顯示後任一方又有變更時不執行，回傳雙方的現況。
 func Decide(d Decision) (*WriteResult, error) {
 	if err := CheckSecret(d.ID, false); err != nil {
@@ -98,6 +124,9 @@ func Decide(d Decision) (*WriteResult, error) {
 		err = CheckAccept(current, proposal)
 	} else if hasPEM(proposal.raw) {
 		err = maskedError(proposal.Path)
+	}
+	if err == nil {
+		err = w.lockedOverview(*proposal)
 	}
 	if err != nil {
 		return nil, err

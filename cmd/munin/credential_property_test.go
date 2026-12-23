@@ -621,6 +621,21 @@ func TestMaskingNeverWeakensAnOperation(t *testing.T) {
 			func(f readFixture) []string {
 				return []string{"project-update", "--dir", otherDir(f), "--summary", "新簡介"}
 			}},
+		"專案：標準檔案的第二筆概覽同名": {func(_ *testing.T, f readFixture) (string, string) {
+			return "project-overviews/" + f.idA + ".md", item(0x41, "丙", "overview", `"project:`+f.idA+`"`, "active", "", "- 簡介：被遮蔽")
+		}, func(f readFixture) []string {
+			return []string{"project-update", "--dir", otherDir(f), "--summary", "新簡介"}
+		}},
+		"專案：Git 紀錄符合另一個專案檔案的第二筆概覽": {func(t *testing.T, f readFixture) (string, string) {
+			dir := newRepo(t, filepath.Join(f.home, "丁"), "丁", "https://git.example.invalid/team/d.git")
+			id := idIn(t, munin(t, exitOK, "project-update", "--dir", dir))
+			gitIn(t, f.home, "clone", "-q", dir, "複本")
+			gitIn(t, filepath.Join(f.home, "複本"), "remote", "set-url", "origin", "https://git.example.invalid/team/d.git")
+			data, _ := os.ReadFile(filepath.Join(f.library, "project-overviews", id+".md"))
+			return "project-overviews/" + f.idA + ".md", strings.ReplaceAll(string(data), id, "p-00000000000000cc")
+		}, func(f readFixture) []string {
+			return []string{"project-update", "--dir", filepath.Join(f.home, "複本"), "--seen", seen(t, filepath.Join(f.home, "丁")), "--summary", "新簡介"}
+		}},
 		"專案：檔名是另一個專案的識別，同名的概覽在後面": {
 			put("project-overviews/p-00000000000000dd.md", item(0x41, "丙", "overview", `"project:p-00000000000000cc"`, "active", "", "- 簡介：被遮蔽"),
 				"project-overviews/p-00000000000000dd.md", item(0x60, "其他", "overview", `"project:p-00000000000000ee"`, "active", "", "- 簡介：其他")),

@@ -101,7 +101,8 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	} else if u.State == "" {
 		u.State = "進行中"
 	}
-	if p.Overview != nil || p.mapped || u.ProjectID != "" { // 新產生的識別不會有既有概覽
+	target.fresh = p.Overview == nil && !p.mapped && u.ProjectID == ""
+	if !target.fresh {
 		path, err := otherOverview(dataRoot, p.ID, target.Path, p.Overview != nil)
 		switch {
 		case err != nil:
@@ -196,25 +197,69 @@ func otherOverview(dataRoot, id, target string, exists bool) (string, error) {
 	return "", nil
 }
 
-// checkMasks 是專案操作對概覽唯一的起始標記檢查，在決定歸屬、更換識別、比對版本與任何提前返回之前執行，之後的步驟不另外檢查。
-// 檔案含標記時，標記之後可能就有這個專案的概覽，看不到不表示沒有。
-// 還沒有可讀的概覽時，任何檔案都可能有。已有時看下列位置：它所在的檔案、概覽目錄，以及另一種保存範圍中沒有特定種類的檔案。
-// 概覽目錄中只有檔名是另一個專案的完整識別時，才視為與這個專案無關。
+// checkMasks 在決定歸屬、更換識別、比對版本與任何提前返回之前，檢查專案的概覽是否可能在起始標記之後。
+// 寫入時由 guardOverviews 再檢查一次，但它看不到歸屬是怎麼決定的，也不處理沒有寫入的情況。
 func (u *ProjectUpdate) checkMasks(dataRoot string, p *Project, overviews []Overview) error {
 	id := cmp.Or(u.ProjectID, p.ID)
 	guessed := !p.mapped && u.ProjectID == "" // 只憑 Git 紀錄推定歸屬，看不到的概覽也可能相符
 	if id == "" || guessed && u.New {         // 沒有登記的位置由使用者決定是不是新專案，看不到的概覽已列入 p.Candidates
 		return nil
 	}
+	if i := slices.IndexFunc(overviews, func(o Overview) bool { return o.afterPEM }); i >= 0 && guessed {
+		return maskedError(overviews[i].Path)
+	}
+	path, err := maskedOverview(dataRoot, id, overviews)
+	if path != "" {
+		return maskedError(path)
+	}
+	return err
+}
+
+// guardOverviews 是概覽的整檔保護。改寫記憶檔案的命令都經過 prepareEdit，因此都在這裡檢查，新增的命令不需另外處理。
+// 概覽要建立、修改、取代、搬移、停用或移除時，可能放有同一專案概覽的檔案都不能含起始標記。概覽目錄內含標記的檔案，任何內容都不能改寫。
+func guardOverviews(dataRoot, path string, before, after *Document) error {
+	file, err := fileAt(dataRoot, path)
+	if err != nil {
+		return err
+	}
+	if before.masked() != nil && placeOf(file).Kind == "overview" && string(before.Bytes()) != string(after.Bytes()) {
+		return maskedError(path)
+	}
+	old, next := before.Entries(), after.Entries()
+	for i, e := range slices.Concat(old, next) {
+		others := next
+		if i >= len(old) {
+			others = old
+		}
+		if e = judge(file, e); e.Kind != "overview" || e.fresh || slices.ContainsFunc(others, func(o Entry) bool { return o.Version() == e.Version() }) {
+			continue
+		}
+		overviews, _, err := loadOverviews(dataRoot)
+		if err != nil {
+			return err
+		}
+		if masked, err := maskedOverview(dataRoot, projectOf(e), overviews); err != nil {
+			return err
+		} else if masked != "" {
+			return maskedError(unlisted) // 這裡不知道對話的授權，不能說出其他檔案的位置
+		}
+	}
+	return nil
+}
+
+// unlisted 代替不能告知的檔案位置。
+const unlisted = "另一個可能放有這個專案概覽的檔案（它在封存的位置，或這次對話無權得知）"
+
+// maskedOverview 找出可能放有專案 id 的概覽，而且含起始標記的檔案，沒有時為空字串。看不到不表示沒有。
+// 還沒有可讀的概覽時，任何檔案都可能有。已有時看下列位置：它所在的檔案、概覽目錄，以及另一種保存範圍中沒有特定種類的檔案。
+// 概覽目錄中只有檔名是另一個專案的完整識別時，才視為與這個專案無關。
+func maskedOverview(dataRoot, id string, overviews []Overview) (string, error) {
 	own, scopes := []string{}, map[bool]bool{}
 	for _, o := range overviews {
-		if o.afterPEM && guessed {
-			return maskedError(o.Path)
-		}
 		if !o.afterPEM && projectOf(o.Entry) == id {
 			file, err := fileAt(dataRoot, o.Path)
 			if err != nil {
-				return err
+				return "", err
 			}
 			own, scopes[file.local()] = append(own, o.Path), true
 		}
@@ -236,11 +281,11 @@ func (u *ProjectUpdate) checkMasks(dataRoot string, p *Project, overviews []Over
 				continue
 			}
 		}
-		if err := checkMasked(path); err != nil {
-			return err
+		if checkMasked(path) != nil {
+			return path, nil
 		}
 	}
-	return nil
+	return "", nil
 }
 
 func (u *ProjectUpdate) validate(p *Project) error {

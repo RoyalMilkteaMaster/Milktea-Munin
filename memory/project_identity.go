@@ -462,15 +462,13 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 		if err != nil {
 			continue
 		}
-		count := len(overviews)
 		for _, e := range doc.Entries() {
 			e.Kind = judge(file, e).Kind
 			if e.Kind == "overview" && projectOf(e) != "" {
 				overviews = append(overviews, Overview{e, full(file.name)})
 			}
 		}
-		// 檔名是專案識別而它的概覽可以讀取時，後面的內容屬於同一專案。
-		if doc.masked() != nil && !slices.ContainsFunc(overviews[count:], func(o Overview) bool { return projectOf(o.Entry) == file.project() }) {
+		if doc.masked() != nil { // 即使有可讀的概覽，後面仍可能有同名或 Git 紀錄相符的另一筆
 			e := placeOf(file)
 			e.afterPEM = true
 			overviews = append(overviews, Overview{e, full(file.name)})

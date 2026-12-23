@@ -47,6 +47,7 @@ type Entry struct {
 	past     bool   // 位於歷史目錄，由 judge 判定
 	unclear  string // judge 無法辨識的欄位
 	afterPEM bool   // 代表一個檔案中起始標記之後的內容，只有位置與範圍，見 maskedIn
+	fresh    bool   // 專案識別剛產生的概覽，記憶庫不可能已有另一份，見 guardOverviews
 }
 
 // Version 回傳讀取當時的版本，之後修改欄位不影響結果。不是由檔案讀出的條目為空字串。
@@ -257,7 +258,9 @@ func (d *Document) Put(e Entry) error {
 		}
 		d.sections[len(d.sections)-1].raw += gap
 	}
-	d.sections = append(d.sections, ParseDocument([]byte(text + newline)).sections[0])
+	added := ParseDocument([]byte(text + newline)).sections[0]
+	added.entry.fresh = e.fresh
+	d.sections = append(d.sections, added)
 	return nil
 }
 
@@ -378,6 +381,9 @@ func prepareEdit(dataRoot, path string, edit func(*Document) error) (write func(
 	// 讀取不提供起始標記之後的內容，因此條目不能寫到那裡，標記也不能移除、取代或搬移，否則後面的內容會變成可以讀取。
 	if ParseDocument(data).protected() != ParseDocument(doc.Bytes()).protected() {
 		return nil, maskedError(path)
+	}
+	if err := guardOverviews(dataRoot, path, ParseDocument(data), doc); err != nil {
+		return nil, err
 	}
 	return func() error {
 		if string(doc.Bytes()) == string(data) {
