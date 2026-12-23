@@ -388,10 +388,11 @@ func (w *writer) byID(id string) (*StoredEntry, error) {
 }
 
 // find 在可同步或本機限定的可讀有效條目裡，找第一筆相符的其他條目。path 是 next 的位置。
+// project-update 自己的每日進度與使用者的摘要各自獨立，不互為現值。
 func (w *writer) find(next Entry, path string, private bool, match func(existing, next StoredEntry) bool) *StoredEntry {
 	at := StoredEntry{next, path}
 	for i, e := range w.entries {
-		if !e.deep() && e.Kind == next.Kind && e.ID != next.ID && w.isPrivate(e.Path) == private &&
+		if len(e.Progress)+len(next.Progress) == 0 && !e.deep() && e.Kind == next.Kind && e.ID != next.ID && w.isPrivate(e.Path) == private &&
 			e.day() == at.day() && match(e, at) &&
 			w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
 			return &w.entries[i]
@@ -488,6 +489,7 @@ func (w *writer) undecided(reason string, next Entry, target *StoredEntry, path 
 	if err := w.checkContent(next, path); err != nil {
 		return nil, err
 	}
+	kept := next.withID(NewID("m-"))
 	next.ID, next.Status, next.Replaces, next.raw = "", "pending", "", ""
 	if target != nil {
 		next.Replaces = target.ID
@@ -503,7 +505,7 @@ func (w *writer) undecided(reason string, next Entry, target *StoredEntry, path 
 			return result, nil
 		}
 	}
-	next.ID = NewID("m-")
+	next.ID, next.Progress = kept.ID, kept.Progress
 	stored, err := w.edit(path, func(doc *Document) error { return doc.Put(next) }, next.ID)
 	if err != nil {
 		return nil, err

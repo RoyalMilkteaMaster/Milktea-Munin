@@ -90,10 +90,7 @@ func Purge(r LifecycleRequest, code string) (*PurgeReport, error) {
 		return p.report, nil
 	}
 
-	rest, err := without(p.list, p.found, p.start, p.sources)
-	if err != nil {
-		return nil, err
-	}
+	rest := without(p.list, p.found, p.start, p.sources)
 	added, err := exclude(r.RuntimeRoot, p.sources, true)
 	if err != nil {
 		return nil, err
@@ -130,14 +127,18 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 	}
 	pool := slices.Clone(w.entries)
 	var batches []forgotten // 隔離內容所屬的遺忘，順序與 pool 相同
+	var from []string       // 隔離內容原本所在的條目，整筆移出時為空字串
 	for _, f := range list {
-		for _, s := range f.Items {
+		for i, s := range f.Items {
 			e := s.entry()
-			if f.ID == r.ID && s.Cuts == nil { // 只移出一行的摘要仍在使用，由它衍生的內容不清除
+			if f.ID == r.ID && (i == 0 || !progressOf(f.Items[0].entry(), e)) { // 摘要的更正是使用者另寫的內容，不隨進度清除
 				seeds = append(seeds, e)
 			}
-			pool, batches = append(pool, e), append(batches, f)
+			pool, batches, from = append(pool, e), append(batches, f), append(from, s.From)
 		}
+	}
+	if len(seeds) == 0 { // 只剩損壞的紀錄，不能確認範圍
+		return nil, errDamaged
 	}
 	batch := func(i int) *forgotten {
 		if i < len(w.entries) {
@@ -157,8 +158,8 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 		return false
 	}
 	found := related(seeds, pool, allow)
-	for i, e := range pool {
-		if f := batch(i); (f == nil && e.ID == r.ID || f != nil && f.ID == r.ID) && allow(i) {
+	for i, e := range pool { // 先前隨概覽由這一筆移出的進度也是它的一部分
+		if f := batch(i); (f == nil && e.ID == r.ID || f != nil && (f.ID == r.ID || from[i-len(w.entries)] == r.ID)) && allow(i) {
 			found[i] = whole(e)
 		}
 	}
@@ -183,6 +184,15 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 		p.pieces = append(p.pieces, x)
 		scope.Clear = append(scope.Clear, item)
 		report.Clear = append(report.Clear, fmt.Sprintf("%s：%s，%s（識別 %s，版本 %.8s）", where, x.label(), x.Path, x.ID, x.whole.Version()))
+	}
+	if err := w.unique(p.current); err != nil {
+		return nil, err
+	}
+	for _, f := range list {
+		if f.damaged != nil {
+			scope.Others = append(scope.Others, "damaged "+shortHash(string(f.damaged)))
+			report.Keep = append(report.Keep, "隔離中的其他復原內容：有一次遺忘的紀錄已損壞，無法確認是否含相同資訊，保留在 "+forgottenFile)
+		}
 	}
 	if len(scope.Unlisted) > 0 {
 		report.Keep = append(report.Keep, "相關內容：記憶庫中有部分因授權限制不能處理")
@@ -223,7 +233,7 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 
 // without 是清除 found 之後的隔離內容，found 的鍵由 start 起依序對應 list 的內容。
 // sources 不再由其他遺忘持有，之後的復原就不會解除排除。
-func without(list []forgotten, found map[int]piece, start int, sources []string) (rest []forgotten, err error) {
+func without(list []forgotten, found map[int]piece, start int, sources []string) (rest []forgotten) {
 	for _, f := range list {
 		var items []setAside
 		for _, s := range f.Items {
@@ -234,24 +244,26 @@ func without(list []forgotten, found map[int]piece, start int, sources []string)
 			}
 			if cleared {
 				s.Text = p.left.raw
-				if s.Cuts != nil { // 切除的各段含有要清除的內容，留下的部分改以補行放回
-					s.Cuts, s.Rest = nil, ""
-				}
 			}
 			items = append(items, s)
 		}
+		if len(items) > 0 && items[0].entry().ID != f.Items[0].entry().ID { // 遺忘的對象已清除，留下的內容仍要能復原
+			f.ID = items[0].entry().ID
+		}
 		f.Items = items
 		f.Excluded = slices.DeleteFunc(slices.Clone(f.Excluded), func(id string) bool { return slices.Contains(sources, id) })
-		if len(items) > 0 {
+		if len(items) > 0 || f.damaged != nil {
 			rest = append(rest, f)
 		}
 	}
-	return rest, nil
+	return rest
 }
 
 // label 說明清除的是什麼，不含標題與正文。
 func (p piece) label() string {
 	switch {
+	case p.left != nil && p.Body == "":
+		return "每日摘要中失效的進度標記，正文不變"
 	case p.left != nil:
 		return "每日摘要中由 project-update 追加的一行"
 	case p.Kind == "history":

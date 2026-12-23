@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -603,10 +606,13 @@ func TestForgettingAnOverviewStopsTheProgressInDailySummaries(t *testing.T) {
 				lifecycle(t, exitOK, "memory-archive", []string{"--id", e.ID, "--seen", e.Version()})
 			}
 		}
-		munin(t, exitOK, "memory-restore", "--id", target[1]) // 併入已封存的同一筆
-		wantContains(t, readFile(t, filepath.Join(f.library, "archive", "daily", "2026-01-05.md")), "合成模組甲", "合成模組乙")
+		archived := readFile(t, filepath.Join(f.library, "archive", "daily", "2026-01-05.md"))
+		munin(t, exitOK, "memory-restore", "--id", target[1]) // 摘要已封存，進度自成一筆，不改寫封存的內容
+		wantContains(t, archived, "合成模組甲")
+		wantText(t, archived, readFile(t, filepath.Join(f.library, "archive", "daily", "2026-01-05.md")))
+		wantContains(t, readFile(t, filepath.Join(f.library, "daily", "2026-01-05.md")), "- 完成合成模組乙\n")
 
-		// 遺忘期間為同一天新建的摘要，復原後仍只有一筆。
+		// 遺忘期間為同一天新建的摘要，復原後兩筆並存，不合併文字。
 		f, _, daily := setup(t)
 		for _, e := range stored(t, f.library, "active") {
 			if e.Kind == "daily" {
@@ -615,10 +621,14 @@ func TestForgettingAnOverviewStopsTheProgressInDailySummaries(t *testing.T) {
 				wantContains(t, munin(t, exitOK, "memory-restore", "--id", e.ID), "已復原")
 			}
 		}
-		if n := strings.Count(readFile(t, daily), "<!-- munin"); n != 1 {
-			t.Errorf("同專案同一天應只有一筆摘要，實際 %d", n)
+		if n := strings.Count(readFile(t, daily), "<!-- munin"); n != 2 {
+			t.Errorf("復原的一筆與期間新建的一筆應並存，實際 %d", n)
 		}
-		wantContains(t, readFile(t, daily), "合成模組甲", "合成模組乙", "合成模組丙")
+		wantContains(t, readFile(t, daily), "- 完成合成模組甲\n- 完成合成模組乙\n", "- 完成合成模組丙\n")
+		progress(t, f, "完成合成模組丁") // 之後的進度仍只加在其中一筆
+		if n := strings.Count(readFile(t, daily), "<!-- munin"); n != 2 {
+			t.Errorf("不應再另建一筆，實際 %d", n)
+		}
 	})
 	// 摘要先被遺忘時，仍在遺忘中的概覽進度不能經由摘要回來。
 	t.Run("先遺忘摘要", func(t *testing.T) {
@@ -1115,33 +1125,37 @@ func TestAccessCannotChangeUnderneathAPurge(t *testing.T) {
 	}
 }
 
-// project-update 會把進度加進使用者已有的當日摘要，關聯不能只看來源。
+// 使用者先建立自己的當日摘要時，進度另成一筆，使用者的條目逐位元組不變。遺忘與清除只處理進度那一筆。
 func TestProgressInTheUsersOwnDailySummaryIsDerived(t *testing.T) {
-	setup := func(t *testing.T) (f importFixture, target []string, daily string) {
+	setup := func(t *testing.T) (f importFixture, target []string, daily, own string) {
 		f = newImport(t)
-		remember(t, exitOK, "--basis", "requested", "--kind", "daily", "--scope", "project:"+f.idA, "--title", "自訂摘要", "--body", "使用者的合成記錄")
-		progress(t, f, "完成合成模組甲")
+		remember(t, exitOK, "--basis", "requested", "--kind", "daily", "--scope", "project:"+f.idA, "--title", "甲", "--body", "使用者的合成記錄")
 		daily = filepath.Join(f.library, "daily", "2026-01-05.md")
-		wantContains(t, readFile(t, daily), "使用者的合成記錄\n- 完成合成模組甲")
-		return f, overviewOf(t, f, f.idA), daily
+		own = readFile(t, daily)
+		progress(t, f, "完成合成模組甲")
+		wantText(t, own, strings.TrimSuffix(readFile(t, daily)[:len(own)+1], "\n"))
+		// 讀取仍能一次取得同一天的兩筆。
+		wantContains(t, munin(t, exitOK, "memory-search", "--project", f.idA, "甲"), "使用者的合成記錄", "- 完成合成模組甲")
+		return f, overviewOf(t, f, f.idA), daily, own
 	}
-	f, target, daily := setup(t)
+	f, target, daily, own := setup(t)
+	all := snapshot(t, f.library)
 	wantContains(t, lifecycle(t, exitOK, "memory-forget", target), "相同進度的每日摘要 1 筆", "仍可能含相同資訊")
 	wantLacks(t, munin(t, exitOK, "memory-search", "--deep", "--project", f.idA, "合成模組甲"), "- 完成合成模組甲")
-	wantContains(t, readFile(t, daily), "自訂摘要", "使用者的合成記錄")
+	wantText(t, own+"\n", readFile(t, daily))
 	munin(t, exitOK, "memory-restore", "--id", target[1])
-	wantContains(t, readFile(t, daily), "使用者的合成記錄\n- 完成合成模組甲")
+	wantSame(t, all, snapshot(t, f.library))
 
-	f, target, daily = setup(t)
+	f, target, daily, own = setup(t)
 	out := lifecycle(t, exitNeedsConfirm, "memory-purge", target[:2])
 	lifecycle(t, exitOK, "memory-purge", target[:2], "--confirm", field(t, out, "範圍代碼："))
 	for name, text := range snapshot(t, f.home) {
 		wantLacks(t, name+text, "合成模組甲")
 	}
-	wantContains(t, readFile(t, daily), "使用者的合成記錄")
+	wantText(t, own+"\n", readFile(t, daily))
 
 	// 使用者同一天的另一份摘要主題不同，復原時不併在一起。
-	f, _, daily = setup(t)
+	f, _, daily, _ = setup(t)
 	out = remember(t, exitOK, "--basis", "requested", "--kind", "daily", "--scope", "project:"+f.idA, "--title", "另一份", "--body", "另一份合成記錄")
 	other := []string{"--id", idOf(t, out), "--seen", versionOf(t, out)}
 	lifecycle(t, exitOK, "memory-forget", other)
@@ -1201,76 +1215,83 @@ func TestLifecycleNeverPrintsTheTitleOfAnIndex(t *testing.T) {
 	wantLacks(t, out, "選用單檔")
 }
 
-// 使用者的摘要與 Munin 追加的進度在同一個檔案。以「清單形狀 × 換行 × 檔案中的位置 × 操作」驗證：
-// 只移除 Munin 追加的那一行，不能確定的保留並告知，復原後逐位元組相同。
+// 使用者的摘要與 Munin 的進度在同一個檔案，也可能由使用者寫進同一筆。以「清單形狀 × 換行 × 檔案中的位置 × 操作」驗證：
+// 只移出 Munin 寫入的一筆或一行，不能確定的保留並告知，復原後逐位元組相同。
+// 預期的整個檔案由文字組成，連同註解都逐位元組比較，不使用被測的程式。
 func TestOnlyAppendedProgressLeavesTheUsersDailySummary(t *testing.T) {
 	const done = "- 已完成"
 	type shape struct {
 		name     string
-		body     string                   // 使用者自己寫的正文
-		progress []string                 // 依序執行的 project-update，最後一次是概覽目前的進度
-		edit     func(file string) string // 之後使用者手動修改
-		want     string                   // 停用後的正文，空字串表示與停用前相同
+		own      string   // 使用者在更新進度以前寫的摘要
+		progress []string // 依序執行的 project-update，最後一次是概覽目前的進度
+		mixed    string   // 之後使用者把進度那一筆的正文改成這樣，空字串表示沒有修改
+		left     string   // 停用後那一筆的正文，空字串表示整筆移出
+		mark     int      // 目前進度的標記是第幾個，-1 表示沒有寫入進度
 	}
 	shapes := []shape{
-		{name: "平面清單", body: "- 接口\n- 介面", progress: []string{"已完成"}, want: "- 接口\n- 介面"},
-		{name: "分組的縮排清單", body: "- 接口\n  - 已完成\n- 介面\n\t- 已完成\n- 文件待確認", progress: []string{"已完成"}, want: "- 接口\n  - 已完成\n- 介面\n\t- 已完成\n- 文件待確認"},
-		{name: "只有縮排的相同文字", body: "- 接口\n  - 已完成", progress: []string{"已完成"}, want: "- 接口\n  - 已完成"},
-		{name: "行尾空白與其他符號", body: "- 已完成  \n* 已完成\n已完成", progress: []string{"已完成"}, want: "- 已完成  \n* 已完成\n已完成"},
-		{name: "自寫相同的一行在中間", body: "- 接口\n" + done + "\n- 介面", progress: []string{"已完成"}},
-		{name: "自寫相同的一行在結尾", body: "- 接口\n" + done, progress: []string{"已完成"}},
-		{name: "追加後又自寫相同的一行", body: "- 接口", progress: []string{"已完成"}, edit: func(s string) string {
-			return strings.Replace(s, "- 接口", done+"\n- 接口", 1)
-		}},
-		{name: "追加後改成縮排", body: "- 接口", progress: []string{"已完成"}, edit: func(s string) string {
-			return strings.Replace(s, done, "  "+done, 1)
-		}},
-		{name: "追加後繼續記錄", body: "- 接口", progress: []string{"已完成"}, edit: func(s string) string {
-			return strings.Replace(s, done, done+"~- 介面~  - 已完成", 1)
-		}, want: "- 接口\n- 介面\n  - 已完成"},
-		{name: "先後兩種進度", body: "- 接口", progress: []string{"進行中", "已完成"}, want: "- 接口\n- 進行中"},
-		{name: "同一進度多次", body: "- 接口\n  - 已完成", progress: []string{"已完成", "進行中", "已完成"}, want: "- 接口\n  - 已完成\n- 進行中"},
+		{name: "平面清單", own: "- 接口\n- 介面", progress: []string{"已完成"}},
+		{name: "分組的縮排清單", own: "- 接口\n  - 已完成\n- 介面\n\t- 已完成\n- 文件待確認", progress: []string{"已完成"}},
+		{name: "只有縮排的相同文字", own: "- 接口\n  - 已完成", progress: []string{"已完成"}},
+		{name: "行尾空白與其他符號", own: "- 已完成  \n* 已完成\n已完成", progress: []string{"已完成"}},
+		{name: "自寫相同的一行在中間", own: "- 接口\n" + done + "\n- 介面", progress: []string{"已完成"}, mark: -1},
+		{name: "自寫相同的一行在結尾", own: "- 接口\n" + done, progress: []string{"已完成"}, mark: -1},
+		{name: "之後又自寫相同的一行", own: "- 接口", progress: []string{"已完成"}, mixed: done + "\n### 介面\n" + done, left: done + "\n### 介面\n" + done},
+		{name: "之後改成縮排", own: "- 接口", progress: []string{"已完成"}, mixed: "- 介面\n  " + done, left: "- 介面\n  " + done},
+		{name: "之後在後面記錄", own: "- 接口", progress: []string{"已完成"}, mixed: done + "\n- 介面\n  - 已完成", left: "- 介面\n  - 已完成"},
+		{name: "之後在前面記錄", own: "- 接口", progress: []string{"已完成"}, mixed: "- 介面\n\n\t- 已完成\n" + done, left: "- 介面\n\n\t- 已完成"},
+		{name: "之後在下一層記錄", own: "- 接口", progress: []string{"已完成"}, mixed: done + "\n  - 細項", left: "  - 細項"},
+		{name: "先後兩種進度", own: "- 接口", progress: []string{"進行中", "已完成"}, left: "- 進行中", mark: 1},
+		{name: "同一進度多次", own: "- 接口\n  - 已完成", progress: []string{"已完成", "進行中", "已完成"}, left: "- 進行中"},
+		{name: "多種進度與記錄", own: "- 接口", progress: []string{"進行中", "已完成", "收尾"}, mixed: "- 進行中\n- 收尾\n- 介面\n- 已完成", left: "- 進行中\n- 介面\n- 已完成", mark: 2},
 	}
-	const others = "手寫前言\n\n## 手寫\n- 已完成\n\n"
+	marks := regexp.MustCompile(`,"progress_marks":\[([^\]]*)\]`)
 	for _, s := range shapes {
 		for _, newline := range []string{"\n", "\r\n"} {
 			for _, place := range []string{"單獨", "夾在其他內容之間", "結尾沒有換行"} {
-				// setup 建立檔案並更新進度。expect 由正文組出停用後應有的整個檔案，不使用被測的程式。
 				setup := func(t *testing.T) (f importFixture, target []string, daily, before, expect string) {
 					f = newImport(t)
 					progress(t, f, "初始") // 先建立概覽，不影響下面的檔案
 					daily = filepath.Join(f.library, "daily", "2026-01-05.md")
-					build := func(body string) string {
-						text := item(0xd1, "自訂摘要", "daily", `"project:`+f.idA+`"`, "active", "", body)
-						text = strings.TrimRight(text, "\n") + "\n"
-						switch place {
-						case "夾在其他內容之間":
-							text = others + text + "\n" + item(0xd2, "其他", "daily", `"project:`+f.idB+`"`, "active", "", done)
-						case "結尾沒有換行":
-							text = strings.TrimRight(text, "\n")
-						}
-						return strings.ReplaceAll(text, "\n", newline)
+					own := item(0xd1, "自訂摘要", "daily", `"project:`+f.idA+`"`, "active", "", s.own)
+					if place == "夾在其他內容之間" {
+						own = "手寫前言\n\n## 手寫\n- 已完成\n\n" + own
 					}
-					write(t, daily, build(s.body))
+					own = strings.ReplaceAll(own, "\n", newline)
+					write(t, daily, own)
 					for _, text := range s.progress {
 						progress(t, f, text)
 					}
-					if s.edit != nil {
-						front, own, _ := strings.Cut(readFile(t, daily), "## 自訂摘要") // 不碰前面的手寫內容
-						write(t, daily, front+"## 自訂摘要"+strings.ReplaceAll(s.edit(own), "~", newline))
+					file, ours := readFile(t, daily), ""
+					if file, ours = file[:len(own)], file[len(own):]; file != own || (s.mark < 0) != (ours == "") {
+						t.Fatalf("使用者的部分應不變，進度另成一筆：%q", file+ours)
 					}
-					before, expect = readFile(t, daily), build(s.want)
-					if s.want == "" {
-						expect = before
+					tail := newline
+					switch place {
+					case "夾在其他內容之間":
+						tail += newline + strings.ReplaceAll(item(0xd2, "其他", "daily", `"project:`+f.idB+`"`, "active", "", done), "\n", newline)
+					case "結尾沒有換行":
+						tail = ""
 					}
+					if s.mark < 0 {
+						return f, overviewOf(t, f, f.idA), daily, own, own
+					}
+					head, body, _ := strings.Cut(ours, " -->"+newline)
+					head += " -->" + newline
+					if body = strings.TrimRight(body, "\r\n"); s.mixed != "" {
+						body = strings.ReplaceAll(s.mixed, "\n", newline)
+					}
+					if before = own + head + body + tail; s.left == "" {
+						expect = own + strings.TrimLeft(tail, "\r\n")
+					} else { // 註解只少了目前進度的標記
+						listed := strings.Split(marks.FindStringSubmatch(head)[1], ",")
+						kept := ""
+						if listed = slices.Delete(listed, s.mark, s.mark+1); len(listed) > 0 {
+							kept = `,"progress_marks":[` + strings.Join(listed, ",") + `]`
+						}
+						expect = own + marks.ReplaceAllLiteralString(head, kept) + strings.ReplaceAll(s.left, "\n", newline) + tail
+					}
+					write(t, daily, before)
 					return f, overviewOf(t, f, f.idA), daily, before, expect
-				}
-				// 只追加一次時，連同註解中的紀錄都須與更新進度以前逐位元組相同。其他情況的註解仍有其他行的紀錄。
-				visible := func(text string) string {
-					if len(s.progress) == 1 && s.want != "" {
-						return text
-					}
-					return regexp.MustCompile(`,"appended":\[[^\]]*\]`).ReplaceAllString(text, "")
 				}
 				name := s.name + "/" + map[string]string{"\n": "LF", "\r\n": "CRLF"}[newline] + "/" + place
 				told := func(t *testing.T, out string) {
@@ -1282,11 +1303,14 @@ func TestOnlyAppendedProgressLeavesTheUsersDailySummary(t *testing.T) {
 					f, target, daily, _, expect := setup(t)
 					all := snapshot(t, f.library)
 					told(t, lifecycle(t, exitOK, "memory-forget", target))
-					wantText(t, visible(expect), visible(readFile(t, daily)))
+					wantText(t, expect, readFile(t, daily))
 					munin(t, exitOK, "memory-restore", "--id", target[1])
 					wantSame(t, all, snapshot(t, f.library))
+					if data, err := os.ReadFile(forgottenFile(f.library)); err == nil {
+						t.Errorf("復原後不應留下復原內容：%s", data)
+					}
 					lifecycle(t, exitOK, "memory-forget", target) // 復原後仍認得同一行
-					wantText(t, visible(expect), visible(readFile(t, daily)))
+					wantText(t, expect, readFile(t, daily))
 				})
 				t.Run(name+"/徹底刪除", func(t *testing.T) {
 					f, target, daily, before, expect := setup(t)
@@ -1295,18 +1319,28 @@ func TestOnlyAppendedProgressLeavesTheUsersDailySummary(t *testing.T) {
 					told(t, out)
 					wantSame(t, all, snapshot(t, f.library))
 					clear, _, _ := strings.Cut(out, "仍可能含相同資訊")
-					if listed := strings.Contains(clear, filepath.Join("daily", "2026-01-05.md")); listed != (before != expect) {
-						t.Errorf("預覽與實際移除不同：%v\n%s", listed, out)
+					want := "" // 預覽須說明那一筆實際移除的部分
+					switch {
+					case before == expect:
+					case s.left == "":
+						want = "：每日摘要，" + filepath.Join("daily", "2026-01-05.md")
+					case strings.Count(before, "已完成")+strings.Count(before, "收尾") == strings.Count(expect, "已完成")+strings.Count(expect, "收尾"):
+						want = "：每日摘要中失效的進度標記，正文不變，" + filepath.Join("daily", "2026-01-05.md")
+					default:
+						want = "：每日摘要中由 project-update 追加的一行，" + filepath.Join("daily", "2026-01-05.md")
+					}
+					if listed := strings.Count(clear, filepath.Join("daily", "2026-01-05.md")); want == "" && listed != 0 || want != "" && (listed != 1 || !strings.Contains(clear, want)) {
+						t.Errorf("預覽與實際移除不同，應列出 %q\n%s", want, out)
 					}
 					lifecycle(t, exitOK, "memory-purge", target[:2], "--confirm", field(t, out, "範圍代碼："))
-					wantText(t, visible(expect), visible(readFile(t, daily)))
+					wantText(t, expect, readFile(t, daily))
 				})
 				t.Run(name+"/遺忘後徹底刪除", func(t *testing.T) {
 					f, target, daily, _, expect := setup(t)
 					lifecycle(t, exitOK, "memory-forget", target)
 					out := lifecycle(t, exitNeedsConfirm, "memory-purge", target[:2])
 					lifecycle(t, exitOK, "memory-purge", target[:2], "--confirm", field(t, out, "範圍代碼："))
-					wantText(t, visible(expect), visible(readFile(t, daily)))
+					wantText(t, expect, readFile(t, daily))
 					if data, err := os.ReadFile(forgottenFile(f.library)); err == nil {
 						t.Errorf("不應留下復原內容：%s", data)
 					}
@@ -1360,7 +1394,14 @@ func TestRestoringAtOnceIsByteForByte(t *testing.T) {
 					}
 					before := snapshot(t, library)
 					lifecycle(t, exitOK, "memory-forget", target)
-					wantLacks(t, readFile(t, filepath.Join(library, "PREFERENCES.md")), id)
+					sections, want := parseSections("", text)
+					for _, s := range sections { // 只少了這一筆與它的候選，其他部分逐位元組不變
+						if s.id != id && s.text("replaces") != id {
+							want += s.raw
+						}
+					}
+					left, _ := os.ReadFile(filepath.Join(library, "PREFERENCES.md")) // 沒有剩下內容時移除檔案
+					wantText(t, want, strings.TrimPrefix(string(left), "\ufeff"))
 					munin(t, exitOK, "memory-restore", "--id", id)
 					wantSame(t, before, snapshot(t, library))
 				})
@@ -1382,32 +1423,46 @@ func TestRestoringIntoAChangedDailySummaryLosesNothing(t *testing.T) {
 		t.Fatal("沒有每日摘要")
 		return nil
 	}
-	t.Run("併入同一天新建的摘要", func(t *testing.T) {
+	section := func(t *testing.T, f importFixture, id string) string { // 不經過程式的解析
+		t.Helper()
+		for text := range strings.SplitSeq("\n"+readFile(t, daily(f)), "\n## ") {
+			if strings.Contains(text, `"id":"`+id+`"`) {
+				return strings.TrimRight("## "+text, "\n") + "\n"
+			}
+		}
+		t.Fatalf("沒有 %s", id)
+		return ""
+	}
+	const notes = "### API\n- 進行中\n### UI\n- 進行中\n  - 細項\n"
+	t.Run("同一天另有新建的摘要", func(t *testing.T) {
 		f := newImport(t)
 		progress(t, f, "進行中")
-		write(t, daily(f), strings.TrimRight(readFile(t, daily(f)), "\n")+"\n- 接口\n  - 已完成\n- 介面\n  - 已完成\n")
+		write(t, daily(f), readFile(t, daily(f))+notes)
 		old := dailyOf(t, f)
+		before := readFile(t, daily(f))
 		lifecycle(t, exitOK, "memory-forget", old)
 		progress(t, f, "已完成")
 		progress(t, f, "進行中")
+		during := readFile(t, daily(f))
 		munin(t, exitOK, "memory-restore", "--id", old[1])
-		wantContains(t, readFile(t, daily(f)), "- 已完成\n- 進行中\n- 接口\n  - 已完成\n- 介面\n  - 已完成\n")
-		if n := strings.Count(readFile(t, daily(f)), "- 進行中"); n != 1 {
-			t.Errorf("Munin 追加的同一進度不應重複，實際 %d 行", n)
-		}
+		wantText(t, during+"\n"+before, readFile(t, daily(f))) // 雙方都逐位元組保留，兩次寫入不合併
 	})
 	t.Run("摘要另有新的記錄", func(t *testing.T) {
 		f := newImport(t)
 		progress(t, f, "進行中")
 		progress(t, f, "已完成")
-		target := overviewOf(t, f, f.idA)
+		target, id := overviewOf(t, f, f.idA), dailyOf(t, f)[1]
 		lifecycle(t, exitOK, "memory-forget", target)
-		write(t, daily(f), strings.TrimRight(readFile(t, daily(f)), "\n")+"\n- 接口\n  - 已完成\n")
+		write(t, daily(f), readFile(t, daily(f))+"- 接口\n  - 已完成\n")
+		during := readFile(t, daily(f))
 		munin(t, exitOK, "memory-restore", "--id", target[1])
-		wantContains(t, readFile(t, daily(f)), "- 進行中\n- 接口\n  - 已完成\n- 已完成\n")
-		lifecycle(t, exitOK, "memory-forget", target) // 補回的行仍是 Munin 追加的
-		wantContains(t, readFile(t, daily(f)), "- 進行中\n- 接口\n  - 已完成\n")
-		wantLacks(t, readFile(t, daily(f)), "\n- 已完成")
+		wantText(t, during, section(t, f, id)) // 進度自成一筆，不插進使用者改過的內容
+		if n := strings.Count(readFile(t, daily(f)), "\n- 已完成\n"); n != 1 {
+			t.Errorf("進度應放回一次，實際 %d：%s", n, readFile(t, daily(f)))
+		}
+		wantContains(t, munin(t, exitOK, "memory-search", "--project", f.idA, "已完成"), "- 已完成")
+		lifecycle(t, exitOK, "memory-forget", target) // 放回的仍是 Munin 的進度
+		wantText(t, during, strings.TrimRight(readFile(t, daily(f)), "\n")+"\n")
 	})
 }
 
@@ -1416,7 +1471,7 @@ func TestProgressWithoutARecordIsKeptAndReported(t *testing.T) {
 	f := newImport(t)
 	progress(t, f, "已完成")
 	daily := filepath.Join(f.library, "daily", "2026-01-05.md")
-	write(t, daily, regexp.MustCompile(`,"appended":\[[^\]]*\]`).ReplaceAllString(readFile(t, daily), ""))
+	write(t, daily, regexp.MustCompile(`,"progress_marks":\[[^\]]*\]`).ReplaceAllString(readFile(t, daily), ""))
 	before := readFile(t, daily)
 	target := overviewOf(t, f, f.idA)
 	for _, out := range []string{lifecycle(t, exitNeedsConfirm, "memory-purge", target[:2]), lifecycle(t, exitOK, "memory-forget", target)} {
@@ -1426,47 +1481,687 @@ func TestProgressWithoutARecordIsKeptAndReported(t *testing.T) {
 	wantText(t, before, readFile(t, daily))
 }
 
-// 整份摘要先在隔離中時，徹底刪除概覽只清除其中追加的一行，摘要復原後其他內容不變。
+// 整份摘要先在隔離中時，徹底刪除概覽只清除其中的進度，使用者的記錄復原後逐位元組不變。
 func TestPurgeTakesOnlyTheAppendedLineFromAQuarantinedSummary(t *testing.T) {
 	f := newImport(t)
-	progress(t, f, "初始")
-	daily := filepath.Join(f.library, "daily", "2026-01-05.md")
-	original := item(0xd1, "自訂摘要", "daily", `"project:`+f.idA+`"`, "active", "", "- 接口\n  - 已完成")
-	write(t, daily, original)
 	progress(t, f, "已完成")
-	target := overviewOf(t, f, f.idA)
+	daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+	const notes = "- 接口\n  - 已完成\n"
+	head, _, _ := strings.Cut(readFile(t, daily), "- 已完成")
+	write(t, daily, head+"- 已完成\n"+notes)
+	target, summary := overviewOf(t, f, f.idA), ""
 	for _, e := range stored(t, f.library, "active") {
 		if e.Kind == "daily" {
+			summary = e.ID
 			lifecycle(t, exitOK, "memory-forget", []string{"--id", e.ID, "--seen", e.Version()})
 		}
 	}
 	out := lifecycle(t, exitNeedsConfirm, "memory-purge", target[:2])
 	wantContains(t, out, "隔離中的復原內容：每日摘要中由 project-update 追加的一行")
 	lifecycle(t, exitOK, "memory-purge", target[:2], "--confirm", field(t, out, "範圍代碼："))
-	munin(t, exitOK, "memory-restore", "--id", "m-00000000000000d1")
-	wantText(t, original, readFile(t, daily))
+	munin(t, exitOK, "memory-restore", "--id", summary)
+	wantText(t, regexp.MustCompile(`,"progress_marks":\[[^\]]*\]`).ReplaceAllString(head, "")+notes, readFile(t, daily))
 }
 
-// 只移出一行的摘要仍是使用者的，徹底刪除概覽時，對摘要的待確認更正不算衍生內容。
+// dailies 是使用中的每日摘要，依檔案順序。
+func dailies(t *testing.T, f importFixture) []memory.Entry {
+	t.Helper()
+	return slices.DeleteFunc(stored(t, f.library, "active"), func(e memory.Entry) bool { return e.Kind != "daily" })
+}
+
+// 遺忘概覽時由摘要與它的候選移出的一行，也是那一筆的一部分。徹底刪除摘要後復原概覽，不能讓它們再出現，候選先決定了也一樣。
+func TestPurgingASummaryAlsoClearsItsLinesInQuarantine(t *testing.T) {
+	for _, decision := range []string{"", "--discard", "--accept"} {
+		t.Run("候選"+decision, func(t *testing.T) {
+			f := newImport(t)
+			progress(t, f, "已完成")
+			daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+			write(t, daily, readFile(t, daily)+"- 手寫\n")
+			id := only(t, dailies(t, f)).ID
+			remember(t, exitNeedsConfirm, "--id", id, "--seen", "舊版本", "--basis", "requested", "--confirm", "--body", "- 接口改名\n- 已完成")
+			overview := overviewOf(t, f, f.idA)
+			page := filepath.Join(f.library, "project-overviews", f.idA+".md")
+			before := readFile(t, page)
+			lifecycle(t, exitOK, "memory-forget", overview)
+			if p := only(t, stored(t, f.library, "pending")); decision != "" {
+				args := []string{"memory-pending", "--id", p.ID, "--seen", p.Version(), decision}
+				if decision == "--accept" {
+					args = append(args, "--current", only(t, dailies(t, f)).Version())
+				}
+				munin(t, exitOK, args...)
+			}
+			out := lifecycle(t, exitNeedsConfirm, "memory-purge", []string{"--id", id})
+			if n := strings.Count(out, "隔離中的復原內容："); n != 2 {
+				t.Errorf("預覽應列出隔離中的 2 行，實際 %d：\n%s", n, out)
+			}
+			lifecycle(t, exitOK, "memory-purge", []string{"--id", id}, "--confirm", field(t, out, "範圍代碼："))
+			munin(t, exitOK, "memory-restore", "--id", overview[1])
+			wantText(t, before, readFile(t, page))
+			if _, err := os.Stat(daily); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("摘要、候選與由它們移出的一行都不應再出現：\n%s", readFile(t, daily))
+			}
+		})
+	}
+}
+
+// 摘要仍在遺忘中時復原概覽，由它的候選移出的一行也要等摘要復原，而且不再是能取代摘要的更正。
+func TestLinesFromAProposalWaitForItsSummary(t *testing.T) {
+	f := newImport(t)
+	progress(t, f, "已完成")
+	daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+	write(t, daily, readFile(t, daily)+"- 手寫\n")
+	id := only(t, dailies(t, f)).ID
+	remember(t, exitNeedsConfirm, "--id", id, "--seen", "舊版本", "--basis", "requested", "--confirm", "--body", "- 接口改名\n- 已完成")
+	overview := overviewOf(t, f, f.idA)
+	lifecycle(t, exitOK, "memory-forget", overview)
+	munin(t, exitOK, "memory-pending", "--id", only(t, stored(t, f.library, "pending")).ID, "--seen", only(t, stored(t, f.library, "pending")).Version(), "--discard")
+	lifecycle(t, exitOK, "memory-forget", []string{"--id", id, "--seen", only(t, dailies(t, f)).Version()})
+	wantContains(t, munin(t, exitOK, "memory-restore", "--id", overview[1]), "到那一筆也復原時才放回")
+	if got := stored(t, f.library, "pending"); len(got) != 0 {
+		t.Errorf("摘要仍在遺忘中，它的候選不應出現：%+v", got)
+	}
+	munin(t, exitOK, "memory-restore", "--id", id)
+	back := only(t, stored(t, f.library, "pending"))
+	wantText(t, "- 已完成", back.Body)
+	wantText(t, "", back.Replaces)
+}
+
+// 摘要的待確認更正是使用者另寫的內容。遺忘或徹底刪除概覽時只移出其中的進度，不論摘要是移出一行還是整筆，更正都留著。
 func TestPurgeKeepsProposalsForASummaryThatOnlyLostALine(t *testing.T) {
-	for _, forget := range []bool{false, true} {
-		f := newImport(t)
-		progress(t, f, "初始")
-		daily := filepath.Join(f.library, "daily", "2026-01-05.md")
-		write(t, daily, item(0xd1, "自訂摘要", "daily", `"project:`+f.idA+`"`, "active", "", "- 接口"))
-		progress(t, f, "已完成")
-		write(t, filepath.Join(f.library, "daily", "2026-01-06.md"), item(0xd3, "自訂摘要", "daily", `"project:`+f.idA+`"`, "pending", `,"replaces":"m-00000000000000d1"`, "- 接口改名"))
-		target := overviewOf(t, f, f.idA)
-		if forget {
+	for _, steps := range [][]string{{"已完成"}, {"進行中", "已完成"}} {
+		for _, forget := range []bool{false, true} {
+			f := newImport(t)
+			for _, text := range steps {
+				progress(t, f, text)
+			}
+			daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+			for _, e := range stored(t, f.library, "active") {
+				if e.Kind == "daily" {
+					remember(t, exitNeedsConfirm, "--id", e.ID, "--seen", "舊版本", "--basis", "requested", "--confirm", "--body", "- 接口改名\n- 已完成\n  - 細項")
+				}
+			}
+			target := overviewOf(t, f, f.idA)
+			kept := func() {
+				t.Helper()
+				e := only(t, stored(t, f.library, "pending"))
+				wantText(t, "- 接口改名\n  - 細項", e.Body)
+				wantContains(t, munin(t, exitOK, "memory-pending"), "接口改名")
+			}
+			if forget {
+				all := snapshot(t, f.library)
+				lifecycle(t, exitOK, "memory-forget", target)
+				kept()
+				munin(t, exitOK, "memory-restore", "--id", target[1])
+				wantSame(t, all, snapshot(t, f.library))
+				lifecycle(t, exitOK, "memory-forget", target)
+				if len(steps) > 1 { // 摘要仍在使用，它的更正可以單獨遺忘與復原
+					e := only(t, stored(t, f.library, "pending"))
+					lifecycle(t, exitOK, "memory-forget", []string{"--id", e.ID, "--seen", e.Version()})
+					munin(t, exitOK, "memory-restore", "--id", e.ID)
+				}
+			}
+			out := lifecycle(t, exitNeedsConfirm, "memory-purge", target[:2])
+			lifecycle(t, exitOK, "memory-purge", target[:2], "--confirm", field(t, out, "範圍代碼："))
+			kept()
+			wantLacks(t, readFile(t, daily), "\n- 已完成")
+		}
+	}
+}
+
+// 註解是合法的 JSON 即可，空白、欄位順序與自訂欄位都不影響判定，而且只改動 progress_marks 欄位中目前進度的標記。
+func TestProgressIsFoundInAnyValidComment(t *testing.T) {
+	for _, c := range []struct{ name, before, after string }{
+		{"符號前後有空白", `{ "id" : "@", "kind":"daily", "scope":[ "project:#" ], "sources":[], "status":"active" , "progress_marks" : [ "1" , "2" ] }`,
+			`{ "id" : "@", "kind":"daily", "scope":[ "project:#" ], "sources":[], "status":"active" , "progress_marks" : [ "1" ] }`},
+		{"標記在第一個", `{"id":"@","progress_marks":[ "2", "1"],"kind":"daily","scope":["project:#"],"sources":[],"status":"active"}`,
+			`{"id":"@","progress_marks":[ "1"],"kind":"daily","scope":["project:#"],"sources":[],"status":"active"}`},
+		{"唯一的標記在第一個欄位", `{ "progress_marks": ["2"], "id":"@","kind":"daily","scope":["project:#"],"sources":[],"status":"active"}`,
+			`{ "id":"@","kind":"daily","scope":["project:#"],"sources":[],"status":"active"}`},
+		{"唯一的標記在最後", `{"id":"@","kind":"daily","scope":["project:#"],"sources":[],"status":"active", "progress_marks": [ "2" ] }`,
+			`{"id":"@","kind":"daily","scope":["project:#"],"sources":[],"status":"active" }`},
+		{"自訂欄位有相同的值", `{"custom":["2"],"note":"\"progress_marks\":[\"2\"]","id":"@","kind":"daily","scope":["project:#"],"sources":[],"status":"active","more":{"progress_marks":["2"],"appended":["2"]}, "progress_marks": ["2"]}`,
+			`{"custom":["2"],"note":"\"progress_marks\":[\"2\"]","id":"@","kind":"daily","scope":["project:#"],"sources":[],"status":"active","more":{"progress_marks":["2"],"appended":["2"]}}`},
+		{"之後的自訂欄位有相同的值", `{"id":"@","kind":"daily","scope":["project:#"],"sources":[],"status":"active","progress_marks":["1","2"],"custom":["x","2"]}`,
+			`{"id":"@","kind":"daily","scope":["project:#"],"sources":[],"status":"active","progress_marks":["1"],"custom":["x","2"]}`},
+		{"跳脫的字元", `{"id":"@","kind":"daily","scope":["project:#"],"sources":[],"status":"active","progr\u0065ss_marks":["1","2"],"note":"}] \\\" 說明"}`,
+			`{"id":"@","kind":"daily","scope":["project:#"],"sources":[],"status":"active","progr\u0065ss_marks":["1"],"note":"}] \\\" 說明"}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newImport(t)
+			progress(t, f, "進行中")
+			progress(t, f, "已完成")
+			daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+			id := ""
+			for _, e := range stored(t, f.library, "active") {
+				if e.Kind == "daily" {
+					id = e.ID
+				}
+			}
+			listed := strings.Split(strings.Trim(regexp.MustCompile(`"progress_marks":(\[[^\]]*\])`).FindStringSubmatch(readFile(t, daily))[1], `[]"`), `","`)
+			file := func(comment string) string {
+				return "## 甲 \"progress_marks\":[]\n<!-- munin " + strings.NewReplacer("@", id, "#", f.idA, `"1`, `"`+listed[0], `"2`, `"`+listed[1]).Replace(comment) + " -->\n記錄 \"" + listed[1] + "\"\n- 已完成\n"
+			}
+			write(t, daily, file(c.before))
+			want := strings.Replace(file(c.after), "- 已完成\n", "", 1)
+			target := overviewOf(t, f, f.idA)
+			all := snapshot(t, f.library)
 			lifecycle(t, exitOK, "memory-forget", target)
-			for _, e := range stored(t, f.library, "pending") { // 摘要仍在使用，它的更正可以單獨遺忘與復原
-				lifecycle(t, exitOK, "memory-forget", []string{"--id", e.ID, "--seen", e.Version()})
-				munin(t, exitOK, "memory-restore", "--id", e.ID)
+			wantText(t, want, readFile(t, daily))
+			wantLacks(t, munin(t, exitOK, "memory-search", "--deep", "--project", f.idA, "已完成"), "- 已完成")
+			munin(t, exitOK, "memory-restore", "--id", target[1])
+			wantSame(t, all, snapshot(t, f.library))
+			out := lifecycle(t, exitNeedsConfirm, "memory-purge", target[:2])
+			lifecycle(t, exitOK, "memory-purge", target[:2], "--confirm", field(t, out, "範圍代碼："))
+			wantText(t, want, readFile(t, daily))
+		})
+	}
+}
+
+// 正常命令改寫正文時同步歸屬：保留的進度仍會停用，消失後再寫的相同文字是使用者的。
+func TestOwnershipFollowsCorrectionsAndAcceptedProposals(t *testing.T) {
+	const line = "- 已完成"
+	correct := func(t *testing.T, f importFixture, body string) {
+		t.Helper()
+		e := only(t, dailies(t, f))
+		remember(t, exitOK, "--id", e.ID, "--seen", e.Version(), "--basis", "requested", "--confirm", "--body", body)
+	}
+	accept := func(t *testing.T, f importFixture, body string) {
+		t.Helper()
+		remember(t, exitNeedsConfirm, "--id", only(t, dailies(t, f)).ID, "--seen", "舊版本", "--basis", "requested", "--confirm", "--body", body)
+		p := only(t, stored(t, f.library, "pending"))
+		munin(t, exitOK, "memory-pending", "--id", p.ID, "--seen", p.Version(), "--current", only(t, dailies(t, f)).Version(), "--accept")
+	}
+	for name, change := range map[string]func(t *testing.T, f importFixture, body string){"更正": correct, "採用候選": accept} {
+		for _, c := range []struct {
+			name   string
+			bodies []string
+			want   string // 遺忘概覽之後的正文
+		}{
+			{"保留進度並補充", []string{line + "\n- 補充"}, "- 補充"},
+			{"在前面補充", []string{"- 補充\n  - 細項\n" + line}, "- 補充\n  - 細項"},
+			{"進度消失", []string{"- 記錄"}, "- 記錄"},
+			{"消失後自己寫相同的文字", []string{"- 記錄", line + "\n  - 細項\n- 記錄"}, line + "\n  - 細項\n- 記錄"},
+			{"變成兩行後又刪除一行", []string{line + "\n### 介面\n" + line, "### 介面\n" + line}, "### 介面\n" + line},
+		} {
+			t.Run(name+"/"+c.name, func(t *testing.T) {
+				f := newImport(t)
+				progress(t, f, "已完成")
+				for _, body := range c.bodies {
+					change(t, f, body)
+				}
+				target := overviewOf(t, f, f.idA)
+				if owned := strings.Contains(readFile(t, filepath.Join(f.library, "daily", "2026-01-05.md")), `"progress_marks"`); owned != (only(t, dailies(t, f)).Body != c.want) {
+					t.Errorf("進度消失後不應留下標記，仍在時不應丟棄：%s", readFile(t, filepath.Join(f.library, "daily", "2026-01-05.md")))
+				}
+				all := snapshot(t, f.library)
+				lifecycle(t, exitOK, "memory-forget", target)
+				wantText(t, c.want, only(t, dailies(t, f)).Body)
+				munin(t, exitOK, "memory-restore", "--id", target[1])
+				wantSame(t, all, snapshot(t, f.library))
+				out := lifecycle(t, exitNeedsConfirm, "memory-purge", target[:2])
+				lifecycle(t, exitOK, "memory-purge", target[:2], "--confirm", field(t, out, "範圍代碼："))
+				wantText(t, c.want, only(t, dailies(t, f)).Body)
+				correct(t, f, only(t, dailies(t, f)).Body+"\n- 之後的記錄") // 首行的縮排不因改寫而消失
+				wantText(t, strings.TrimSpace(c.want)+"\n- 之後的記錄", only(t, dailies(t, f)).Body)
+			})
+		}
+	}
+}
+
+// 候選提出後摘要又改過，採用時以候選的歸屬為準：候選保留的進度仍會停用，候選自己寫的不會。
+func TestAcceptingAnOlderProposalKeepsItsOwnership(t *testing.T) {
+	for _, owned := range []bool{true, false} {
+		f := newImport(t)
+		progress(t, f, map[bool]string{true: "已完成", false: "進行中"}[owned])
+		remember(t, exitNeedsConfirm, "--id", only(t, dailies(t, f)).ID, "--seen", "舊版本", "--basis", "requested", "--confirm", "--body", "- 補充\n- 已完成")
+		if owned {
+			e := only(t, dailies(t, f))
+			remember(t, exitOK, "--id", e.ID, "--seen", e.Version(), "--basis", "requested", "--confirm", "--body", "- 記錄")
+		} else {
+			progress(t, f, "已完成")
+		}
+		p := only(t, stored(t, f.library, "pending"))
+		munin(t, exitOK, "memory-pending", "--id", p.ID, "--seen", p.Version(), "--current", only(t, dailies(t, f)).Version(), "--accept")
+		wantText(t, "- 補充\n- 已完成", only(t, dailies(t, f)).Body)
+		lifecycle(t, exitOK, "memory-forget", overviewOf(t, f, f.idA))
+		wantText(t, map[bool]string{true: "- 補充", false: "- 補充\n- 已完成"}[owned], only(t, dailies(t, f)).Body)
+	}
+}
+
+// 使用者手動改寫進度後，那一筆已是使用者的內容，之後的進度另成一筆。
+func TestProgressIsNotAddedToARewrittenSummary(t *testing.T) {
+	f := newImport(t)
+	progress(t, f, "進行中")
+	daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+	mine := strings.Replace(readFile(t, daily), "- 進行中", "- 使用者改寫", 1)
+	write(t, daily, mine)
+	progress(t, f, "已完成")
+	if text := readFile(t, daily); !strings.HasPrefix(text, strings.TrimRight(mine, "\n")+"\n\n## ") {
+		t.Errorf("使用者改寫的一筆應維持原文：\n%s", text)
+	}
+	wantText(t, "- 已完成", dailies(t, f)[1].Body)
+}
+
+// 移出第一行後，留下的第一行可能有縮排，之後封存與恢復都不改變正文。
+func TestIndentedFirstLineSurvivesRewriting(t *testing.T) {
+	f := newImport(t)
+	progress(t, f, "已完成")
+	daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+	write(t, daily, readFile(t, daily)+"  - 細項\n")
+	lifecycle(t, exitOK, "memory-forget", overviewOf(t, f, f.idA))
+	left := readFile(t, daily)
+	wantContains(t, left, "-->\n  - 細項\n")
+	for _, e := range stored(t, f.library, "active") {
+		if e.Kind == "daily" {
+			out := lifecycle(t, exitOK, "memory-archive", []string{"--id", e.ID, "--seen", e.Version()})
+			lifecycle(t, exitOK, "memory-archive", []string{"--id", e.ID, "--seen", versionOf(t, out)}, "--undo")
+		}
+	}
+	wantText(t, left, readFile(t, daily))
+}
+
+// 遺忘以前就並存的同主題內容或概覽，不會讓立即復原被拒絕。之後才出現的仍須由使用者決定。
+func TestRestoringBesideAnExistingTwin(t *testing.T) {
+	library := newMemory(t)
+	path := filepath.Join(library, "PREFERENCES.md")
+	twin := func(id int) string {
+		return item(id, "語言", "preference", `"global"`, "active", "", fmt.Sprintf("說法%d。", id))
+	}
+	write(t, path, twin(1)+twin(2))
+	first := stored(t, library, "active")[0]
+	target := []string{"--id", first.ID, "--seen", first.Version()}
+	lifecycle(t, exitOK, "memory-forget", target)
+	munin(t, exitOK, "memory-restore", "--id", first.ID)
+	wantText(t, twin(1)+twin(2), readFile(t, path))
+
+	lifecycle(t, exitOK, "memory-forget", target)
+	write(t, path, twin(3))
+	wantContains(t, munin(t, exitUsage, "memory-restore", "--id", first.ID), "同主題已有使用中的內容", "m-0000000000000003")
+	wantText(t, twin(3), readFile(t, path))
+
+	f := newImport(t)
+	overview := overviewOf(t, f, f.idA)
+	other := filepath.Join(f.library, "project-overviews", "copy.md")
+	write(t, other, strings.Replace(readFile(t, filepath.Join(f.library, "project-overviews", f.idA+".md")), overview[1], "m-00000000000000cc", 1))
+	all := snapshot(t, f.library)
+	lifecycle(t, exitOK, "memory-forget", overview)
+	munin(t, exitOK, "memory-restore", "--id", overview[1])
+	wantSame(t, all, snapshot(t, f.library))
+}
+
+// 同一天有幾筆同名的摘要是正常情況，遺忘期間其中一筆改成沒有進度的內容，也不會讓另一筆不能復原。
+func TestRestoringBesideAnotherDailySummary(t *testing.T) {
+	for _, both := range []bool{false, true} {
+		f := newImport(t)
+		progress(t, f, "進行中")
+		first := only(t, dailies(t, f)).ID
+		rewrite := func(id, body string) {
+			for _, e := range dailies(t, f) {
+				if e.ID == id {
+					remember(t, exitOK, "--id", id, "--seen", e.Version(), "--basis", "requested", "--confirm", "--body", body)
+				}
 			}
 		}
-		out := lifecycle(t, exitNeedsConfirm, "memory-purge", target[:2])
-		lifecycle(t, exitOK, "memory-purge", target[:2], "--confirm", field(t, out, "範圍代碼："))
-		wantContains(t, readFile(t, filepath.Join(f.library, "daily", "2026-01-06.md")), "接口改名")
-		wantContains(t, readFile(t, daily), "- 接口")
+		rewrite(first, "- 使用者的記錄")
+		progress(t, f, "已完成")
+		second := dailies(t, f)[1].ID
+		forget := func(id string) {
+			for _, e := range dailies(t, f) {
+				if e.ID == id {
+					lifecycle(t, exitOK, "memory-forget", []string{"--id", id, "--seen", e.Version()})
+				}
+			}
+		}
+		if both { // 兩筆都遺忘再依序復原
+			rewrite(second, "- 另一筆記錄")
+			forget(first)
+			forget(second)
+			munin(t, exitOK, "memory-restore", "--id", first)
+			munin(t, exitOK, "memory-restore", "--id", second)
+		} else { // 期間改寫另一筆
+			forget(first)
+			rewrite(second, "- 另一筆記錄")
+			munin(t, exitOK, "memory-restore", "--id", first)
+		}
+		got := map[string]string{}
+		for _, e := range dailies(t, f) {
+			got[e.ID] = e.Body
+		}
+		if want := map[string]string{first: "- 使用者的記錄", second: "- 另一筆記錄"}; !maps.Equal(want, got) {
+			t.Errorf("兩筆應各自保留：\n預期 %v\n實際 %v", want, got)
+		}
 	}
+}
+
+// 已知限制：手動刪除進度後又寫回完全相同的一行，檔案與沒有動過時相同，會視為 Munin 寫入的。
+// 期間有命令改寫過這一筆就不會誤認。遺忘後仍可原樣復原，徹底刪除會先列出。
+func TestALineWrittenBackByHandCannotBeToldApart(t *testing.T) {
+	for _, rewritten := range []bool{false, true} {
+		f := newImport(t)
+		progress(t, f, "已完成")
+		daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+		write(t, daily, strings.Replace(readFile(t, daily), "- 已完成", "- 手寫", 1))
+		if rewritten {
+			e := only(t, dailies(t, f))
+			remember(t, exitOK, "--id", e.ID, "--seen", e.Version(), "--basis", "requested", "--confirm", "--body", "- 手寫二")
+		}
+		write(t, daily, readFile(t, daily)+"- 已完成\n")
+		all := snapshot(t, f.library)
+		target := overviewOf(t, f, f.idA)
+		lifecycle(t, exitOK, "memory-forget", target)
+		if kept := strings.Contains(only(t, dailies(t, f)).Body, "- 已完成"); kept != rewritten {
+			t.Errorf("期間以命令改寫 %v，遺忘概覽後保留 %v", rewritten, kept)
+		}
+		munin(t, exitOK, "memory-restore", "--id", target[1])
+		wantSame(t, all, snapshot(t, f.library))
+		out := lifecycle(t, exitNeedsConfirm, "memory-purge", target[:2])
+		if listed := strings.Contains(out, "由 project-update 追加的一行"); listed == rewritten {
+			t.Errorf("期間以命令改寫 %v，徹底刪除的預覽：\n%s", rewritten, out)
+		}
+	}
+}
+
+// 標記所指的一行已不在正文時，摘要不含另一筆遺忘的內容，不需等它復原。
+func TestStaleMarksDoNotHoldASummaryBack(t *testing.T) {
+	f := newImport(t)
+	progress(t, f, "已完成")
+	lifecycle(t, exitOK, "memory-forget", overviewOf(t, f, f.idA))
+	munin(t, exitOK, "project-update", "--dir", f.a, "--progress", "已完成")
+	progress(t, f, "進行中")
+	daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+	write(t, daily, strings.Replace(readFile(t, daily), "- 已完成\n", "", 1))
+	all := snapshot(t, f.library)
+	target := overviewOf(t, f, f.idA)
+	lifecycle(t, exitOK, "memory-forget", target)
+	wantLacks(t, munin(t, exitOK, "memory-restore", "--id", target[1]), "才放回")
+	wantSame(t, all, snapshot(t, f.library))
+}
+
+// 概覽與每日摘要在不同檔案。其中一個檔案或復原紀錄寫入失敗時，先寫好的也要還原。
+func TestFailedWritesAcrossFilesChangeNothing(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root 不受目錄權限限制")
+	}
+	f := newImport(t)
+	progress(t, f, "已完成")
+	lifecycle(t, exitOK, "memory-forget", saved(t, "無關的偏好", "無關的正文。")) // 復原紀錄不是空的，每次都須改寫
+	target := overviewOf(t, f, f.idA)
+	fails := func(args ...string) {
+		t.Helper()
+		for _, dir := range []string{filepath.Join(f.library, "daily"), filepath.Join(f.library, "project-overviews"), f.path(".munin")} {
+			if err := os.MkdirAll(dir, 0o700); err != nil { // 移出最後一筆時可能已移除
+				t.Fatal(err)
+			}
+			before := snapshot(t, f.home)
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) }) // 測試失敗時也能清除暫存目錄
+			if err := os.Chmod(dir, 0o500); err != nil {
+				t.Fatal(err)
+			}
+			out := munin(t, exitFailed, args...)
+			if err := os.Chmod(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			wantLacks(t, out, "已停止使用", "已復原", "已清除")
+			wantSame(t, before, snapshot(t, f.home))
+		}
+	}
+	all := snapshot(t, f.library)
+	fails(append([]string{"memory-forget"}, target...)...)
+	fails("memory-purge", "--id", target[1], "--confirm", field(t, lifecycle(t, exitNeedsConfirm, "memory-purge", target[:2]), "範圍代碼："))
+	lifecycle(t, exitOK, "memory-forget", target)
+	fails("memory-restore", "--id", target[1])
+	munin(t, exitOK, "memory-restore", "--id", target[1])
+	wantSame(t, all, snapshot(t, f.library))
+}
+
+// 使用者複製整筆摘要時分不出哪一份才是，遺忘與徹底刪除都先請使用者整理。
+func TestCopiedSummariesNeedTheUserFirst(t *testing.T) {
+	for _, elsewhere := range []bool{false, true} {
+		f := newImport(t)
+		progress(t, f, "已完成")
+		daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+		text := readFile(t, daily)
+		if elsewhere {
+			write(t, filepath.Join(f.library, "daily", "2026-01-04.md"), text)
+		} else {
+			write(t, daily, text+"\n"+text)
+		}
+		target := overviewOf(t, f, f.idA)
+		before := snapshot(t, f.home)
+		wantContains(t, lifecycle(t, exitUsage, "memory-forget", target), "多筆條目使用識別")
+		wantContains(t, lifecycle(t, exitUsage, "memory-purge", target[:2]), "多筆條目使用識別")
+		wantSame(t, before, snapshot(t, f.home))
+	}
+}
+
+// recovery 是復原內容的格式，由測試自行讀寫，用來製造損壞。
+type recovery struct {
+	ID       string          `json:"id"`
+	At       json.RawMessage `json:"at"`
+	Items    []recoveryItem  `json:"items"`
+	Excluded []string        `json:"excluded,omitempty"`
+	Beside   []string        `json:"beside,omitempty"`
+	Sum      string          `json:"sum"`
+}
+
+type recoveryItem struct {
+	Path string        `json:"path"`
+	Text string        `json:"text"`
+	Rest string        `json:"rest,omitempty"`
+	At   int           `json:"at"`
+	From string        `json:"from,omitempty"`
+	Cuts []recoveryCut `json:"cuts,omitempty"`
+}
+
+type recoveryCut struct {
+	At   int    `json:"at"`
+	Text string `json:"text"`
+}
+
+// signed 重新計算摘要，用來驗證紀錄自洽時的結構檢查。
+func (r recovery) signed(t *testing.T) string {
+	t.Helper()
+	r.Sum = ""
+	data, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Sum = fmt.Sprintf("%x", sha256.Sum256(data))[:16]
+	data, _ = json.Marshal(r)
+	return string(data)
+}
+
+// 復原內容損壞時拒絕整次復原：不當機、不寫入任何檔案、不消耗紀錄。修好後仍可完整復原，無關的一筆不受影響。
+func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
+	// 一次遺忘同時有整筆概覽、另一天整筆的進度、由混合的摘要移出的一行，以及候選中的一行。
+	f, imported := chatDecision(t)
+	at := func(day string) { onDay(t, day) }
+	at("2026-01-04")
+	progress(t, f, "已完成")
+	yesterday := filepath.Join(f.library, "daily", "2026-01-04.md")
+	write(t, yesterday, "前一天的手寫內容\n\n"+readFile(t, yesterday))
+	at("2026-01-05")
+	progress(t, f, "進行中")
+	progress(t, f, "已完成")
+	daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+	write(t, daily, "手寫前言，不屬於任何條目\n\n"+readFile(t, daily)+"### 介面\n- 使用者的記錄\n\n"+item(0xd2, "其他摘要", "daily", `"project:`+f.idB+`"`, "active", "", "KEEP"))
+	for _, e := range stored(t, f.library, "active") {
+		if e.Kind == "daily" && strings.Contains(e.Body, "使用者的記錄") {
+			remember(t, exitNeedsConfirm, "--id", e.ID, "--seen", "舊版本", "--basis", "requested", "--confirm", "--body", "- 補充\n- 已完成\n- 使用者的更正")
+		}
+	}
+	other := saved(t, "無關的偏好", "無關的正文。")
+	original := snapshot(t, f.library)
+	target := overviewOf(t, f, f.idA)
+	lifecycle(t, exitOK, "memory-forget", other)
+	lifecycle(t, exitOK, "memory-forget", imported[:4])
+	lifecycle(t, exitOK, "memory-forget", target)
+	good := readFile(t, forgottenFile(f.library))
+	var batches []json.RawMessage
+	var batch recovery
+	if err := json.Unmarshal([]byte(good), &batches); err != nil || json.Unmarshal(batches[2], &batch) != nil || len(batches) != 3 {
+		t.Fatal("無法讀取復原內容", err)
+	}
+	if again := batch.signed(t); again != string(batches[2]) {
+		t.Fatalf("測試的格式與實際不同：\n%s\n%s", again, batches[2])
+	}
+	line := slices.IndexFunc(batch.Items, func(i recoveryItem) bool { return i.From != "" && strings.Contains(i.Text, `"active"`) })
+	whole := slices.IndexFunc(batch.Items, func(i recoveryItem) bool { return i.From == "" && strings.Contains(i.Text, `"daily"`) })
+	if len(batch.Items) != 4 || line < 0 || whole < 0 || len(batch.Items[line].Cuts) != 2 {
+		t.Fatalf("預期四個部分：%+v", batch.Items)
+	}
+
+	refused := func(t *testing.T, content, id string) {
+		t.Helper()
+		write(t, forgottenFile(f.library), content)
+		before := snapshot(t, f.home)
+		out := munin(t, exitFailed, "memory-restore", "--id", id)
+		wantLacks(t, out, "已復原", "已完成", "KEEP")
+		wantSame(t, before, snapshot(t, f.home))
+		munin(t, exitOK, "memory-restore")
+		wantSame(t, before, snapshot(t, f.home))
+	}
+	with := func(third string) string {
+		return "[" + string(batches[0]) + "," + string(batches[1]) + "," + third + "]\n"
+	}
+	clone := func() (r recovery) {
+		_ = json.Unmarshal(batches[2], &r)
+		return r
+	}
+
+	edits := map[string]func(r *recovery){
+		"識別不同": func(r *recovery) {
+			r.Items[0].Text = strings.Replace(r.Items[0].Text, target[1], "m-00000000000000ee", 1)
+		},
+		"時間不同":     func(r *recovery) { r.At = json.RawMessage(`"2026-01-05T00:00:01Z"`) },
+		"缺少一項":     func(r *recovery) { r.Items = r.Items[:3] },
+		"沒有任何一項":   func(r *recovery) { r.Items = nil },
+		"重複一項":     func(r *recovery) { r.Items = append(r.Items, r.Items[line]) },
+		"檔案位置不同":   func(r *recovery) { r.Items[line].Path = "daily/2026-01-06.md" },
+		"剩餘的驗證值不同": func(r *recovery) { r.Items[line].Rest = "0000000000000000" },
+		"缺少剩餘的驗證值": func(r *recovery) { r.Items[whole].Rest = "" },
+		"內容被改寫": func(r *recovery) {
+			r.Items[line].Text = strings.Replace(r.Items[line].Text, "- 已完成", "- 已取消", 1)
+		},
+		"原條目不同":    func(r *recovery) { r.Items[line].From = "m-00000000000000d2" },
+		"切除位置在另一行": func(r *recovery) { r.Items[line].Cuts[0].At += len("### 介面\n") },
+	}
+	// 即使重新計算過摘要，只要重建結果與紀錄矛盾也要發現。
+	structural := map[string]func(r *recovery){
+		"切除位置為零":    func(r *recovery) { r.Items[line].Cuts[0].At = 0 },
+		"切除位置為負":    func(r *recovery) { r.Items[line].Cuts[0].At = -1 },
+		"切除位置越界":    func(r *recovery) { r.Items[line].Cuts[0].At = 9999 },
+		"切除位置在字元中間": func(r *recovery) { r.Items[line].Cuts[0].At = 4 },
+		"切除位置差一":    func(r *recovery) { r.Items[line].Cuts[0].At-- },
+		"標記位置為零":    func(r *recovery) { r.Items[line].Cuts[1].At = 0 },
+		"標記位置在正文":   func(r *recovery) { r.Items[line].Cuts[1].At = r.Items[line].Cuts[0].At },
+		"片段少一個":     func(r *recovery) { r.Items[line].Cuts = r.Items[line].Cuts[:1] },
+		"只有標記的片段":   func(r *recovery) { r.Items[line].Cuts = r.Items[line].Cuts[1:] },
+		"片段重複":      func(r *recovery) { c := r.Items[line].Cuts; r.Items[line].Cuts = append(c, c[0]) },
+		"片段順序相反":    func(r *recovery) { slices.Reverse(r.Items[line].Cuts) },
+		"片段重疊":      func(r *recovery) { r.Items[line].Cuts[1].At = r.Items[line].Cuts[0].At + 1 },
+		"片段文字不同":    func(r *recovery) { r.Items[line].Cuts[0].Text = "- 已取消\n" },
+		"片段是標題":     func(r *recovery) { r.Items[line].Cuts[0].Text = "## 新的一筆\n" },
+		"標記不同":      func(r *recovery) { r.Items[line].Cuts[1].Text = `,"0000000000000000"` },
+		"標記破壞註解":    func(r *recovery) { r.Items[line].Cuts[1].Text = `]` },
+		"內容不是條目":    func(r *recovery) { r.Items[whole].Text = "手寫內容" },
+		"內容有兩筆條目":   func(r *recovery) { r.Items[whole].Text += r.Items[0].Text },
+		"缺少原條目":     func(r *recovery) { r.Items[line].From = "" },
+		"缺少切除片段":    func(r *recovery) { r.Items[line].Cuts = nil },
+		"整筆位置為零":    func(r *recovery) { r.Items[whole].At = 0 },
+		"整筆位置差一":    func(r *recovery) { r.Items[whole].At-- },
+		"整筆位置為負":    func(r *recovery) { r.Items[whole].At = -1 },
+		"整筆位置越界":    func(r *recovery) { r.Items[whole].At = 9999 },
+		"內容與片段不同": func(r *recovery) {
+			r.Items[line].Text = strings.Replace(r.Items[line].Text, "- 已完成", "- 已取消", 1)
+		},
+	}
+	for name, edit := range structural {
+		edits[name] = edit
+		t.Run("自洽/"+name, func(t *testing.T) {
+			r := clone()
+			edit(&r)
+			refused(t, with(r.signed(t)), target[1])
+		})
+	}
+	for name, edit := range edits {
+		t.Run("摘要不符/"+name, func(t *testing.T) {
+			r := clone()
+			edit(&r)
+			data, _ := json.Marshal(r)
+			refused(t, with(string(data)), target[1])
+			damaged := snapshot(t, f.home)
+			munin(t, exitFailed, "memory-purge", "--id", target[1]) // 範圍無法確認，也不清除
+			wantSame(t, damaged, snapshot(t, f.home))
+			// 無關的一筆仍可復原，損壞的紀錄原樣留著。有來源與索引的那一筆不能確認是否有關，不復原。
+			munin(t, exitFailed, "memory-restore", "--id", imported[1])
+			munin(t, exitOK, "memory-restore", "--id", other[1])
+			wantContains(t, readFile(t, forgottenFile(f.library)), string(data))
+			wantContains(t, munin(t, exitOK, "memory-restore"), "另有 1 筆的復原紀錄已損壞")
+			out := munin(t, exitNeedsConfirm, "memory-purge", "--id", other[1]) // 不能確認的部分要說明
+			wantContains(t, out, "紀錄已損壞，無法確認")
+			munin(t, exitOK, "memory-purge", "--id", other[1], "--confirm", field(t, out, "範圍代碼："))
+			wantContains(t, readFile(t, forgottenFile(f.library)), string(data))
+			write(t, filepath.Join(f.library, "PREFERENCES.md"), original["PREFERENCES.md"]) // 還原成這一項開始以前
+			write(t, forgottenFile(f.library), good)
+			lifecycle(t, exitOK, "memory-restore", other[:2])
+			lifecycle(t, exitOK, "memory-forget", other)
+		})
+	}
+	for name, content := range map[string]string{
+		"整個檔案截斷": good[:len(good)/2], "不是 JSON": "損壞", "空檔案": "", "不是清單": string(batches[2]),
+		"一次為 null": with("null"), "一次為數字": with("1"), "一次為空物件": with("{}"),
+		"項目為 null": with(regexp.MustCompile(`"items":\[.*\],"sum"`).ReplaceAllLiteralString(string(batches[2]), `"items":null,"sum"`)),
+		"位置型別錯誤":   with(regexp.MustCompile(`"cuts":\[\{"at":\d+`).ReplaceAllLiteralString(string(batches[2]), `"cuts":[{"at":"1"`)),
+		"缺少位置":     with(regexp.MustCompile(`"cuts":\[\{"at":\d+,`).ReplaceAllLiteralString(string(batches[2]), `"cuts":[{`)),
+		"缺少摘要":     with(regexp.MustCompile(`,"sum":"[0-9a-f]+"`).ReplaceAllLiteralString(string(batches[2]), "")),
+	} {
+		t.Run("格式/"+name, func(t *testing.T) {
+			write(t, forgottenFile(f.library), content)
+			before := snapshot(t, f.home)
+			var out bytes.Buffer
+			if code := run([]string{"memory-restore", "--id", target[1]}, &out, &out); code != exitFailed && code != exitUsage || strings.Contains(out.String(), "已復原") {
+				t.Errorf("應拒絕復原，結束碼 %d：%s", code, out.String())
+			}
+			wantSame(t, before, snapshot(t, f.home))
+		})
+	}
+
+	// 以上都沒有消耗或破壞任何內容，放回原本的紀錄後仍可全部復原。
+	write(t, forgottenFile(f.library), good)
+	for _, id := range []string{target[1], imported[1], other[1]} {
+		munin(t, exitOK, "memory-restore", "--id", id)
+	}
+	wantSame(t, original, snapshot(t, f.library))
+}
+
+// 後面的檔案寫入失敗時，已放回的部分也要還原，復原內容留著。
+func TestFailedRestoreOfAMixedSummaryChangesNothing(t *testing.T) {
+	f := newImport(t)
+	progress(t, f, "已完成")
+	daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+	write(t, daily, readFile(t, daily)+"- 使用者的記錄\n")
+	target := overviewOf(t, f, f.idA)
+	lifecycle(t, exitOK, "memory-forget", target)
+	overviews := filepath.Join(f.library, "project-overviews")
+	outside := t.TempDir()
+	for _, block := range []string{overviews, filepath.Dir(daily)} {
+		moved := block + "-moved"
+		if err := os.Rename(block, moved); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outside, block); err != nil {
+			t.Skip("無法建立連結", err)
+		}
+		before := snapshot(t, f.home)
+		if out := munin(t, exitFailed, "memory-restore", "--id", target[1]); strings.Contains(out, "已復原") {
+			t.Error(out)
+		}
+		wantSame(t, before, snapshot(t, f.home))
+		if err := errors.Join(os.Remove(block), os.Rename(moved, block)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	munin(t, exitOK, "memory-restore", "--id", target[1])
+	wantContains(t, readFile(t, daily), "- 已完成\n- 使用者的記錄\n")
 }

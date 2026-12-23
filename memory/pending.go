@@ -99,6 +99,7 @@ func Decide(d Decision) (*WriteResult, error) {
 	next.Title, next.Body, next.Level, next.Reason = proposal.Title, proposal.Body, proposal.Level, proposal.Reason
 	next.Time, next.Exceptions, next.unclear = proposal.Time, proposal.Exceptions, proposal.unclear
 	next.Sources = mergeSources(mergeSources(next.Sources, proposal.Sources...), "user:"+d.Now.Format(time.DateOnly))
+	next.Progress = proposal.withID(next.ID).Progress // 正文整份換成候選的，歸屬也是
 	path := w.destination(next, current, d.Now)
 	if err := w.checkWrite(path, next, proposal); err != nil { // 本機限定的候選不能寫入可同步的現值
 		return nil, err

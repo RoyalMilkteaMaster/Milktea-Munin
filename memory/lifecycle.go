@@ -211,9 +211,13 @@ func Unarchive(r LifecycleRequest) (*WriteResult, error) {
 // checkTopic 避免恢復的內容與之後保存的同主題內容同時有效。
 func (w *writer) checkTopic(next Entry, path string) error {
 	if other := w.find(next, path, w.isPrivate(path), sameTopic); other != nil {
-		return InvalidInput("同主題已有使用中的內容，未變更：" + other.ID + "（" + other.Path + "）。請由使用者決定保留哪一筆，先封存或遺忘另一筆")
+		return sameTopicError(*other)
 	}
 	return nil
+}
+
+func sameTopicError(other StoredEntry) error {
+	return InvalidInput("同主題已有使用中的內容，未變更：" + other.ID + "（" + other.Path + "）。請由使用者決定保留哪一筆，先封存或遺忘另一筆")
 }
 
 func toArchive(path string) string {

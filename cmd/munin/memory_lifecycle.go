@@ -169,13 +169,16 @@ func runMemoryRestore(args []string, stdout, stderr io.Writer) int {
 		}
 		return printArchived(stdout, result, "已復原（%s）")
 	}
-	found, err := memory.Recoverables(r.RuntimeRoot, r.Context, r.Now)
+	found, damaged, err := memory.Recoverables(r.RuntimeRoot, r.Context, r.Now)
 	if err != nil {
 		return writeFailure(err, stdout, stderr)
 	}
 	fmt.Fprintf(stdout, "可復原：%d 筆\n", len(found))
 	for _, f := range found {
 		fmt.Fprintf(stdout, "  - %s（%s）：--id %s，%s 期滿\n", shownTitle(f.StoredEntry), visible(f.Path, false), visible(f.ID, false), localTime(f.Until, ""))
+	}
+	if damaged > 0 {
+		fmt.Fprintf(stdout, "另有 %d 筆的復原紀錄已損壞，不能復原也不會自動移除，原樣保留在這台電腦的本機狀態\n", damaged)
 	}
 	return exitOK
 }

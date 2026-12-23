@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 )
@@ -25,12 +26,15 @@ func (c cut) into(text string) string { return text[:c.At] + c.Text + text[c.At:
 func whole(e StoredEntry) piece { return piece{StoredEntry: e, whole: e} }
 
 // text 是要移出的內容自成一筆的文字，無法由共用寫入處放回時回傳錯誤。
+// 只移出一行時用新的識別，不能放回原處時才能直接加入檔案，不與留下的部分混淆。
 func (p piece) text() (string, error) {
-	text, err := p.markdown()
-	if err == nil && p.left == nil {
-		text = p.raw
+	if p.left != nil {
+		e := Entry{ID: p.ID, Title: p.Title, Kind: p.Kind, Scope: p.Scope, Sources: p.Sources, Status: p.Status, Replaces: p.Replaces, Body: p.Body, Progress: p.Progress}
+		text, err := e.withID(NewID("m-")).markdown()
+		return text + "\n", err
 	}
-	return text, err
+	_, err := p.markdown()
+	return p.raw, err
 }
 
 // takeOut 將要移出的部分移出檔案，讀取後又有改動時不變更。
@@ -50,68 +54,134 @@ func (p piece) takeOut(doc *Document) error {
 // derived 判斷 other 是否由 e 衍生，衍生的內容不能在 e 停用後繼續供應。這是唯一的判定處：
 //   - 要更新 e 的待確認內容。
 //   - 與 e 來自同一對話的歷史索引，標題可能取自對話開頭。
-//   - 專案概覽的進度，project-update 會同時寫入每日摘要。只取它追加的那一行，其他進度不是現值。
+//   - 專案概覽的進度，project-update 會同時寫入每日摘要。只取它寫入的那一行，其他進度不是現值。
 func derived(e, other StoredEntry) (p piece, ok bool) {
 	switch {
 	case other.ID == e.ID:
 	case other.Status == "pending" && other.Replaces == e.ID, other.Kind == "history" && overlaps(sourceItems(e), sourceItems(other)):
 		return whole(other), true
-	case e.Kind == "overview" && other.isDailyOf(projectOf(e.Entry)):
-		project := projectOf(e.Entry)
-		line := "- " + fieldOf(e.Body, "進度")
-		cuts := other.appendedCuts(line)
-		if cuts == nil {
-			return p, false
-		}
-		raw := other.raw
-		for _, c := range cuts {
-			raw = c.from(raw)
-		}
-		left := ParseDocument([]byte(raw)).Entries()[0]
-		left.past, left.unclear = other.past, other.unclear
-		p = whole(other)
-		if left.Body == "" && slices.Contains(other.Sources, scopeProject+project) { // 整筆都由 project-update 建立
-			return p, true
-		}
-		p.Body, p.Appended = line, []string{appendedMark(line)}
-		p.left, p.cuts = &left, cuts
-		return p, true
+	case progressOf(e, other):
+		return other.split(progressMark(other.ID, "- "+fieldOf(e.Body, "進度")))
 	}
 	return p, false
 }
 
-// appendedMark 識別 project-update 追加的一行，不含原文。
-func appendedMark(line string) string { return shortHash(line) }
+// progressOf 表示 other 是可能含有概覽 e 進度的每日摘要。
+func progressOf(e, other StoredEntry) bool {
+	return e.Kind == "overview" && other.isDailyOf(projectOf(e.Entry))
+}
 
-// appendedCuts 是由每日摘要的原文移出 project-update 追加的一行與其紀錄的切除，不能確定時為 nil。
-// 須有追加的紀錄，而且正文恰有一行與寫入的格式完全相同：沒有縮排、沒有行尾空白。
-// 使用者自寫的相同文字沒有紀錄。同時有兩行相同時分不出是哪一行，也不處理。
-func (e StoredEntry) appendedCuts(line string) []cut {
-	mark := appendedMark(line)
-	if !slices.Contains(e.Appended, mark) {
-		return nil
+// split 移出標記 mark 與它所指的一行，其他部分逐位元組不變，沒有這個標記時為否。
+// 沒有任何一行，或有多行與標記相符時，分不出哪一行來自 Munin，只移出標記，正文不變。
+func (e StoredEntry) split(mark string) (p piece, ok bool) {
+	field, ok := markCut(e.raw, mark)
+	if !ok {
+		return p, false
 	}
 	var cuts []cut
-	at, before := 0, ""
+	at, before, line := 0, "", ""
 	for text := range strings.SplitAfterSeq(e.raw, "\n") {
-		if content, end := splitEnd(text); content == line {
+		if content, end := splitEnd(text); progressMark(e.ID, content) == mark {
 			c := cut{at, text}
 			if _, newline := splitEnd(before); end == "" { // 檔案結尾沒有換行，改為移出前面的換行
 				c = cut{at - len(newline), newline + text}
 			}
-			cuts = append(cuts, c)
+			cuts, line = append(cuts, c), content
 		}
 		at, before = at+len(text), text
 	}
 	if len(cuts) != 1 {
-		return nil
+		cuts, line = nil, ""
 	}
-	for _, field := range []string{`,"appended":["` + mark + `"]`, `,"` + mark + `"`, `"` + mark + `",`} {
-		if at := strings.Index(e.raw, field); at >= 0 {
-			return append(cuts, cut{at, field})
+	raw := e.raw
+	for _, c := range append(cuts, field) { // 標記在正文之前，先移出正文不影響它的位置
+		raw = c.from(raw)
+	}
+	doc := ParseDocument([]byte(raw))
+	if len(doc.sections) != 1 || doc.sections[0].entry == nil {
+		return p, false
+	}
+	left := *doc.sections[0].entry
+	left.past, left.unclear = e.past, e.unclear
+	if p = whole(e); line != "" && left.Body == "" { // 沒有其他內容
+		return p, true
+	}
+	p.Body, p.left, p.cuts = line, &left, append(cuts, field)
+	p.Sources = slices.DeleteFunc(slices.Clone(e.Sources), func(s string) bool { return !strings.HasPrefix(s, scopeProject) }) // 其他來源屬於留下的內容
+	return p, true
+}
+
+// markCut 是由註解移出一個進度標記的切除。只在解析後的 progress_marks 欄位內定位，不搜尋其他欄位、標題或正文。
+func markCut(raw, mark string) (c cut, ok bool) {
+	comment := commentAfter(strings.SplitAfter(raw, "\n"), 0)
+	start := strings.Index(raw, comment) + len(commentStart)
+	fields := jsonItems(raw, start)
+	for i, field := range slices.Backward(fields) { // 欄位重複時以最後一個為準，與解析相同
+		if field.name != "progress_marks" {
+			continue
+		}
+		marks := jsonItems(raw, field.value)
+		for j, item := range marks {
+			var value string
+			if json.Unmarshal([]byte(raw[item.value:item.end]), &value) != nil || value != mark {
+				continue
+			}
+			if len(marks) == 1 { // 不留下空欄位
+				return cutItem(raw, fields, i), true
+			}
+			return cutItem(raw, marks, j), true
 		}
 	}
-	return nil
+	return c, false
+}
+
+// progressIn 是條目原文註解中的所有標記，包含已失效的。
+func progressIn(raw string) []string {
+	var fields struct {
+		Progress []string `json:"progress_marks"`
+	}
+	comment := commentAfter(strings.SplitAfter(raw, "\n"), 0)
+	_ = json.Unmarshal([]byte(strings.TrimSuffix(strings.TrimPrefix(comment, commentStart), commentEnd)), &fields)
+	return fields.Progress
+}
+
+// jsonItem 是 JSON 物件或陣列中的一項在原文中的位置。
+type jsonItem struct {
+	name              string // 物件的欄位名稱
+	start, value, end int
+}
+
+// jsonItems 列出由 at 開始的物件或陣列的各項，空白與跳脫方式都依原文。
+func jsonItems(raw string, at int) (items []jsonItem) {
+	d := json.NewDecoder(strings.NewReader(raw[at:]))
+	open, err := d.Token()
+	for err == nil && d.More() {
+		rest := raw[at+int(d.InputOffset()):]
+		item := jsonItem{start: len(raw) - len(strings.TrimLeft(rest, ","+blank))}
+		if open == json.Delim('{') {
+			var name json.Token
+			name, _ = d.Token()
+			item.name, _ = name.(string)
+		}
+		var value json.RawMessage
+		if err = d.Decode(&value); err == nil {
+			item.end = at + int(d.InputOffset())
+			item.value = item.end - len(value)
+			items = append(items, item)
+		}
+	}
+	return items
+}
+
+// cutItem 移出第 i 項與一個相鄰的逗號。
+func cutItem(raw string, items []jsonItem, i int) cut {
+	from, to := items[i].start, items[i].end
+	if i > 0 {
+		from = items[i-1].end
+	} else if len(items) > 1 {
+		to = items[1].start
+	}
+	return cut{from, raw[from:to]}
 }
 
 // splitEnd 分開一行的內容與換行。
@@ -120,8 +190,7 @@ func splitEnd(line string) (content, end string) {
 	return content, line[len(content):]
 }
 
-// isDailyOf 表示 project-update 可能為專案寫入進度的每日摘要。它會沿用使用者已有的一筆而不改來源，
-// 因此適用範圍或來源任一含有專案就算，須涵蓋 prepareDaily 選擇的所有條目。
+// isDailyOf 表示專案的每日摘要，適用範圍或來源任一含有專案就算。
 func (e StoredEntry) isDailyOf(project string) bool {
 	return e.Kind == "daily" && project != "" && (slices.Contains(e.Scope, scopeProject+project) || slices.Contains(e.Sources, scopeProject+project))
 }
@@ -154,10 +223,12 @@ func related(seeds, pool []StoredEntry, allow func(i int) bool) map[int]piece {
 			}
 			if p.left == nil {
 				p = whole(pool[i])
-				queue = append(queue, pool[i])
+				if !progressOf(queue[0], pool[i]) { // 摘要的更正是使用者另寫的內容，不隨進度停用
+					queue = append(queue, pool[i])
+				}
 			} else if seen {
-				p.Body, p.whole = old.Body+"\n"+p.Body, pool[i]
-				p.Appended, p.cuts = append(old.Appended, p.Appended...), append(old.cuts, p.cuts...)
+				p.Body, p.whole = strings.Trim(old.Body+"\n"+p.Body, "\n"), pool[i]
+				p.cuts = append(old.cuts, p.cuts...)
 			}
 			found[i] = p
 		}

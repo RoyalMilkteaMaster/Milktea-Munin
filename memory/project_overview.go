@@ -296,7 +296,8 @@ func setField(body, label, value string) string {
 	return strings.TrimLeft(body+"\n"+prefix+value, "\n")
 }
 
-// prepareDaily 將有變化的進度併入當日摘要，同日同專案合為一筆。只在確有進度時呼叫。
+// prepareDaily 將有變化的進度寫入當日摘要，同日同專案合為一筆。只在確有進度時呼叫。
+// 只加在全部由這裡寫入的一筆，沒有時另建，不寫進使用者的條目。遺忘概覽時才能整筆或整行移出而不動到使用者的內容。
 // 通過全部檢查才回傳寫入動作，見 prepareEntry。
 func prepareDaily(dataRoot, overview, id, title, progress string, now time.Time) (save func() error, err error) {
 	base := dataRoot
@@ -317,20 +318,24 @@ func prepareDaily(dataRoot, overview, id, title, progress string, now time.Time)
 	if err != nil {
 		return nil, err
 	}
+	line := "- " + progress
 	for _, e := range doc.Entries() {
-		if e = judge(file, e); e.Kind == "daily" && !e.deep() && len(e.Scope) == 1 && projectOf(e) == id {
+		if e = judge(file, e); e.Kind != "daily" || e.deep() || len(e.Scope) != 1 || projectOf(e) != id {
+			continue
+		}
+		if err := explicitSecret(e.plain()+"\n"+e.raw, ""); err != nil { // 不在含憑證的摘要旁繼續寫入，等使用者移除
+			return nil, err
+		}
+		lines := strings.Split(e.Body, "\n")
+		if slices.Contains(lines, line) { // 已有相同的一行，不論是誰寫的都不重複，也不取得歸屬
+			return func() error { return nil }, nil
+		}
+		if entry.raw == "" && len(e.Progress) == len(lines) {
 			entry = e
-			break
 		}
 	}
-	line := "- " + progress
-	if slices.Contains(strings.Split(entry.Body, "\n"), line) {
-		return func() error { return nil }, nil
-	}
-	entry.Body += "\n" + line
-	if mark := appendedMark(line); !slices.Contains(entry.Appended, mark) { // 遺忘時憑此與使用者自寫的相同文字區分
-		entry.Appended = append(slices.Clone(entry.Appended), mark)
-	}
+	entry.Body = strings.TrimLeft(entry.Body+"\n"+line, "\n")
+	entry.Progress = append(slices.Clone(entry.Progress), progressMark(entry.ID, line))
 	if _, err := prepareEntry(dataRoot, path, entry.Version(), entry); err != nil {
 		return nil, err
 	}

@@ -39,8 +39,8 @@ type Entry struct {
 	Reason     string   `json:"reason,omitempty"`
 	Time       string   `json:"time,omitempty"`
 	Exceptions []string `json:"exceptions,omitempty"`
-	Replaces   string   `json:"replaces,omitempty"` // 待確認條目採用後要更新的條目識別
-	Appended   []string `json:"appended,omitempty"` // project-update 追加的進度行，見 appendedMark
+	Replaces   string   `json:"replaces,omitempty"`       // 待確認條目採用後要更新的條目識別
+	Progress   []string `json:"progress_marks,omitempty"` // project-update 寫入的進度行，見 progressMark
 
 	extra map[string]json.RawMessage // 不認得的欄位，改寫時保留
 	raw   string
@@ -108,11 +108,12 @@ func parseEntry(raw, heading, comment string) *Entry {
 	if !closed || json.Unmarshal([]byte(content), e) != nil || e.ID == "" || json.Unmarshal([]byte(content), &e.extra) != nil {
 		return nil
 	}
-	for _, key := range []string{"id", "kind", "scope", "sources", "status", "level", "reason", "time", "exceptions", "replaces", "appended"} {
+	for _, key := range []string{"id", "kind", "scope", "sources", "status", "level", "reason", "time", "exceptions", "replaces", "progress_marks"} {
 		delete(e.extra, key)
 	}
 	_, body, _ := strings.Cut(raw, comment)
-	e.Body = strings.Trim(toLF(body), blank)
+	e.Body = trimBody(body)
+	e.Progress = e.ownProgress()
 	return e
 }
 
@@ -148,6 +149,18 @@ func nextFence(open, line string) string {
 }
 
 func toLF(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
+
+// trimBody 去掉前後的空白行。第一行的縮排是內容，移出前一行後可能才成為第一行。
+func trimBody(s string) string {
+	s = strings.TrimRight(toLF(s), blank)
+	for {
+		line, rest, more := strings.Cut(s, "\n")
+		if !more || strings.TrimSpace(line) != "" {
+			return s
+		}
+		s = rest
+	}
+}
 
 // Entries 依檔案順序回傳所有條目的副本。
 func (d *Document) Entries() []Entry {
@@ -218,6 +231,7 @@ func (d *Document) Remove(id string) {
 // markdown 產生條目文字，並確認重新讀取後仍是同一筆且不影響後面的內容。
 // 所有條目寫入都經過這裡，因此在此拒絕明確的憑證，寫入功能不需各自檢查。待確認的情況由各命令詢問。
 func (e Entry) markdown() (string, error) {
+	e.Progress = e.ownProgress() // 不論由哪個命令改寫正文，歸屬都在此同步
 	if e.Scope == nil {
 		e.Scope = []string{}
 	}
@@ -235,7 +249,7 @@ func (e Entry) markdown() (string, error) {
 		}
 		meta = append(append(meta[:len(meta)-1], ','), extra[1:]...)
 	}
-	body := strings.Trim(toLF(e.Body), blank)
+	body := trimBody(e.Body)
 	text := strings.TrimRight("## "+e.Title+"\n"+commentStart+string(meta)+commentEnd+"\n"+body, blank)
 	if !utf8.ValidString(text) { // 會讓整個檔案無法讀取。檢查實際寫入的文字，無效的欄位相接後可能變成有效
 		return "", errors.New("標題或正文不是有效的 UTF-8 文字")
@@ -248,6 +262,41 @@ func (e Entry) markdown() (string, error) {
 		return "", errors.New("條目的標題或正文會破壞檔案結構：標題須為單行，正文不得含二級標題或未關閉的程式碼區塊")
 	}
 	return text, nil
+}
+
+// progressMark 標示條目 id 中由 project-update 寫入的一行。以條目識別加鹽，不同條目的相同內容無法直接比對。
+func progressMark(id, line string) string { return shortHash(id, line) }
+
+// ownProgress 是仍能確定歸屬的標記：正文恰有一行與寫入時相同。
+// 讀取與寫入都經過這裡，因此那一行消失或變成多行以後，標記不會再指向之後寫入的相同文字。
+func (e Entry) ownProgress() (marks []string) {
+	if len(e.Progress) == 0 {
+		return nil
+	}
+	count := map[string]int{}
+	for line := range strings.SplitSeq(trimBody(e.Body), "\n") {
+		count[progressMark(e.ID, line)]++
+	}
+	for _, mark := range e.Progress {
+		if count[mark] == 1 {
+			marks = append(marks, mark)
+			count[mark] = 0
+		}
+	}
+	return marks
+}
+
+// withID 換成新的識別，歸屬隨正文轉為新識別的標記。
+func (e Entry) withID(id string) Entry {
+	marks := e.Progress
+	e.Progress = nil
+	for line := range strings.SplitSeq(e.Body, "\n") {
+		if slices.Contains(marks, progressMark(e.ID, line)) {
+			e.Progress = append(e.Progress, progressMark(id, line))
+		}
+	}
+	e.ID = id
+	return e
 }
 
 // SaveEntry 在記憶庫鎖內將一筆條目寫入檔案，檔案不存在時建立。path 須在已接入的記憶庫內。

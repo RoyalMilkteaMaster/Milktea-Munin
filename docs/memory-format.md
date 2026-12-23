@@ -38,10 +38,11 @@
 | `status` | `active`、`pending`（待確認）、`archived`，封存與遺忘見 [memory-lifecycle.md](memory-lifecycle.md) |
 | `level`、`reason`、`time`、`exceptions` | 教訓專用。`level` 為 `red`、`orange` 或 `yellow` |
 | `replaces` | 只用於 `pending`。採用後要更新的條目識別，沒有時表示採用後成為新條目。見 [記憶寫入](memory-write.md) |
-| `appended` | 只用於 `daily`。`project-update` 每追加一行進度，就加入該行的識別摘要，不含原文。遺忘時憑此與使用者自寫的內容區分，見[相關內容](memory-lifecycle.md#相關內容) |
+| `progress_marks` | 只用於 `daily`，沒有時省略。`project-update` 寫入的每一行進度各有一個標記，是條目識別與該行文字合併後的雜湊，不含原文，不同條目的相同文字標記也不同。正文恰有一行與標記相符才有效，見[相關內容](memory-lifecycle.md#相關內容) |
 
 - **版本不寫進檔案。** 讀取時對整筆條目（標題、註解與正文，換行統一為 LF，去除結尾空白）計算 SHA-256。寫入前重算並與所見版本比對，手動修改也會被發現。
 - JSON 由 Go `encoding/json` 產生，會跳脫 `>`，內容不會提早結束註解。讀取時忽略不認得的欄位，改寫時保留。
+- 正文前後的空白行不算內容，第一行的縮排保留。
 - 沒有註解的二級標題與其他文字是使用者手寫內容。讀取時可用，沒有穩定識別，任何模組都不得覆寫或刪除。
 - 本機限定由位置決定，放在 `private/` 下。
 
@@ -56,7 +57,7 @@
 | 位置 | 內容 |
 |---|---|
 | `project-overviews/<專案識別>.md` | 一筆 `overview` 條目，正文只有簡介、狀態與進度各一行。使用者可移到 `private/project-overviews/` 改為本機限定，後續更新與每日摘要都留在 `private/`。讀取看得到的概覽若不是這兩處的條目（例如副檔名為 `.MD`、移到其他目錄或刪除註解），`project-update` 會停止並請使用者修正，不另建一份 |
-| `daily/<日期>.md` | 進度有變化時才寫入，同日同專案合為一筆 `daily` 條目 |
+| `daily/<日期>.md` | 進度有變化時才寫入，同日同專案的進度合為一筆 `daily` 條目，以 `progress_marks` 標示。使用者自己的摘要是另外的條目，不寫入進度。同一天任一筆有效摘要已有完全相同的一行時不重複。使用者在進度那一筆加入其他內容後，之後的進度另成一筆 |
 | `config.json` 的 `project_locations` | 本機路徑、Git 目錄與專案識別的對照，不進記憶庫 |
 
 | 來源 | 意義 |
