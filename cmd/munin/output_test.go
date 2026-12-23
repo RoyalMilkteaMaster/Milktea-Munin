@@ -1,0 +1,324 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+	"testing/quick"
+
+	"milktea-munin/memory"
+)
+
+// 記憶與專案命令的所有輸出種類都不含明確的憑證。家目錄、檔名、識別與各欄位都放入憑證，
+// 因此任何直接印出的路徑、識別或內容都會被發現。新增命令沒有列入時測試失敗。
+func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
+	const (
+		result  = "一般結果"
+		next    = "後續操作"
+		where   = "路徑"
+		id      = "識別"
+		failure = "錯誤訊息"
+		flags   = "參數錯誤"
+	)
+	for _, secret := range []string{"ghp_abcdefghijklmnop", "password=synthetic-value"} {
+		value := strings.TrimPrefix(secret, "password=")
+		t.Run(secret, func(t *testing.T) {
+			home := filepath.Join(t.TempDir(), secret)
+			if err := os.Mkdir(home, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			useHome(t, home)
+			t.Setenv("MUNIN_EPHEMERAL", "0")
+			memoryInit(t, exitOK)
+			onDay(t, "2026-01-05")
+			f := readFixture{home: home, library: filepath.Join(home, "agents-memory")}
+			munin(t, exitOK, "memory-policy", "--density", "balanced")
+
+			// 概覽本身沒有憑證，只有位置有。另有一份概覽的檔名與內容都有。
+			f.a = newProject(t, filepath.Join(home, "甲"), "甲")
+			f.idA = idIn(t, munin(t, exitOK, "project-update", "--dir", f.a, "--name", "登入密碼", "--summary", "甲簡介"))
+			f.b = newProject(t, filepath.Join(home, "乙"), "乙")
+			f.idB = idIn(t, munin(t, exitOK, "project-update", "--dir", f.b, "--summary", "乙簡介"))
+			overview := filepath.Join(f.library, "project-overviews", f.idB+".md")
+			data, _ := os.ReadFile(overview)
+			write(t, overview, strings.NewReplacer("乙簡介", "簡介 "+secret, `"sources":[`, `"sources":["project:`+f.idB+`/docs/`+secret+`.md",`).Replace(string(data)))
+			write(t, filepath.Join(f.library, "project-overviews", secret+".md"), "## 壞\n<!-- munin {\"id\": -->\n")
+			c := newProject(t, filepath.Join(home, "丙", "登入密碼"), "丙") // 與甲同名，歸屬須詢問
+
+			// 每個欄位各有一筆含憑證，另有檔名、損壞的檔案與被拒的連結。
+			const base = `{"id":"m-%016x","kind":"lesson","scope":["global"],"sources":["user:one"],"status":"active","level":"red","reason":"原因","time":"2026-01-05","exceptions":["例外"]}`
+			for i, field := range []string{`"m-`, `"lesson`, `"global`, `"user:one`, `"active`, `"red`, `"原因`, `"2026-01-05`, `"例外`} {
+				f.add(t, "lessons/red/fields.md", "## 樣本標題\n<!-- munin "+strings.Replace(fmt.Sprintf(base, i), field, field+"-"+secret, 1)+" -->\n樣本\n")
+			}
+			f.add(t, "RULES.md", item(20, "樣本 "+secret, "rule", `"global"`, "active", "", "樣本"))
+			f.add(t, "RULES.md", item(21, "樣本規則", "rule", `"global"`, "active", "", "樣本 "+secret))
+			f.add(t, "decisions/"+secret+".md", item(22, "樣本決策", "decision", `"global"`, "active", "", "樣本"))
+			f.add(t, "decisions/"+secret+"-2.md", "樣本手寫 "+secret+"\n")
+			f.add(t, "lessons/red/"+secret+".md", "## 壞\n<!-- munin {\"id\": -->\n")
+			f.add(t, "decisions/long.md", item(24, "長文", "decision", `"global"`, "active", "", strings.Repeat("這是一段很長的說明。\n", 200)))
+			f.add(t, "archive/old.md", item(23, "樣本封存 "+secret, "decision", `"global"`, "archived", "", "樣本"))
+			if os.Symlink(t.TempDir(), filepath.Join(f.library, "lessons", "red", secret+"-link.md")) != nil {
+				t.Skip("無法建立符號連結")
+			}
+			// 待確認：識別、內容與檔名含憑證，以及更新既有條目的一筆。
+			f.add(t, "PREFERENCES.md", strings.Replace(item(30, "候選甲", "preference", `"global"`, "pending", "", "樣本"), "m-000000000000001e", secret, 1))
+			f.add(t, "PREFERENCES.md", item(31, "候選乙", "preference", `"global"`, "pending", "", "樣本 "+secret))
+			f.add(t, "PREFERENCES.md", item(32, "現值", "preference", `"global"`, "active", "", "樣本 "+secret))
+			f.add(t, "PREFERENCES.md", item(33, "現值", "preference", `"global"`, "pending", `,"replaces":"m-0000000000000020"`, "新樣本"))
+			f.add(t, "preferences/"+secret+".md", item(34, "候選丙", "preference", `"global"`, "pending", "", "樣本"))
+			clean := remember(t, exitOK, preference("乾淨", "一般說明")...)
+			cleanID, cleanVersion := entryID.FindString(clean), versionID.FindString(clean)
+			t.Chdir(f.a)
+
+			covered := map[string]map[string]bool{}
+			check := func(kind string, code int, wants string, args ...string) {
+				t.Helper()
+				if covered[args[0]] == nil {
+					covered[args[0]] = map[string]bool{}
+				}
+				covered[args[0]][kind] = true
+				var stdout, stderr bytes.Buffer
+				if got := run(args, &stdout, &stderr); got != code {
+					t.Errorf("%v 結束碼 %d，預期 %d", args, got, code)
+				}
+				out := stdout.String() + stderr.String()
+				wantLacks(t, out, value)
+				for want := range strings.SplitSeq(wants, "|") {
+					wantContains(t, out, want)
+				}
+			}
+			const hidden = memory.Hidden
+			bad, badWants := "--"+secret, "未顯示" // 不存在的參數。等號後面是參數值，錯誤訊息本來就不引用
+			if strings.Contains(secret, "=") {
+				badWants = "-password"
+			}
+
+			check(result, exitOK, "已連接既有記憶庫："+hidden, "memory-init")
+			check(next, exitNeedsConfirm, "需要確認|使用者決定後執行", "memory-init", "--data-root", filepath.Join(home, "另一處"))
+			check(failure, exitUsage, hidden, "memory-init", "--data-root", "~/"+secret)
+			check(flags, exitUsage, badWants, "memory-init", bad)
+
+			check(result, exitOK, "目前授權", "memory-access")
+			munin(t, exitOK, "memory-access", "--limit", "account:"+secret+"=read-only", "--ephemeral-dir", filepath.Join(home, "隨拋"))
+			check(where, exitOK, hidden+"|隨拋工作目錄："+hidden, "memory-access", "--list")
+			check(failure, exitFailed, "未變更授權", "memory-access", "--limit", secret+"=read-only")
+			check(flags, exitUsage, "未顯示", "memory-access", "--limit", "account:x="+secret)
+			munin(t, exitOK, "memory-access", "--limit", "account:"+secret+"=read-write", "--confirm")
+
+			for name, more := range map[string][]string{"memory-read": nil, "memory-check": {"樣本"}, "memory-search": {"--deep", "--budget", "9000", "樣本"}} {
+				check(result, exitOK, "未提供", append([]string{name}, more...)...)
+				check(where, exitOK, "檔名疑似含憑證，未顯示", append([]string{name}, more...)...)
+				check(id, exitOK, "有內容含明確的憑證", append([]string{name}, more...)...)
+				check(result, exitOK, "本專案："+hidden, append([]string{name, "--project", secret}, more...)...)
+				check(flags, exitUsage, badWants, name, bad)
+				check(flags, exitUsage, "未顯示", name, "--budget", secret)
+			}
+			check(next, exitOK, "續讀：munin memory-search --continue", "memory-search", "長文")
+
+			check(result, exitOK, "已保存", append([]string{"memory-write"}, preference("另一筆", "一般內容")...)...)
+			check(next, exitNeedsConfirm, "同主題已有內容|未顯示原因|採用：munin", append([]string{"memory-write"}, preference("現值", "其他內容")...)...)
+			check(failure, exitUsage, "任何參數都不能放行", append([]string{"memory-write"}, preference("含憑證", secret)...)...)
+			check(failure, exitUsage, "輸入不符|未顯示", "memory-write", "--basis", "requested", "--id", "m-ffffffffffffffff", "--seen", "x", "--body", "內容")
+			check(id, exitUsage, "任何參數都不能放行", "memory-write", "--basis", "requested", "--id", secret, "--seen", "x", "--body", "內容")
+			check(id, exitUsage, "既有內容（識別 m-0000000000000020）", "memory-write", "--basis", "requested", "--id", "m-0000000000000020", "--seen", "x", "--title", "內容")
+			check(where, exitNeedsConfirm, "乾淨", "memory-write", "--basis", "requested", "--id", cleanID, "--seen", "x", "--body", "改變")
+			check(flags, exitUsage, "未顯示", "memory-write", bad)
+
+			check(result, exitOK, "待確認：|"+hidden+"（PREFERENCES.md）", "memory-pending")
+			check(where, exitOK, "待確認內容："+hidden+"（"+hidden+"）", "memory-pending")
+			check(id, exitOK, "識別："+hidden, "memory-pending")
+			check(next, exitOK, "將識別改為其他不重複的文字|捨棄：munin memory-pending --id m-", "memory-pending")
+			check(failure, exitUsage, "任何參數都不能放行", "memory-pending", "--id", secret, "--seen", "x", "--discard")
+			check(flags, exitUsage, "未顯示", "memory-pending", bad)
+
+			check(result, exitOK, "目前生效的寫入策略", "memory-policy")
+			check(failure, exitUsage, "未顯示", "memory-policy", "--strategy", secret)
+			check(flags, exitUsage, "未顯示", "memory-policy", bad)
+
+			check(result, exitOK, "專案：登入密碼（"+f.idA+"）|位置："+hidden+"|概覽："+hidden+"|甲簡介", "project-show", "--dir", f.a)
+			check(result, exitOK, "未提供|版本：", "project-show", "--project", f.idB)
+			check(next, exitNeedsConfirm, "登入密碼（"+f.idA+"）|概覽無法讀取或註解無法解析，不能排除是同一專案："+hidden+"|加上 --project", "project-show", "--dir", c)
+			check(id, exitUsage, hidden, "project-show", "--project", secret)
+			check(failure, exitFailed, "失敗", "project-show", "--dir", filepath.Join(home, "不存在"))
+			check(flags, exitUsage, badWants, "project-show", bad)
+
+			check(result, exitOK, "無變化|位置："+hidden, "project-update", "--dir", f.a)
+			check(result, exitNeedsConfirm, "概覽尚未變更|未提供", "project-update", "--dir", f.b, "--progress", "新")
+			check(next, exitNeedsConfirm, "登入密碼（"+f.idA+"）|概覽無法讀取或註解無法解析", "project-update", "--dir", c)
+			check(id, exitUsage, "輸入不符", "project-update", "--dir", c, "--project", secret)
+			check(failure, exitUsage, "任何參數都不能放行", "project-update", "--dir", f.a, "--seen", seen(t, f.a), "--summary", secret)
+			check(failure, exitUsage, "輸入不符", "project-update", "--dir", f.a, "--doc", filepath.Join(home, "x.md"))
+			check(flags, exitUsage, badWants, "project-update", bad)
+
+			// 記憶庫不見時，錯誤訊息帶有完整路徑。
+			if err := os.Rename(f.library, f.library+"-moved"); err != nil {
+				t.Fatal(err)
+			}
+			for _, args := range [][]string{
+				{"memory-read"}, {"memory-check"}, {"memory-search", "樣本"}, {"memory-pending"}, {"memory-policy"},
+				append([]string{"memory-write"}, preference("甲", "乙")...),
+				{"memory-write", "--basis", "requested", "--id", cleanID, "--seen", cleanVersion, "--body", "乙"},
+				{"project-show"}, {"project-update"},
+			} {
+				check(failure, exitFailed, hidden, args...)
+			}
+			check(failure, exitFailed, hidden, "memory-init", "--data-root", filepath.Join(home, "甲", "CONTEXT.md"), "--confirm")
+
+			for name := range commands {
+				if !maskSecrets(name) {
+					continue
+				}
+				for _, kind := range []string{result, failure, flags} {
+					if !covered[name][kind] {
+						t.Errorf("%s 的%s沒有列入檢查", name, kind)
+					}
+				}
+			}
+			if out := munin(t, exitUsage, secret); strings.Contains(out, value) {
+				t.Errorf("未知命令的提示含憑證：\n%s", out)
+			}
+		})
+	}
+}
+
+// 遮蔽不依賴各命令的做法：任何經由 run 執行的記憶與專案命令，直接印出的憑證也不會出現。
+func TestMaskingDoesNotDependOnTheCommand(t *testing.T) {
+	for _, name := range []string{"memory-leak", "project-leak"} {
+		commands[name] = command{"", func(args []string, stdout, stderr io.Writer) int {
+			fmt.Fprint(stdout, "第一行\n密碼：")
+			fmt.Fprint(stdout, "hunter\n第三行 token：\n\npassword:\nhunter\n第七行\n")
+			fmt.Fprintln(stderr, "失敗： open", args[0])
+			fmt.Fprint(stdout, "最後一行\r\n")
+			fmt.Fprintf(stderr, "項目：%s 後文\n", args[1])
+			return exitFailed
+		}}
+		defer delete(commands, name)
+		const h = memory.Hidden
+		for _, text := range fixedCredentials { // 逐一執行，私鑰的起始標記才不會連帶遮蔽其他項目
+			var stdout, stderr bytes.Buffer
+			if code := run([]string{name, "/x/ghp_abcdefghijklmnop.md", text}, &stdout, &stderr); code != exitFailed {
+				t.Errorf("結束碼 %d", code)
+			}
+			if want := "第一行\n" + h + "\n" + h + "\n" + h + "\n" + h + "\n" + h + "\n第七行\n最後一行\r\n"; stdout.String() != want {
+				t.Errorf("實際 %q\n預期 %q", stdout.String(), want)
+			}
+			if want := "失敗：" + h + "\n項目：" + h + "\n"; stderr.String() != want {
+				t.Errorf("%s\n實際 %q\n預期 %q", text, stderr.String(), want)
+			}
+		}
+		var both bytes.Buffer
+		run([]string{name, "x", "y"}, &both, &both) // 共用同一個輸出時保留先後順序
+		if out := both.String(); strings.Index(out, "失敗： open x") > strings.Index(out, "最後一行") {
+			t.Errorf("順序改變：\n%s", out)
+		}
+	}
+	// 沒有繞過出口的寫法。
+	direct := regexp.MustCompile(`os\.Std(out|err)|fmt\.Print`)
+	for _, pattern := range []string{"*.go", "../../memory/*.go"} {
+		files, err := filepath.Glob(pattern)
+		if err != nil || len(files) == 0 {
+			t.Fatal(pattern, err)
+		}
+		for _, name := range files {
+			if name == "main.go" || strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			if data, _ := os.ReadFile(name); direct.Match(data) {
+				t.Errorf("%s 直接寫到標準輸出", name)
+			}
+		}
+	}
+}
+
+// 說明、一般訊息與只提到標示詞的內容不受影響。
+func TestMaskingKeepsOrdinaryOutput(t *testing.T) {
+	f := newReadFixture(t)
+	for name := range commands {
+		if maskSecrets(name) {
+			wantLacks(t, munin(t, exitUsage, name, "-h"), memory.Hidden)
+		}
+	}
+	secretly := newProject(t, filepath.Join(f.home, "重設密碼"), "丙")
+	out := munin(t, exitOK, "project-update", "--dir", secretly, "--summary", "Token 用量")
+	out += munin(t, exitNeedsConfirm, "project-show", "--dir", newProject(t, filepath.Join(f.home, "另處", "重設密碼"), "丁")) // 候選名稱含標示詞
+	out += remember(t, exitOK, preference("重設密碼", "密碼存在管理員", "--not-secret")...)
+	out += munin(t, exitOK, "memory-search", "重設密碼")
+	out += munin(t, exitOK, "memory-read")
+	wantContains(t, out, "重設密碼（p-", "密碼存在管理員", "Token 用量")
+	wantLacks(t, out, memory.Hidden)
+}
+
+// B12：私鑰的起始標記之後，不論接著什麼內容、有沒有結尾，到這段文字結束都不顯示，也不保存。
+// 遮蔽結果只由行數決定，與內容無關，因此沒有能洩漏的寫法。標記以前的內容照常顯示。
+func TestNothingAfterThePEMMarkerIsShownOrSaved(t *testing.T) {
+	pieces := []string{"\n", "\n", "\r\n", "\n# ", "\n> ", "\n\t", " ", "U1lOVEhF", "VA==", "/", "：", "\u200b", "後文", "\n- 進度：done",
+		"-----END PRIVATE KEY-----", "-----BEGIN " + "PRIVATE KEY-----", "password=x", "ghp_abcdefghijklmnop"}
+	property := func(any string, picks []uint8) bool {
+		rest := any
+		for _, i := range picks {
+			rest += pieces[int(i)%len(pieces)]
+		}
+		text := "-----BEGIN " + "PRIVATE KEY-----" + rest + "尾" // 最後一行一定有看得見的內容
+		want := "前文\n位置：" + memory.Hidden + strings.Repeat("\n"+memory.Hidden, strings.Count(rest, "\n"))
+		var explicit *memory.SecretError
+		return memory.MaskSecrets("前文\n位置：/x/# "+text) == want && errors.As(memory.CheckSecret(text, true), &explicit)
+	}
+	if err := quick.Check(property, &quick.Config{MaxCount: 2000, Rand: rand.New(rand.NewSource(1))}); err != nil {
+		t.Error(err)
+	}
+}
+
+// B12：各種寫法的私鑰區塊，經由共同出口與專案命令都只看得到標記以前的內容。
+func TestMaskingCoversTheWholePEMBlock(t *testing.T) {
+	const (
+		begin = "-----BEGIN " + "PRIVATE KEY-----"
+		end   = "-----END PRIVATE KEY-----"
+		body  = "U1lOVEhFVElDVEVTVA=="
+	)
+	home := newUser(t)
+	memoryInit(t, exitOK)
+	for name, lines := range map[string][]string{
+		"完整":       {begin, body, body, end},
+		"CRLF":     {begin + "\r", body + "\r", end + "\r"},
+		"縮排":       {"    " + begin, "    " + body, "    " + end},
+		"Tab 縮排":   {"\t" + begin, "\t" + body, "\t" + end},
+		"引用區塊":     {"> " + begin, "> " + body, "> " + end},
+		"巢狀引用與清單":  {"> - " + begin, "> >   " + body, "> >   " + end},
+		"註解與行號":    {"# 1: " + begin, "# 2: " + body, "# 3: " + end},
+		"程式碼區塊":    {"```", begin, body, end, "```"},
+		"含標頭欄位":    {begin, "Proc-Type: 4,ENCRYPTED", "", body, end},
+		"正文很短":     {begin, "QUJD", end},
+		"兩個區塊":     {begin, body, end, begin, body, end},
+		"沒有結尾":     {begin, body, "QUJDREVG"},
+		"沒有結尾的引用":  {"> " + begin + "\r", "> Proc-Type: 4,ENCRYPTED\r", ">\r", "> " + body + "\r", "> QUJDREVG"},
+		"沒有結尾的註解":  {"# " + begin, "# " + body},
+		"沒有結尾的短行":  {begin, "U1lOVEhF", "VElDVEVT", "VA=="},
+		"全形與看不見的字": {strings.ReplaceAll(begin, "-", "－"), body, strings.Replace(end, "END", "E\u200bND", 1)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			block := strings.Join(lines, "\n")
+			secret := []string{body, "QUJD", "BEGIN", "END", "ENCRYPTED", "U1lO", "VElD", "VA=="}
+			out := memory.MaskSecrets("前文\n位置：/x/" + block + "\n- 進度：done\nmunin memory-read\n後文")
+			wantLacks(t, out, append(secret, "done", "memory-read", "後文")...)
+			wantContains(t, out, "前文\n位置："+map[bool]string{true: "/x/```\n"}[lines[0] == "```"]+memory.Hidden+"\n")
+
+			dir := filepath.Join(home, name, block)
+			if os.MkdirAll(dir, 0o700) != nil {
+				t.Skip("檔案系統不接受這個名稱")
+			}
+			id := idIn(t, munin(t, exitOK, "project-update", "--dir", dir, "--name", "樣本"))
+			for _, args := range [][]string{{"project-update", "--dir", dir}, {"project-show", "--dir", dir}, {"project-show", "--project", id}} {
+				out := munin(t, exitOK, args...)
+				wantLacks(t, out, append(secret, "概覽：", "狀態")...)
+				wantContains(t, out, "專案：樣本（"+id+"）\n位置：", memory.Hidden)
+			}
+		})
+	}
+}

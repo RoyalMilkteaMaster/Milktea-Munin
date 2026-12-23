@@ -37,6 +37,7 @@
 | `sources` | 來源陣列，格式為 `類型:識別`，例如 `user:日期` |
 | `status` | `active`、`pending`（待確認）、`archived` |
 | `level`、`reason`、`time`、`exceptions` | 教訓專用。`level` 為 `red`、`orange` 或 `yellow` |
+| `replaces` | 只用於 `pending`。採用後要更新的條目識別，沒有時表示採用後成為新條目。見 [記憶寫入](memory-write.md) |
 
 - **版本不寫進檔案。** 讀取時對整筆條目（標題、註解與正文，換行統一為 LF，去除結尾空白）計算 SHA-256。寫入前重算並與所見版本比對，手動修改也會被發現。
 - JSON 由 Go `encoding/json` 產生，會跳脫 `>`，內容不會提早結束註解。讀取時忽略不認得的欄位，改寫時保留。
@@ -45,7 +46,7 @@
 
 供應給對話時一律經過 `memory.ReadMemory`，見 [memory-reading.md](memory-reading.md)。
 
-程式以 `memory.ParseDocument` 讀取、`memory.SaveEntry` 寫入條目。後者比對所見版本，不符時回傳 `ErrVersionChanged` 且不變更檔案。寫入在 Runtime Root 的 `library.lock` 跨程序鎖內進行。`private/` 本身及其下的路徑不可是連結，否則拒絕寫入。
+程式以 `memory.ParseDocument` 讀取、`memory.SaveEntry` 寫入條目。後者比對所見版本，不符時回傳 `ErrVersionChanged` 且不變更檔案。條目含[一律拒絕](memory-write.md#憑證規則)等級的憑證時回傳 `*memory.SecretError`，同樣不變更檔案。這項檢查在條目轉成文字時執行，任何寫入功能都會經過，不需另外呼叫。待確認等級不在此處理，由各命令詢問使用者。保存後讀不到或判定會改變的位置、無法判定的種類、等級或狀態，以及編碼錯誤的檔案同樣拒絕，見[判定](memory-reading.md#判定)。寫入在 Runtime Root 的 `library.lock` 跨程序鎖內進行。`private/` 本身及其下的路徑不可是連結，否則拒絕寫入。
 
 ## 專案識別與概覽
 
@@ -53,7 +54,7 @@
 
 | 位置 | 內容 |
 |---|---|
-| `project-overviews/<專案識別>.md` | 一筆 `overview` 條目，正文只有簡介、狀態與進度各一行。使用者可移到 `private/project-overviews/` 改為本機限定，後續更新與每日摘要都留在 `private/` |
+| `project-overviews/<專案識別>.md` | 一筆 `overview` 條目，正文只有簡介、狀態與進度各一行。使用者可移到 `private/project-overviews/` 改為本機限定，後續更新與每日摘要都留在 `private/`。讀取看得到的概覽若不是這兩處的條目（例如副檔名為 `.MD`、移到其他目錄或刪除註解），`project-update` 會停止並請使用者修正，不另建一份 |
 | `daily/<日期>.md` | 進度有變化時才寫入，同日同專案合為一筆 `daily` 條目 |
 | `config.json` 的 `project_locations` | 本機路徑、Git 目錄與專案識別的對照，不進記憶庫 |
 

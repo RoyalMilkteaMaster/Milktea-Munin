@@ -49,8 +49,7 @@ type Found struct {
 
 	hits    int
 	inTitle bool
-	past    bool // 位於 history/
-	fits    int  // 適用程度，見 match
+	fits    int // 適用程度，見 match
 
 	local      bool // 本機限定
 	superseded bool // 可同步的內容，本機限定位置另有同主題的有效內容
@@ -129,9 +128,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 		if dir := path.Dir(name); hidesProjects && dir != "." {
 			name = dir // 檔名可能透露隔離對象
 		}
-		if gap := name + "：" + reason; !slices.Contains(r.Gaps, gap) {
-			r.Gaps = append(r.Gaps, gap)
-		}
+		r.addGap(name, reason)
 		r.RulesMissing = true
 	}
 	// 隔離或其他專案的檔案，連損壞也不提。
@@ -157,18 +154,9 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 			continue
 		}
 		sections := ParseDocument(data).sections
+		place := placeOf(file)
 		for _, section := range sections {
-			place := locate(name)
-			// 經連結讀到的內容，仍保留實際位置的封存、歷史與專案限制。
-			target := locate(file.real)
-			if target.Status == "archived" {
-				place.Status = target.Status
-			}
-			past := place.Kind == "history" || target.Kind == "history"
-			if target.Kind == "overview" {
-				place.Scope = append(place.Scope, target.Scope...)
-			}
-			e := place
+			e := Entry{raw: section.raw, Status: place.Status, Level: place.Level, Scope: place.Scope}
 			switch {
 			case section.broken:
 				if relevant(name, place.Scope) {
@@ -177,43 +165,38 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				continue
 			case section.entry != nil:
 				e = *section.entry
-				e.Kind, e.Level, e.Status = foldTag(e.Kind), foldTag(e.Level), foldTag(e.Status)
-				if place.Status == "archived" {
-					e.Status = "archived"
-				}
-				if e.Kind == "" || !slices.Contains(lookupOrder, e.Kind) {
-					e.Kind = place.Kind
-				}
 			default:
-				e.raw = section.raw
 				depth := 0
 				depth, e.Title, e.Body = handwritten(section.raw)
 				// 只有檔案標題時沒有內容，但整個教訓檔只有一行標題時，標題就是教訓。
-				if e.Body == "" && (e.Title == "" || depth == 1 && (e.Kind != "lesson" || len(sections) > 1)) {
+				if e.Body == "" && (e.Title == "" || depth == 1 && (place.Kind != "lesson" || len(sections) > 1)) {
 					continue
 				}
 			}
+			e = judge(file, e)
 			if access.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: e.Scope}) != nil {
 				continue
 			}
-			if target.Kind == "overview" && !narrower(e.Scope, target.Scope) {
-				e.Scope = append(slices.Clone(e.Scope), target.Scope...)
-			}
 			fits := match(e.Scope, q.Context, q.Domains)
 			if fits == matchNo {
-				if e.Level == "red" && e.Status == "active" && q.Stage != Lookup && match(e.Scope, q.Context, nil) != matchNo {
+				if e.Level == "red" && !e.deep() && q.Stage != Lookup && match(e.Scope, q.Context, nil) != matchNo {
 					otherDomain++
 				}
 				continue
 			}
-			if !slices.Contains([]string{"active", "pending", "archived"}, e.Status) {
-				problem(name, "條目「"+e.Title+"」的狀態無法辨識，未當成有效內容")
-			} else if e.Kind == "lesson" && e.Status == "active" && levelNamesZH[e.Level] == "" {
-				problem(name, "教訓的等級無法辨識，只能以所在的 red、orange 或 yellow 目錄判斷")
-				e.Level = place.Level
+			switch {
+			case e.unclear == unclearStatus:
+				problem(name, "條目的狀態無法辨識，未當成有效內容："+cmp.Or(e.Title, e.ID))
+			case e.deep(): // 不是有效內容，種類與等級不影響現在的規則
+			case e.unclear == unclearLevel && e.Level != "":
+				problem(name, "等級無法辨識，只能以所在的 red、orange 或 yellow 目錄判斷")
+			case e.unclear == unclearLevel:
+				problem(name, "等級無法辨識，也不在 red、orange 或 yellow 目錄，可能是紅燈")
+			case e.unclear == unclearKind:
+				problem(name, "種類無法辨識，也無法由位置判斷，可能是必要規則")
 			}
 
-			f := Found{Entry: e, Path: name, past: past, fits: fits, local: namedPrivate(name) || namedPrivate(file.real)}
+			f := Found{Entry: e, Path: name, fits: fits, local: namedPrivate(name) || namedPrivate(file.real)}
 			f.countHits(terms)
 			all = append(all, f)
 		}
@@ -225,10 +208,21 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 		if !f.wanted(q) || f.superseded && f.Level != "red" && q.Stage != Lookup {
 			continue
 		}
-		if f.fits == matchHidden {
-			withheld++
-			r.RulesMissing = r.RulesMissing || f.Kind == "rule" || f.Level == "red" || f.Level == "orange"
-			continue
+		// 封存、待確認與歷史內容不是現在的規則。沒有要求追溯時由 choose 計入筆數，不說明細節。
+		if required := !f.deep() && (f.Kind == "rule" || f.Level == "red" || f.Level == "orange"); !f.deep() || q.Deep {
+			if f.fits == matchHidden {
+				withheld++
+				r.RulesMissing = r.RulesMissing || required
+				continue
+			}
+			if reason := (StoredEntry{f.Entry, f.Path}).Withheld(); reason != "" {
+				if required && f.Level == "red" {
+					reason = "必讀的紅燈教訓未提供，" + reason
+				}
+				r.addGap(f.Path, reason) // 隔離時也列出檔名：這筆已授權給目前對話，查找本來就會列出位置
+				r.RulesMissing = r.RulesMissing || required
+				continue
+			}
 		}
 		// 同一筆可能經連結或副本讀到兩次。
 		key := f.ID + "\n" + f.Kind + f.Level + f.Status + f.Version()
@@ -256,13 +250,23 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 	return found
 }
 
+func (r *ReadResult) addGap(name, reason string) {
+	if explicitSecret(name, "") != nil {
+		name = "（檔名疑似含憑證，未顯示）"
+	}
+	if gap := name + "：" + reason; !slices.Contains(r.Gaps, gap) {
+		r.Gaps = append(r.Gaps, gap)
+	}
+}
+
 // preferLocal 找出可同步與本機限定都有的同主題有效內容。本機限定者優先，見 docs/memory-reading.md。
 // all 只含已授權的內容，因此讀不到的本機限定內容不影響結果。
 func preferLocal(all []Found, q ReadRequest) {
 	local := map[string][]int{}
 	for i, f := range all {
 		if f.local && f.ID != "" && !f.deep() {
-			local[f.topic()] = append(local[f.topic()], i)
+			topic := StoredEntry{f.Entry, f.Path}.topic()
+			local[topic] = append(local[topic], i)
 		}
 	}
 	if len(local) == 0 {
@@ -273,7 +277,7 @@ func preferLocal(all []Found, q ReadRequest) {
 		if f.local || f.ID == "" || f.deep() {
 			continue
 		}
-		for _, j := range local[f.topic()] {
+		for _, j := range local[StoredEntry{f.Entry, f.Path}.topic()] {
 			winner := &all[j]
 			f.superseded = true
 			// 只有可同步的那筆符合這次讀取時，也要帶出優先的那筆。
@@ -281,22 +285,6 @@ func preferLocal(all []Found, q ReadRequest) {
 			winner.leads = winner.leads || f.wanted(q) && !f.contextual()
 		}
 	}
-}
-
-// topic 相同表示種類、標題與適用範圍都相同。每日摘要另須為同一天。
-func (f Found) topic() string {
-	var scope []string
-	for _, tag := range f.Scope {
-		if tag = canonicalTag(tag); !strings.HasPrefix(tag, "global:") {
-			scope = append(scope, tag)
-		}
-	}
-	slices.Sort(scope)
-	day := ""
-	if f.Kind == "daily" {
-		day = path.Base(f.Path)
-	}
-	return strings.Join(append([]string{f.Kind, day, strings.ToLower(strings.Join(strings.Fields(f.Title), " "))}, slices.Compact(scope)...), "\n")
 }
 
 // choose 依優先順序放入額度內的內容。紅燈不受額度限制，也不節錄。
@@ -504,9 +492,6 @@ func (f Found) contextual() bool {
 		!slices.ContainsFunc(f.Scope, func(tag string) bool { kind, _ := splitTag(tag); return kind != "global" })
 }
 
-// deep 是退出日常查找、需要主動追溯的內容。
-func (f Found) deep() bool { return f.Status != "active" || f.Kind == "history" || f.past }
-
 var backgroundOrder = []string{"rule", "overview", "preference", "profile", "index"}
 var lookupOrder = []string{"lesson", "decision", "rule", "preference", "overview", "profile", "", "index", "daily", "history"}
 
@@ -575,12 +560,9 @@ func isWord(b byte) bool { return 'a' <= b && b <= 'z' || '0' <= b && b <= '9' }
 type markdown struct{ name, real string }
 
 // markdownFiles 列出記憶庫內的 Markdown，只跟隨仍指向可讀位置的連結。
-// 略過點開頭的項目與可攜需求 environment/。unreadable 無法讀取，blocked 是指向其他位置的連結。
+// 略過 neverRead 的位置。unreadable 無法讀取，blocked 是指向其他位置的連結。
 func markdownFiles(root string) (files []markdown, unreadable, blocked []string) {
 	realRoot := realPath(root)
-	hidden := func(rel string) bool {
-		return topFolder(rel) == "environment" || slices.ContainsFunc(strings.Split(rel, "/"), func(part string) bool { return strings.HasPrefix(part, ".") })
-	}
 	var walk func(at markdown, parents []string)
 	walk = func(at markdown, parents []string) {
 		full := filepath.Join(root, filepath.FromSlash(at.name))
@@ -592,7 +574,7 @@ func markdownFiles(root string) (files []markdown, unreadable, blocked []string)
 		parents = append(slices.Clone(parents), at.real)
 		for _, entry := range entries {
 			f := markdown{path.Join(at.name, entry.Name()), path.Join(at.real, entry.Name())}
-			if hidden(f.name) {
+			if neverRead(f.name) {
 				continue
 			}
 			isMarkdown := strings.EqualFold(path.Ext(f.name), ".md")
@@ -608,9 +590,8 @@ func markdownFiles(root string) (files []markdown, unreadable, blocked []string)
 				blocked = append(blocked, f.name)
 				continue
 			case linked:
-				target, err := filepath.EvalSymlinks(filepath.Join(full, entry.Name()))
-				rel, relErr := filepath.Rel(realRoot, target)
-				if f.real = filepath.ToSlash(rel); err != nil || relErr != nil || !filepath.IsLocal(rel) || f.real != "." && hidden(f.real) {
+				real, ok := insideLibrary(realRoot, filepath.Join(full, entry.Name()))
+				if f.real = real; !ok {
 					blocked = append(blocked, f.name)
 					continue
 				}
@@ -624,4 +605,29 @@ func markdownFiles(root string) (files []markdown, unreadable, blocked []string)
 	}
 	walk(markdown{}, nil)
 	return files, unreadable, blocked
+}
+
+// neverRead 是讀寫都不當成記憶的位置：點開頭的項目與可攜需求 environment/。rel 相對於記憶庫，以 / 分隔。
+func neverRead(rel string) bool {
+	return topFolder(rel) == "environment" || slices.ContainsFunc(strings.Split(rel, "/"), func(part string) bool { return part != "." && strings.HasPrefix(part, ".") })
+}
+
+// insideLibrary 解開連結，回傳實際位置相對於記憶庫的路徑，以 / 分隔。
+// 無法解開、在記憶庫以外或不供讀取時 ok 為 false。realRoot 須已解開連結。
+func insideLibrary(realRoot, path string) (rel string, ok bool) {
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", false
+	}
+	return locationIn(realRoot, target)
+}
+
+// locationIn 與 insideLibrary 相同，兩個路徑都須已解開連結。
+func locationIn(realRoot, target string) (rel string, ok bool) {
+	rel, err := filepath.Rel(realRoot, target)
+	if err != nil {
+		return "", false
+	}
+	rel = filepath.ToSlash(rel)
+	return rel, filepath.IsLocal(filepath.FromSlash(rel)) && !neverRead(rel)
 }

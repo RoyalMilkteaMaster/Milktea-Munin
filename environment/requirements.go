@@ -125,14 +125,16 @@ var (
 	idPattern      = regexp.MustCompile(`^[a-z][a-z0-9-]*:\S(.*\S)?$`)
 	versionPattern = regexp.MustCompile(`^(>=|<=|>|<|=)\s*\d[\w.+-]*(\s*,\s*(>=|<=|>|<|=)\s*\d[\w.+-]*)*$`)
 	machinePath    = regexp.MustCompile(`(?i)(^|[\s"'=(:,])(file:|/(home|users|root|mnt|tmp)/|[a-z]:[\\/]|\\\\)`)
-	credential     = regexp.MustCompile(`(?i)://[^/\s@]+:[^/\s@]*@|-----BEGIN|\bAKIA[0-9A-Z]{16}|\beyJ[\w-]{10,}\.[\w-]{10,}|` +
-		`\b(gh[pousr]_|github_pat_|glpat-|xox[abeprs]-|sk-|npm_|hf_|AIza)[\w-]{16,}|` +
-		`(token|password|passwd|secret|api[_-]?key)["']?\s*[=:]\s*\S{6,}`)
+	labelledSecret = regexp.MustCompile(`(?i)(token|password|passwd|secret|api[_-]?key)["']?\s*[=:]\s*\S{6,}`)
 )
+
+func hasCredential(text string) bool {
+	return memory.HasFixedCredential(text) || labelledSecret.MatchString(text)
+}
 
 // shown 避免把手動編輯或盤點內容中的憑證印到畫面。
 func shown(text string) string {
-	if credential.MatchString(text) {
+	if hasCredential(text) {
 		return "（疑似含憑證，已隱藏）"
 	}
 	return text
@@ -159,7 +161,7 @@ func (r Requirement) forDisplay() Requirement {
 }
 
 func (r Requirement) suspicious() bool {
-	return slices.ContainsFunc(r.texts(), credential.MatchString)
+	return slices.ContainsFunc(r.texts(), hasCredential)
 }
 
 // texts 是所有會寫入或顯示的內容。
@@ -193,7 +195,7 @@ func (r Requirement) check() error {
 	}
 	for _, text := range r.texts() {
 		add(machinePath.MatchString(text), "含本機路徑，不可寫入可攜需求")
-		add(credential.MatchString(text), "疑似含憑證，不可寫入可攜需求")
+		add(hasCredential(text), "疑似含憑證，不可寫入可攜需求")
 	}
 	if problems == nil {
 		return nil

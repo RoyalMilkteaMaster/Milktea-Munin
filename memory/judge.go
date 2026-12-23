@@ -1,0 +1,129 @@
+package memory
+
+import (
+	"cmp"
+	"fmt"
+	"path/filepath"
+	"slices"
+	"unicode/utf8"
+)
+
+// 無法辨識的欄位，見 Entry.unclear。
+const (
+	unclearKind   = "種類"
+	unclearLevel  = "等級"
+	unclearStatus = "狀態"
+)
+
+// judge 判定一筆內容是什麼：種類、等級、狀態、適用範圍，以及是否為過去的內容。
+// 讀取、寫入、待確認與專案概覽都以此為準，不各自推定，結果見 docs/memory-reading.md 的「判定」。
+// 種類與等級無法辨識時依位置補上。手寫內容由呼叫端以 placeOf 填入狀態、等級與範圍，沒有識別。
+func judge(file markdown, e Entry) Entry {
+	place := placeOf(file)
+	e.Kind, e.Level, e.Status = foldTag(e.Kind), foldTag(e.Level), foldTag(e.Status)
+	e.past, e.unclear = place.past, ""
+	if e.Kind == "" || !slices.Contains(lookupOrder, e.Kind) {
+		if e.Kind = place.Kind; e.Kind == "" && e.ID != "" {
+			e.unclear = unclearKind
+		}
+	}
+	if levelNamesZH[e.Level] == "" && (e.Level != "" || e.Kind == "lesson") {
+		e.Level, e.unclear = place.Level, unclearLevel
+	}
+	if place.Status == "archived" {
+		e.Status = place.Status
+	} else if statusNamesZH[e.Status] == "" {
+		e.unclear = unclearStatus
+	}
+	// 概覽檔案內的條目只適用該專案。
+	if target := locate(file.real); target.Kind == "overview" && !narrower(e.Scope, target.Scope) {
+		e.Scope = append(slices.DeleteFunc(slices.Clone(e.Scope), func(tag string) bool { return foldTag(tag) == "global" }), target.Scope...)
+	}
+	return e
+}
+
+// placeOf 由檔案位置決定手寫內容的種類、等級、狀態與範圍。經連結讀到時，仍保留實際位置的封存、歷史與專案限制。
+func placeOf(file markdown) Entry {
+	place, target := locate(file.name), locate(file.real)
+	place.past = place.Kind == "history" || target.Kind == "history"
+	place.Kind, place.Level = cmp.Or(place.Kind, target.Kind), cmp.Or(place.Level, target.Level)
+	if target.Status == "archived" {
+		place.Status = target.Status
+	}
+	if target.Kind == "overview" && !narrower(place.Scope, target.Scope) {
+		place.Scope = append(place.Scope, target.Scope...)
+	}
+	return place
+}
+
+// deep 是退出日常查找、需要主動追溯的內容，寫入時也不當成現值。
+func (e Entry) deep() bool { return e.Status != "active" || e.Kind == "history" || e.past }
+
+// strictness 供同一檔案有多個名稱時選擇寫入依據：先取仍有效的判定，其中以紅燈與無法辨識的優先，
+// 這樣只要讀取以任一名稱視為紅燈，寫入就須本人確認。
+func (e Entry) strictness() int {
+	switch {
+	case e.past || e.Status == "archived":
+		return 0
+	case e.Level == "red":
+		return 3
+	case e.unclear != "":
+		return 2
+	}
+	return 1
+}
+
+// unresolved 說明依位置也無法判定、因此不能寫入的原因，可以寫入時為空字串。
+func (e Entry) unresolved() string {
+	switch {
+	case e.past || e.Status == "archived": // 不是現在的規則，種類與等級不影響
+		return ""
+	case e.unclear == unclearStatus:
+		return "這筆的狀態無法辨識，讀取時不當成有效內容。請使用者自行開啟檔案，將狀態改為 active、pending 或 archived"
+	case e.unclear == unclearKind:
+		return "這筆的種類無法辨識，也無法由位置判斷。請使用者自行開啟檔案修正"
+	case e.unclear == unclearLevel && e.Level == "":
+		return "這筆的等級無法辨識，可能是重大禁止（紅燈）。教訓請由使用者決定等級，以 --level 指定並加上 --confirm，其他種類請使用者自行開啟檔案修正"
+	}
+	return ""
+}
+
+// fileAt 是 path 在記憶庫內的名稱與實際位置，path 可以尚未建立。
+// 實際位置在記憶庫以外或不供讀取時為錯誤，呼叫端不讀取也不寫入。
+func fileAt(dataRoot, path string) (file markdown, err error) {
+	real, readable := locationIn(realPath(dataRoot), realPath(path))
+	file.real = real
+	name, err := filepath.Rel(dataRoot, path)
+	if file.name = filepath.ToSlash(name); err != nil || !filepath.IsLocal(name) {
+		file.name = file.real
+	}
+	if !readable {
+		return file, fmt.Errorf("實際位置在記憶庫以外或不供讀取，保存後讀不到，未變更。請使用者檢查連結：%s", file.name)
+	}
+	return file, nil
+}
+
+// checkPlace 確認 e 寫到 path 後，讀取的判定與寫入時相同。
+// 否則會回報已保存，卻沒有對話讀得到，或被當成封存、歷史或其他專案的內容。
+func checkPlace(dataRoot, path string, e Entry) error {
+	file, err := fileAt(dataRoot, path)
+	if err != nil {
+		return err
+	}
+	want, got := judge(markdown{file.name, file.name}, e), judge(file, e)
+	if reason := got.unresolved(); reason != "" {
+		return InvalidInput(reason)
+	}
+	if got.Status != want.Status || got.past != want.past || !slices.Equal(got.Scope, want.Scope) {
+		return fmt.Errorf("這個位置連結到封存、歷史或專案概覽，保存後會變成另一種內容，未變更。請使用者檢查連結：%s", file.name)
+	}
+	return nil
+}
+
+// parseText 解析記憶檔案。讀取不提供編碼錯誤的檔案，因此也不能寫入。
+func parseText(path string, data []byte) (*Document, error) {
+	if !utf8.Valid(data) {
+		return nil, fmt.Errorf("檔案不是有效的 UTF-8 文字，讀取不提供其中的內容，未變更。請使用者先修正：%s", path)
+	}
+	return ParseDocument(data), nil
+}

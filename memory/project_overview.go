@@ -66,8 +66,22 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 			p.ID, len(overviews), overviews[0].Path, overviews[1].Path)}
 	}
 	for _, path := range broken {
-		if len(overviews) == 0 && filepath.Base(path) == p.ID+".md" {
-			return p, false, &NeedsConfirmation{"既有概覽的註解無法解析，請先修正，不另建一份：" + path}
+		// 整個目錄無法讀取時，已知專案的概覽可能就在裡面。
+		inside := filepath.Ext(path) != ".md" && (p.mapped || u.ProjectID != "")
+		if len(overviews) == 0 && (inside || filepath.Base(path) == p.ID+".md") {
+			if _, err := fileAt(dataRoot, path); err != nil {
+				return p, false, err
+			}
+			return p, false, &NeedsConfirmation{"既有概覽無法讀取或註解無法解析，請先修正，不另建一份：" + path}
+		}
+	}
+	if len(overviews) == 0 && (p.mapped || u.ProjectID != "") { // 新產生的識別不會有既有概覽
+		path, err := overviewElsewhere(dataRoot, p.ID)
+		if err != nil {
+			return p, false, err
+		}
+		if path != "" {
+			return p, false, &NeedsConfirmation{"這個專案已有概覽，但不是 project-overviews/ 或 private/project-overviews/ 內 <專案識別>.md 的有效條目，請先修正，不另建一份：" + path}
 		}
 	}
 
@@ -88,11 +102,16 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	if (changed || p.Overview == nil) && u.Seen != before.Version() {
 		return p, false, ErrVersionChanged
 	}
-	if _, err := target.markdown(); err != nil {
+	// 概覽與每日摘要的檢查全部通過，才開始寫入。
+	if _, err := prepareEntry(dataRoot, target.Path, before.Version(), target.Entry); err != nil {
 		return p, false, err
 	}
-	if err := checkPrivatePath(dataRoot, target.Path); err != nil {
-		return p, false, err
+
+	saveDaily := func() error { return nil }
+	if progressed {
+		if saveDaily, err = prepareDaily(dataRoot, target.Path, p.ID, target.Title, u.Progress, u.Now); err != nil {
+			return p, false, err
+		}
 	}
 
 	// 概覽最後才寫，前面失敗時重跑仍會補齊對照與每日摘要。
@@ -102,16 +121,41 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	if !changed && p.Overview != nil {
 		return p, false, nil
 	}
-	if progressed {
-		if err := recordDaily(dataRoot, target.Path, p.ID, target.Title, u.Progress, u.Now); err != nil {
-			return p, false, err
-		}
+	if err := saveDaily(); err != nil {
+		return p, false, err
 	}
 	if err := saveEntry(dataRoot, target.Path, before.Version(), target.Entry); err != nil {
 		return p, false, err
 	}
 	p, err = IdentifyProject(u.RuntimeRoot, u.Dir)
 	return p, true, err
+}
+
+// overviewElsewhere 以讀取的列舉與判定，找出 loadOverviews 以外的既有概覽，沒有時為空字串。
+// 它可能是本機限定的，另建一份會讓進度進入可同步的位置。手寫、損壞或不能讀取的檔案由位置判定。
+func overviewElsewhere(dataRoot, id string) (string, error) {
+	full := func(name string) string { return filepath.Join(dataRoot, filepath.FromSlash(name)) }
+	ours := func(e Entry) bool { return e.Kind == "overview" && narrower(e.Scope, []string{scopeProject + id}) }
+
+	files, unreadable, blocked := markdownFiles(dataRoot)
+	for _, name := range append(unreadable, blocked...) {
+		if ours(locate(name)) {
+			return full(name), nil
+		}
+	}
+	for _, file := range files {
+		if file.name == "project-overviews/"+id+".md" {
+			continue // 就是要寫入的檔案
+		}
+		data, err := os.ReadFile(full(file.name))
+		if err != nil {
+			return "", err
+		}
+		if ours(placeOf(file)) || slices.ContainsFunc(ParseDocument(data).Entries(), func(e Entry) bool { return ours(judge(file, e)) }) {
+			return full(file.name), nil
+		}
+	}
+	return "", nil
 }
 
 func (u *ProjectUpdate) validate(p *Project) error {
@@ -177,8 +221,8 @@ func (u *ProjectUpdate) resolveProject(p *Project) error {
 	case u.New && p.mapped && p.Overview != nil:
 		// 重跑同一命令不應多建專案，附上現有概覽的版本才視為要拆開。
 		if u.Seen != p.Overview.Version() {
-			return &NeedsConfirmation{fmt.Sprintf("此位置已登記為 %s（%s），不重複建立。確定要拆成另一個專案時，加上 --new --seen %s",
-				p.Overview.Title, p.ID, p.Overview.Version())}
+			return &NeedsConfirmation{fmt.Sprintf("此位置已登記為 %s，不重複建立。確定要拆成另一個專案時，加上 --new --seen %s",
+				p.Overview.label(), p.Overview.Version())}
 		}
 		u.Seen = ""
 		p.ID = NewID("p-")
@@ -197,7 +241,7 @@ func (u *ProjectUpdate) resolveProject(p *Project) error {
 
 // Question 說明歸屬不明的原因與可能的專案。
 func (p *Project) Question() string {
-	return fmt.Sprintf("無法確定 %s 屬於哪個專案，不按資料夾名稱自行合併。可能是：\n  - %s\n"+
+	return fmt.Sprintf("無法確定屬於哪個專案，不按資料夾名稱自行合併：%s\n可能是：\n  - %s\n"+
 		"使用者決定後執行 munin project-update，加上 --project <專案識別>（同一專案）或 --new（另一個專案）。",
 		p.Root, strings.Join(p.Candidates, "\n  - "))
 }
@@ -252,28 +296,40 @@ func setField(body, label, value string) string {
 	return strings.TrimLeft(body+"\n"+prefix+value, "\n")
 }
 
-// recordDaily 將有變化的進度記入當日摘要，同日同專案合為一筆。只在確有進度時呼叫。
-func recordDaily(dataRoot, overview, id, title, progress string, now time.Time) error {
+// prepareDaily 將有變化的進度併入當日摘要，同日同專案合為一筆。只在確有進度時呼叫。
+// 通過全部檢查才回傳寫入動作，見 prepareEntry。
+func prepareDaily(dataRoot, overview, id, title, progress string, now time.Time) (save func() error, err error) {
 	base := dataRoot
 	if private := filepath.Join(dataRoot, "private"); contains(private, overview) {
 		base = private // 本機限定的概覽，摘要也留在本機
 	}
 	path := filepath.Join(base, "daily", now.Format(time.DateOnly)+".md")
+	entry := Entry{ID: NewID("m-"), Title: title, Kind: "daily", Scope: []string{scopeProject + id}, Sources: []string{scopeProject + id}, Status: "active"}
+	file, err := fileAt(dataRoot, path)
+	if err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
-		return err
+		return nil, err
 	}
-	entry := Entry{ID: NewID("m-"), Title: title, Kind: "daily", Scope: []string{scopeProject + id}, Sources: []string{scopeProject + id}, Status: "active"}
-	for _, e := range ParseDocument(data).Entries() {
-		if e.Kind == "daily" && projectOf(e) == id {
+	doc, err := parseText(path, data)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range doc.Entries() {
+		if e = judge(file, e); e.Kind == "daily" && !e.deep() && len(e.Scope) == 1 && projectOf(e) == id {
 			entry = e
 			break
 		}
 	}
 	line := "- " + progress
 	if slices.Contains(strings.Split(entry.Body, "\n"), line) {
-		return nil
+		return func() error { return nil }, nil
 	}
 	entry.Body += "\n" + line
-	return saveEntry(dataRoot, path, entry.Version(), entry)
+	if _, err := prepareEntry(dataRoot, path, entry.Version(), entry); err != nil {
+		return nil, err
+	}
+	return func() error { return saveEntry(dataRoot, path, entry.Version(), entry) }, nil
 }

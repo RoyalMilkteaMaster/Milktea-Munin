@@ -6,9 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -32,6 +32,20 @@ type location struct {
 type Overview struct {
 	Entry
 	Path string
+}
+
+// Withheld 見 StoredEntry.Withheld。只看檔名，不受記憶庫所在路徑影響。
+func (o Overview) Withheld() string {
+	return StoredEntry{o.Entry, filepath.Base(o.Path)}.Withheld()
+}
+
+// label 是供使用者辨識的名稱與識別，含憑證的概覽不顯示名稱。
+func (o Overview) label() string {
+	title := o.Title
+	if o.Withheld() != "" {
+		title = Hidden
+	}
+	return title + "（" + projectOf(o.Entry) + "）"
 }
 
 // Project 是一個路徑或工作樹的辨識結果。
@@ -118,7 +132,7 @@ func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
 			reason = "此位置先前屬於它，但 Git 紀錄已不同"
 		}
 		if reason != "" {
-			p.Candidates = append(p.Candidates, fmt.Sprintf("%s（%s）：%s", o.Title, id, reason))
+			p.Candidates = append(p.Candidates, reason+"："+o.label())
 		}
 	}
 	if len(matches) == 1 {
@@ -126,7 +140,7 @@ func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
 		return p, nil
 	}
 	for _, path := range broken {
-		p.Candidates = append(p.Candidates, path+"：概覽註解無法解析，不能排除是同一專案")
+		p.Candidates = append(p.Candidates, "概覽無法讀取或註解無法解析，不能排除是同一專案："+path)
 	}
 	return p, nil
 }
@@ -396,31 +410,38 @@ func overlaps(a, b []string) bool {
 	return slices.ContainsFunc(a, func(s string) bool { return slices.Contains(b, s) })
 }
 
-// loadOverviews 讀取共用與本機限定的概覽，broken 是含有無法解析註解的檔案。
+// loadOverviews 讀取共用與本機限定的概覽，檔案的列舉與判定都和 ReadMemory 相同。
+// broken 是含有無法解析註解、不是 UTF-8 文字、無法讀取或連到不供讀取位置的檔案與目錄。
 func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err error) {
-	for _, base := range []string{dataRoot, filepath.Join(dataRoot, "private")} {
-		dir := filepath.Join(base, "project-overviews")
-		files, err := os.ReadDir(dir)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	dirs := []string{"project-overviews", "private/project-overviews"}
+	isOverview := func(name string) bool { return slices.Contains(dirs, path.Dir(name)) && path.Ext(name) == ".md" }
+	full := func(name string) string { return filepath.Join(dataRoot, filepath.FromSlash(name)) }
+
+	files, unreadable, blocked := markdownFiles(dataRoot)
+	for _, name := range append(unreadable, blocked...) {
+		if isOverview(name) || name == "private" || slices.Contains(dirs, name) {
+			broken = append(broken, full(name))
+		}
+	}
+	for _, file := range files {
+		if !isOverview(file.name) {
+			continue
+		}
+		data, err := os.ReadFile(full(file.name))
+		if err != nil {
 			return nil, nil, err
 		}
-		for _, file := range files {
-			if file.IsDir() || filepath.Ext(file.Name()) != ".md" {
-				continue
-			}
-			path := filepath.Join(dir, file.Name())
-			data, err := os.ReadFile(path)
-			if err != nil {
-				return nil, nil, err
-			}
-			doc := ParseDocument(data)
-			if doc.Broken() {
-				broken = append(broken, path)
-			}
-			for _, e := range doc.Entries() {
-				if e.Kind == "overview" && projectOf(e) != "" {
-					overviews = append(overviews, Overview{e, path})
-				}
+		doc, err := parseText(file.name, data)
+		if err != nil || doc.Broken() {
+			broken = append(broken, full(file.name))
+		}
+		if err != nil {
+			continue
+		}
+		for _, e := range doc.Entries() {
+			e.Kind = judge(file, e).Kind
+			if e.Kind == "overview" && projectOf(e) != "" {
+				overviews = append(overviews, Overview{e, full(file.name)})
 			}
 		}
 	}
