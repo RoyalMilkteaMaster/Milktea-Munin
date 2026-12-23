@@ -154,7 +154,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 			continue
 		}
 		sections := ParseDocument(data).sections
-		place := placeOf(file)
+		place, marked := placeOf(file), "" // marked 指出標記所在的條目
 		for _, section := range sections {
 			if section.hidden { // 沒有種類與等級可以判斷，因此視為可能是必讀的紅燈。不論後面有什麼，每個檔案只列一次
 				fits := matchNo
@@ -170,15 +170,16 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				case fits == matchHidden:
 					withheld++
 				default:
-					r.addGap(name, "可能有必讀的紅燈教訓未提供，"+maskedReason)
+					r.addGap(name, "可能有必讀的紅燈教訓未提供，"+marked+maskedReason)
 				}
 				r.RulesMissing = r.RulesMissing || !deep
 				continue
 			}
+			masked := hasPEM(section.raw) // 由標記之後的那一項一起說明
 			e := Entry{raw: section.raw, Status: place.Status, Level: place.Level, Scope: place.Scope}
 			switch {
 			case section.broken:
-				if relevant(name, place.Scope) {
+				if !masked && relevant(name, place.Scope) {
 					problem(name, "條目註解無法解析，內容未提供")
 				}
 				continue
@@ -198,12 +199,16 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 			}
 			fits := match(e.Scope, q.Context, q.Domains)
 			if fits == matchNo {
-				if e.Level == "red" && !e.deep() && q.Stage != Lookup && match(e.Scope, q.Context, nil) != matchNo {
+				if !masked && e.Level == "red" && !e.deep() && q.Stage != Lookup && match(e.Scope, q.Context, nil) != matchNo {
 					otherDomain++
 				}
 				continue
 			}
 			switch {
+			case masked:
+				if e.ID != "" && explicitSecret(e.ID, "") == nil && fits != matchHidden && (!e.deep() || q.Deep) {
+					marked = "標記在條目 " + e.ID + " 內，"
+				}
 			case e.unclear == unclearStatus:
 				problem(name, "條目的狀態無法辨識，未當成有效內容："+cmp.Or(e.Title, e.ID))
 			case e.deep(): // 不是有效內容，種類與等級不影響現在的規則
@@ -215,7 +220,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				problem(name, "種類無法辨識，也無法由位置判斷，可能是必要規則")
 			}
 
-			f := Found{Entry: e, Path: name, fits: fits, local: namedPrivate(name) || namedPrivate(file.real)}
+			f := Found{Entry: e, Path: name, fits: fits, local: file.local()}
 			f.countHits(terms)
 			all = append(all, f)
 		}
@@ -225,6 +230,9 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 	for _, f := range all {
 		// 紅燈必讀，即使本機限定的內容優先也不略過。查找須能追溯兩筆。
 		if !f.wanted(q) || f.superseded && f.Level != "red" && q.Stage != Lookup {
+			continue
+		}
+		if hasPEM(f.raw) { // 本機限定時仍要取代同主題的可同步內容，因此到這裡才略過
 			continue
 		}
 		// 封存、待確認與歷史內容不是現在的規則。沒有要求追溯時由 choose 計入筆數，不說明細節。
@@ -582,6 +590,9 @@ func isWord(b byte) bool { return 'a' <= b && b <= 'z' || '0' <= b && b <= '9' }
 
 // markdown 是記憶庫內的一個檔案。real 是解開連結後的位置，兩者都相對於記憶庫。
 type markdown struct{ name, real string }
+
+// local 表示檔案名稱或實際位置在 private/ 內。
+func (f markdown) local() bool { return namedPrivate(f.name) || namedPrivate(f.real) }
 
 // markdownFiles 列出記憶庫內的 Markdown，只跟隨仍指向可讀位置的連結。
 // 略過 neverRead 的位置。unreadable 無法讀取，blocked 是指向其他位置的連結。

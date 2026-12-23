@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -64,11 +65,14 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	if err := u.validate(p); err != nil {
 		return p, false, err
 	}
-	if err := u.resolveProject(p); err != nil {
-		return p, false, err
-	}
 	overviews, broken, err := loadOverviews(dataRoot)
 	if err != nil {
+		return p, false, err
+	}
+	if err := u.checkMasks(dataRoot, p, overviews); err != nil {
+		return p, false, err
+	}
+	if err := u.resolveProject(p); err != nil {
 		return p, false, err
 	}
 	overviews = slices.DeleteFunc(overviews, func(o Overview) bool { return projectOf(o.Entry) != p.ID })
@@ -109,10 +113,7 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 			return p, false, &NeedsConfirmation{"這個專案已有概覽，但不是 project-overviews/ 或 private/project-overviews/ 內 <專案識別>.md 的有效條目，請先修正，不另建一份：" + path}
 		}
 	}
-	// 沒有變更或重複的更新也要檢查，否則結果會透露標記之後的內容。沒有給進度時不會寫入當日摘要。
-	if err := checkMasked(target.Path); err != nil {
-		return p, false, err
-	}
+	// 沒有變更或重複的進度也要檢查，否則結果會透露標記之後的內容。沒有給進度時不會寫入當日摘要。
 	daily := dailyPath(dataRoot, target.Path, u.Now)
 	if _, err := fileAt(dataRoot, daily); err == nil && u.Progress != "" {
 		if err := checkMasked(daily); err != nil {
@@ -158,14 +159,12 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 // otherOverview 以讀取的列舉與判定，找出這個專案在 target 以外的概覽，沒有時為空字串。
 // 它可能是本機限定的，忽略它會讓進度進入可同步的位置。手寫、損壞或不能讀取的檔案由位置判定。
 // exists 表示 target 已有概覽，這時只找保存範圍不同的，同一範圍的舊副本不影響進度留在哪裡。
-// 檔案含 PEM 的起始標記時不能確認標記之後是否就有這樣的概覽，因此為錯誤。target 已有概覽時，只看可能放概覽的位置，
-// 其他種類的記憶與其他專案的概覽檔案不影響。
+// 含 PEM 起始標記的檔案已由 checkMasks 拒絕。
 func otherOverview(dataRoot, id, target string, exists bool) (string, error) {
 	current, err := fileAt(dataRoot, target)
 	if err != nil {
 		return "", err
 	}
-	local := func(f markdown) bool { return namedPrivate(f.name) || namedPrivate(f.real) }
 	ours := func(e Entry) bool { return e.Kind == "overview" && narrower(e.Scope, []string{scopeProject + id}) }
 
 	files, unreadable, blocked := markdownFiles(dataRoot)
@@ -173,21 +172,11 @@ func otherOverview(dataRoot, id, target string, exists bool) (string, error) {
 		files = append(files, markdown{name, name})
 	}
 	for _, file := range files {
-		place := placeOf(file)
-		inside := place.Kind == "overview" && !namedForProject(file.name) // 同一範圍也會讀到，見 loadOverviews
-		if file.real == current.real || exists && local(file) == local(current) && !inside {
+		if file.real == current.real || exists && file.local() == current.local() {
 			continue
 		}
 		path := filepath.Join(dataRoot, filepath.FromSlash(file.name))
-		if !slices.Contains(blocked, file.name) && (!exists || inside || place.Kind == "" || place.Kind == "index") {
-			if err := checkMasked(path); err != nil {
-				return "", err
-			}
-		}
-		if exists && local(file) == local(current) {
-			continue
-		}
-		if ours(place) {
+		if ours(placeOf(file)) {
 			return path, nil
 		}
 		if slices.Contains(blocked, file.name) {
@@ -205,6 +194,53 @@ func otherOverview(dataRoot, id, target string, exists bool) (string, error) {
 		}
 	}
 	return "", nil
+}
+
+// checkMasks 是專案操作對概覽唯一的起始標記檢查，在決定歸屬、更換識別、比對版本與任何提前返回之前執行，之後的步驟不另外檢查。
+// 檔案含標記時，標記之後可能就有這個專案的概覽，看不到不表示沒有。
+// 還沒有可讀的概覽時，任何檔案都可能有。已有時看下列位置：它所在的檔案、概覽目錄，以及另一種保存範圍中沒有特定種類的檔案。
+// 概覽目錄中只有檔名是另一個專案的完整識別時，才視為與這個專案無關。
+func (u *ProjectUpdate) checkMasks(dataRoot string, p *Project, overviews []Overview) error {
+	id := cmp.Or(u.ProjectID, p.ID)
+	guessed := !p.mapped && u.ProjectID == "" // 只憑 Git 紀錄推定歸屬，看不到的概覽也可能相符
+	if id == "" || guessed && u.New {         // 沒有登記的位置由使用者決定是不是新專案，看不到的概覽已列入 p.Candidates
+		return nil
+	}
+	own, scopes := []string{}, map[bool]bool{}
+	for _, o := range overviews {
+		if o.afterPEM && guessed {
+			return maskedError(o.Path)
+		}
+		if !o.afterPEM && projectOf(o.Entry) == id {
+			file, err := fileAt(dataRoot, o.Path)
+			if err != nil {
+				return err
+			}
+			own, scopes[file.local()] = append(own, o.Path), true
+		}
+	}
+	files, _, _ := markdownFiles(dataRoot)
+	for _, file := range files {
+		path := filepath.Join(dataRoot, filepath.FromSlash(file.name))
+		if len(own) > 0 && !slices.Contains(own, path) {
+			switch other := file.project(); placeOf(file).Kind {
+			case "overview":
+				if other != "" && other != id {
+					continue
+				}
+			case "", "index":
+				if scopes[file.local()] {
+					continue
+				}
+			default:
+				continue
+			}
+		}
+		if err := checkMasked(path); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (u *ProjectUpdate) validate(p *Project) error {
@@ -268,9 +304,6 @@ func (u *ProjectUpdate) resolveProject(p *Project) error {
 		}
 		p.ID = u.ProjectID
 	case u.New && p.mapped && p.Overview != nil:
-		if p.Overview.afterPEM || hasPEM(p.Overview.raw) { // 沒有可以確認的內容，看不到不表示沒有登記
-			return maskedError(p.Overview.Path)
-		}
 		// 重跑同一命令不應多建專案，附上現有概覽的版本才視為要拆開。
 		if u.Seen != p.Overview.Version() {
 			return &NeedsConfirmation{fmt.Sprintf("此位置已登記為 %s，不重複建立。確定要拆成另一個專案時，加上 --new --seen %s",

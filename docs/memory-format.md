@@ -50,7 +50,7 @@
 
 ## 專案識別與概覽
 
-專案識別為 `p-` 加 16 位隨機十六進位字元，與資料夾名稱、路徑無關。各模組以 `memory.IdentifyProject` 由目錄取得，它只辨識歸屬，不判斷授權。路徑含[一律拒絕](memory-write.md#憑證規則)等級的憑證時回傳 `*memory.SecretError`。
+專案識別為 `p-` 加 16 位隨機的小寫十六進位字元，與資料夾名稱、路徑無關。各模組以 `memory.IdentifyProject` 由目錄取得，它只辨識歸屬，不判斷授權。路徑含[一律拒絕](memory-write.md#憑證規則)等級的憑證時回傳 `*memory.SecretError`。
 
 | 位置 | 內容 |
 |---|---|

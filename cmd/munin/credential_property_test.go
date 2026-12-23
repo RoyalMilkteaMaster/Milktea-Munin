@@ -204,6 +204,47 @@ func TestWrappedValuesAreRefusedByCommands(t *testing.T) { // 測試名稱會成
 	}
 }
 
+// B24：起始標記在其他固定格式的裡面、緊鄰的前面或後面時，之後的內容同樣不顯示，不論由哪個出口輸出。
+func TestPEMInsideOtherFormatsStillHidesTheRest(t *testing.T) {
+	const tail = "\nSYNTHETICTAIL\n後文 SYNTHETICTAIL"
+	t.Setenv("MUNIN_EPHEMERAL", "0")
+	newMemory(t)
+	samples := []string{"https://u:pw@example.invalid/x", "https:/u:@example.invalid", "password=hunter", "密碼：「甲乙」", pemBegin + " PRIVATE KEY-----"}
+	for _, part := range credentialParts {
+		for _, prefix := range part.prefixes {
+			samples = append(samples, prefix+" "+part.values[0], prefix+part.values[0])
+		}
+	}
+	for i, sample := range samples {
+		var texts []string
+		for at := range sample + "x" {
+			texts = append(texts, "前文\n--"+sample[:at]+pemBegin+sample[at:]+tail)
+		}
+		for _, text := range texts {
+			if out := memory.MaskSecrets(text); strings.Contains(out, "SYNTHETICTAIL") || !strings.HasPrefix(out, "前文\n") {
+				t.Errorf("%q 顯示為 %q", text, out)
+			}
+		}
+		if i >= 6 { // 出口只有一個，各命令只試標示詞與網址
+			continue
+		}
+		for name := range commands {
+			if !maskSecrets(name) {
+				continue
+			}
+			for _, text := range texts {
+				text = strings.TrimPrefix(text, "前文\n")
+				for _, args := range [][]string{{name, text}, {name, "後文", text}, {text}} {
+					var out bytes.Buffer
+					if code := run(args, &out, &out); code == exitOK || strings.Contains(out.String(), "SYNTHETICTAIL") {
+						t.Fatalf("%q 結束碼 %d：\n%s", args, code, out.String())
+					}
+				}
+			}
+		}
+	}
+}
+
 // B22 的對照組：一般名稱與未達門檻的值不因包裝而被拒。緊鄰的「-」「_」可能是值的一部分，會計入長度，因此這裡不使用。
 // 只有 Markdown 的「_」前後數量相同時不計入。
 func TestWrappingNeverRefusesOrdinaryNames(t *testing.T) {
@@ -580,6 +621,22 @@ func TestMaskingNeverWeakensAnOperation(t *testing.T) {
 			func(f readFixture) []string {
 				return []string{"project-update", "--dir", otherDir(f), "--summary", "新簡介"}
 			}},
+		"專案：檔名是另一個專案的識別，同名的概覽在後面": {
+			put("project-overviews/p-00000000000000dd.md", item(0x41, "丙", "overview", `"project:p-00000000000000cc"`, "active", "", "- 簡介：被遮蔽"),
+				"project-overviews/p-00000000000000dd.md", item(0x60, "其他", "overview", `"project:p-00000000000000ee"`, "active", "", "- 簡介：其他")),
+			func(f readFixture) []string {
+				return []string{"project-update", "--dir", otherDir(f), "--summary", "新簡介"}
+			}},
+		"專案：Git 紀錄符合兩個專案": {func(t *testing.T, f readFixture) (string, string) {
+			dir := newRepo(t, filepath.Join(f.home, "丁"), "丁", "https://git.example.invalid/team/d.git")
+			id := idIn(t, munin(t, exitOK, "project-update", "--dir", dir))
+			gitIn(t, f.home, "clone", "-q", dir, "複本")
+			gitIn(t, filepath.Join(f.home, "複本"), "remote", "set-url", "origin", "https://git.example.invalid/team/d.git")
+			data, _ := os.ReadFile(filepath.Join(f.library, "project-overviews", id+".md"))
+			return "project-overviews/p-00000000000000cc.md", strings.ReplaceAll(string(data), id, "p-00000000000000cc")
+		}, func(f readFixture) []string {
+			return []string{"project-update", "--dir", filepath.Join(f.home, "複本"), "--seen", seen(t, filepath.Join(f.home, "丁")), "--summary", "新簡介"}
+		}},
 		"專案：路徑換成另一個遠端": {func(t *testing.T, f readFixture) (string, string) {
 			dir := newRepo(t, filepath.Join(f.home, "丁"), "丁", "https://git.example.invalid/team/d.git")
 			id := idIn(t, munin(t, exitOK, "project-update", "--dir", dir))
@@ -675,6 +732,108 @@ func TestMaskingNeverWeakensAnOperation(t *testing.T) {
 				t.Errorf("被遮蔽的檔案改變：\n%s", got)
 			}
 		})
+	}
+}
+
+// B23：專案操作 × 概覽可能的位置 × 標記位置 × 有無版本。遮蔽後不能比內容可見時寬鬆：被拒絕，或與可見時的檔案變更完全相同。
+// 已知是哪個專案時，標記之後可能有它的概覽就一律拒絕，即使可見時成功。其他位置，以及在沒有登記的位置另建專案，完全不受影響。
+func TestMaskingNeverWeakensProjectOperations(t *testing.T) {
+	const begin = pemBegin + " PRIVATE KEY-----"
+	onDay(t, "2026-01-05")
+	t.Setenv("MUNIN_EPHEMERAL", "0")
+	f := newReadFixture(t)
+	away := t.TempDir() // 不在 snapshot 的範圍內，比較才會快
+	repo, clone := filepath.Join(away, "原處", "丁"), filepath.Join(away, "另處", "丁")
+	newRepo(t, repo, "丁", "https://git.example.invalid/team/d.git")
+	idD := idIn(t, munin(t, exitOK, "project-update", "--dir", repo, "--summary", "丁簡介"))
+	gitIn(t, away, "clone", "-q", repo, clone)
+	gitIn(t, clone, "remote", "set-url", "origin", "https://git.example.invalid/team/d.git")
+	base := snapshot(t, f.home)
+
+	marks := map[string]func(string) string{
+		"第一行":     func(text string) string { return begin + "\n" + text },
+		"前面的手寫段落": func(text string) string { return strings.Replace(text, "說明\n", begin+"\n", 1) },
+		"概覽的標題":   func(text string) string { return strings.Replace(text, "\n<!--", " "+begin+"\n<!--", 1) },
+		"概覽的正文":   func(text string) string { return strings.Replace(text, "## 後記\n", begin+"\n## 後記\n", 1) },
+		"後面的手寫段落": func(text string) string { return strings.Replace(text, "## 後記\n", "## 後記\n"+begin+"\n", 1) },
+	}
+	elsewhere := []string{"copy.md", "p-copy.md", "p-00000000000000c.md", "p-00000000000000CC.md", "sub/copy.md", "sub/p-00000000000000cc.md"} // 都不是標準位置的完整識別
+	failed := 0
+	for _, p := range []struct{ id, dir, unknown string }{ // unknown 沒有登記，但名稱或 Git 紀錄相同
+		{f.idA, f.a, newProject(t, filepath.Join(away, "甲"), "甲")}, {idD, repo, clone},
+	} {
+		own := "project-overviews/" + p.id + ".md"
+		overview := base["agents-memory/"+own]
+		text := "## 前言\n說明\n\n" + strings.TrimRight(overview, "\n") + "\n\n## 後記\n說明\n"
+		version := memory.ParseDocument([]byte(overview)).Entries()[0].Version()
+		var commands [][]string
+		for _, dir := range []string{p.dir, p.unknown} {
+			for _, seen := range [][]string{nil, {"--seen", version}} {
+				for _, op := range [][]string{nil, {"--summary", "新簡介"}, {"--progress", "新進度"}, {"--new", "--summary", "拆分"}, {"--project", p.id, "--progress", "新進度"}} {
+					if seen == nil && slices.Contains(op, "新簡介") {
+						continue // 沒有版本時與進度相同
+					}
+					commands = append(commands, slices.Concat([]string{"project-update", "--dir", dir}, seen, op))
+				}
+			}
+		}
+		type place struct {
+			file string
+			keep bool // 原本的概覽也還在
+		}
+		places := []place{{own, false}}
+		for _, at := range []string{"", "private/"} {
+			for _, name := range append(slices.Clone(elsewhere), p.id+".md") {
+				places = append(places, place{at + "project-overviews/" + name, false}, place{at + "project-overviews/" + name, true})
+			}
+			for _, name := range []string{"notes.md", "MEMORY.md", "archive/x.md"} {
+				places = append(places, place{at + name, false}, place{at + name, true})
+			}
+			// 檔名是其他專案的識別，或位置有自己的種類時，只在找不到這個專案的概覽時才算，見「照常執行」。
+			places = append(places, place{at + "project-overviews/p-00000000000000cc.md", false}, place{at + "preferences/x.md", false})
+		}
+		if p.id == idD { // 每次都要執行 git，只看與歸屬有關的位置
+			places = []place{{own, false}, {own, true}, {"project-overviews/copy.md", false}, {"private/project-overviews/copy.md", true}, {"private/notes.md", true}, {"notes.md", true}}
+		}
+		for _, at := range places {
+			start := func(content string) map[string]string {
+				restore(t, f.home, base)
+				if !at.keep {
+					os.Remove(filepath.Join(f.library, filepath.FromSlash(own)))
+				}
+				write(t, filepath.Join(f.library, filepath.FromSlash(at.file)), content)
+				return snapshot(t, f.home)
+			}
+			try := func(content string, list []string) (code int, out, diff string) {
+				before := start(content)
+				cryptotest.SetGlobalRandom(t, 13)
+				var text bytes.Buffer
+				code = run(list, &text, &text)
+				return code, text.String(), changes(before, snapshot(t, f.home))
+			}
+			for _, list := range commands {
+				code, _, diff := try(text, list)
+				known := slices.Contains(list, p.dir) || slices.Contains(list, "--project")
+				free := !known && slices.Contains(list, "--new")
+				related := !at.keep || strings.Contains(at.file, "project-overviews/") || strings.HasPrefix(at.file, "private/")
+				for name, mark := range marks {
+					got, out, wrote := try(mark(text), list)
+					switch {
+					case got != exitOK && wrote != "":
+						t.Errorf("被拒絕但有變更：%s，%s，%v：%s", at.file, name, list, wrote)
+					case got != exitOK && code == exitOK && !strings.Contains(out, "PEM 的起始標記"):
+						t.Errorf("沒有說明原因：%s，%s，%v：%s", at.file, name, list, out)
+					case got == exitOK && (code != exitOK || wrote != diff), known && related && got != exitFailed, (!related || free) && got != code:
+						if failed++; failed <= 40 {
+							t.Errorf("%s（原概覽仍在：%v），標記在%s，%v：可見時 %d，遮蔽後 %d\n可見時的變更：%s\n遮蔽後的變更：%s", at.file, at.keep, name, list, code, got, diff, wrote)
+						}
+					}
+				}
+			}
+		}
+	}
+	if failed > 0 {
+		t.Errorf("共 %d 個組合不符合", failed)
 	}
 }
 
@@ -806,6 +965,87 @@ func TestMaskedLocationFollowsAuthorization(t *testing.T) {
 	}
 }
 
+// F16：不論標記在哪裡，每個檔案只列一項缺口，不多占讀取額度。
+func TestMaskedFileIsOneGap(t *testing.T) {
+	onDay(t, "2026-01-05")
+	t.Setenv("MUNIN_EPHEMERAL", "0")
+	f := newReadFixture(t)
+	base := snapshot(t, f.home)
+	places := maskedPlaces(t, f)
+	for name, text := range map[string]string{ // 這些內容原本就會各列一項
+		"狀態無法辨識": item(0x50, "密件", "preference", `"global"`, "unknown", "", pemBegin),
+		"等級無法辨識": item(0x50, "密件", "lesson", `"global"`, "active", `,"level":"blue"`, pemBegin),
+		"種類無法辨識": item(0x50, "密件", "unknown", `"global"`, "active", "", pemBegin),
+		"其他領域":   item(0x50, "密件", "lesson", `"domain:unity"`, "active", `,"level":"red"`, pemBegin),
+		"範圍無法辨識": item(0x50, "密件", "preference", `"global","unknown:x"`, "active", "", pemBegin),
+		"註解損壞":   "## 密件\n<!-- munin {\"id\": -->\n" + pemBegin,
+	} {
+		places[name] = maskedPlace{"notes.md", strings.TrimRight(text, "\n")}
+	}
+	for name, p := range places {
+		restore(t, f.home, base)
+		write(t, filepath.Join(f.library, filepath.FromSlash(p.file)), p.front+" PRIVATE KEY-----\nMIIE\n")
+		for _, args := range [][]string{{"memory-read"}, {"memory-read", "--domain", "web"}, {"memory-check", "密件"}, {"memory-search", "密件"}, {"memory-search", "--deep", "密件"}} {
+			want := 1
+			if strings.HasPrefix(p.file, "archive/") && !slices.Contains(args, "--deep") {
+				want = 0
+			}
+			out := munin(t, exitOK, args...)
+			gap := p.file
+			switch name {
+			case "其他專案的進度": // 無關的專案連位置也不提
+				want = 0
+			case "範圍無法辨識": // 不能確認有權得知位置
+				gap = "另有 1 筆因專案或適用範圍無法辨識而未提供"
+			}
+			if strings.Count(out, gap) != want || strings.Contains(out, "紅燈限定其他領域") {
+				t.Errorf("%s，%v：應列出 %d 項缺口\n%s", name, args, want, out)
+			}
+			// 標記在有效條目的正文時指出是哪一筆，不是有效內容的要求追溯時才指出。
+			var id bool
+			switch name {
+			case "正文的同一行", "正文的下一行", "紅燈的正文", "等級無法辨識", "種類無法辨識":
+				id = true
+			case "候選的正文", "狀態無法辨識":
+				id = slices.Contains(args, "--deep")
+			case "其他領域":
+				id = !slices.Contains(args, "web")
+			}
+			if id != strings.Contains(out, "標記在條目 m-0000000000000050 內") {
+				t.Errorf("%s，%v：是否指出條目應為 %v\n%s", name, args, id, out)
+			}
+		}
+	}
+	// 標記所在的條目不能確認有權得知，或識別本身就是憑證時，只列出檔案。
+	secret := "ghp_" + "abcdefghijklmnop"
+	for _, text := range []string{
+		item(0x50, "密件", "preference", `"global","unknown:x"`, "active", "", pemBegin) + item(0x51, "密件", "preference", `"global"`, "active", "", "正文"),
+		strings.Replace(item(0x50, "密件", "preference", `"global"`, "active", "", pemBegin), "m-0000000000000050", secret, 1),
+	} {
+		restore(t, f.home, base)
+		write(t, filepath.Join(f.library, "notes.md"), text)
+		out := munin(t, exitOK, "memory-read")
+		wantContains(t, out, "notes.md：可能有必讀的紅燈教訓未提供，有內容在私鑰等 PEM 的起始標記之後")
+		wantLacks(t, out, "標記在條目", "m-00000000000000", secret)
+	}
+	// 多列一項時，額度不足以提供原本的偏好。
+	restore(t, f.home, base)
+	path := filepath.Join(f.library, "lessons", "red", "x.md")
+	write(t, path, "## 貼錯\n內文\n"+pemBegin+" PRIVATE KEY-----\nMIIE\n")
+	masked := munin(t, exitOK, "memory-read")
+	write(t, path, pemBegin+" PRIVATE KEY-----\nMIIE\n")
+	if first := munin(t, exitOK, "memory-read"); masked != first {
+		t.Errorf("標記在正文時與在檔案第一行時不同：\n%s\n----\n%s", masked, first)
+	}
+	// 看不到本機限定的內容時，不把已被它取代的可同步內容當成現在的偏好。
+	restore(t, f.home, base)
+	munin(t, exitOK, append([]string{"memory-write"}, preference("縮排", "可同步的舊值")...)...)
+	write(t, filepath.Join(f.library, "private", "PREFERENCES.md"), item(0x50, "縮排", "preference", `"global"`, "active", "", "本機限定的新值 "+pemBegin))
+	if out := munin(t, exitOK, "memory-read"); strings.Contains(out, "舊值") || strings.Count(out, "private/PREFERENCES.md") != 1 {
+		t.Errorf("提供了已被取代的內容：\n%s", out)
+	}
+}
+
 // F14、F15：下一步要可行。只刪除標記那一行會讓後面的私鑰變成可以讀取，因此要求移除整段。
 func TestRefusalsGiveAWorkingNextStep(t *testing.T) {
 	const whole = "不要只刪除標記那一行"
@@ -839,6 +1079,39 @@ func TestRefusalsGiveAWorkingNextStep(t *testing.T) {
 	munin(t, exitOK, "project-update", "--seen", version, "--summary", "新簡介")
 
 	newMemory(t)
+	for _, part := range credentialParts { // 訊息指出實際相符的開頭，照做之後可以保存
+		for _, prefix := range part.prefixes {
+			out := remember(t, exitUsage, preference("例", "說明 "+prefix+" "+part.values[0], "--not-secret")...)
+			start, rest := prefix, " "+part.values[0]
+			if after, ok := strings.CutPrefix(prefix, "sk-"); ok { // 其餘的前段是可省略的
+				start, rest = "sk-", after+rest
+			}
+			wantContains(t, out, "「"+start+"」", "若只是說明文字，請改寫")
+			if start != "Bearer" {
+				wantLacks(t, out, "「Bearer")
+			}
+			_, example, _ := strings.Cut(out, "例如「")
+			example, _, ok := strings.Cut(example, "」")
+			if !ok || !strings.HasPrefix(example, start) || memory.HasFixedCredential(example) || memory.HasFixedCredential(start+" 的 "+rest) {
+				t.Errorf("建議的寫法不可行：%q\n%s", example, out)
+			}
+		}
+	}
+	for _, name := range []string{"分支 SK-123-fix-login-page", "sk- authentication 說明"} {
+		out := remember(t, exitUsage, preference("例", name)...)
+		wantContains(t, out, "縮短")
+		wantLacks(t, out, "Bearer 與")
+	}
+	for _, text := range []string{pemBegin + " 與 sk- 的說明", "https://u:pw@example.invalid 與 Bearer 的說明"} { // 不是說明文字，只能移除
+		out := remember(t, exitUsage, preference("例", text, "--not-secret")...)
+		wantContains(t, out, "請移除後再執行")
+		wantLacks(t, out, "請改寫", "「sk-」", "「Bearer」")
+	}
+	out = remember(t, exitUsage, preference("例", "bearer RFC6750", "--not-secret")...)
+	wantContains(t, out, "「bearer 驗證方式 RFC6750」")
+	wantLacks(t, out, "縮短")
+	remember(t, exitOK, preference("分支", "分支 SK-123-fix")...)
+	remember(t, exitOK, preference("分支名稱", "sk- 的 authentication 說明", "--not-secret")...)
 	for before, after := range map[string]string{"Bearer（RFC6750）的說明": "Bearer 驗證方式 （RFC6750）的說明", "Bearer, OAuth2": "Bearer 驗證方式, OAuth2"} {
 		wantContains(t, remember(t, exitUsage, preference("例", before, "--not-secret")...), "若只是說明文字，請改寫", "Bearer 驗證方式 RFC6750")
 		remember(t, exitOK, preference("例"+after, after, "--not-secret")...)

@@ -77,8 +77,8 @@ const rewordAdvice = "若是憑證請移除。若只是說明文字，請拿掉�
 // 固定格式是不需標示詞就能認出的憑證，記憶與可攜需求共用這一份。結果須與包裝無關：開頭之前、開頭與值之間、
 // 值之後的標點、符號與空白都不影響判斷。因此先找出開頭，略過後面所有的包裝字元，再看值是否符合，不描述包裝可以怎麼寫。
 var (
-	// wholeCredential 是整段才能辨識的格式。路徑整理會把網址的「//」變成「/」，因此不限斜線數量。
-	wholeCredential = regexp.MustCompile(`(?is)-----BEGIN.*|:/+[^/\s@]+:[^/\s@]*@`)
+	// loginURL 是含帳號密碼的網址。路徑整理會把「//」變成「/」，因此不限斜線數量。
+	loginURL = regexp.MustCompile(`:/+[^/\s@]+:[^/\s@]*@`)
 	// credentialStart 的群組依序為 sk-、GitHub 與 Slack、glpat-、緊接長字串的、JWT、Google 與 Bearer。
 	credentialStart = regexp.MustCompile(`(?i)(sk-)|(gh[pousr]_|github_pat_|xox[abeprs]-)|(glpat-)|(npm_|hf_|AKIA)|(eyJ)|((?-i:AIza))|(bearer)`)
 	wordRun         = regexp.MustCompile(`(?i)^[\w-]*`)
@@ -107,9 +107,12 @@ var (
 func wrapping(c rune) bool { return unicode.IsPunct(c) || unicode.IsSymbol(c) || unicode.IsSpace(c) }
 
 // eachFixed 依序回報 text 中固定格式的憑證，直到 found 回傳 false。text 須經過 normalizeWidth。
-// 整段才能辨識的格式回報整段。其他從開頭到值的第一個字元，值不含換行，因此涵蓋它經過的每一行。
+// PEM 從起始標記到文字結尾，與其他格式是否重疊無關。網址為整段。其他從開頭到值的第一個字元，值不含換行，因此涵蓋它經過的每一行。
 func eachFixed(text string, found func(begin, end int) bool) {
-	for _, m := range wholeCredential.FindAllStringIndex(text, -1) {
+	if at := pemStart.FindStringIndex(text); at != nil && !found(at[0], len(text)) {
+		return
+	}
+	for _, m := range loginURL.FindAllStringIndex(text, -1) {
 		if !found(m[0], m[1]) {
 			return
 		}
@@ -240,10 +243,22 @@ func HasFixedCredential(text string) (has bool) {
 	return has
 }
 
-const (
-	fixedReason = "內容符合私鑰等 PEM 區塊、存取代碼、Bearer 或含密碼網址的固定格式"
-	fixedAdvice = "請移除後再執行。若只是說明文字，請改寫，例如寫成「Bearer 驗證方式 RFC6750」，在 Bearer 與含數字的字詞之間加上其他字詞"
-)
+const fixedReason = "內容符合私鑰等 PEM 區塊、存取代碼、Bearer 或含密碼網址的固定格式"
+
+// fixedAdvice 依實際相符的開頭說明下一步，found 從相符的位置開始。只顯示開頭，後面的內容可能是憑證。
+func fixedAdvice(found string) string {
+	const remove = "請移除後再執行"
+	at := credentialStart.FindStringIndex(found)
+	if at == nil || at[0] > 0 { // PEM 與含帳號密碼的網址
+		return remove
+	}
+	prefix := found[:at[1]]
+	example, short := prefix+" 的 authentication 說明", "，或縮短後面的字詞"
+	if strings.EqualFold(prefix, "bearer") { // 後面的字詞含數字時，縮短也不能放行
+		example, short = prefix+" 驗證方式 RFC6750", ""
+	}
+	return fmt.Sprintf("%s。若只是說明文字，請改寫，在「%s」與後面的字詞之間加上其他字詞，例如「%s」%s", remove, prefix, example, short)
+}
 
 // labelled 是由標示詞認出、一律拒絕的情況，第一個群組是標示詞。固定格式見 eachFixed。
 var labelled = []struct {
@@ -278,10 +293,15 @@ func CheckSecret(text string, notSecret bool) error {
 // explicitSecret 只檢查一律拒絕的情況。next 是下一步，空字串表示採用該情況的一般建議。
 // 拿掉連接符號後仍會成為 Bearer 固定格式的寫法先檢查，避免給出行不通的改寫建議。
 func explicitSecret(text, next string) *SecretError {
-	if HasFixedCredential(text) {
-		return &SecretError{fixedReason, cmp.Or(next, fixedAdvice)}
-	}
 	text = normalizeWidth(text)
+	var fixed *SecretError
+	eachFixed(text, func(begin, _ int) bool {
+		fixed = &SecretError{fixedReason, cmp.Or(next, fixedAdvice(text[begin:]))}
+		return false
+	})
+	if fixed != nil {
+		return fixed
+	}
 	for _, e := range labelled {
 		if m := e.FindStringSubmatch(text); m != nil {
 			return &SecretError{fmt.Sprintf(e.reason, quoteWord(m[1])), cmp.Or(next, rewordAdvice)}

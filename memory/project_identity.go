@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -468,7 +469,8 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 				overviews = append(overviews, Overview{e, full(file.name)})
 			}
 		}
-		if doc.masked() != nil && (len(overviews) == count || !namedForProject(file.name)) { // 檔名是專案識別而已有可讀的概覽時，後面的內容屬於同一專案
+		// 檔名是專案識別而它的概覽可以讀取時，後面的內容屬於同一專案。
+		if doc.masked() != nil && !slices.ContainsFunc(overviews[count:], func(o Overview) bool { return projectOf(o.Entry) == file.project() }) {
 			e := placeOf(file)
 			e.afterPEM = true
 			overviews = append(overviews, Overview{e, full(file.name)})
@@ -477,8 +479,16 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 	return overviews, broken, nil
 }
 
-// namedForProject 表示概覽檔案以專案識別為檔名，見 NewID。
-func namedForProject(name string) bool { return strings.HasPrefix(path.Base(name), "p-") }
+// overviewFile 是概覽的標準位置，識別的格式見 NewID。
+var overviewFile = regexp.MustCompile(`^(?:private/)?project-overviews/(p-[0-9a-f]{16})\.md$`)
+
+// project 是檔名所表示的專案。不在標準位置或識別不完整時不能證明屬於哪個專案，因此為空字串。
+func (f markdown) project() string {
+	if m := overviewFile.FindStringSubmatch(f.real); m != nil {
+		return m[1]
+	}
+	return ""
+}
 
 // unreadableOverview 說明因讀取失敗而停止的原因與下一步。
 func unreadableOverview(err error) error {
