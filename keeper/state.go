@@ -1,0 +1,162 @@
+package keeper
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"time"
+
+	"milktea-munin/memory"
+)
+
+const (
+	stateDir  = "keeper"
+	stateFile = "state.json"
+
+	logRetention = 180 * 24 * time.Hour
+	logMaxBytes  = 256 << 10
+)
+
+// 維護工作的結果。
+const (
+	Idle    = "idle"     // 無待辦
+	Done    = "done"     // 已完成
+	Pending = "pending"  // 有事項待使用者決定
+	NeedsAI = "needs-ai" // 程式無法判斷，等待 AI
+	Failed  = "failed"   // 未完成，下次喚醒重試
+)
+
+var resultText = map[string]string{
+	"": "尚未執行", Idle: "無待辦", Done: "已完成", Pending: "待決", NeedsAI: "待 AI 判斷", Failed: "未完成",
+}
+
+// ResultText 回傳結果的顯示文字，空字串表示尚未執行。
+func ResultText(result string) string { return resultText[result] }
+
+// TaskState 是一項工作在這台設備的執行結果。
+type TaskState struct {
+	LastRun     time.Time `json:"last_run,omitzero"` // 最近一次處理完畢，失敗時不更新
+	Result      string    `json:"result,omitempty"`
+	Error       string    `json:"error,omitempty"`     // 錯誤類別，不含錯誤原文
+	Decisions   int       `json:"decisions,omitempty"` // 待使用者決定的數量
+	AIRequested time.Time `json:"ai_requested,omitzero"`
+}
+
+type state struct {
+	LastWake time.Time            `json:"last_wake,omitzero"`
+	Tasks    map[string]TaskState `json:"tasks"`
+}
+
+func (k *Keeper) statePath(name string) string { return filepath.Join(k.RuntimeRoot, stateDir, name) }
+
+func (k *Keeper) readState() (state, error) {
+	s := state{Tasks: map[string]TaskState{}}
+	data, err := os.ReadFile(k.statePath(stateFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return s, nil
+	}
+	if err != nil {
+		return s, err
+	}
+	if err := json.Unmarshal(data, &s); err != nil || s.Tasks == nil {
+		return s, fmt.Errorf("Keeper 狀態 %s 無法解析，未變更", k.statePath(stateFile))
+	}
+	return s, nil
+}
+
+// updateState 重新讀取後改寫，AI 可在喚醒程序等待期間回報結果。
+func (k *Keeper) updateState(update func(*state) error) error {
+	unlock, err := memory.Lock(k.statePath("state.lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	s, err := k.readState()
+	if err != nil {
+		return err
+	}
+	if err := update(&s); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	return memory.WriteFileAtomic(k.statePath(stateFile), append(data, '\n'))
+}
+
+// Failure 讓執行模組指明錯誤類別，日誌與狀態只記類別。
+type Failure struct {
+	Kind string // offline、auth、storage、timeout
+	Err  error
+}
+
+func (f *Failure) Error() string { return f.Err.Error() }
+func (f *Failure) Unwrap() error { return f.Err }
+
+func errorKind(err error) string {
+	var failure *Failure
+	var path *fs.PathError
+	switch {
+	case err == nil:
+		return ""
+	case errors.As(err, &failure):
+		switch failure.Kind {
+		case "offline", "auth", "storage", "timeout":
+			return failure.Kind
+		}
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timeout"
+	case errors.As(err, &path):
+		return "storage"
+	}
+	return "other"
+}
+
+type logEntry struct {
+	Time   time.Time `json:"time"`
+	Source string    `json:"source"`
+	Event  string    `json:"event"`
+	Result string    `json:"result"`
+	Error  string    `json:"error,omitempty"`
+}
+
+// log 是執行紀錄的唯一寫入入口。event 只能是工作名稱或固定事件名稱。
+func (k *Keeper) log(event, result, kind string) error {
+	dir := filepath.Join(k.RuntimeRoot, "logs")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, "keeper.jsonl")
+	unlock, err := memory.Lock(path + ".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	old, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	now := k.Now().UTC().Truncate(time.Second)
+	line, err := json.Marshal(logEntry{now, "keeper", event, result, kind})
+	if err != nil {
+		return err
+	}
+	var kept []byte
+	for _, l := range bytes.SplitAfter(old, []byte("\n")) {
+		var e logEntry
+		if json.Unmarshal(l, &e) == nil && now.Sub(e.Time) < logRetention {
+			kept = append(kept, l...)
+		}
+	}
+	kept = append(append(kept, line...), '\n')
+	for len(kept) > logMaxBytes {
+		_, kept, _ = bytes.Cut(kept, []byte("\n"))
+	}
+	return memory.WriteFileAtomic(path, kept)
+}
