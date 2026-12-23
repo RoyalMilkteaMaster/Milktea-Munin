@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"flag"
 	"fmt"
@@ -23,11 +24,35 @@ func init() {
 func contextFlags(flags *flag.FlagSet) *memory.Context {
 	c := &memory.Context{Ephemeral: os.Getenv(memory.EphemeralEnv)}
 	c.Dir, _ = os.Getwd() // 取不到時留空，由核心從嚴處理
-	flags.StringVar(&c.AI, "ai", "", "平台，例如 codex、claude")
-	flags.StringVar(&c.Account, "account", "", "平台接入時設定的帳號識別")
-	flags.StringVar(&c.Project, "project", "", "專案識別，確認不屬於任何專案時為 none")
-	flags.StringVar(&c.Environment, "environment", "", "環境識別，例如 wsl")
-	flags.StringVar(&c.Conversation, "conversation", "", "平台提供的對話識別")
+	said := *c
+	inClaude, detected := claudeContext()
+	// 參數順序不固定，每讀到一項就重新合併。
+	merge := func() {
+		*c = said
+		// 從 Claude Code 啟動的其他 AI 會以 --ai 表明身分，使用自己的識別。
+		if inClaude && (said.AI == "" || said.AI == detected.AI) {
+			c.AI, c.Account = detected.AI, detected.Account
+			c.Environment = cmp.Or(said.Environment, detected.Environment)
+			c.Conversation = cmp.Or(said.Conversation, detected.Conversation)
+		}
+	}
+	merge()
+	for _, f := range []struct {
+		name, usage string
+		target      *string
+	}{
+		{"ai", "`平台`，例如 codex、claude", &said.AI},
+		{"account", "平台接入時設定的`帳號識別`。在 Claude Code 內由程式判斷，不採用這個值", &said.Account},
+		{"project", "`專案識別`，確認不屬於任何專案時為 none", &said.Project},
+		{"environment", "`環境識別`，例如 wsl", &said.Environment},
+		{"conversation", "平台提供的`對話識別`", &said.Conversation},
+	} {
+		flags.Func(f.name, f.usage, func(value string) error {
+			*f.target = value
+			merge()
+			return nil
+		})
+	}
 	return c
 }
 

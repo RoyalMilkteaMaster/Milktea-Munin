@@ -39,6 +39,10 @@ func (l *Level) UnmarshalText(text []byte) error {
 // None 表示已確認不屬於任何帳號、專案、AI 或環境。空字串則是無法辨識，會套用該類最嚴的限制。
 const None = "none"
 
+// Unconnected 作為 Account 時，表示平台接入已確認這個帳號尚未接入，不能讀寫記憶內容。
+// 其他模組的設定與狀態不受影響，帳號限制依無法辨識處理。
+const Unconnected = "unconnected"
+
 // EphemeralEnv 是啟動隨拋聊天的平台或啟動設定所提供的環境變數。
 // 未設定表示未提供，0 或 false 表示一般對話，其他值一律視為隨拋。
 const EphemeralEnv = "MUNIN_EPHEMERAL"
@@ -121,6 +125,9 @@ func openAccess(runtimeRoot string, config map[string]json.RawMessage, c Context
 	case strings.TrimSpace(c.Ephemeral) == "":
 		a.Gaps = append(a.Gaps, "環境未提供隨拋標識，無法確認是否為隨拋聊天，依一般對話處理")
 	}
+	if c.Account == Unconnected {
+		a.Gaps = append(a.Gaps, "這個 AI 帳號尚未接入，不能讀寫共同記憶")
+	}
 	for _, d := range c.dimensions() {
 		if d.id == "" && settings.limitOf(d.kind, "") < ReadWrite {
 			a.Gaps = append(a.Gaps, "無法辨識"+d.name+"，已套用這類限制中最嚴的一項")
@@ -132,6 +139,9 @@ func openAccess(runtimeRoot string, config map[string]json.RawMessage, c Context
 type dimension struct{ kind, name, id string }
 
 func (c Context) dimensions() []dimension {
+	if c.Account == Unconnected {
+		c.Account = ""
+	}
 	return []dimension{
 		{"ai", " AI", c.AI}, {"account", "帳號", c.Account},
 		{"project", "專案", c.Project}, {"environment", "環境", c.Environment},
@@ -214,6 +224,9 @@ func (a *Access) Check(op Operation, r Resource) error {
 	need := ReadWrite
 	if op == Read {
 		need = ReadOnly
+	}
+	if a.context.Account == Unconnected && r.Path != LocalState && r.Path != settingsFile {
+		return &Restricted{"這個 AI 帳號尚未接入 Munin，須由使用者本人安裝接入"}
 	}
 	if a.Level < need {
 		return &Restricted{"目前對話的授權不允許這項操作"}
