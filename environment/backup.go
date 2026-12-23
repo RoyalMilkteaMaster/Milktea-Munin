@@ -1,0 +1,522 @@
+package environment
+
+import (
+	"bytes"
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+
+	"go.yaml.in/yaml/v3"
+
+	"milktea-munin/memory"
+)
+
+const settingsKey = "environment"
+
+// Options 是一次環境備份的輸入。
+type Options struct {
+	Location      memory.InitOptions
+	Now           time.Time
+	Scan          func() Inventory
+	Mode, Profile string // 空字串表示沿用
+	UserList      []byte // 本人清單，nil 表示未提供
+	Decisions     []byte // 使用者已確認的決定，nil 表示只盤點比對
+}
+
+// 待決原因。
+const (
+	NewItem        = "new"         // 尚未分類
+	NewEnvironment = "environment" // 已確認的需求出現在未列入的環境
+	RemovedItem    = "removed"     // 上次基準有、這次沒有
+	ChangedValue   = "changed"     // 設定值與需求不同
+	Unrecognized   = "user"        // 本人清單中無法對應到盤點結果
+)
+
+// Pending 是需要使用者決定的一項，Item 是建議內容。
+type Pending struct {
+	Reason       string
+	Item         Requirement
+	Environments []string
+	Versions     []string
+	Similar      []string // 可能是改名、合併、重複或替代，需要判斷
+
+	items []Item // 相關的本機項目，現況與基準
+}
+
+// Report 只記錄實際偵測與完成的狀態。
+type Report struct {
+	Saved        bool
+	DataRoot     string
+	Written      []string // 本次改寫的可攜需求檔案
+	Settings     Settings
+	Previous     time.Time // 上次基準時間，零值表示首次
+	Pending      []Pending
+	Updated      []string // 版本有變的項目
+	Missing      []Requirement
+	Unjudged     []string // 來源本次無法盤點，不能判斷是否已移除
+	Sources      []SourceStatus
+	Requirements []Requirement
+}
+
+type baseline struct {
+	RecordedAt time.Time      `json:"recorded_at"`
+	Items      []Item         `json:"items"`
+	Sources    []SourceStatus `json:"sources"`
+}
+
+// Backup 盤點並比對。有待決項目且未提供決定時，不變更任何資料。
+func Backup(o Options) (*Report, error) {
+	dataRoot, err := memory.LocateDataRoot(o.Location)
+	if err != nil {
+		return nil, err
+	}
+	runtimeRoot := o.Location.RuntimeRoot
+	var saved Settings
+	if err := memory.LocalSetting(runtimeRoot, settingsKey, &saved); err != nil {
+		return nil, err
+	}
+	settings, l, err := chooseLists(dataRoot, saved, o.Mode, o.Profile)
+	if err != nil {
+		return nil, err
+	}
+	baselinePath := filepath.Join(runtimeRoot, "environment", "baseline.json")
+	previous, err := readBaseline(baselinePath)
+	if err != nil {
+		return nil, err
+	}
+	userList, err := parseUserList(o.UserList)
+	if err != nil {
+		return nil, err
+	}
+	inventory := o.Scan()
+	if !slices.ContainsFunc(inventory.Sources, func(s SourceStatus) bool { return s.Status == Scanned }) {
+		return nil, errors.New("沒有任何來源可以盤點")
+	}
+
+	report := &Report{DataRoot: dataRoot, Settings: settings, Previous: previous.RecordedAt, Sources: inventory.Sources}
+	c := comparison{inventory: inventory, previous: previous, userList: userList}
+	c.run(l.effective(settings.Mode))
+	if o.Decisions != nil {
+		kept, err := decide(l, settings, c.pending, o.Decisions)
+		if err != nil {
+			return nil, err
+		}
+		c.kept = kept
+		c.run(l.effective(settings.Mode))
+	}
+	report.Pending, report.Updated, report.Missing, report.Unjudged = c.pending, c.updated, c.missing, c.unjudged
+	report.Requirements = l.effective(settings.Mode)
+	if len(c.pending) > 0 && o.Decisions == nil {
+		return report, nil
+	}
+
+	// 先確認本機狀態可寫，再改動可攜需求，最後才更新基準，中斷後重跑會重新比對。
+	if err := os.MkdirAll(filepath.Dir(baselinePath), 0o700); err != nil {
+		return nil, err
+	}
+	for _, d := range []*document{l.common, l.profile} {
+		if err := d.save(); err != nil {
+			return nil, err
+		}
+		if d.changed {
+			report.Written = append(report.Written, d.path)
+		}
+	}
+	if _, err := os.Stat(dataRoot); err == nil {
+		if err := memory.AttachDataRoot(runtimeRoot, dataRoot); err != nil {
+			return nil, err
+		}
+	}
+	if saved != settings {
+		if err := memory.SaveLocalSettings(runtimeRoot, map[string]any{settingsKey: settings}); err != nil {
+			return nil, err
+		}
+	}
+	data, err := json.MarshalIndent(baseline{o.Now, c.newBaseline(), inventory.Sources}, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err := writeFile(baselinePath, append(data, '\n')); err != nil {
+		return nil, err
+	}
+	report.Saved = true
+	return report, nil
+}
+
+func readBaseline(path string) (b baseline, err error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return b, nil
+	}
+	if err != nil {
+		return b, err
+	}
+	if err := json.Unmarshal(data, &b); err != nil {
+		return b, fmt.Errorf("本機基準 %s 無法解析，未變更：%w", path, err)
+	}
+	return b, nil
+}
+
+// chooseLists 決定這台電腦使用的清單與模式。
+func chooseLists(dataRoot string, saved Settings, mode, profile string) (Settings, lists, error) {
+	want := Settings{cmp.Or(mode, saved.Mode, Layered), cmp.Or(profile, saved.Profile)}
+	fail := func(err error) (Settings, lists, error) { return want, lists{}, err }
+	if !slices.Contains([]string{Layered, Single, Independent}, want.Mode) {
+		return fail(fmt.Errorf("清單模式只能是 %s、%s 或 %s：%q", Layered, Single, Independent, want.Mode))
+	}
+	if want.Mode == Single {
+		if profile != "" {
+			return fail(errors.New("單一共用清單不使用個別清單名稱"))
+		}
+		want.Profile = ""
+	}
+	l, err := loadLists(dataRoot, want.Profile)
+	if err != nil || want.Mode == Single {
+		return want, l, err
+	}
+	if want.Mode == Independent && want.Profile == "" {
+		return fail(&memory.NeedsConfirmation{Question: "完全獨立的清單需要名稱。請以 --profile 指定這台電腦要用的清單名稱，名稱會隨可攜需求同步。"})
+	}
+
+	exists, fileMode := l.profile.raw != nil, l.mode(want.Mode)
+	switch {
+	case exists && fileMode == want.Mode:
+		return want, l, nil
+	case exists && mode == "":
+		want.Mode = fileMode
+		return want, l, nil
+	case exists && (saved.Mode != fileMode || saved.Profile != want.Profile):
+		return fail(&memory.NeedsConfirmation{Question: fmt.Sprintf(
+			"個別清單 %s 已存在，模式是 %s，可能由其他電腦使用。請省略 --mode 沿用，或以 --profile 改用其他名稱。", want.Profile, fileMode)})
+	}
+	if want.Mode == Layered {
+		if exists {
+			l.profile.setBase("common")
+		}
+		return want, l, nil
+	}
+	// 改為獨立時帶入目前生效的需求，避免遺漏原本來自共用清單的項目。
+	l.profile.setBase("none")
+	if saved.Mode != "" {
+		current, err := Load(dataRoot, saved)
+		if err != nil {
+			return fail(err)
+		}
+		for _, r := range current {
+			if err := l.profile.set(r); err != nil {
+				return fail(err)
+			}
+		}
+	}
+	return want, l, nil
+}
+
+func strictYAML(data []byte, value any, name string) error {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(value); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%s格式錯誤：%w", name, err)
+	}
+	return nil
+}
+
+func parseUserList(data []byte) ([]Requirement, error) {
+	var file struct{ Items []Requirement }
+	if err := strictYAML(data, &file, "本人清單"); err != nil {
+		return nil, err
+	}
+	for _, r := range file.Items {
+		if r.Name == "" && r.ID == "" {
+			return nil, errors.New("本人清單的每一項都需要 name 或 id")
+		}
+	}
+	return file.Items, nil
+}
+
+// comparison 把盤點結果與需求、上次基準比對。
+type comparison struct {
+	inventory Inventory
+	previous  baseline
+	userList  []Requirement
+	kept      map[string]bool // 使用者決定維持需求不變的待決項目
+
+	pending  []Pending
+	updated  []string
+	missing  []Requirement
+	unjudged []string
+}
+
+func (c *comparison) run(requirements []Requirement) {
+	c.pending, c.updated, c.missing, c.unjudged = nil, nil, nil, nil
+	for _, item := range distinct(c.inventory.Items) {
+		old := findItem(c.previous.Items, item)
+		if old != nil && old.Version != item.Version {
+			c.updated = append(c.updated, fmt.Sprintf("%s（%s）%s → %s", item.ID, item.Environment, cmp.Or(old.Version, "不明"), cmp.Or(item.Version, "不明")))
+		}
+		covered, elsewhere := lookup(requirements, item)
+		switch {
+		case covered != nil:
+			if covered.Wanted() && covered.ID == item.ID && covered.Value != item.Value && (old == nil || old.Value != item.Value) {
+				suggestion := *covered
+				suggestion.Value = item.Value
+				c.add(ChangedValue, suggestion, item)
+			}
+		case elsewhere != nil:
+			if old == nil {
+				suggestion := *elsewhere
+				suggestion.Environments = append(slices.Clone(elsewhere.Environments), item.Environment)
+				c.add(NewEnvironment, suggestion, item)
+			}
+		default:
+			c.add(NewItem, Requirement{ID: item.ID, Name: item.Name, Kind: item.Kind, Source: item.Source, Value: item.Value}, item)
+		}
+	}
+	for _, r := range requirements {
+		if r.Wanted() {
+			c.checkInstalled(r)
+		}
+	}
+	c.mergeUserList(requirements)
+	c.pending = slices.DeleteFunc(c.pending, func(p Pending) bool { return c.kept[p.Reason+" "+p.Item.ID] })
+	c.findSimilar(requirements)
+}
+
+func (c *comparison) add(reason string, suggestion Requirement, item Item) {
+	i := slices.IndexFunc(c.pending, func(p Pending) bool { return p.Reason == reason && p.Item.ID == suggestion.ID })
+	if i < 0 {
+		c.pending = append(c.pending, Pending{Reason: reason, Item: suggestion})
+		i = len(c.pending) - 1
+	}
+	p := &c.pending[i]
+	p.items = append(p.items, item)
+	p.Environments = append(p.Environments, item.Environment)
+	if item.Version != "" && !slices.Contains(p.Versions, item.Version) {
+		p.Versions = append(p.Versions, item.Version)
+	}
+	switch reason {
+	case NewItem:
+		p.Item.Environments = slices.Clone(p.Environments)
+	case NewEnvironment:
+		if !slices.Contains(p.Item.Environments, item.Environment) {
+			p.Item.Environments = append(p.Item.Environments, item.Environment)
+		}
+	}
+}
+
+// checkInstalled 分辨「曾在這台電腦、現在沒有」與「從未在這台電腦」。
+func (c *comparison) checkInstalled(r Requirement) {
+	var scanned []string
+	for _, s := range c.inventory.Sources {
+		if r.AppliesTo(s.Environment) && !slices.Contains(scanned, s.Environment) {
+			scanned = append(scanned, s.Environment)
+		}
+	}
+	missing := false
+	for _, env := range scanned {
+		here := func(i Item) bool { return i.Environment == env && matches(r, i) }
+		if slices.ContainsFunc(c.inventory.Items, here) {
+			continue
+		}
+		i := slices.IndexFunc(c.previous.Items, here)
+		switch {
+		case i < 0:
+			missing = true
+		case !c.scanned(c.previous.Items[i]):
+			c.unjudged = append(c.unjudged, fmt.Sprintf("%s（%s）", r.ID, env))
+		default:
+			c.add(RemovedItem, r, c.previous.Items[i])
+		}
+	}
+	if missing {
+		c.missing = append(c.missing, r)
+	}
+}
+
+func (c *comparison) scanned(item Item) bool {
+	return slices.ContainsFunc(c.inventory.Sources, func(s SourceStatus) bool {
+		return s.Environment == item.Environment && s.Source == sourceOf(item.ID) && s.Status == Scanned
+	})
+}
+
+func (c *comparison) mergeUserList(requirements []Requirement) {
+	for _, wanted := range c.userList {
+		same := func(r Requirement) bool {
+			if wanted.ID != "" {
+				return slices.Contains(r.refs(), wanted.ID)
+			}
+			return normalize(r.Name) == normalize(wanted.Name) || sameTool(r.ID, wanted.Name)
+		}
+		if slices.ContainsFunc(requirements, same) {
+			continue
+		}
+		var found []*Pending
+		for i := range c.pending {
+			if same(c.pending[i].Item) {
+				found = append(found, &c.pending[i])
+			}
+		}
+		if len(found) == 1 {
+			item := &found[0].Item
+			item.Name = cmp.Or(wanted.Name, item.Name)
+			item.Kind = cmp.Or(wanted.Kind, item.Kind)
+			item.Purpose = cmp.Or(wanted.Purpose, item.Purpose)
+			item.Source = cmp.Or(wanted.Source, item.Source)
+			item.Category = cmp.Or(wanted.Category, item.Category)
+			item.Version = cmp.Or(wanted.Version, item.Version)
+			item.Recommended = wanted.Recommended || item.Recommended
+			continue
+		}
+		p := Pending{Reason: Unrecognized, Item: wanted, Environments: wanted.Environments}
+		p.Item.ID = cmp.Or(wanted.ID, "user:"+wanted.Name)
+		for _, f := range found {
+			p.Similar = append(p.Similar, f.Item.ID)
+		}
+		c.pending = append(c.pending, p)
+	}
+}
+
+// findSimilar 只標出可能相關的項目，是否為改名、合併或替代由 AI 協助判斷、使用者決定。
+func (c *comparison) findSimilar(requirements []Requirement) {
+	for i := range c.pending {
+		p := &c.pending[i]
+		consider := func(id, name string, loose bool) {
+			if id == p.Item.ID || slices.Contains(p.Similar, id) {
+				return
+			}
+			a, b := normalize(p.Item.Name), normalize(name)
+			related := a != "" && a == b || sameTool(id, p.Item.Name) || sameTool(p.Item.ID, name)
+			if loose && min(len(a), len(b)) >= 3 {
+				related = related || strings.Contains(a, b) || strings.Contains(b, a)
+			}
+			if related {
+				p.Similar = append(p.Similar, id)
+			}
+		}
+		for _, other := range c.pending {
+			// 移除與新增同時出現時最可能是改名，放寬比對。
+			loose := p.Reason == Unrecognized || other.Reason == Unrecognized || (p.Reason == RemovedItem) != (other.Reason == RemovedItem)
+			consider(other.Item.ID, other.Item.Name, loose)
+		}
+		for _, r := range requirements {
+			if r.Category != Ignored {
+				consider(r.ID, r.Name, p.Reason == Unrecognized)
+			}
+		}
+	}
+}
+
+// newBaseline 只納入已處理的變動，未決項目維持原狀，下次會再提出。
+func (c *comparison) newBaseline() []Item {
+	items := distinct(c.inventory.Items)
+	for _, old := range c.previous.Items {
+		if !c.scanned(old) && findItem(items, old) == nil {
+			items = append(items, old)
+		}
+	}
+	for _, p := range c.pending {
+		for _, item := range p.items {
+			items = slices.DeleteFunc(items, func(i Item) bool { return i.ID == item.ID && i.Environment == item.Environment })
+			if old := findItem(c.previous.Items, item); old != nil {
+				items = append(items, *old)
+			}
+		}
+	}
+	return items
+}
+
+// lookup 找出涵蓋這個項目的需求。elsewhere 是同一項目但未列入此環境的需求。
+func lookup(requirements []Requirement, item Item) (covered, elsewhere *Requirement) {
+	for i := range requirements {
+		r := &requirements[i]
+		switch {
+		case !matches(*r, item):
+		case r.AppliesTo(item.Environment) || r.Category == Ignored:
+			return r, nil
+		default:
+			elsewhere = r
+		}
+	}
+	return nil, elsewhere
+}
+
+func matches(r Requirement, item Item) bool {
+	for _, ref := range r.refs() {
+		if ref == item.ID || r.AppliesTo(item.Environment) && generic(item) && sameTool(ref, item.Name) {
+			return true
+		}
+	}
+	return false
+}
+
+// distinct 去除重複，並略過套件管理器已回報的同一工具。
+func distinct(items []Item) []Item {
+	var result []Item
+	for _, item := range items {
+		if findItem(result, item) == nil && !(generic(item) && slices.ContainsFunc(items, func(o Item) bool {
+			return !generic(o) && o.Environment == item.Environment && sameTool(o.ID, item.Name)
+		})) {
+			result = append(result, item)
+		}
+	}
+	return result
+}
+
+// generic 是只知道名稱、不知道安裝來源的盤點方式。
+func generic(item Item) bool {
+	return slices.Contains([]string{"windows-app", "appx", "command"}, sourceOf(item.ID))
+}
+
+func findItem(items []Item, like Item) *Item {
+	i := slices.IndexFunc(items, func(i Item) bool { return i.ID == like.ID && i.Environment == like.Environment })
+	if i < 0 {
+		return nil
+	}
+	return &items[i]
+}
+
+func sourceOf(id string) string {
+	source, _, _ := strings.Cut(id, ":")
+	return source
+}
+
+var parenthesised = regexp.MustCompile(`\([^)]*\)`)
+
+func normalize(name string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '+' || r == '#' { // 保留 C、C++、C# 的差別
+			return unicode.ToLower(r)
+		}
+		return -1
+	}, parenthesised.ReplaceAllString(name, ""))
+}
+
+// sameTool 判斷套件識別（例如 winget:Google.Chrome）與顯示名稱是否為同一工具。
+func sameTool(ref, name string) bool {
+	source, id, ok := strings.Cut(ref, ":")
+	target := normalize(name)
+	if !ok || target == "" || !slices.Contains(installable, source) {
+		return false
+	}
+	parts := strings.FieldsFunc(id, func(r rune) bool { return strings.ContainsRune("./@", r) })
+	for i := range parts {
+		joined := ""
+		for j := i; j < len(parts); j++ {
+			joined += normalize(parts[j])
+			// 多段識別的第一段是發行者，單獨相同不算。
+			if joined == target && !(i == 0 && j == 0 && len(parts) > 1) {
+				return true
+			}
+		}
+	}
+	return false
+}

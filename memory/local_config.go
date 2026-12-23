@@ -58,8 +58,47 @@ func connect(runtimeRoot, dataRoot string) error {
 	if string(config[keyDataRoot]) == string(location) && string(config[keyMemoryEnabled]) == "true" {
 		return nil
 	}
-	config[keyDataRoot] = location
-	config[keyMemoryEnabled] = json.RawMessage("true")
+	return SaveLocalSettings(runtimeRoot, map[string]any{keyDataRoot: dataRoot, keyMemoryEnabled: true})
+}
+
+// LocateDataRoot 依 Init 的歸屬規則決定記憶庫位置，不變更任何資料。
+func LocateDataRoot(o InitOptions) (string, error) {
+	root, _, err := chooseDataRoot(o)
+	return root, err
+}
+
+// AttachDataRoot 記錄記憶庫位置，不啟用 Memory，也不建立記憶根文件。
+func AttachDataRoot(runtimeRoot, dataRoot string) error {
+	connected, err := ConnectedDataRoot(runtimeRoot)
+	if err != nil || connected == dataRoot {
+		return err
+	}
+	return SaveLocalSettings(runtimeRoot, map[string]any{keyDataRoot: dataRoot})
+}
+
+// LocalSetting 把 config.json 中指定的鍵讀入 value，沒有該鍵時不變更 value。
+func LocalSetting(runtimeRoot, key string, value any) error {
+	config, err := readConfig(runtimeRoot)
+	if err != nil || config[key] == nil {
+		return err
+	}
+	if err := json.Unmarshal(config[key], value); err != nil {
+		return fmt.Errorf("本機設定的 %s 無效：%w", key, err)
+	}
+	return nil
+}
+
+// SaveLocalSettings 更新 config.json 中指定的鍵，保留其他模組的設定。
+func SaveLocalSettings(runtimeRoot string, values map[string]any) error {
+	config, err := readConfig(runtimeRoot)
+	if err != nil {
+		return err
+	}
+	for key, value := range values {
+		if config[key], err = json.Marshal(value); err != nil {
+			return err
+		}
+	}
 	data, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
 		return err
