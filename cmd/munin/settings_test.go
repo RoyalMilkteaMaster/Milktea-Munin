@@ -1,0 +1,423 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"milktea-munin/keeper"
+)
+
+// fakeSchedule 記錄排程項目，不碰系統排程。
+type fakeSchedule struct {
+	noScheduler
+	installed bool
+}
+
+func (f *fakeSchedule) Install(keeper.Entry) error     { f.installed = true; return nil }
+func (f *fakeSchedule) Remove(string) error            { f.installed = false; return nil }
+func (f *fakeSchedule) Installed(string) (bool, error) { return f.installed, nil }
+
+// settingsUser 建立隔離的使用者，排程以替代品取代。
+func settingsUser(t *testing.T) (home string, schedule *fakeSchedule) {
+	t.Helper()
+	home, schedule = newUser(t), &fakeSchedule{}
+	t.Setenv("MUNIN_EPHEMERAL", "0")
+	t.Chdir(home)
+	original := keeperSchedulers
+	keeperSchedulers = func() []keeper.Scheduler { return []keeper.Scheduler{schedule} }
+	t.Cleanup(func() { keeperSchedulers = original })
+	return home, schedule
+}
+
+func settings(t *testing.T, wantCode int, args ...string) string {
+	t.Helper()
+	return munin(t, wantCode, append([]string{"settings"}, args...)...)
+}
+
+func set(pairs ...string) (args []string) {
+	for _, pair := range pairs {
+		args = append(args, "--set", pair)
+	}
+	return args
+}
+
+func wantMissing(t *testing.T, out string, parts ...string) {
+	t.Helper()
+	for _, part := range parts {
+		if strings.Contains(out, part) {
+			t.Errorf("輸出不應包含 %q：\n%s", part, out)
+		}
+	}
+}
+
+func readFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// taskState 直接寫入 Keeper 狀態檔，模擬先前喚醒的結果。
+func taskState(t *testing.T, home, tasks string) {
+	t.Helper()
+	write(t, filepath.Join(home, ".munin", "keeper", "state.json"), `{"last_wake":"2026-01-05T09:00:00Z","tasks":{`+tasks+`}}`)
+}
+
+func provideJob(t *testing.T, name string) {
+	t.Helper()
+	keeperJobs[name] = keeper.Job{
+		Check: func(context.Context) (bool, error) { return false, nil },
+		Run:   func(context.Context) (keeper.Outcome, error) { return keeper.Outcome{}, nil },
+	}
+	t.Cleanup(func() { delete(keeperJobs, name) })
+}
+
+func TestSettingsShowEveryArea(t *testing.T) {
+	_, schedule := settingsUser(t)
+	memoryInit(t, exitOK)
+	out := settings(t, exitOK)
+	wantContains(t, out, "memory_sources = both（產品預設）", "write_strategy = mixed", "write_density = minimal", "history_import = index",
+		"conflict_handling = evidence", "forget_action = forget", "sync_storage = git", "sync_content = standard", "sync_timing = auto",
+		"notify_mode = important", "隨拋聊天：read-only", "尚未使用環境備份", "Keeper：未啟用", "update.mode = confirm",
+		"功能尚未提供", "本機保存：記憶庫可寫入", "遠端同步：純本機，未跨設備同步", "維護工作：Keeper 未啟用", "不檢查更新", "待處理：無")
+	wantMissing(t, out, "已同步", "已完成")
+	if schedule.installed {
+		t.Error("查看設定不應建立排程")
+	}
+
+	// 功能登記後不再標示尚未提供。
+	provideJob(t, "history-index")
+	before := strings.Count(out, "功能尚未提供")
+	if after := strings.Count(settings(t, exitOK), "功能尚未提供"); after != before-1 {
+		t.Errorf("登記 history-index 後尚未提供的數量為 %d，原本 %d", after, before)
+	}
+}
+
+// 每項設定套用後重讀一致，且不啟用其他功能。
+func TestSettingsApplyAndReadBack(t *testing.T) {
+	home, schedule := settingsUser(t)
+	settings(t, exitOK, set("notify_mode=quiet", "keeper.frequency=active", "update.mode=manual")...)
+	config := readFile(t, filepath.Join(home, ".munin", "config.json"))
+	wantContains(t, config, `"notify_mode": "quiet"`, `"frequency": "active"`, `"mode": "manual"`)
+	wantMissing(t, config, "memory_enabled", "data_root", `"environment"`, `"enabled": true`)
+	if _, err := os.Stat(filepath.Join(home, "agents-memory")); err == nil || schedule.installed {
+		t.Error("修改設定不應建立記憶庫或排程")
+	}
+
+	memoryInit(t, exitOK)
+	pairs := []string{"memory_sources=daily", "write_strategy=manual", "write_density=balanced", "history_import=off", "conflict_handling=ask",
+		"forget_action=archive", "sync_storage=local", "sync_content=memory-only", "sync_timing=manual", "notify_mode=instant",
+		"keeper.sync=3h", "keeper.tasks=tool-inventory, git-sync", "update.auto_allow=minor"}
+	out := settings(t, exitOK, set(pairs...)...)
+	shown := settings(t, exitOK)
+	for _, pair := range pairs {
+		key, value, _ := strings.Cut(pair, "=")
+		wantContains(t, strings.ReplaceAll(out, ",", ", "), key+" = "+value)
+		if !strings.HasPrefix(key, "keeper.") && key != "notify_mode" {
+			wantContains(t, shown, key+" = "+value)
+		}
+	}
+	wantContains(t, shown, "全域設定", "Keeper：未啟用")
+	wantContains(t, readFile(t, filepath.Join(home, "agents-memory", "settings.json")), `"write_density": "balanced"`)
+	wantContains(t, readFile(t, filepath.Join(home, ".munin", "config.json")), `"frequency": "active"`, `"mode": "manual"`)
+
+	// 本機值優先於全域值，如實說明目前採用哪一層。先前的本機 quiet 仍有效。
+	wantContains(t, out, "已保存於全域設定，目前對話採用優先的本機設定")
+	wantContains(t, settings(t, exitOK, append(set("notify_mode="), "--layer", "local")...), "notify_mode = instant（全域設定）")
+
+	// 專案設定只影響該專案。
+	settings(t, exitOK, append(set("write_density=full"), "--layer", "project", "--project", "p-a")...)
+	wantContains(t, settings(t, exitOK, "--project", "p-a"), "write_density = full（專案設定）")
+	wantContains(t, settings(t, exitOK, "--project", "p-b"), "write_density = balanced（全域設定）")
+}
+
+func TestSettingsRejectedWithoutChanges(t *testing.T) {
+	home, _ := settingsUser(t)
+	memoryInit(t, exitOK)
+	settings(t, exitOK, set("notify_mode=important")...)
+	before := snapshot(t, home)
+	for _, args := range [][]string{
+		set("unknown=1"), set("write_density"), set("write_density=huge"), set("keeper=maybe"), set("keeper.manager=d-0000000000000000"),
+		set("write_density=full", "write_density=minimal"), set("write_density=full", "unknown=1"), {"--confirm"}, {"--layer", "local"}, {"extra"},
+		append(set("write_density=full"), "--layer", "default"), append(set("sync_content=memory-only"), "--layer", "project", "--project", "p-a"),
+	} {
+		settings(t, exitUsage, args...)
+	}
+	// 擴大同步與分析範圍，或更換執行檔來源，須由本人確認。
+	for _, pair := range []string{"sync_content=with-history", "history_import=full", "update.source=https://example.invalid/munin"} {
+		wantContains(t, settings(t, exitNeedsConfirm, set("write_density=full", pair)...), "尚未變更任何設定", "--confirm")
+	}
+	settings(t, exitFailed, set("environment.mode=single")...)
+	wantSame(t, before, snapshot(t, home))
+	settings(t, exitOK, append(set("sync_content=with-history"), "--confirm")...)
+	settings(t, exitOK, set("sync_content=with-history")...) // 重複套用不必再確認
+	settings(t, exitOK, set("sync_content=memory-only")...)
+	settings(t, exitNeedsConfirm, set("sync_content=")...)
+	settings(t, exitOK, set("sync_storage=git")...) // 與預設相同
+	settings(t, exitOK, set("sync_storage=local")...)
+	settings(t, exitNeedsConfirm, set("sync_storage=git")...) // 會恢復同步
+	settings(t, exitNeedsConfirm, set("sync_storage=")...)
+
+	settings(t, exitFailed, append(set("update.source=http://example.invalid"), "--confirm")...)
+	out := settings(t, exitFailed, set("keeper.frequency=hourly", "update.mode=manual", "write_density=full")...)
+	wantContains(t, out, "未完成：keeper.frequency", "另有 2 項尚未處理")
+	wantContains(t, settings(t, exitOK), "write_density = minimal", "update.mode = confirm", "keeper.frequency = balanced")
+
+	// 唯讀的對話不能改寫偏好。
+	t.Setenv("MUNIN_EPHEMERAL", "1")
+	wantContains(t, settings(t, exitFailed, set("write_density=full")...), "受限")
+}
+
+func TestSettingsControlKeeper(t *testing.T) {
+	home, schedule := settingsUser(t)
+	memoryInit(t, exitOK)
+	out := settings(t, exitOK, set("keeper=on")...)
+	wantContains(t, out, "keeper = on")
+	if !schedule.installed {
+		t.Fatal("啟用後沒有排程")
+	}
+	wantContains(t, settings(t, exitOK), "Keeper：已啟用，排程 orca（已登記），頻率 balanced", "沒有排入的工作")
+	settings(t, exitOK, set("keeper.manager=this")...)
+	settings(t, exitOK, set("keeper.manager=this")...)
+
+	// 取代既有的管理電腦前先確認。
+	manager := filepath.Join(home, "agents-memory", "keeper.json")
+	write(t, manager, `{"manager":"d-0123456789abcdef"}`)
+	wantContains(t, settings(t, exitNeedsConfirm, set("keeper.manager=this", "keeper=off")...), "d-0123456789abcdef", "尚未變更任何設定")
+	wantContains(t, readFile(t, manager), "d-0123456789abcdef")
+	wantContains(t, settings(t, exitOK), "keeper.manager = d-0123456789abcdef")
+	if !schedule.installed {
+		t.Error("確認前不應停用 Keeper")
+	}
+	wantContains(t, settings(t, exitOK, append(set("keeper.manager=this"), "--confirm")...), "keeper.manager = this")
+	wantMissing(t, readFile(t, manager), "d-0123456789abcdef")
+
+	settings(t, exitOK, set("keeper=off")...)
+	if schedule.installed {
+		t.Error("停用後仍有排程")
+	}
+}
+
+func TestSettingsChangeEnvironmentMode(t *testing.T) {
+	m := newMachine(t, apt("ripgrep", "14"))
+	settingsSchedulers := keeperSchedulers
+	keeperSchedulers = func() []keeper.Scheduler { return nil }
+	t.Cleanup(func() { keeperSchedulers = settingsSchedulers })
+	m.apply(exitOK, "items:\n  - {id: 'apt:ripgrep', purpose: 搜尋, category: required}\n")
+	common := m.read("agents-memory", "environment", "common", "requirements.yaml")
+	wantContains(t, settings(t, exitNeedsConfirm, set("environment.mode=independent", "notify_mode=quiet")...), "名稱", "environment.profile", "另有 1 項尚未處理")
+	wantContains(t, settings(t, exitOK, set("environment.mode=independent", "environment.profile=laptop")...), "environment.mode = independent")
+	wantContains(t, settings(t, exitOK), "environment.profile = laptop", "Memory：未啟用", "notify_mode = important")
+	wantContains(t, m.read("agents-memory", "environment", "profiles", "laptop.yaml"), "apt:ripgrep")
+	if m.read("agents-memory", "environment", "common", "requirements.yaml") != common {
+		t.Error("改為獨立清單不應改動共用需求")
+	}
+}
+
+// 本機、遠端、更新與無待辦各自顯示，不合併成完成。
+func TestHealthKeepsEachResultApart(t *testing.T) {
+	home, _ := settingsUser(t)
+	memoryInit(t, exitOK)
+	library := filepath.Join(home, "agents-memory")
+	gitIn(t, library, "init", "-q")
+	gitIn(t, library, "remote", "add", "origin", filepath.Join(home, "synthetic.git"))
+	for _, name := range []string{"git-sync", "tool-inventory", "orca-config-check"} {
+		provideJob(t, name)
+	}
+	settings(t, exitOK, set("keeper=on")...)
+
+	idle := `{"last_run":"2026-01-05T09:00:00Z","result":"idle"}`
+	taskState(t, home, `"git-sync":`+idle+`,"tool-inventory":`+idle+`,"orca-config-check":`+idle)
+	out := settings(t, exitOK)
+	wantContains(t, out, "本次未執行同步，無法確認是否最新", "維護工作：無待辦 3 項", "待處理：無")
+	if told := munin(t, exitOK, "notices"); told != "" {
+		t.Errorf("無待辦時不應通知：%s", told)
+	}
+
+	taskState(t, home, `"git-sync":{"result":"failed","error":"offline"},"tool-inventory":{"result":"failed","error":"storage"},"orca-config-check":`+idle)
+	write(t, filepath.Join(home, ".munin", "update", "state.json"),
+		`{"checked_at":"2026-01-05T09:00:00Z","current":"dev","latest":"v1.1.0","result":"restored"}`)
+	out = settings(t, exitOK)
+	wantContains(t, out, "本機保存：記憶庫可寫入", "最近一次補同步：未完成（offline），本機內容仍保留", "維護工作：未完成 2 項、無待辦 1 項",
+		"遠端：尚未同步（offline）", "本機：tool-inventory 無法儲存", "版本：更新失敗，已恢復 dev")
+	wantMissing(t, out, "已完成", "待處理：無")
+}
+
+func TestLibraryFailureIsNeverHealthy(t *testing.T) {
+	home, _ := settingsUser(t)
+	memoryInit(t, exitOK)
+	library := filepath.Join(home, "agents-memory")
+	if err := os.Rename(library, library+"-moved"); err != nil {
+		t.Fatal(err)
+	}
+	wantContains(t, settings(t, exitOK), "本機保存：記憶庫目前無法寫入", "遠端同步：無法確認")
+	wantContains(t, munin(t, exitOK, "notices"), "本機：記憶庫目前無法寫入")
+	settings(t, exitFailed, set("write_density=full")...)
+	if _, err := os.Stat(library); err == nil {
+		t.Error("不應另建記憶庫")
+	}
+
+	write(t, filepath.Join(home, ".munin", "config.json"), "損壞")
+	wantContains(t, settings(t, exitFailed), "無法讀取", "本機保存：無法確認", "維護工作：無法確認")
+	settings(t, exitFailed, set("notify_mode=quiet")...)
+	if got := readFile(t, filepath.Join(home, ".munin", "config.json")); got != "損壞" {
+		t.Errorf("損壞的設定被覆寫：%s", got)
+	}
+}
+
+// 預設集中待決與失敗，安靜只留重大風險，即時另含例行成功。相同狀態只告知一次。
+func TestNoticeModes(t *testing.T) {
+	home, _ := settingsUser(t)
+	memoryInit(t, exitOK)
+	for _, name := range []string{"skills-update-check", "tool-inventory", "orca-config-check", "progress-summary"} {
+		provideJob(t, name)
+	}
+	settings(t, exitOK, set("keeper=on")...)
+	tasks := func(decisions int) {
+		taskState(t, home, fmt.Sprintf(`"tool-inventory":{"last_run":"2026-01-05T09:00:00Z","result":"pending","decisions":%d},
+			"orca-config-check":{"last_run":"2026-01-05T09:00:00Z","result":"done"},
+			"skills-update-check":{"result":"failed","error":"offline"},"progress-summary":{"result":"failed","error":"storage"}`, decisions))
+	}
+	tasks(2)
+	risk, failure, pending, success := "progress-summary 無法儲存", "skills-update-check 未完成（offline）", "待決：tool-inventory 2 項", "orca-config-check 已完成"
+	reset := func(mode string) {
+		os.Remove(filepath.Join(home, ".munin", "notices.json"))
+		settings(t, exitOK, set("notify_mode="+mode)...)
+	}
+
+	reset("quiet")
+	out := munin(t, exitOK, "notices")
+	wantContains(t, out, risk)
+	wantMissing(t, out, failure, pending, success)
+	wantContains(t, munin(t, exitOK, "keeper-status"), "通知模式：安靜")
+
+	reset("instant")
+	wantContains(t, munin(t, exitOK, "notices"), risk, failure, pending, success)
+
+	reset("important")
+	out = munin(t, exitOK, "notices")
+	wantContains(t, out, risk, failure, pending)
+	wantMissing(t, out, success)
+	quiet := func(what string) {
+		t.Helper()
+		if out := munin(t, exitOK, "notices"); out != "" {
+			t.Errorf("%s 不應重複通知：%s", what, out)
+		}
+	}
+	quiet("相同狀態")
+	tasks(1)
+	quiet("待決減少")
+	tasks(3)
+	out = munin(t, exitOK, "notices")
+	wantContains(t, out, "待決：tool-inventory 3 項")
+	wantMissing(t, out, risk)
+
+	// 解決後再次發生時重新告知。
+	taskState(t, home, `"skills-update-check":{"last_run":"2026-01-05T09:00:00Z","result":"idle"}`)
+	quiet("已解決")
+	tasks(1)
+	wantContains(t, munin(t, exitOK, "notices"), risk, failure, "tool-inventory 1 項")
+}
+
+func TestNoticesHideRestrictedContent(t *testing.T) {
+	home, _ := settingsUser(t)
+	memoryInit(t, exitOK)
+	library := filepath.Join(home, "agents-memory")
+	write(t, filepath.Join(library, "private", "synthetic-secret.md"), "synthetic-body\n")
+	gitIn(t, library, "init", "-q")
+	gitIn(t, library, "add", "-f", "private")
+	munin(t, exitOK, "memory-access", "--limit", "project:p-hidden=isolated")
+	settings(t, exitOK, append(set("notify_mode=quiet"), "--project", "none")...)
+
+	// 隔離的對話得不到任何狀態，也不會把通知標成已告知。
+	if out := munin(t, exitOK, "notices", "--project", "p-hidden"); out != "" {
+		t.Errorf("隔離的對話不應取得通知：%s", out)
+	}
+	out := munin(t, exitOK, "notices", "--project", "none")
+	wantContains(t, out, "本機限定內容已被 Git 追蹤")
+	wantMissing(t, out+readFile(t, filepath.Join(home, ".munin", "notices.json")), "synthetic", "p-hidden", home)
+}
+
+func TestNoticesLeaveNewUsersAlone(t *testing.T) {
+	home, _ := settingsUser(t)
+	if out := munin(t, exitOK, "notices"); out != "" {
+		t.Errorf("尚未使用時不應通知：%s", out)
+	}
+	if files := snapshot(t, home); len(files) > 0 {
+		t.Errorf("尚未使用時不應建立檔案：%v", names(files))
+	}
+}
+
+// 設定入口觸發有節流的版本檢查，失敗時照實顯示且不影響設定。
+func TestSettingsCheckForUpdates(t *testing.T) {
+	home, _ := settingsUser(t)
+	requests, online := 0, false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		if !online {
+			http.Error(w, "synthetic", http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprintf(w, "%064d  munin_v1.1.0_%s_%s.zip\n", 0, runtime.GOOS, runtime.GOARCH)
+	}))
+	defer server.Close()
+	oldVersion, oldSource := version, updateSource
+	version, updateSource = "v1.0.0", server.URL
+	t.Cleanup(func() { version, updateSource = oldVersion, oldSource })
+
+	settings(t, exitOK, set("update.mode=manual")...)
+	wantContains(t, settings(t, exitOK), "版本更新：尚未檢查")
+	if requests != 0 {
+		t.Fatal("手動模式不應連線")
+	}
+	settings(t, exitOK, set("update.mode=")...)
+	wantContains(t, settings(t, exitOK), "版本更新：無法檢查新版本，仍使用 v1.0.0", "本次檢查或更新未完成", "notify_mode = important")
+	wantContains(t, munin(t, exitOK, "notices"), "無法檢查新版本")
+	settings(t, exitOK)
+	if requests != 1 {
+		t.Errorf("一小時內重複檢查：%d 次", requests)
+	}
+
+	online = true
+	state := filepath.Join(home, ".munin", "update", "state.json")
+	write(t, state, strings.Replace(readFile(t, state), time.Now().UTC().Format("2006-"), "2020-", 1))
+	wantContains(t, settings(t, exitOK), "有新版本 v1.1.0 待確認，尚未變更")
+	wantContains(t, munin(t, exitOK, "notices"), "待決：有新版本 v1.1.0")
+
+	// 使用者已自行換成新版，舊紀錄不再列為待決。
+	version = "v1.1.0"
+	out := settings(t, exitOK)
+	wantContains(t, out, "尚未以目前版本檢查", "待處理：無")
+}
+
+// 明確要求才回覆已記住，例行保存依模式決定。
+func TestSavedNotice(t *testing.T) {
+	for _, test := range []struct {
+		mode      string
+		requested bool
+		want      string
+	}{
+		{noticeImportant, true, "已記在共同記憶庫"}, {noticeQuiet, true, "已記在共同記憶庫"}, {noticeInstant, true, "已記在共同記憶庫"},
+		{noticeImportant, false, "不需告知"}, {noticeQuiet, false, "不需告知"}, {noticeInstant, false, "已保存於本機"},
+	} {
+		wantContains(t, savedNotice(test.mode, test.requested), test.want)
+	}
+	home, _ := settingsUser(t)
+	memoryInit(t, exitOK)
+	project := newProject(t, filepath.Join(home, "demo"), "合成")
+	wantContains(t, munin(t, exitOK, "project-update", "--dir", project, "--progress", "第一步"), "不需告知使用者")
+	settings(t, exitOK, set("notify_mode=instant")...)
+	seen := versionID.FindString(munin(t, exitOK, "project-show", "--dir", project))
+	wantContains(t, munin(t, exitOK, "project-update", "--dir", project, "--seen", seen, "--progress", "第二步"), "告知使用者已保存於本機")
+	wantMissing(t, munin(t, exitNeedsConfirm, "project-update", "--dir", project, "--seen", seen, "--progress", "第三步"), "通知：")
+}

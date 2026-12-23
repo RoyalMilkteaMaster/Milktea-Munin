@@ -84,6 +84,7 @@ func checkSync(root string, report *InitReport) {
 		if err != nil {
 			report.Gaps = append(report.Gaps, fmt.Sprintf("無法確認 private/ 是否已被 Git 儲存庫 %s 追蹤", repository))
 		} else if len(tracked) > 0 {
+			report.Exposed = true
 			report.Gaps = append(report.Gaps, fmt.Sprintf(
 				"private/ 已有 %d 個檔案被 Git 儲存庫 %s 追蹤，.gitignore 對它們無效，舊提交與其他設備可能保有副本", len(tracked), repository))
 		}

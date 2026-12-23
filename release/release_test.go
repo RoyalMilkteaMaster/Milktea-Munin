@@ -296,7 +296,7 @@ func TestPackageContainsOnlyApprovedFiles(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
-	if want := []string{exeName, "skills/munin-make-a-requirement-backup/SKILL.md", skillFile}; !slices.Equal(names, want) {
+	if want := []string{exeName, "skills/munin-make-a-requirement-backup/SKILL.md", skillFile, "skills/munin-settings/SKILL.md"}; !slices.Equal(names, want) {
 		t.Fatalf("發行包內容 %v，預期 %v", names, want)
 	}
 	wantContains(t, read(t, filepath.Join(dist, "SHA256SUMS")), assetName("v1.0.0"))

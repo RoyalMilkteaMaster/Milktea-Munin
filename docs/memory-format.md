@@ -13,7 +13,7 @@
 
 初始化只建立 `MEMORY.md`、`USER.md`、`PREFERENCES.md`、`RULES.md` 與排除 `/private/` 的 `.gitignore`。其他分類在有內容時才建立。檔案為 UTF-8，須容許使用者手動編輯及 CRLF 換行。
 
-`settings.json` 位於 Data Root，保存可跨設備沿用的一般偏好，不含記憶內容，首次設定時才建立。授權設定與偏好順序見 [access-scope.md](access-scope.md)。
+`settings.json` 位於 Data Root，保存可跨設備沿用的一般偏好，不含記憶內容，首次設定時才建立。可用的設定見 [settings.md](settings.md)，授權設定與偏好順序見 [access-scope.md](access-scope.md)。
 
 ## 條目
 

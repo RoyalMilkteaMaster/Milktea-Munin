@@ -43,7 +43,7 @@ go run ./cmd/munin release-check-package --marker "<不得公開的文字>" dist
 
 結束碼：`0` 完成或無事，`1` 失敗，`2` 用法錯誤，`3` 有新版本待使用者決定。
 
-設定在 `.munin/config.json` 的 `update` 鍵，省略的欄位採預設值：
+設定在 `.munin/config.json` 的 `update` 鍵，省略的欄位採預設值。以 `munin settings` 調整，執行它查看設定時也會觸發 `--auto` 的檢查：
 
 | 欄位 | 值 |
 |---|---|

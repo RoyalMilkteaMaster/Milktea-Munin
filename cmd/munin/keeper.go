@@ -10,10 +10,14 @@ import (
 	"time"
 
 	"milktea-munin/keeper"
+	"milktea-munin/memory"
 )
 
 // keeperJobs 由各執行模組在自己的檔案以 init() 登記，工作名稱見 keeper.Tasks。
 var keeperJobs = map[string]keeper.Job{}
+
+// keeperSchedulers 供測試替換系統排程。
+var keeperSchedulers = keeper.SystemSchedulers
 
 func init() {
 	commands["keeper-run"] = command{"由排程喚醒，處理到期且有變動的維護工作", runKeeperRun}
@@ -39,7 +43,7 @@ func newKeeper(runtimeRoot string) (*keeper.Keeper, error) {
 		return nil, err
 	}
 	return &keeper.Keeper{
-		RuntimeRoot: runtimeRoot, Program: program, Schedulers: keeper.SystemSchedulers(), Jobs: keeperJobs, Now: time.Now,
+		RuntimeRoot: runtimeRoot, Program: program, Schedulers: keeperSchedulers(), Jobs: keeperJobs, Now: time.Now,
 	}, nil
 }
 
@@ -119,6 +123,9 @@ func runKeeperStatus(args []string, stdout, stderr io.Writer) int {
 		return exitFailed
 	}
 	printKeeperStatus(stdout, status)
+	if noticeMode(k.RuntimeRoot, memory.Context{Project: memory.None}) == noticeQuiet {
+		fmt.Fprintln(stdout, "通知模式：安靜，待決事項留在設定入口，不需另外向使用者說明")
+	}
 	return exitOK
 }
 

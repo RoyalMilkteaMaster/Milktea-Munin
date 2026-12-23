@@ -139,14 +139,8 @@ func Backup(o Options) (*Report, error) {
 			return nil, err
 		}
 	}
-	if saved != settings {
-		err := memory.UpdateConfig(runtimeRoot, func(config map[string]json.RawMessage) (err error) {
-			config[settingsKey], err = json.Marshal(settings)
-			return err
-		})
-		if err != nil {
-			return nil, err
-		}
+	if err := saveSettings(runtimeRoot, saved, settings); err != nil {
+		return nil, err
 	}
 	data, err := json.MarshalIndent(baseline{o.Now, c.newBaseline(), inventory.Sources}, "", "  ")
 	if err != nil {
@@ -157,6 +151,16 @@ func Backup(o Options) (*Report, error) {
 	}
 	report.Saved = true
 	return report, nil
+}
+
+func saveSettings(runtimeRoot string, saved, settings Settings) error {
+	if saved == settings {
+		return nil
+	}
+	return memory.UpdateConfig(runtimeRoot, func(config map[string]json.RawMessage) (err error) {
+		config[settingsKey], err = json.Marshal(settings)
+		return err
+	})
 }
 
 func readBaseline(path string) (b baseline, err error) {
