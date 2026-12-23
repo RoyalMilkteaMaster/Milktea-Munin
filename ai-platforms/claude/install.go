@@ -4,6 +4,7 @@ package claude
 
 import (
 	"bytes"
+	"cmp"
 	_ "embed"
 	"encoding/json"
 	"errors"
@@ -31,10 +32,9 @@ var (
 )
 
 const (
-	accountsKey = "claude_accounts" // config.json 中已接入的設定目錄與帳號識別
-	end         = "<!-- munin:end -->"
-	entryMark   = "<!-- munin:entry" // 用來辨認入口是否由 Munin 安裝
-	memoryInit  = "munin-memory-init"
+	end        = "<!-- munin:end -->"
+	entryMark  = "<!-- munin:entry" // 用來辨認入口是否由 Munin 安裝
+	memoryInit = "munin-memory-init"
 )
 
 // Entries 是公開的四個管理入口。
@@ -72,19 +72,12 @@ func folder(home string) (string, error) {
 }
 
 // Account 回傳目前設定目錄已接入的帳號識別，其他情況一律為 memory.Unconnected。
-// 只看這個目錄自己的登記與指引區段，引用或複製其他帳號的指引不會取得它的授權。
 func Account(home, runtimeRoot string) string {
 	dir, err := folder(home)
 	if err != nil {
 		return memory.Unconnected
 	}
-	var accounts map[string]string
-	err = memory.ReadConfigKey(runtimeRoot, accountsKey, &accounts)
-	text, readErr := os.ReadFile(filepath.Join(dir, "CLAUDE.md"))
-	if err != nil || readErr != nil || accounts[dir] == "" || !strings.Contains(string(text), memory.GuidanceMarker) {
-		return memory.Unconnected
-	}
-	return accounts[dir]
+	return cmp.Or(memory.ConnectedAccount(runtimeRoot, filepath.Join(dir, "CLAUDE.md")), memory.Unconnected)
 }
 
 // Install 安裝或更新四個入口，接入時另外寫入指引區段與啟動 Hook。
@@ -172,6 +165,12 @@ func Install(o Options) (*Report, error) {
 		}
 	}
 
+	if report.Account != "" {
+		// 寫入標記前只是登記，尚不算接入。先登記才能在變更平台設定前發現名稱衝突或紀錄無效。
+		if err := memory.ConnectAccount(o.RuntimeRoot, filepath.Join(dir, "CLAUDE.md"), report.Account); err != nil {
+			return nil, err
+		}
+	}
 	for _, f := range files {
 		mode := fs.FileMode(0o644)
 		if info, err := os.Stat(f.path); err == nil {
@@ -189,27 +188,14 @@ func Install(o Options) (*Report, error) {
 		}
 		report.Changed = append(report.Changed, f.path)
 	}
-	if report.Account == "" {
-		return report, nil
-	}
-	return report, memory.UpdateConfig(o.RuntimeRoot, func(config map[string]json.RawMessage) (err error) {
-		accounts := map[string]string{}
-		if raw := config[accountsKey]; raw != nil {
-			if err := json.Unmarshal(raw, &accounts); err != nil {
-				return fmt.Errorf("本機設定的 %s 無效，未變更：%w", accountsKey, err)
-			}
-		}
-		accounts[dir] = report.Account
-		config[accountsKey], err = json.Marshal(accounts)
-		return err
-	})
+	return report, nil
 }
 
 // frontmatter 取得共用流程的名稱與說明，並加上只能手動呼叫，以及免確認讀取該流程檔案。
 func frontmatter(flow string) (string, error) {
 	data, err := os.ReadFile(flow)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("已安裝的程式不完整，請從相同或較新版本的發行包重新安裝：%w", err)
 	}
 	header, _, found := strings.Cut(strings.TrimPrefix(lf(string(data)), "---\n"), "\n---\n")
 	if !found {

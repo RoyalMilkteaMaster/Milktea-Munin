@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 )
 
 // SessionCommand 是啟動 Hook 執行的 munin 命令，也用來辨認哪些 Hook 屬於 Munin。
 const SessionCommand = "claude-session-start"
+
+// muninPath 讓其他程式的同名子命令不被當成 Munin 的 Hook。程式搬移過時仍認得舊位置。
+var muninPath = regexp.MustCompile(`(^|[/\\])munin(\.exe)?$`)
 
 type hook struct {
 	Type    string   `json:"type"`
@@ -151,8 +155,8 @@ func withoutOurs(raw json.RawMessage) (rest json.RawMessage, mine bool, err erro
 		return nil, false, err
 	}
 	for _, entry := range entries {
-		var h struct{ Args []string }
-		if json.Unmarshal(entry, &h) == nil && len(h.Args) > 0 && h.Args[0] == SessionCommand {
+		var h hook
+		if json.Unmarshal(entry, &h) == nil && len(h.Args) > 0 && h.Args[0] == SessionCommand && muninPath.MatchString(h.Command) {
 			mine = true
 		} else {
 			others = append(others, entry)

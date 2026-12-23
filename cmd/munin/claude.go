@@ -22,17 +22,16 @@ func init() {
 }
 
 // claudeContext 回傳目前 Claude Code 對話的識別，不在 Claude Code 內執行時為 false。
-// 帳號由設定目錄判斷，不採用對話自行宣告的值。
-func claudeContext() (bool, memory.Context) {
+func claudeContext() (memory.Context, bool) {
 	if os.Getenv("CLAUDECODE") == "" {
-		return false, memory.Context{}
+		return memory.Context{}, false
 	}
 	c := memory.Context{AI: "claude", Account: memory.Unconnected,
 		Environment: environment.Current(), Conversation: os.Getenv("CLAUDE_CODE_SESSION_ID")}
 	if home, runtimeRoot, err := localRoots(); err == nil {
 		c.Account = claude.Account(home, runtimeRoot)
 	}
-	return true, c
+	return c, true
 }
 
 func runClaudeInstall(args []string, stdout, stderr io.Writer) int {

@@ -2,11 +2,20 @@
 
 ## Claude Code
 
-在解壓後的發行包或建置好的原始碼資料夾執行，Windows 以 `.\munin.exe` 代替 `./munin`：
+從發行包安裝時，解壓後在該資料夾執行。Windows 以 `.\munin.exe` 代替 `./munin`：
 
 ```bash
 ./munin claude-install
 ```
+
+從 Git 或原始碼 ZIP 安裝時沒有現成的執行檔，須先安裝 Go 1.27 以上，在原始碼根目錄建置，再執行相同命令：
+
+```bash
+go build -buildvcs=false -o munin ./cmd/munin     # Windows 為 -o munin.exe
+./munin claude-install
+```
+
+完成後可以刪除下載的資料夾。
 
 開啟新的 Claude Code 對話，在任何專案輸入：
 

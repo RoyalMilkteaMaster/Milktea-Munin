@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	"milktea-munin/environment"
 	"milktea-munin/memory"
 )
 
@@ -346,8 +347,125 @@ func TestClaudeAccountsConnectSeparately(t *testing.T) {
 	// 使用者移除指引區段後即視為未接入。
 	write(t, u.path(".claude/CLAUDE.md"), "")
 	wantContains(t, personal.run(munin, exitFailed, "memory-read"), "尚未接入")
-	// 從 Claude Code 啟動的其他 AI 使用自己的識別。
-	wantContains(t, personal.run(munin, exitOK, "memory-read", "--account", "codex/work", "--ai", "codex"), "不得刪除合成資料")
+}
+
+// 參數只能收緊授權。自稱其他平台、環境或對話，都不能擺脫已偵測到的限制。
+func TestClaudeArgumentsCannotWidenAccess(t *testing.T) {
+	u, munin := connected(t)
+	u.mkdir("work-profile")
+	u.remember(syntheticRule)
+	personal, work := u.inClaude(""), u.inClaude("work-profile")
+	claims := [][]string{
+		{}, {"--ai", "codex"}, {"--ai", "Claude", "--account", "claude/default"}, {"--account", "codex/work", "--ai", "codex"},
+		{"--ai", "none", "--account", "none"}, {"--environment", "none"}, {"--ai", "codex", "--environment", "none"},
+		{"--conversation", "another"}, {"--ai", "codex", "--conversation", "another"},
+	}
+	refused := func(chat *claudeUser, reason string) {
+		t.Helper()
+		for _, claim := range claims {
+			out := chat.run(munin, exitFailed, append([]string{"memory-read"}, claim...)...)
+			if wantContains(t, out, reason); strings.Contains(out, "合成資料") {
+				t.Errorf("%v 取得記憶：%s", claim, out)
+			}
+		}
+	}
+	refused(work, "尚未接入")
+	// 沒有限制時，從已接入的對話啟動的其他 AI 可正常使用。
+	wantContains(t, personal.run(munin, exitOK, "memory-read", "--ai", "codex", "--account", "codex/work"), "不得刪除合成資料")
+	for _, target := range []string{"account:claude/default", "ai:claude", "environment:" + environment.Current()} {
+		u.run(munin, exitOK, "memory-access", "--limit", target+"=isolated")
+		refused(personal, "受限")
+		u.run(munin, exitOK, "memory-access", "--limit", target+"=read-write", "--confirm")
+	}
+	// 其他 AI 自己的限制仍然有效，其他專案的限制不影響它。
+	u.run(munin, exitOK, "memory-access", "--limit", "project:p-other=isolated", "--limit", "account:codex/work=isolated")
+	personal.run(munin, exitFailed, "memory-read", "--ai", "codex", "--account", "codex/work")
+	wantContains(t, personal.run(munin, exitOK, "memory-read", "--ai", "codex", "--account", "codex/home"), "不得刪除合成資料")
+	// 曾是隔離的隨拋對話，遺失標識後換識別也不能恢復。
+	u.run(munin, exitOK, "memory-access", "--ephemeral", "isolated")
+	ephemeral := u.inClaude("")
+	ephemeral.env = append(ephemeral.env, memory.EphemeralEnv+"=1")
+	ephemeral.run(munin, exitFailed, "memory-read")
+	refused(personal, "受限")
+}
+
+// 初始化、設定中心與實際授權使用同一個判斷，否則不會引導使用者接入。
+func TestClaudeConnectionStatusMatchesAccess(t *testing.T) {
+	u, munin := connected(t)
+	write(t, u.path("copied/CLAUDE.md"), u.read(".claude/CLAUDE.md"))
+	copied := u.inClaude("copied")
+	for _, command := range []string{"memory-init", "settings"} {
+		out := copied.run(munin, exitOK, command)
+		line := out[strings.Index(out, "已接入 AI："):]
+		line = line[:strings.Index(line, "\n")]
+		if !strings.Contains(line, u.path(".claude")) || strings.Contains(line, u.path("copied")) {
+			t.Errorf("%s 的接入狀態不符：%s", command, line)
+		}
+		wantContains(t, out, u.path("copied")+"）：")
+	}
+	// 換機時只帶回舊的 CLAUDE.md。
+	other := newClaudeUser(t)
+	write(t, other.path(".claude/CLAUDE.md"), u.read(".claude/CLAUDE.md"))
+	wantContains(t, other.run(munin, exitOK, "memory-init"), "已接入 AI：無")
+}
+
+func TestClaudeAccountNamesAreNotShared(t *testing.T) {
+	u, munin := connected(t)
+	u.mkdir("work-profile")
+	work := u.inClaude("work-profile")
+	before := snapshot(t, u.path("work-profile"))
+	wantContains(t, work.run(munin, exitNeedsConfirm, "claude-install", "--connect", "default"), "claude/default", u.path(".claude"))
+	wantSame(t, before, snapshot(t, u.path("work-profile")))
+	// 原設定目錄已移走時，名稱可由新位置接手。
+	if err := os.Rename(u.path(".claude"), u.path("moved")); err != nil {
+		t.Fatal(err)
+	}
+	moved := u.inClaude("moved")
+	wantContains(t, moved.run(munin, exitFailed, "memory-read"), "尚未接入")
+	moved.run(munin, exitOK, "claude-install", "--connect", "default")
+	moved.run(munin, exitOK, "memory-read")
+}
+
+func TestClaudeInstallChecksAccountRecordsFirst(t *testing.T) {
+	for value, code := range map[string]int{"null": exitOK, `"text"`: exitFailed} {
+		u := newClaudeUser(t)
+		munin := u.download("v1.0.0")
+		u.run(munin, exitOK, "memory-init")
+		write(t, u.path(".munin/config.json"), strings.Replace(u.read(".munin/config.json"), "{", `{"connected_accounts":`+value+",", 1))
+		u.run(munin, code, "claude-install", "--connect", "default")
+		if got := names(snapshot(t, u.path(".claude"))); code != exitOK && len(got) != 0 {
+			t.Errorf("紀錄無效時不應寫入：%v", got)
+		}
+	}
+}
+
+func TestClaudeInstallKeepsForeignHooks(t *testing.T) {
+	u := newClaudeUser(t)
+	munin := u.download("v1.0.0")
+	u.run(munin, exitOK, "memory-init")
+	write(t, u.path(".claude/settings.json"), `{"hooks":{"SessionStart":[{"hooks":[
+		{"type":"command","command":"/opt/custom","args":["claude-session-start"]},
+		{"type":"command","command":"/old/place/munin","args":["claude-session-start"]}]}]}}`)
+	u.run(munin, exitOK, "claude-install", "--connect", "default")
+	settings := u.read(".claude/settings.json")
+	if wantContains(t, settings, "/opt/custom", filepath.ToSlash(u.installed())); strings.Contains(settings, "/old/place") {
+		t.Errorf("舊位置的 Munin Hook 應被取代：%s", settings)
+	}
+}
+
+func TestClaudeReinstallRepairsMissingFiles(t *testing.T) {
+	u := newClaudeUser(t)
+	munin := u.download("v1.0.0")
+	u.run(munin, exitOK, "claude-install")
+	flow := u.path(".munin/app/skills/munin-settings/SKILL.md")
+	if err := os.Remove(flow); err != nil {
+		t.Fatal(err)
+	}
+	wantContains(t, u.run(u.installed(), exitFailed, "claude-install"), "重新安裝")
+	u.run(munin, exitOK, "claude-install")
+	if _, err := os.Stat(flow); err != nil {
+		t.Error(err)
+	}
 }
 
 func TestClaudeSessionStartProvidesBackgroundAndNotices(t *testing.T) {

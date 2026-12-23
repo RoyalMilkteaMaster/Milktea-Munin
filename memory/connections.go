@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -15,13 +16,62 @@ import (
 // 平台安裝程式只更新自己的區段，初始化以此判斷是否已接入。
 const GuidanceMarker = "<!-- munin:begin"
 
-var platforms = []struct{ name, homeVar, folder, guidance string }{
-	{"Codex", "CODEX_HOME", ".codex", "AGENTS.md"},
-	{"Claude Code", "CLAUDE_CONFIG_DIR", ".claude", "CLAUDE.md"},
+// registered 表示平台接入會以 ConnectAccount 登記帳號，只有標記不算接入。
+var platforms = []struct {
+	name, homeVar, folder, guidance string
+	registered                      bool
+}{
+	{"Codex", "CODEX_HOME", ".codex", "AGENTS.md", false},
+	{"Claude Code", "CLAUDE_CONFIG_DIR", ".claude", "CLAUDE.md", true},
+}
+
+const keyConnectedAccounts = "connected_accounts" // 設定目錄與帳號識別的對照
+
+// ConnectedAccount 回傳指引檔所在的設定目錄已接入的帳號識別，尚未接入時為空字串。
+// 本機登記與該檔案自己的標記須同時存在，因此引用或複製其他帳號的指引不算接入。
+func ConnectedAccount(runtimeRoot, guidance string) string {
+	var accounts map[string]string
+	if ReadConfigKey(runtimeRoot, keyConnectedAccounts, &accounts) != nil || !hasMarker(guidance) {
+		return ""
+	}
+	return accounts[realPath(filepath.Dir(guidance))]
+}
+
+func hasMarker(guidance string) bool {
+	text, err := os.ReadFile(guidance)
+	return err == nil && strings.Contains(string(text), GuidanceMarker)
+}
+
+// ConnectAccount 登記設定目錄的帳號識別，寫入標記後才生效。
+// 識別已由另一個接入中的目錄使用時不變更，否則兩個帳號無法分別限制。
+func ConnectAccount(runtimeRoot, guidance, id string) error {
+	folder := realPath(filepath.Dir(guidance))
+	return UpdateConfig(runtimeRoot, func(config map[string]json.RawMessage) (err error) {
+		var accounts map[string]string
+		if raw := config[keyConnectedAccounts]; raw != nil {
+			if err := json.Unmarshal(raw, &accounts); err != nil {
+				return fmt.Errorf("本機設定的 %s 無效，未變更：%w", keyConnectedAccounts, err)
+			}
+		}
+		next := map[string]string{folder: id}
+		for other, used := range accounts {
+			if used == id && other != folder {
+				if hasMarker(filepath.Join(other, filepath.Base(guidance))) {
+					return &NeedsConfirmation{fmt.Sprintf("%s 已由 %s 使用。請為這個帳號指定不同的名稱，才能分別限制。", id, other)}
+				}
+				continue // 原目錄已移走或不再接入，由新位置接手
+			}
+			if other != folder {
+				next[other] = used
+			}
+		}
+		config[keyConnectedAccounts], err = json.Marshal(next)
+		return err
+	})
 }
 
 // checkPlatforms 只讀取平台指引，不修改平台檔案。不同帳號的設定目錄分別列出。
-func checkPlatforms(home string, report *InitReport) {
+func checkPlatforms(home, runtimeRoot string, report *InitReport) {
 	for _, p := range platforms {
 		folders := []string{filepath.Join(home, p.folder)}
 		if custom := os.Getenv(p.homeVar); custom != "" && !samePath(custom, folders[0]) {
@@ -38,6 +88,9 @@ func checkPlatforms(home string, report *InitReport) {
 			switch {
 			case err != nil && !errors.Is(err, fs.ErrNotExist):
 				report.Gaps = append(report.Gaps, account+"：無法讀取全域指引，不能確認是否接入")
+			case strings.Contains(string(guidance), GuidanceMarker) && p.registered &&
+				ConnectedAccount(runtimeRoot, filepath.Join(folder, p.guidance)) == "":
+				report.Gaps = append(report.Gaps, account+"：有 Munin 指引，但尚未在這台電腦接入")
 			case strings.Contains(string(guidance), GuidanceMarker):
 				report.Connected = append(report.Connected, account)
 			default:

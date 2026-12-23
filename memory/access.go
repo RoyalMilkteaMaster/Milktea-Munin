@@ -54,6 +54,14 @@ type Context struct {
 	Conversation string // 平台提供的對話識別
 	Dir          string // 對話的工作目錄或工作樹，須為本機絕對路徑
 	Ephemeral    string // 隨拋標識的原值，見 EphemeralEnv。空字串表示未提供
+
+	// Via 是由環境偵測到的 AI 平台，包含啟動這個對話的其他 AI，只需平台、帳號、環境與對話識別。
+	// 結果會回到啟動者，因此它們的限制一併套用，宣告的識別只能收緊、不能放寬。
+	Via []Context
+}
+
+func (c Context) unconnected() bool {
+	return c.Account == Unconnected || slices.ContainsFunc(c.Via, Context.unconnected)
 }
 
 // Operation 是要對記憶進行的動作。
@@ -125,8 +133,8 @@ func openAccess(runtimeRoot string, config map[string]json.RawMessage, c Context
 	case strings.TrimSpace(c.Ephemeral) == "":
 		a.Gaps = append(a.Gaps, "環境未提供隨拋標識，無法確認是否為隨拋聊天，依一般對話處理")
 	}
-	if c.Account == Unconnected {
-		a.Gaps = append(a.Gaps, "這個 AI 帳號尚未接入，不能讀寫共同記憶")
+	if c.unconnected() {
+		a.Gaps = append(a.Gaps, "這個 AI 帳號或啟動它的 AI 帳號尚未接入，不能讀寫共同記憶")
 	}
 	for _, d := range c.dimensions() {
 		if d.id == "" && settings.limitOf(d.kind, "") < ReadWrite {
@@ -151,6 +159,10 @@ func (c Context) dimensions() []dimension {
 // contextLevel 計算對話或來源的等級。unrecorded 用於辨識為隨拋但沒有紀錄的對話。
 func (a *Access) contextLevel(c Context, unrecorded Level) Level {
 	level := ReadWrite
+	for _, via := range c.Via {
+		via.Project, via.Dir, via.Ephemeral = c.Project, c.Dir, c.Ephemeral
+		level = min(level, a.contextLevel(via, unrecorded))
+	}
 	for _, d := range c.dimensions() {
 		_, id := splitTag(d.kind + ":" + d.id)
 		level = min(level, a.settings.limitOf(d.kind, id))
@@ -225,8 +237,8 @@ func (a *Access) Check(op Operation, r Resource) error {
 	if op == Read {
 		need = ReadOnly
 	}
-	if a.context.Account == Unconnected && r.Path != LocalState && r.Path != settingsFile {
-		return &Restricted{"這個 AI 帳號尚未接入 Munin，須由使用者本人安裝接入"}
+	if a.context.unconnected() && r.Path != LocalState && r.Path != settingsFile {
+		return &Restricted{"這個 AI 帳號或啟動它的 AI 帳號尚未接入 Munin，須由使用者本人接入"}
 	}
 	if a.Level < need {
 		return &Restricted{"目前對話的授權不允許這項操作"}

@@ -12,11 +12,11 @@
 | `<設定目錄>/skills/munin-*/` | 四個入口，指向上述流程，並設為只能手動呼叫 |
 | `<設定目錄>/CLAUDE.md` | 只在指定 `--connect` 後，加入 `munin:begin` 與 `munin:end` 標記之間的區段 |
 | `<設定目錄>/settings.json` | 只在指定 `--connect` 後，加入兩個 `SessionStart` Hook。保留其他設定與順序，縮排統一為兩格 |
-| `~/.munin/config.json` 的 `claude_accounts` | 已接入的設定目錄與帳號識別 |
+| `~/.munin/config.json` 的 `connected_accounts` | 已接入的設定目錄與帳號識別 |
 
 - 同名 Skill 不是由 Munin 安裝、`settings.json` 無法解析或標記不完整時，停止並說明，設定目錄不變。
-- 接入須先啟用 Memory。帳號識別為 `claude/<名稱>`，接入後固定，授權限制以它為準，見 `munin memory-access`。
-- `munin update` 會更新程式與流程。入口、指引與 Hook 在重新執行 `~/.munin/app/munin claude-install` 時更新。
+- 接入須先啟用 Memory。帳號識別為 `claude/<名稱>`，接入後固定，授權限制以它為準，見 `munin memory-access`。不同設定目錄須使用不同名稱。原目錄移走或移除指引後，名稱可由新位置使用。
+- `munin update` 會更新程式與流程。入口、指引與 Hook 在重新執行 `~/.munin/app/munin claude-install` 時更新。`~/.munin/app/` 內的檔案遺失時，從相同或較新版本的發行包重新執行 `claude-install` 即可補齊。
 - 移除：刪除 `<設定目錄>/skills/` 的四個 `munin-*` 資料夾、`CLAUDE.md` 中兩個標記與其間的內容，以及 `settings.json` 中含 `claude-session-start` 的 Hook。移除指引區段後，該帳號即視為未接入。記憶庫不受影響。
 
 ## 新對話如何取得背景
@@ -29,10 +29,15 @@
 
 ## 帳號與授權
 
-在 Claude Code 內執行時，`munin` 依環境變數判斷平台、設定目錄與對話，不採用 AI 自行填寫的 `--account`。因此下列情況都不能沿用已接入帳號的授權：
+在 Claude Code 內執行時，`munin` 依環境變數判斷平台、設定目錄、執行環境與對話。`--ai`、`--account`、`--environment` 與 `--conversation` 只能讓限制變嚴，不能放寬。因此下列情況都不能取得已接入帳號的記憶：
 
 - 另一個設定目錄以 `@~/.claude/CLAUDE.md` 引用，或直接複製已接入帳號的指引與設定。
-- 只安裝入口、尚未接入的帳號。這類帳號仍可使用環境備份、建置與設定中心。
+- 只安裝入口、尚未接入的帳號，包含它自稱其他平台，或由它啟動的 Codex 等其他 AI。這類帳號仍可使用環境備份、建置與設定中心。
+- 被隔離的帳號、執行環境或隨拋對話，改用其他識別重試。
+
+`--project` 不在此列，目前仍採用參數值。省略時由工作目錄辨識，指引也不要求填寫。
+
+這項判斷防止誤用，不是安全隔離。能執行任意命令的對話仍可改寫環境變數，或直接讀取記憶庫檔案。
 
 子代理與主對話的環境變數相同，程式無法分辨。指引要求子代理不執行 Munin 命令，由主對話把適用的紅燈與限制寫進交辦內容，這項限制依賴模型遵守。內建的 Explore 與 Plan 子代理依官方文件不載入 `CLAUDE.md`，也就沒有這些指引。
 

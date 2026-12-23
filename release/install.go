@@ -20,7 +20,7 @@ func Install(executable, version, target string) (string, error) {
 		return installed, nil
 	}
 	if current, err := reportedVersion(installed); err == nil && versionPattern.MatchString(current) &&
-		versionPattern.MatchString(version) && slices.Compare(numbers(current), numbers(version)) >= 0 {
+		versionPattern.MatchString(version) && slices.Compare(numbers(current), numbers(version)) > 0 {
 		return installed, nil
 	}
 	data, err := os.ReadFile(executable)
