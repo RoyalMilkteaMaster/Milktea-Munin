@@ -1,0 +1,62 @@
+# 發行與更新
+
+公開原始碼與發行包分開檢查。以下命令都只在本機執行，不會提交、上傳或發布。
+
+## 檢查公開原始碼
+
+```bash
+go run ./cmd/munin release-check-source .
+go run ./cmd/munin release-check-source --marker "<不得公開的文字>" .
+```
+
+- 目錄本身有 `.git` 時，檢查已追蹤與未被排除的檔案，並檢查已暫存但與工作目錄不同的內容。沒有 `.git`（例如解壓的 ZIP）時，檢查目錄內每一個檔案。
+- 檔案須位於 `release/source-paths.txt` 列出的位置。私人附錄、`docs/work/`、使用者資料、憑證、執行狀態與建置產物即使位於核准位置也會被擋下。
+- 內容檢查涵蓋常見憑證格式、這台電腦的家目錄路徑與 `--marker` 指定的文字，報告不顯示命中的內容。程式無法判斷一般文字是否屬於個人資料，發布前仍須由本人查看差異。
+- 不檢查過去的 Git 歷史。
+
+## 建立與檢查發行包
+
+```bash
+go run ./cmd/munin release-build --version v1.0.0 --platform linux/amd64,windows/amd64 \
+  --source https://<發布位置>/releases/latest/download
+go run ./cmd/munin release-check-package --marker "<不得公開的文字>" dist/v1.0.0/*.zip
+```
+
+產物位於 `dist/<版本>/`，包含每個平台一個 `munin_<版本>_<系統>_<架構>.zip` 與 `SHA256SUMS`，須一起上傳到同一個 GitHub Release。`--source` 會寫入執行檔，作為日後檢查更新的位置。
+
+發行包只含指定平台的執行檔與 `release/package-files.txt` 逐檔列出的資源。新增 Skills 資源時在該檔加一行，位置限於 `skills/`、`ai-platforms/`、`README.md` 與 `LICENSE`。
+
+## 更新
+
+安裝位置是解壓後的整個發行包，執行檔與隨附資源須留在同一目錄。更新只替換發行包的檔案。
+
+| 命令 | 行為 |
+|---|---|
+| `munin update` | 立即檢查，不變更 |
+| `munin update --confirm <版本>` | 使用者確認該版本後更新 |
+| `munin update --rollback` | 回復更新前保留的上一版 |
+| `munin update --auto` | 供平台接入、管理流程或 Keeper 觸發。依設定執行，24 小時內最多檢查一次，無事時不輸出 |
+
+結束碼：`0` 完成或無事，`1` 失敗，`2` 用法錯誤，`3` 有新版本待使用者決定。
+
+設定在 `.munin/config.json` 的 `update` 鍵，省略的欄位採預設值：
+
+| 欄位 | 值 |
+|---|---|
+| `mode` | `confirm`（預設，自動檢查、確認後更新）、`manual`（不自動檢查）、`auto`（符合條件時自動更新，其餘仍待確認） |
+| `auto_allow` | `patch`（預設，主、次版本相同）、`minor`（主版本相同） |
+| `source` | 版本來源網址，預設為發行時寫入的位置。須為 HTTPS |
+
+## 狀態與失敗
+
+`.munin/update/state.json` 記錄 `checked_at`、`current`、`latest`、`result` 與 `skipped`，程式以 `release.LoadState` 讀取。
+
+| `result` | 安裝狀態 |
+|---|---|
+| `current`、`available` | 已是最新，或有新版本待決定 |
+| `updated`、`rolled_back` | 已更新，或已依使用者要求回復 |
+| `check_failed`、`download_failed` | 未變更，仍使用原版本 |
+| `restored` | 套用失敗或中斷，已恢復原版本 |
+| `restore_failed` | 未能放回原版本，備份仍在 `.munin/update/applying/`，回復時則在 `previous/`。依輸出的命令重試 |
+
+新版須先通過校驗碼、內容位置與試執行，才會替換檔案。替換途中被中斷時，下一次執行 `munin update` 會先恢復。安裝位置的執行檔無法執行時，改用備份中的執行檔，例如 `.munin/update/applying/files/munin update`。套用失敗或使用者回復過的版本不再自動套用。

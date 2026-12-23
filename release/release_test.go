@@ -1,0 +1,342 @@
+package release_test
+
+import (
+	"archive/zip"
+	"bytes"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+)
+
+const (
+	marker    = "SYNTHETIC-PRIVATE-MARKER"
+	skillFile = "skills/munin-memory-init/SKILL.md"
+	platform  = runtime.GOOS + "/" + runtime.GOARCH
+)
+
+var (
+	muninPath string   // 由原始碼建置的 munin
+	goEnv     []string // 切換 HOME 後仍沿用原本的 Go 快取
+	exeName   = "munin"
+)
+
+func TestMain(m *testing.M) {
+	if runtime.GOOS == "windows" {
+		exeName = "munin.exe"
+	}
+	dir, err := os.MkdirTemp("", "munin-release-test-")
+	if err != nil {
+		panic(err)
+	}
+	muninPath = filepath.Join(dir, exeName)
+	for _, name := range []string{"GOCACHE", "GOPATH", "GOMODCACHE"} {
+		value, err := exec.Command("go", "env", name).Output()
+		if err != nil {
+			panic(err)
+		}
+		goEnv = append(goEnv, name+"="+strings.TrimSpace(string(value)))
+	}
+	if out, err := exec.Command("go", "build", "-buildvcs=false", "-o", muninPath, "../cmd/munin").CombinedOutput(); err != nil {
+		panic(string(out))
+	}
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		(*handler.Load()).ServeHTTP(w, r)
+	}))
+	buildDir = filepath.Join(dir, "builds")
+	code := m.Run()
+	server.Close()
+	os.RemoveAll(dir)
+	os.Exit(code)
+}
+
+// execute 以隔離的家目錄執行指定的 munin。
+func execute(t *testing.T, exe, home string, wantCode int, args ...string) string {
+	t.Helper()
+	cmd := exec.Command(exe, args...)
+	cmd.Env = append(os.Environ(), goEnv...)
+	cmd.Env = append(cmd.Env, "HOME="+home, "USERPROFILE="+home, "MUNIN_RUNTIME_ROOT=", "GIT_CONFIG_GLOBAL="+os.DevNull)
+	out, err := cmd.CombinedOutput()
+	if cmd.ProcessState == nil {
+		t.Fatal(err)
+	}
+	if code := cmd.ProcessState.ExitCode(); code != wantCode {
+		t.Fatalf("munin %v 結束碼 %d，預期 %d\n%s", args, code, wantCode, out)
+	}
+	return string(out)
+}
+
+func write(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func read(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func wantContains(t *testing.T, out string, parts ...string) {
+	t.Helper()
+	for _, part := range parts {
+		if !strings.Contains(out, part) {
+			t.Errorf("輸出缺少 %q：\n%s", part, out)
+		}
+	}
+}
+
+// checkout 複製建置所需的公開原始碼，不讀取開發目錄的 docs/。
+func checkout(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	for line := range strings.Lines(read(t, "source-paths.txt")) {
+		name := strings.TrimSpace(line)
+		source := filepath.Join("..", name)
+		info, err := os.Stat(source)
+		if err != nil || strings.HasPrefix(name, "#") || name == "docs/" {
+			continue
+		}
+		if info.IsDir() {
+			err = os.CopyFS(filepath.Join(root, name), os.DirFS(source))
+		} else {
+			err = os.WriteFile(filepath.Join(root, name), []byte(read(t, source)), 0o644)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(t, filepath.Join(root, "docs", "guide.md"), "合成說明\n")
+	return root
+}
+
+var privateFiles = []string{
+	"docs/planning/personal.local.md", // 私人附錄
+	"docs/work/feature/spec.md",       // 開發工作包
+	"agents-memory/USER.md",           // 使用者資料
+	"private/note.md",
+	".munin/config.json", // 執行狀態
+	"logs/run.log",
+	"state.sqlite",
+	".env", // 憑證
+	"cmd/munin/server.key",
+	".claude/settings.local.json",
+}
+
+func plantPrivateFiles(t *testing.T, root string) {
+	t.Helper()
+	for _, name := range privateFiles {
+		write(t, filepath.Join(root, name), marker+"\n")
+	}
+}
+
+func git(t *testing.T, root string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", root}, args...)...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v：%v\n%s", args, err, out)
+	}
+}
+
+// 從 ZIP 取得的目錄沒有 .git，目錄內的每個檔案都算公開內容。
+func TestSourceCheckWithoutGit(t *testing.T) {
+	root, home := checkout(t), t.TempDir()
+	wantContains(t, execute(t, muninPath, home, 0, "release-check-source", root), "通過")
+
+	plantPrivateFiles(t, root)
+	write(t, filepath.Join(root, "my-notes.md"), "未核准的位置\n")
+	write(t, filepath.Join(root, "docs", "token.md"), "ghp_"+strings.Repeat("a1B2", 9)+"\n")
+	write(t, filepath.Join(root, "docs", "key.md"), "-----BEGIN OPENSSH "+"PRIVATE KEY-----\n")
+	write(t, filepath.Join(root, "docs", "path.md"), filepath.Join(home, "projects")+"\n")
+	write(t, filepath.Join(root, "cmd", "munin", "built"), "\x7fELF\x00")
+	out := execute(t, muninPath, home, 1, "release-check-source", root)
+	wantContains(t, out, privateFiles...)
+	wantContains(t, out, "my-notes.md", "docs/token.md", "docs/key.md", "docs/path.md", "cmd/munin/built")
+	if strings.Contains(out, marker) || strings.Contains(out, "a1B2") {
+		t.Errorf("報告洩露內容：\n%s", out)
+	}
+	if strings.Contains(out, "docs/guide.md") {
+		t.Errorf("誤報公開文件：\n%s", out)
+	}
+	execute(t, muninPath, home, 1, "release-check-source", t.TempDir())
+}
+
+func TestSourceCheckUsesPendingGitContent(t *testing.T) {
+	root, home := checkout(t), t.TempDir()
+	git(t, root, "init", "-q")
+	plantPrivateFiles(t, root)
+	// server.key 等均由 .gitignore 排除，不在待提交清單。
+	execute(t, muninPath, home, 0, "release-check-source", root)
+
+	git(t, root, "add", "-f", "docs/work")
+	wantContains(t, execute(t, muninPath, home, 1, "release-check-source", root), "docs/work/feature/spec.md")
+	git(t, root, "rm", "-rq", "--cached", "docs/work")
+
+	// 已暫存的內容會被提交，即使工作目錄的檔案已改掉或刪除。
+	guide := filepath.Join(root, "docs", "guide.md")
+	write(t, guide, "內含 "+marker+"\n")
+	git(t, root, "add", ".")
+	write(t, guide, "已清除\n")
+	wantContains(t, execute(t, muninPath, home, 1, "release-check-source", "--marker", marker, root), "docs/guide.md")
+	if err := os.Remove(guide); err != nil {
+		t.Fatal(err)
+	}
+	wantContains(t, execute(t, muninPath, home, 1, "release-check-source", "--marker", marker, root), "docs/guide.md")
+
+	// 放在其他 Git 工作目錄內的 ZIP 內容，不得套用外層的清單。
+	inner := filepath.Join(root, "dist", "unzipped")
+	write(t, filepath.Join(inner, "agents-memory", "USER.md"), marker)
+	wantContains(t, execute(t, muninPath, home, 1, "release-check-source", inner), "agents-memory/USER.md")
+}
+
+// 目前這份原始碼本身也必須通過。ZIP 目錄可能混有使用者的建置產物，只在 Git 工作目錄驗證。
+func TestThisRepositoryIsPublishable(t *testing.T) {
+	if _, err := os.Stat("../.git"); err != nil {
+		t.Skip("不是 Git 工作目錄")
+	}
+	execute(t, muninPath, t.TempDir(), 0, "release-check-source", "..")
+}
+
+func readZip(t *testing.T, path string) map[string]string {
+	t.Helper()
+	archive, err := zip.OpenReader(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	files := map[string]string{}
+	for _, file := range archive.File {
+		content, err := file.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(content)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[file.Name] = string(data)
+	}
+	return files
+}
+
+func writeZip(t *testing.T, path string, files map[string]string) {
+	t.Helper()
+	var buffer bytes.Buffer
+	archive := zip.NewWriter(&buffer)
+	for name, content := range files {
+		entry, err := archive.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.WriteString(entry, content)
+	}
+	if err := archive.Close(); err != nil {
+		t.Fatal(err)
+	}
+	write(t, path, buffer.String())
+}
+
+func assetName(version string) string {
+	return "munin_" + version + "_" + runtime.GOOS + "_" + runtime.GOARCH + ".zip"
+}
+
+func build(t *testing.T, root, out, version, source string) string {
+	t.Helper()
+	execute(t, muninPath, t.TempDir(), 0, "release-build", "--root", root, "--out", out,
+		"--version", version, "--source", source, "--platform", platform)
+	return filepath.Join(out, version)
+}
+
+func TestPackageContainsOnlyApprovedFiles(t *testing.T) {
+	root, home := checkout(t), t.TempDir()
+	plantPrivateFiles(t, root)
+	write(t, filepath.Join(root, "skills", "munin-memory-init", "draft.md"), marker)
+	dist := build(t, root, filepath.Join(root, "dist"), "v1.0.0", "https://example.invalid/latest")
+	asset := filepath.Join(dist, assetName("v1.0.0"))
+
+	files := readZip(t, asset)
+	names := []string{}
+	for name, content := range files {
+		names = append(names, name)
+		for _, private := range []string{marker, root} {
+			if strings.Contains(content, private) {
+				t.Errorf("%s 含私人標記或建置路徑", name)
+			}
+		}
+	}
+	slices.Sort(names)
+	if want := []string{exeName, skillFile}; !slices.Equal(names, want) {
+		t.Fatalf("發行包內容 %v，預期 %v", names, want)
+	}
+	wantContains(t, read(t, filepath.Join(dist, "SHA256SUMS")), assetName("v1.0.0"))
+	wantContains(t, execute(t, muninPath, home, 0, "release-check-package", "--marker", marker, asset), "通過")
+	// 已建立的版本不覆寫。
+	execute(t, muninPath, home, 1, "release-build", "--root", root, "--out", filepath.Join(root, "dist"),
+		"--version", "v1.0.0", "--source", "https://example.invalid/latest", "--platform", platform)
+
+	tampered := filepath.Join(t.TempDir(), assetName("v1.0.0"))
+	for reason, change := range map[string]func(map[string]string){
+		"docs/work/feature/spec.md": func(f map[string]string) { f["docs/work/feature/spec.md"] = "x" },
+		".munin/config.json":        func(f map[string]string) { f[".munin/config.json"] = "{}" },
+		"skills/unlisted.md":        func(f map[string]string) { f["skills/unlisted.md"] = "x" },
+		"../escape":                 func(f map[string]string) { f["../escape"] = "x" },
+		skillFile:                   func(f map[string]string) { delete(f, skillFile) },
+		skillFile + "：":             func(f map[string]string) { f[skillFile] += marker },
+		exeName:                     func(f map[string]string) { f[exeName] = "不是執行檔" },
+	} {
+		changed := readZip(t, asset)
+		change(changed)
+		writeZip(t, tampered, changed)
+		wantContains(t, execute(t, muninPath, home, 1, "release-check-package", "--marker", marker, tampered), reason)
+	}
+	// 執行檔與檔名宣稱的平台不符。
+	other := filepath.Join(filepath.Dir(tampered), "munin_v1.0.0_plan9_386.zip")
+	writeZip(t, other, files)
+	execute(t, muninPath, home, 1, "release-check-package", other)
+
+	// 核准資源混入憑證時不產生發行包。
+	write(t, filepath.Join(root, skillFile), "ghp_"+strings.Repeat("a1B2", 9))
+	execute(t, muninPath, home, 1, "release-build", "--root", root, "--out", filepath.Join(root, "dist"),
+		"--version", "v1.0.1", "--source", "https://example.invalid/latest", "--platform", platform)
+	if _, err := os.Stat(filepath.Join(root, "dist", "v1.0.1")); err == nil {
+		t.Error("檢查未通過仍留下發行包")
+	}
+}
+
+// snapshot 回傳目錄內所有檔案的內容與權限。
+func snapshot(t *testing.T, root string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, path)
+		files[filepath.ToSlash(rel)] = info.Mode().String() + "\n" + read(t, path)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
+}

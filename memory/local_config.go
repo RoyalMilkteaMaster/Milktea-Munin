@@ -45,6 +45,18 @@ func ConnectedDataRoot(runtimeRoot string) (string, error) {
 	return dataRoot, nil
 }
 
+// ReadSetting 把 config.json 中 key 的值讀入 value，沒有設定時 value 不變。
+func ReadSetting(runtimeRoot, key string, value any) error {
+	config, err := readConfig(runtimeRoot)
+	if err != nil || config[key] == nil {
+		return err
+	}
+	if err := json.Unmarshal(config[key], value); err != nil {
+		return fmt.Errorf("本機設定的 %s 無效：%w", key, err)
+	}
+	return nil
+}
+
 // connect 記錄記憶庫位置並啟用 Memory，保留其他模組的設定。
 func connect(runtimeRoot, dataRoot string) error {
 	config, err := readConfig(runtimeRoot)
