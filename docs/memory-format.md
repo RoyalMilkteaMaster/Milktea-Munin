@@ -70,4 +70,4 @@
 
 ## 平台指引區段
 
-平台接入以 `<!-- munin:begin -->` 與 `<!-- munin:end -->` 包住自己在全域指引中的區段，只更新區段內的內容。初始化在 Codex 的 `AGENTS.md` 與 Claude Code 的 `CLAUDE.md` 尋找起始標記，據此列出已接入的帳號。
+平台接入以 `<!-- munin:begin -->` 與 `<!-- munin:end -->` 包住自己在全域指引中的區段，只更新區段內的內容。初始化在 Codex 的 `AGENTS.md` 與 Claude Code 的 `CLAUDE.md` 尋找起始標記，據此列出已接入的帳號。Codex 的區段由 `munin codex-install --connect` 寫入，見 `ai-platforms/codex/README.md`。

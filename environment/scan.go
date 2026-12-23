@@ -55,6 +55,21 @@ type Inventory struct {
 // installable 是能直接作為安裝來源的識別。
 var installable = []string{"apt", "snap", "flatpak", "brew", "cask", "npm", "pip", "pipx", "uv", "cargo", "winget"}
 
+// Current 回傳目前的執行環境：windows、wsl、linux 或 macos。
+func Current() string {
+	switch runtime.GOOS {
+	case "windows":
+		return "windows"
+	case "darwin":
+		return "macos"
+	}
+	kernel, _ := os.ReadFile("/proc/sys/kernel/osrelease")
+	if os.Getenv("WSL_DISTRO_NAME") == "" && !strings.Contains(strings.ToLower(string(kernel)), "microsoft") {
+		return "linux"
+	}
+	return "wsl"
+}
+
 // ScanMachine 唯讀盤點這台電腦。在 WSL 中一併查詢 Windows 端。
 // 不讀取登入狀態，MCP 與 ORCA 只取名稱與可攜欄位，不取環境變數或完整參數。
 func ScanMachine() Inventory {
@@ -63,18 +78,13 @@ func ScanMachine() Inventory {
 		return Inventory{}
 	}
 	s := &scanner{}
-	switch runtime.GOOS {
+	switch env := Current(); env {
 	case "windows":
 		s.windows(home)
-	case "darwin":
-		s.unix("macos", home)
 	default:
-		kernel, _ := os.ReadFile("/proc/sys/kernel/osrelease")
-		if os.Getenv("WSL_DISTRO_NAME") == "" && !strings.Contains(strings.ToLower(string(kernel)), "microsoft") {
-			s.unix("linux", home)
-			break
-		}
-		s.unix("wsl", home)
+		s.unix(env, home)
+	case "wsl":
+		s.unix(env, home)
 		windowsHome, err := powershell(`$env:USERPROFILE`)
 		if err != nil {
 			s.record("windows", "windows", nil, fmt.Errorf("無法從 WSL 查詢 Windows：%w", err))

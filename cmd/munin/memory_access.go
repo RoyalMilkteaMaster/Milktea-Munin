@@ -23,11 +23,17 @@ func init() {
 func contextFlags(flags *flag.FlagSet) *memory.Context {
 	c := &memory.Context{Ephemeral: os.Getenv(memory.EphemeralEnv)}
 	c.Dir, _ = os.Getwd() // 取不到時留空，由核心從嚴處理
-	flags.StringVar(&c.AI, "ai", "", "平台，例如 codex、claude")
+	flags.Func("ai", "`平台`，例如 codex、claude", func(value string) error {
+		c.AI = value
+		if value == "codex" && c.Conversation == "" {
+			c.Conversation = os.Getenv("CODEX_THREAD_ID") // 只在 Codex 採用，由它啟動的其他平台也會繼承這個變數
+		}
+		return nil
+	})
 	flags.StringVar(&c.Account, "account", "", "平台接入時設定的帳號識別")
 	flags.StringVar(&c.Project, "project", "", "專案識別，確認不屬於任何專案時為 none")
 	flags.StringVar(&c.Environment, "environment", "", "環境識別，例如 wsl")
-	flags.StringVar(&c.Conversation, "conversation", "", "平台提供的對話識別")
+	flags.StringVar(&c.Conversation, "conversation", "", "平台提供的對話識別，codex 可省略")
 	return c
 }
 
