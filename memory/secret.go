@@ -1,7 +1,9 @@
 package memory
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -47,6 +49,8 @@ const pemBlock = `-----BEGIN(?s:.*)`
 
 var pemStart = regexp.MustCompile(`(?i)-----BEGIN`)
 
+func hasPEM(text string) bool { return pemStart.MatchString(normalizeWidth(text)) }
+
 const rewordAdvice = "若是憑證請移除。若只是說明文字，請拿掉標示詞後面的冒號、等號、箭頭，或「是、為、is」等連接詞，再執行一次"
 
 // mixed 是大小寫或數字與字母夾雜之處。隨機值到處都有，一般字詞很少，用來認出被「-」「_」隔開而沒有連續長字串的值。
@@ -55,13 +59,14 @@ const mixed = `(?:\d[a-z]|(?-i:[a-z][A-Z]))`
 // fixedCredential 是不需標示詞就能認出的格式，記憶與可攜需求共用這一份。
 // 開頭之後須有夠長的連續英數字或像隨機值，npm_config_userconfig、sk-learn-tutorials 這類由一般字詞組成的名稱不算。
 // glpat- 的值只有 20 字元，AIza 的值常含「-」「_」，因此條件較嚴。路徑整理會把網址的「//」變成「/」，因此不限斜線數量。sk- 見 skKey。
-var fixedCredential = regexp.MustCompile(`(?i)` + pemBlock + `|:/+[^/\s@]+:[^/\s@]*@|\beyJ[\w-]{10,}\.` +
-	`|\b(?:(?:gh[pousr]_|github_pat_|glpat-|xox[abeprs]-)[\w-]*[a-z0-9]{16,}|(?:npm_|hf_|AKIA)[a-z0-9]{16,}` +
+// 開頭前面不能是英數字。「_」可能是 Markdown 標記，\b 會把它當成同一個字詞，因此另外列出。
+var fixedCredential = regexp.MustCompile(`(?i)` + pemBlock + `|:/+[^/\s@]+:[^/\s@]*@|(?:\b|_)eyJ[\w-]{10,}\.` +
+	`|(?:\b|_)(?:(?:gh[pousr]_|github_pat_|glpat-|xox[abeprs]-)[\w-]*[a-z0-9]{16,}|(?:npm_|hf_|AKIA)[a-z0-9]{16,}` +
 	`|glpat-(?:[\w-]{10,}` + mixed + `|` + mixed + `[\w-]{10,})|(?-i:AIza)[\w-]{12,})` +
-	`|bearer(?:\s+|` + closing + `(?:` + assign + `|is|are|was|是|為|为)` + opening + `)(?:\S*\d|[A-Za-z0-9._~+/=-]{16,})`)
+	`|bearer` + closing + `(?:\s["'` + "`" + `*_~\\(\[<「『【“‘]*|(?:` + assign + `|is|are|was|是|為|为)` + opening + `)(?:\S*\d|[A-Za-z0-9._~+/=-]{16,})`)
 
-// skValue 是 sk- 開頭的值，第二組是已知前段之後的部分。ant- 後面只認 api03 這類短代號，否則值的第一段會被當成前段。
-var skValue = regexp.MustCompile(`(?i)\bsk-((?:proj-|lf-|ant-[a-z]{1,8}\d{0,2}-)?([\w-]*))`)
+// skValue 是 sk- 開頭的值。第一組是前面的「_」，第三組是已知前段之後的部分。ant- 後面只認 api03 這類短代號，否則值的第一段會被當成前段。
+var skValue = regexp.MustCompile(`(?i)(?:\b|(_+))sk-((?:proj-|lf-|ant-[a-z]{1,8}\d{0,2}-)?([\w-]*))`)
 
 var (
 	skShape = regexp.MustCompile(`(?i)\d|[a-z]{16}|[a-f]{8}(?:-[a-f]{4}){3}-[a-f]{12}`)
@@ -77,8 +82,14 @@ func skKey(text string) []int {
 		if m == nil {
 			return nil
 		}
-		value, rest := text[from+m[2]:from+m[3]], text[from+m[4]:from+m[5]]
-		if len(rest) >= 12 && (skShape.MatchString(value) || len(value) >= 16 && skMixed.MatchString(value) || !strings.ContainsAny(rest, "-_")) {
+		value, rest := text[from+m[4]:from+m[5]], text[from+m[6]:from+m[7]]
+		if m[2] >= 0 { // 前後成對的「_」是 Markdown 標記，不算值的一部分
+			wrap := text[from+m[2] : from+m[3]]
+			value, rest = strings.TrimSuffix(value, wrap), strings.TrimSuffix(rest, wrap)
+		}
+		single := strings.Trim(rest, "-_") // 不成對的標記也不分段
+		if len(rest) >= 12 && (skShape.MatchString(value) || len(value) >= 16 && skMixed.MatchString(value)) ||
+			len(single) >= 12 && !strings.ContainsAny(single, "-_") {
 			return []int{from + m[0], from + m[1]}
 		}
 		from += m[1]
@@ -145,17 +156,37 @@ func explicitSecret(text, next string) *SecretError {
 	return nil
 }
 
-// EnteredPath 將命令收到的路徑轉為完整路徑。整理會消去「..」與它前面的目錄，之後就認不出憑證，因此先檢查原值。
-// 整理後的結果由使用它的功能再檢查一次。next 是被拒時的下一步。
-func EnteredPath(path, next string) (string, error) {
-	entered := path
-	if filepath.Clean(path) == "." { // 目前的工作目錄也是輸入
-		entered, _ = os.Getwd()
-	}
-	if err := explicitSecret(entered, next); err != nil {
+// EnteredPath 將命令收到的路徑轉為完整路徑，所有會保存或用來衍生其他值的路徑都由此取得。
+// 整理會消去「..」與它前面的目錄，連結會隱藏實際位置，因此依序檢查收到的原值、整理後的路徑與解開連結後的位置。
+// 相對路徑以 base 為準，空字串表示目前的工作目錄，它同樣是輸入。next 是被拒時的下一步。
+// 回傳的路徑不解開連結，保存的才是使用者指定的名稱。
+func EnteredPath(base, path, next string) (string, error) {
+	if err := explicitSecret(path, next); err != nil {
 		return "", err
 	}
-	return filepath.Abs(path)
+	if !filepath.IsAbs(path) {
+		if base == "" {
+			var err error
+			if base, err = os.Getwd(); err != nil {
+				return "", err
+			}
+		}
+		if err := explicitSecret(base, next); err != nil {
+			return "", err
+		}
+		path = base + string(filepath.Separator) + path
+	}
+	path = filepath.Clean(path)
+	real, err := filepath.EvalSymlinks(path)
+	if missing := (*fs.PathError)(nil); errors.As(err, &missing) {
+		real = missing.Path // 尚未建立或連結失效時，這是解開連結後缺少的位置
+	}
+	for _, at := range []string{path, real} {
+		if err := explicitSecret(at, next); err != nil {
+			return "", err
+		}
+	}
+	return path, nil
 }
 
 // Hidden 取代不能輸出的文字。

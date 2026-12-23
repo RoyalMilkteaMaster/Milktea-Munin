@@ -72,6 +72,41 @@ func checkFixed(t *testing.T, text string, want bool) {
 	}
 }
 
+// B22：Markdown 或標點包住時仍認得出來，一般名稱也不因此被拒。
+func TestWrappedCredentialsAreRecognized(t *testing.T) {
+	pairs := [][2]string{
+		{"_", "_"}, {"__", "__"}, {"*", "*"}, {"**", "**"}, {"***", "***"}, {"**_", "_**"}, {"~~", "~~"}, {"`", "`"}, {`\_`, `\_`},
+		{"(", ")"}, {"[", "]"}, {"<", ">"}, {`"`, `"`}, {"'", "'"}, {"「", "」"}, {"『", "』"}, {"“", "”"}, {"（", "）"}, {"＿", "＿"},
+	}
+	for _, wrap := range append([][2]string{
+		{"```\n", "\n```"}, {"{", "}"}, {":", ":"}, {"：", "。"}, {"=", ";"}, {"name_", ""}, {"_", ""}, {"", "_"}, {"-", "-"}, {"/", "/"}, {"|", "|"}, {"#", "#"}, {",", ","}, {"值", "值"},
+	}, pairs...) {
+		for _, text := range fixedCredentials {
+			checkFixed(t, wrap[0]+text+wrap[1], true)
+		}
+		for _, text := range ordinaryNames {
+			checkFixed(t, wrap[0]+text+wrap[1], false)
+		}
+	}
+	for _, wrap := range pairs { // Bearer 與值可以分別包住
+		for _, value := range []string{"abc123", "abcdefghijklmnop"} {
+			checkFixed(t, wrap[0]+"Bearer"+wrap[1]+" "+value, true)
+			checkFixed(t, "Bearer "+wrap[0]+value+wrap[1], true)
+		}
+	}
+	// 連在字詞後面的不是開頭。
+	for _, text := range []string{"task-2024-planning-notes", "xghp_abcdefghijklmnop", "9npm_abcdefghijklmnop", "Bearer\n- 2 次", "bearer 的說明"} {
+		checkFixed(t, text, false)
+	}
+	newMemory(t)
+	for _, text := range []string{"_sk-lf-" + "bdca4512-eca1-4235-9112-bacde9754921_", "__ghp_abcdefghijklmnop__", "**Bearer** abc123"} {
+		wantLacks(t, remember(t, exitUsage, preference("例", text, "--not-secret")...), text)
+	}
+	if got, want := memory.MaskSecrets("說明\n名稱：_sk-"+"a1b2c3d4e5f6_"), "說明\n名稱："+memory.Hidden; got != want {
+		t.Errorf("遮蔽結果為 %q，預期 %q", got, want)
+	}
+}
+
 // 路徑整理會把網址的「//」變成「/」，因此含帳號密碼的網址不論有幾個斜線都算。冒號後面沒有「帳號:密碼@」的一般寫法不算。
 func TestURLCredentialsWithAnyNumberOfSlashes(t *testing.T) {
 	for _, text := range []string{
@@ -561,6 +596,83 @@ func TestPathsAreCheckedAsEntered(t *testing.T) {
 	}
 }
 
+// B12：每個路徑入口都檢查原值，也檢查解開連結後的位置。被拒時不變更任何資料。
+func TestEveryPathInputIsFullyChecked(t *testing.T) {
+	for name, path := range map[string]string{
+		"整理成目前目錄": "password=VElDVEVT/..", "整理後消失": "password=VElDVEVT/../plain", "連結": "alias", "連結之內": "alias/sub", "失效的連結": "dangling", "失效的連結之內": "dangling/sub", "多層連結": "twice",
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := newUser(t)
+			t.Setenv("MUNIN_EPHEMERAL", "0")
+			work := newProject(t, t.TempDir(), "甲")
+			for _, dir := range []string{"password=VElDVEVT/sub", "plain", "my-token"} {
+				if os.MkdirAll(filepath.Join(work, dir), 0o700) != nil {
+					t.Skip("檔案系統不接受這個名稱")
+				}
+			}
+			for link, target := range map[string]string{"alias": "password=VElDVEVT", "twice": "alias", "dangling": "password=VElDgone", "benign": "plain"} {
+				if os.Symlink(target, filepath.Join(work, link)) != nil {
+					t.Skip("無法建立符號連結")
+				}
+			}
+			refused := func(code int, args ...string) {
+				t.Helper()
+				before := snapshot(t, home)
+				out := munin(t, code, args...)
+				wantContains(t, out, "任何參數都不能放行", "它在")
+				wantLacks(t, out, "VElD")
+				wantSame(t, before, snapshot(t, home))
+			}
+			t.Chdir(work)
+			paths := []string{path, "./" + path, work + "/" + path}
+			for _, path := range paths {
+				refused(exitUsage, "memory-init", "--data-root", path, "--confirm")
+			}
+			newMachine(t)
+			t.Setenv("HOME", home)
+			for _, path := range paths {
+				refused(exitFailed, "requirement-backup", "--data-root", path, "--confirm")
+				refused(exitFailed, "requirement-setup", "--data-root", path, "--confirm")
+			}
+			memoryInit(t, exitOK)
+			for _, path := range paths {
+				refused(exitUsage, "project-show", "--dir", path)
+				refused(exitUsage, "project-update", "--dir", path)
+				refused(exitUsage, "memory-access", "--ephemeral-dir", path, "--ephemeral-dir", "plain", "--confirm")
+				refused(exitUsage, "project-update", "--doc", path)
+			}
+			t.Chdir(t.TempDir()) // 文件以專案根目錄為準，與目前的工作目錄無關
+			refused(exitUsage, "project-update", "--dir", work, "--doc", path)
+			t.Chdir(work)
+
+			// 沒有憑證的連結與尚未建立的位置照常使用，保存使用者指定的名稱。
+			munin(t, exitOK, "memory-access", "--ephemeral-dir", "benign", "--ephemeral-dir", "my-token/new", "--ephemeral-dir", "my-token/..")
+			wantContains(t, munin(t, exitOK, "memory-access", "--list"), filepath.Join(work, "benign"), filepath.Join(work, "my-token", "new"))
+			write(t, filepath.Join(work, "plain", "a.md"), "文件\n")
+			wantContains(t, munin(t, exitOK, "project-update", "--doc", "benign/a.md"), filepath.Join("benign", "a.md"))
+		})
+	}
+
+	home := newUser(t)
+	work := t.TempDir()
+	// 整理後才成為含帳號密碼的網址，實際位置則沒有。
+	joined := filepath.Join(work, "https:")
+	if os.MkdirAll(filepath.Join(joined, "plain"), 0o700) != nil || os.Symlink("plain", filepath.Join(joined, "user:synthetic@host")) != nil {
+		t.Skip("檔案系統不接受這個名稱")
+	}
+	wantContains(t, memoryInit(t, exitUsage, "--data-root", joined+"/plain/../user:synthetic@host", "--confirm"), "它在")
+	wantSame(t, map[string]string{}, snapshot(t, home))
+
+	// 相對路徑以目前的工作目錄為準，因此工作目錄的原值也要檢查。
+	begin := "-----BEGIN " + "PRIVATE KEY-----\nU1lOVEh"
+	if os.MkdirAll(filepath.Join(work, begin), 0o700) != nil || os.MkdirAll(filepath.Join(work, "sub"), 0o700) != nil {
+		t.Skip("檔案系統不接受這個名稱")
+	}
+	t.Chdir(work + "/" + begin + "/..")
+	wantContains(t, memoryInit(t, exitUsage, "--data-root", "sub", "--confirm"), "它在")
+	wantSame(t, map[string]string{}, snapshot(t, home))
+}
+
 // B12：私鑰的每一行都以「## 」開頭時會被切成不同條目。起始標記之後的內容以整個檔案判斷，都不提供。
 func TestNothingAfterThePEMMarkerIsRead(t *testing.T) {
 	const begin, ask = "-----BEGIN " + "PRIVATE KEY-----", "先向使用者說明"
@@ -568,6 +680,9 @@ func TestNothingAfterThePEMMarkerIsRead(t *testing.T) {
 	for name, start := range map[string]string{
 		"手寫標題": "## " + key, "手寫正文": "## 部署\n" + key, "條目正文": lesson(50, "red", "部署", `"global"`, key),
 		"全形": "## 部署\n" + strings.Replace(key, "-----BEGIN", "－－－－－ＢＥ\u200bＧＩＮ", 1), "檔案標題": "# 說明 " + key,
+		"條目標題":   lesson(50, "red", "部署 "+begin, `"global"`, "U1lOVEhF"),
+		"認得的欄位":  strings.Replace(lesson(50, "red", "部署", `"global"`, "U1lOVEhF"), "部署的原因", begin, 1),
+		"不認得的欄位": strings.Replace(lesson(50, "red", "部署", `"global"`, "U1lOVEhF"), `"sources"`, `"note":"`+begin+`","sources"`, 1),
 	} {
 		t.Run(name, func(t *testing.T) {
 			for _, file := range []string{"lessons/red/x.md", "RULES.md", "private/lessons/red/x.md"} {
@@ -632,6 +747,227 @@ func TestNothingAfterThePEMMarkerIsRead(t *testing.T) {
 		remember(t, exitOK, preference("新的", "正文")...)
 		wantContains(t, munin(t, exitOK, "memory-search", "登入"), "改用管理員")
 		wantContains(t, munin(t, exitOK, "memory-search", "新的"), "正文")
+	})
+}
+
+// B12：起始標記之後的內容不能經由任何寫入路徑帶到別處，也不能因標記被移除而變成可以讀取。
+// 命令由程式列舉，新增的命令沒有列入時測試失敗。
+func TestMaskedContentIsNeverReused(t *testing.T) {
+	const begin, secret = "-----BEGIN " + "PRIVATE KEY-----", "U1lOVEhFVElD"
+	const visible, masked = "m-0000000000000040", "m-0000000000000041"
+	today := now().Format("2006-01-02")
+	// 標記相對於被遮蔽條目的位置。
+	places := map[string]func(entry string) string{
+		"前面的內容": func(entry string) string { return "## 金鑰\n" + begin + "\n\n" + entry },
+		"標題":    func(entry string) string { return strings.Replace(entry, "\n<!--", " "+begin+"\n<!--", 1) },
+		"認得的欄位": func(entry string) string {
+			return strings.Replace(entry, `"sources":[`, `"sources":["user:`+begin+`",`, 1)
+		},
+		"不認得的欄位": func(entry string) string {
+			return strings.Replace(entry, `"sources"`, `"note":"`+begin+`","sources"`, 1)
+		},
+	}
+	type fixture struct {
+		readFixture
+		version func(id string) string // 記憶庫中該識別的版本
+	}
+	fill := func(id int, status, level, extra string) string { // 每個可沿用的欄位都有片段
+		if level != "" {
+			extra += fmt.Sprintf(`,"level":%q,"time":"2026-01-06"`, level)
+			return strings.Replace(item(id, "登入", "lesson", `"global"`, status, extra+`,"reason":"`+secret+`","exceptions":["`+secret+`"]`, secret), "user:2026-01-05", "user:"+secret, 1)
+		}
+		return strings.Replace(item(id, "登入", "preference", `"global"`, status, extra, secret), "user:2026-01-05", "user:"+secret, 1)
+	}
+	replaces := `,"replaces":"` + visible + `"`
+	correct := func(more ...string) func(f fixture) []string {
+		return func(f fixture) []string {
+			return append([]string{"memory-write", "--basis", "requested", "--confirm", "--id", masked, "--seen", f.version(masked)}, more...)
+		}
+	}
+	project := func(more ...string) func(f fixture) []string {
+		return func(f fixture) []string {
+			return append([]string{"project-update", "--dir", f.a, "--seen", seen(t, f.a)}, more...)
+		}
+	}
+	overview := func(t *testing.T, f fixture, mask func(string) string) {
+		path := filepath.Join(f.library, "project-overviews", f.idA+".md")
+		data, _ := os.ReadFile(path)
+		write(t, path, mask(strings.Replace(string(data), "甲簡介", secret, 1)))
+	}
+	type path struct {
+		name  string
+		setup func(t *testing.T, f fixture, mask func(string) string)
+		args  func(f fixture) []string
+		code  int
+	}
+	in := func(file, before string, entry string) func(t *testing.T, f fixture, mask func(string) string) {
+		return func(t *testing.T, f fixture, mask func(string) string) { f.add(t, file, before+mask(entry)) }
+	}
+	current := item(0x40, "登入", "preference", `"global"`, "active", "", "舊值")
+	accept := func(id, now string) func(f fixture) []string {
+		return func(f fixture) []string {
+			args := []string{"memory-pending", "--id", id, "--seen", f.version(id), "--accept", "--not-secret"}
+			if now != "" {
+				args = append(args, "--current", f.version(now))
+			}
+			return args
+		}
+	}
+	paths := []path{
+		{"採用後更新現值", in("PREFERENCES.md", current, fill(0x41, "pending", "", replaces)), accept(masked, visible), exitFailed},
+		{"採用成為新條目", in("PREFERENCES.md", "", fill(0x41, "pending", "", "")), accept(masked, ""), exitFailed},
+		{"採用到另一個檔案", func(t *testing.T, f fixture, mask func(string) string) {
+			f.add(t, "lessons/red/x.md", lesson(0x40, "red", "登入", `"global"`, "舊值"))
+			f.add(t, "lessons/orange/x.md", mask(fill(0x41, "pending", "orange", replaces)))
+		}, accept(masked, visible), exitFailed},
+		{"採用時現值被遮蔽，並搬到另一個檔案", func(t *testing.T, f fixture, mask func(string) string) {
+			f.add(t, "lessons/red/x.md", mask(fill(0x41, "active", "red", "")))
+			f.add(t, "lessons/orange/x.md", lesson(0x40, "orange", "登入", `"global"`, "新值"))
+			path := filepath.Join(f.library, "lessons", "orange", "x.md")
+			data, _ := os.ReadFile(path)
+			write(t, path, strings.Replace(string(data), `"status":"active"`, `"status":"pending","replaces":"`+masked+`"`, 1))
+		}, accept(visible, masked), exitFailed},
+		{"捨棄", in("PREFERENCES.md", current, fill(0x41, "pending", "", replaces)), func(f fixture) []string {
+			return []string{"memory-pending", "--id", masked, "--seen", f.version(masked), "--discard"}
+		}, exitOK},
+		{"更正標題", in("PREFERENCES.md", "", fill(0x41, "active", "", "")), correct("--title", "新標題"), exitFailed},
+		{"更正標題與正文", in("PREFERENCES.md", "", fill(0x41, "active", "", "")), correct("--title", "新標題", "--body", "新正文"), exitFailed},
+		{"更正並搬到另一個檔案", in("lessons/red/x.md", "", fill(0x41, "active", "red", "")), correct("--title", "新標題", "--level", "orange"), exitFailed},
+		{"更正時提到標示詞", in("PREFERENCES.md", "", strings.Replace(fill(0x41, "active", "", ""), secret, secret+" 密碼", 1)), correct("--title", "新標題"), exitFailed},
+		{"更正時版本不符", in("PREFERENCES.md", "", fill(0x41, "active", "", "")), func(f fixture) []string {
+			return []string{"memory-write", "--basis", "requested", "--id", masked, "--seen", "0", "--title", "新標題"}
+		}, exitFailed},
+		{"新增同主題的內容", in("PREFERENCES.md", "", fill(0x41, "active", "", "")), func(fixture) []string {
+			return append([]string{"memory-write"}, preference("登入", "新值")...)
+		}, exitFailed},
+		{"另存與候選相同的內容", in("PREFERENCES.md", current, fill(0x41, "pending", "", replaces)), func(fixture) []string {
+			return append([]string{"memory-write"}, preference("登入", secret, "--source", "user:"+secret)...)
+		}, exitFailed},
+		{"更正成與候選相同的內容", in("PREFERENCES.md", current, fill(0x41, "pending", "", replaces)), func(f fixture) []string {
+			return []string{"memory-write", "--basis", "requested", "--id", visible, "--seen", f.version(visible), "--body", "新值"}
+		}, exitOK},
+		{"專案名稱", overview, project("--name", "新名稱"), exitFailed},
+		{"專案簡介", overview, project("--summary", "新簡介"), exitFailed},
+		{"專案進度", overview, project("--progress", "新進度"), exitFailed},
+		{"每日摘要", func(t *testing.T, f fixture, mask func(string) string) {
+			path := filepath.Join(f.library, "daily", today+".md")
+			data, _ := os.ReadFile(path)
+			write(t, path, mask(strings.Replace(string(data), "- 甲進度", "- "+secret, 1)))
+		}, project("--progress", "新進度"), exitFailed},
+	}
+
+	covered := map[string]bool{ // 不寫入條目的命令
+		"memory-init": true, "memory-access": true, "memory-read": true, "memory-check": true, "memory-search": true, "memory-policy": true, "project-show": true,
+	}
+	start := func(t *testing.T) fixture {
+		f := fixture{readFixture: newReadFixture(t)}
+		f.version = func(id string) string {
+			for _, status := range []string{"active", "pending"} {
+				for _, e := range stored(t, f.library, status) {
+					if e.ID == id {
+						return e.Version()
+					}
+				}
+			}
+			t.Fatalf("找不到 %s", id)
+			return ""
+		}
+		return f
+	}
+	// 執行後片段仍不能讀取，被拒時沒有任何變更。
+	check := func(t *testing.T, f fixture, code int, args []string) {
+		t.Helper()
+		if code != exitOK && !strings.Contains(strings.Join(args, " "), secret) {
+			wantLacks(t, munin(t, exitOK, "memory-pending"), secret, "--accept")
+		}
+		before := snapshot(t, f.home)
+		out := munin(t, code, args...)
+		wantLacks(t, out, secret, "--accept", "--not-secret", "已保存為待確認")
+		if code != exitOK {
+			wantContains(t, out, "起始標記", "未變更", ".md")
+			wantSame(t, before, snapshot(t, f.home))
+		}
+		for _, read := range [][]string{{"memory-read"}, {"memory-check", "登入"}, {"memory-search", "登入"}, {"memory-search", "--deep", "登入"}, {"memory-pending"}, {"project-show", "--dir", f.a}} {
+			wantLacks(t, munin(t, exitOK, read...), secret, begin)
+		}
+	}
+	for _, p := range paths {
+		for place, mask := range places {
+			t.Run(p.name+"/"+place, func(t *testing.T) {
+				f := start(t)
+				p.setup(t, f, mask)
+				args := p.args(f)
+				covered[args[0]] = true
+				check(t, f, p.code, args)
+			})
+		}
+	}
+	for name := range commands {
+		if maskSecrets(name) && !covered[name] {
+			t.Errorf("%s 沒有列入檢查", name)
+		}
+	}
+
+	// 被遮蔽的候選仍列出，但不提供採用命令。
+	t.Run("列出候選", func(t *testing.T) {
+		f := start(t)
+		f.add(t, "PREFERENCES.md", current+places["前面的內容"](fill(0x41, "pending", "", replaces)))
+		out := munin(t, exitOK, "memory-pending")
+		wantContains(t, out, "待確認：1 項", masked, "起始標記", "不能採用", "--discard")
+		wantLacks(t, out, "--accept", secret)
+	})
+	// 有效內容更正成相同內容時，一般候選會自動移除，被遮蔽的候選則留給使用者處理。
+	t.Run("相同內容的候選", func(t *testing.T) {
+		for place, mask := range places {
+			f := start(t)
+			f.add(t, "PREFERENCES.md", current+mask(item(0x41, "登入", "preference", `"global"`, "pending", replaces, "新值")))
+			munin(t, exitOK, "memory-write", "--basis", "requested", "--id", visible, "--seen", f.version(visible), "--body", "新值")
+			if len(stored(t, f.library, "pending")) != 1 {
+				t.Errorf("%s：被遮蔽的候選已被移除", place)
+			}
+		}
+	})
+	// 標記在條目的正文時，移除標記會讓後面的內容變成可以讀取。
+	for name, args := range map[string]func(f fixture) []string{
+		"更正正文": func(f fixture) []string {
+			return []string{"memory-write", "--basis", "requested", "--confirm", "--id", visible, "--seen", f.version(visible), "--body", "新正文"}
+		},
+		"更正並搬移": func(f fixture) []string {
+			return []string{"memory-write", "--basis", "requested", "--confirm", "--id", visible, "--seen", f.version(visible), "--body", "新正文", "--level", "orange"}
+		},
+		"捨棄": func(f fixture) []string {
+			return []string{"memory-pending", "--id", "m-0000000000000042", "--seen", f.version("m-0000000000000042"), "--discard"}
+		},
+	} {
+		t.Run("移除標記/"+name, func(t *testing.T) {
+			f := start(t)
+			first := lesson(0x40, "red", "部署", `"global"`, begin)
+			if name == "捨棄" {
+				first = strings.Replace(lesson(0x42, "red", "部署", `"global"`, begin), `"active"`, `"pending"`, 1)
+			}
+			f.add(t, "lessons/red/x.md", first+fill(0x41, "active", "red", ""))
+			check(t, f, exitFailed, args(f))
+		})
+	}
+	// 概覽只取代其中一行，標記所在行以後的其他行不能留下。
+	t.Run("移除標記/專案簡介", func(t *testing.T) {
+		f := start(t)
+		overview(t, f, func(entry string) string { return strings.Replace(entry, secret, begin+"\n"+secret, 1) })
+		check(t, f, exitFailed, project("--summary", "新簡介")(f))
+	})
+	// 其他模組以 ParseDocument 讀取、SaveEntry 寫入。
+	t.Run("SaveEntry", func(t *testing.T) {
+		for place, mask := range places {
+			f := start(t)
+			before := snapshot(t, f.home)
+			for _, e := range memory.ParseDocument([]byte(mask(fill(0x41, "active", "", "")))).Entries() {
+				e.Title, e.Sources = "新標題", nil
+				if err := memory.SaveEntry(filepath.Join(f.home, ".munin"), filepath.Join(f.library, "preferences", "x.md"), "", e); err == nil {
+					t.Errorf("%s：被遮蔽的條目可以寫到另一個檔案", place)
+				}
+			}
+			wantSame(t, before, snapshot(t, f.home))
+		}
 	})
 }
 

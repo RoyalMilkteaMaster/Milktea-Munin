@@ -66,12 +66,13 @@ func runMemoryAccess(args []string, stdout, stderr io.Writer) int {
 			if value == "" || strings.HasPrefix(value, "~") {
 				return errors.New("請提供完整路徑")
 			}
-			// 取消時不檢查，既有的目錄才移除得掉。解析參數的錯誤會引用原值而整行不顯示，因此之後才說明。
-			if _, err := memory.EnteredPath(value, "它在隨拋工作目錄的路徑中，請改用不含憑證的目錄"); ephemeral && err != nil {
-				refused = err
-				return nil
+			dir, err := filepath.Abs(value) // 取消時不檢查，既有的目錄才移除得掉
+			if ephemeral {
+				if dir, err = memory.EnteredPath("", value, "它在隨拋工作目錄的路徑中，請改用不含憑證的目錄"); err != nil {
+					refused = err // 解析參數的錯誤會引用原值而整行不顯示，因此之後才說明
+					return nil
+				}
 			}
-			dir, err := filepath.Abs(value)
 			changes = append(changes, func(s *memory.AccessSettings) { s.SetEphemeralDir(dir, ephemeral) })
 			return err
 		}

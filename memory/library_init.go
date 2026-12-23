@@ -71,11 +71,7 @@ func Init(o InitOptions) (*InitReport, error) {
 // 只有本機設定的紀錄或使用者確認能證明歸屬，檔名與內容都不行。
 func chooseDataRoot(o InitOptions) (root string, exists bool, err error) {
 	if o.DataRoot != "" {
-		const next = "它在指定的記憶庫位置中，請改用其他位置"
-		if o.DataRoot, err = EnteredPath(o.DataRoot, next); err != nil {
-			return "", false, err
-		}
-		if err := explicitSecret(o.DataRoot, next); err != nil {
+		if o.DataRoot, err = EnteredPath("", o.DataRoot, "它在指定的記憶庫位置中，請改用其他位置"); err != nil {
 			return "", false, err
 		}
 	}

@@ -64,7 +64,7 @@ type Project struct {
 // 其他模組一律由此取得專案識別。名稱與位置都由路徑衍生，拆開後就認不出憑證，因此路徑含明確的憑證時為 *SecretError。
 func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
 	const next = "它在專案目錄的路徑中，請使用者更改目錄名稱後再執行"
-	entered, err := EnteredPath(dir, next)
+	entered, err := EnteredPath("", dir, next)
 	if err != nil {
 		return nil, err
 	}
@@ -72,8 +72,8 @@ func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
 	if err != nil {
 		return nil, err
 	}
-	// 經連結或工作樹進入時，實際位置也要檢查。
-	if err := explicitSecret(strings.Join([]string{entered, p.Root, p.at.Git}, "\n"), next); err != nil {
+	// 工作樹的主要位置由 Git 提供，不在輸入的路徑中。
+	if err := explicitSecret(p.at.Git, next); err != nil {
 		return nil, err
 	}
 	return p, nil

@@ -44,13 +44,14 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	if err != nil {
 		return nil, false, err
 	}
-	for _, document := range u.Documents { // 整理後就認不出憑證，因此檢查原值
-		if err := explicitSecret(document, "它在文件的路徑中，請使用者更改檔案或目錄名稱後再執行"); err != nil {
+	// 被擋下時連寫入鎖的檔案也不建立。
+	if p, err = IdentifyProject(u.RuntimeRoot, u.Dir); err != nil {
+		return nil, false, err
+	}
+	for _, document := range u.Documents {
+		if _, err := EnteredPath(p.Root, filepath.FromSlash(document), "它在文件的路徑中，請使用者更改檔案或目錄名稱後再執行"); err != nil {
 			return nil, false, err
 		}
-	}
-	if _, err := IdentifyProject(u.RuntimeRoot, u.Dir); err != nil { // 被擋下時連寫入鎖的檔案也不建立
-		return nil, false, err
 	}
 	unlock, err := lockLibrary(u.RuntimeRoot)
 	if err != nil {
@@ -107,6 +108,10 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 		case path != "":
 			return p, false, &NeedsConfirmation{"這個專案已有概覽，但不是 project-overviews/ 或 private/project-overviews/ 內 <專案識別>.md 的有效條目，請先修正，不另建一份：" + path}
 		}
+	}
+	// 更新只取代概覽的部分內容，因此標記在概覽內時，也可能留下標記之後的內容。
+	if target.afterPEM || hasPEM(target.raw) {
+		return p, false, maskedError(target.Path)
 	}
 	before := target.Entry
 	progressed := u.apply(p, &target.Entry)
@@ -345,6 +350,9 @@ func prepareDaily(dataRoot, overview, id, title, progress string, now time.Time)
 	}
 	for _, e := range doc.Entries() {
 		if e = judge(file, e); e.Kind == "daily" && !e.deep() && len(e.Scope) == 1 && projectOf(e) == id {
+			if e.afterPEM {
+				return nil, maskedError(path)
+			}
 			entry = e
 			break
 		}

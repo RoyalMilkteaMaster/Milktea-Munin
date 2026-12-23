@@ -46,7 +46,7 @@
 
 供應給對話時一律經過 `memory.ReadMemory`，見 [memory-reading.md](memory-reading.md)。
 
-程式以 `memory.ParseDocument` 讀取、`memory.SaveEntry` 寫入條目。後者比對所見版本，不符時回傳 `ErrVersionChanged` 且不變更檔案。條目含[一律拒絕](memory-write.md#憑證規則)等級的憑證時回傳 `*memory.SecretError`，同樣不變更檔案。這項檢查在條目轉成文字時執行，任何寫入功能都會經過，不需另外呼叫。待確認等級不在此處理，由各命令詢問使用者。保存後讀不到或判定會改變的位置、無法判定的種類、等級或狀態，以及編碼錯誤的檔案同樣拒絕，見[判定](memory-reading.md#判定)。寫入在 Runtime Root 的 `library.lock` 跨程序鎖內進行。`private/` 本身及其下的路徑不可是連結，否則拒絕寫入。
+程式以 `memory.ParseDocument` 讀取、`memory.SaveEntry` 寫入條目。後者比對所見版本，不符時回傳 `ErrVersionChanged` 且不變更檔案。條目含[一律拒絕](memory-write.md#憑證規則)等級的憑證時回傳 `*memory.SecretError`，同樣不變更檔案。在 PEM 起始標記之後讀到的條目也不能保存，見[記憶寫入](memory-write.md#憑證規則)。這兩項檢查在條目轉成文字時執行，任何寫入功能都會經過，不需另外呼叫。待確認等級不在此處理，由各命令詢問使用者。保存後讀不到或判定會改變的位置、無法判定的種類、等級或狀態，以及編碼錯誤的檔案同樣拒絕，見[判定](memory-reading.md#判定)。寫入在 Runtime Root 的 `library.lock` 跨程序鎖內進行。`private/` 本身及其下的路徑不可是連結，否則拒絕寫入。
 
 ## 專案識別與概覽
 

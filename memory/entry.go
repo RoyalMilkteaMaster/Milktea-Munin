@@ -46,7 +46,7 @@ type Entry struct {
 
 	past     bool   // 位於歷史目錄，由 judge 判定
 	unclear  string // judge 無法辨識的欄位
-	afterPEM bool   // 位於同一檔案的私鑰起始標記之後，見 ParseDocument
+	afterPEM bool   // 正文位於同一檔案的私鑰起始標記之後，見 ParseDocument
 }
 
 // Version 回傳讀取當時的版本，之後修改欄位不影響結果。不是由檔案讀出的條目為空字串。
@@ -91,11 +91,12 @@ func ParseDocument(data []byte) *Document {
 	found := false
 	for i := range doc.sections {
 		s := &doc.sections[i]
-		s.afterPEM = found
 		if s.entry != nil {
+			found = found || s.entry.afterPEM // 標記在標題或註解時，這一筆的正文也在標記之後
 			s.entry.afterPEM = found
 		}
-		found = found || pemStart.MatchString(normalizeWidth(s.raw))
+		s.afterPEM = found
+		found = found || hasPEM(s.raw)
 	}
 	return doc
 }
@@ -124,6 +125,7 @@ func parseEntry(raw, heading, comment string) *Entry {
 	}
 	_, body, _ := strings.Cut(raw, comment)
 	e.Body = strings.Trim(toLF(body), blank)
+	e.afterPEM = hasPEM(raw[:len(raw)-len(body)])
 	return e
 }
 
@@ -229,6 +231,9 @@ func (d *Document) Remove(id string) {
 // markdown 產生條目文字，並確認重新讀取後仍是同一筆且不影響後面的內容。
 // 所有條目寫入都經過這裡，因此在此拒絕明確的憑證，寫入功能不需各自檢查。待確認的情況由各命令詢問。
 func (e Entry) markdown() (string, error) {
+	if e.afterPEM { // 由被遮蔽的條目改寫而來，寫到別處就會變成可以讀取
+		return "", errors.New("這筆內容在原檔案 PEM 的起始標記之後，讀取不提供，也不能沿用，未變更。請使用者自行開啟檔案移除")
+	}
 	if e.Scope == nil {
 		e.Scope = []string{}
 	}
@@ -349,15 +354,20 @@ func prepareEdit(dataRoot, path string, edit func(*Document) error) (write func(
 	}, nil
 }
 
+// maskedError 表示寫入會用到起始標記之後的內容。不寫出憑證的標示詞，否則整段訊息不顯示。
+func maskedError(path string) error {
+	return fmt.Errorf("檔案內有 PEM 的起始標記，讀取不提供標記之後的內容，未變更。請使用者自行開啟檔案移除：%s", path)
+}
+
 // checkPEM 讓寫入與讀取一致。讀取不提供起始標記之後的內容，因此條目不能寫到那裡，
-// 也不能只移除標記，否則後面剩下的私鑰會變成一般的手寫內容。
+// 也不能移除標記而留下後面的內容，否則它們會變成可以讀取。
 func checkPEM(path string, before, after *Document) error {
 	for _, s := range after.sections {
 		i := slices.IndexFunc(before.sections, func(old section) bool {
 			return strings.TrimRight(old.raw, blank) == strings.TrimRight(s.raw, blank)
 		})
-		if s.entry != nil && s.afterPEM && i < 0 || s.entry == nil && !s.afterPEM && i >= 0 && before.sections[i].afterPEM {
-			return fmt.Errorf("檔案內有 PEM 的起始標記，讀取不提供標記之後的內容，未變更。請使用者自行開啟檔案移除：%s", path) // 不寫出憑證的標示詞，否則整段訊息不顯示
+		if s.entry != nil && s.afterPEM && i < 0 || !s.afterPEM && i >= 0 && before.sections[i].afterPEM {
+			return maskedError(path)
 		}
 	}
 	return nil

@@ -47,6 +47,22 @@ type Decision struct {
 	Now         time.Time
 }
 
+const acceptNext = "這是待確認內容，請使用者開啟檔案移除後重新列出，或捨棄這一項"
+
+// CheckAccept 拒絕採用會用到 PEM 起始標記之後內容的候選，列出候選時也以此決定是否提供採用命令。
+// 現值的正文含標記時可以採用，因為新內容會取代它。
+func CheckAccept(current, proposal *StoredEntry) error {
+	for _, e := range []*StoredEntry{proposal, current} {
+		if e != nil && e.afterPEM {
+			return maskedError(e.Path)
+		}
+	}
+	if hasPEM(proposal.raw) {
+		return explicitSecret(proposal.raw, acceptNext)
+	}
+	return nil
+}
+
 // Decide 採用或捨棄待確認內容。顯示後任一方又有變更時不執行，回傳雙方的現況。
 func Decide(d Decision) (*WriteResult, error) {
 	if err := CheckSecret(d.ID, false); err != nil {
@@ -77,7 +93,10 @@ func Decide(d Decision) (*WriteResult, error) {
 		return &WriteResult{State: Undecided, Reason: "內容與所見的版本不同，尚未執行決定", Current: current, Proposal: proposal, Remote: w.remote(proposal.Path, false)}, nil
 	}
 	if d.Accept {
-		if err := explicitSecret(proposal.plain(), "這是待確認內容，請使用者開啟檔案移除後重新列出，或捨棄這一項"); err != nil {
+		if err := CheckAccept(current, proposal); err != nil {
+			return nil, err
+		}
+		if err := explicitSecret(proposal.plain(), acceptNext); err != nil {
 			return nil, err
 		}
 	} else {

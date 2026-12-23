@@ -204,6 +204,9 @@ func (w *writer) correct(r WriteRequest, policy WritePolicy, words string) (*Wri
 	if err != nil {
 		return nil, err
 	}
+	if target.afterPEM {
+		return nil, maskedError(target.Path)
+	}
 	if err := r.checkKept(target, words); err != nil {
 		return nil, err
 	}
@@ -489,7 +492,7 @@ func (w *writer) undecided(reason string, next Entry, target *StoredEntry, path 
 		return result, nil
 	}
 	for i, e := range w.entries {
-		if e.Status == "pending" && e.Replaces == next.Replaces && sameTopic(e, StoredEntry{next, path}) && sameContent(e.Entry, next) &&
+		if e.Status == "pending" && !e.afterPEM && e.Replaces == next.Replaces && sameTopic(e, StoredEntry{next, path}) && sameContent(e.Entry, next) &&
 			len(missingSources(e.Sources, next.Sources)) == 0 && w.isPrivate(e.Path) == w.isPrivate(path) {
 			result.Proposal = &w.entries[i]
 			return result, nil
@@ -549,7 +552,7 @@ func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResul
 	settle := func(path string, doc *Document) {
 		place, _ := fileAt(w.dataRoot, filepath.Join(w.dataRoot, path))
 		for _, e := range doc.Entries() {
-			if e = judge(place, e); e.Status == "pending" && e.ID != next.ID && sameContent(e, next) && sameTopic(StoredEntry{e, path}, StoredEntry{next, path}) &&
+			if e = judge(place, e); e.Status == "pending" && !e.afterPEM && e.ID != next.ID && sameContent(e, next) && sameTopic(StoredEntry{e, path}, StoredEntry{next, path}) &&
 				(e.Replaces == "" || e.Replaces == next.ID) && len(missingSources(next.Sources, e.Sources)) == 0 {
 				doc.Remove(e.ID)
 			}

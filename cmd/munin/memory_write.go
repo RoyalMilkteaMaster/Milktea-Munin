@@ -253,7 +253,11 @@ func printBothSides(w io.Writer, current, proposal *memory.StoredEntry, currentO
 	if current != nil {
 		both += " --current " + current.Version()
 	}
-	fmt.Fprintf(w, "使用者決定後執行其中一項，並加上這次對話的存取情境參數：\n  採用：%s --accept\n  捨棄：%s --discard\n", both, base)
+	if memory.CheckAccept(current, proposal) != nil {
+		fmt.Fprintf(w, "檔案內的標記移除以前不能採用。使用者決定捨棄時執行下列命令，並加上這次對話的存取情境參數：\n  捨棄：%s --discard\n", base)
+	} else {
+		fmt.Fprintf(w, "使用者決定後執行其中一項，並加上這次對話的存取情境參數：\n  採用：%s --accept\n  捨棄：%s --discard\n", both, base)
+	}
 	if unclear {
 		fmt.Fprintf(w, "  查看：%s --not-secret\n", both)
 	}
