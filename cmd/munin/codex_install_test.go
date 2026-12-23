@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"milktea-munin/environment"
 	"milktea-munin/memory"
 )
 
@@ -312,6 +314,97 @@ func TestCodexSharedGuidanceDoesNotShareAuthorization(t *testing.T) {
 	u.run(u.app(), exitOK, "memory-access", "--limit", "account:codex/home=isolated")
 	u.inCodex(second, exitFailed, "memory-read", "--ai", "codex", "--account", "codex/work")
 	u.inCodex(u.codex, exitOK, "memory-read", "--ai", "codex")
+}
+
+// 參數只能收緊授權，與 Claude Code 端相同。自稱其他平台、環境或對話，都不能擺脫已偵測到的限制。
+func TestCodexArgumentsCannotWidenAccess(t *testing.T) {
+	u := newCodexUser(t)
+	second := filepath.Join(u.home, "codex2")
+	u.account(second)
+	write(t, filepath.Join(u.home, ".claude", "settings.json"), "{}")
+	u.install(exitOK)
+	munin := u.app()
+	u.run(munin, exitOK, "memory-init")
+	write(t, filepath.Join(u.home, "agents-memory", "RULES.md"), syntheticRule)
+	u.install(exitOK, "--connect", "work")
+
+	// Codex 只提供對話識別與設定目錄，其餘由程式判斷。
+	chat := func(folder, id string, env ...string) func(int, ...string) string {
+		return func(wantCode int, args ...string) string {
+			t.Helper()
+			u.env = append([]string{"CODEX_HOME=" + folder, "CODEX_THREAD_ID=" + id}, env...)
+			defer func() { u.env = nil }()
+			return u.run(munin, wantCode, args...)
+		}
+	}
+	claims := [][]string{
+		{}, {"--ai", "codex"}, {"--ai", "claude"}, {"--ai", "Codex", "--account", "codex/work"}, {"--account", "claude/work", "--ai", "claude"},
+		{"--ai", "none", "--account", "none"}, {"--environment", "none"}, {"--ai", "claude", "--environment", "none"},
+		{"--conversation", "another"}, {"--ai", "claude", "--conversation", "another"},
+	}
+	refused := func(run func(int, ...string) string, reason string) {
+		t.Helper()
+		for _, claim := range claims {
+			out := run(exitFailed, append([]string{"memory-read"}, claim...)...)
+			wantContains(t, out, reason)
+			wantLacks(t, out, "合成資料")
+		}
+	}
+	allowed := func(run func(int, ...string) string, args ...string) {
+		t.Helper()
+		wantContains(t, run(exitOK, append([]string{"memory-read"}, args...)...), "不得刪除合成資料")
+	}
+	work, other := chat(u.codex, "work-chat"), chat(second, "other-chat")
+	refused(other, "尚未接入")
+	allowed(work)
+	allowed(work, "--ai", "claude", "--account", "claude/default")
+	for _, target := range []string{"account:codex/work", "ai:codex", "environment:" + environment.Current()} {
+		u.run(munin, exitOK, "memory-access", "--limit", target+"=isolated")
+		refused(work, "受限")
+		u.run(munin, exitOK, "memory-access", "--limit", target+"=read-write", "--confirm")
+	}
+
+	// 與 Claude Code 互相啟動時兩者的環境變數並存，任一方未接入或受限都不能讀取。
+	inClaude := []string{"CLAUDECODE=1", "CLAUDE_CODE_SESSION_ID=claude-chat"}
+	both := chat(u.codex, "work-chat", inClaude...)
+	refused(both, "尚未接入")
+	u.run(munin, exitOK, "claude-install", "--connect", "default")
+	allowed(both)
+	allowed(both, "--ai", "codex")
+	refused(chat(second, "other-chat", inClaude...), "尚未接入")
+	for _, target := range []string{"account:codex/work", "account:claude/default"} {
+		u.run(munin, exitOK, "memory-access", "--limit", target+"=isolated")
+		refused(both, "受限")
+		u.run(munin, exitOK, "memory-access", "--limit", target+"=read-write", "--confirm")
+	}
+
+	// 隨拋對話首次存取就改填識別，遺失標識後也不能恢復。放寬設定後仍維持原等級。
+	u.run(munin, exitOK, "memory-access", "--ephemeral", "isolated")
+	for i, claim := range claims {
+		id := fmt.Sprintf("ephemeral-%d", i)
+		chat(u.codex, id, memory.EphemeralEnv+"=1")(exitFailed, append([]string{"memory-read"}, claim...)...)
+		refused(chat(u.codex, id), "受限")
+	}
+	u.run(munin, exitOK, "memory-access", "--ephemeral", "read-only", "--confirm")
+	refused(chat(u.codex, "ephemeral-1"), "受限")
+	allowed(chat(u.codex, "fresh"))
+}
+
+// 帳號登記無效或名稱已被使用時，在變更設定目錄前停止。
+func TestCodexInstallChecksAccountRecordsFirst(t *testing.T) {
+	u := newCodexUser(t)
+	u.install(exitOK)
+	u.run(u.app(), exitOK, "memory-init")
+	config, before := filepath.Join(u.home, ".munin", "config.json"), snapshot(t, u.codex)
+	original := readFile(t, config)
+	for value, code := range map[string]int{`"text"`: exitFailed, `{"` + filepath.ToSlash(u.home) + `":"codex/work"}`: exitNeedsConfirm} {
+		write(t, filepath.Join(u.home, "AGENTS.md"), memory.GuidanceMarker+" -->\n")
+		write(t, config, strings.Replace(original, "{", `{"connected_accounts":`+value+",", 1))
+		u.install(code, "--connect", "work")
+		wantSame(t, before, snapshot(t, u.codex))
+	}
+	write(t, config, strings.Replace(original, "{", `{"connected_accounts":null,`, 1))
+	u.install(exitOK, "--connect", "work")
 }
 
 // Codex 不合併同名 Skill，已有同名全域入口時不建立第二份。

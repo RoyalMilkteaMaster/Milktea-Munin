@@ -39,7 +39,7 @@ go run ./cmd/munin release-check-package --marker "<不得公開的文字>" dist
 | `munin update` | 立即檢查，不變更 |
 | `munin update --confirm <版本>` | 使用者確認該版本後更新 |
 | `munin update --rollback` | 回復更新前保留的上一版 |
-| `munin update --auto` | 供平台接入、管理流程或 Keeper 觸發。依設定執行，24 小時內最多檢查一次（上次無法檢查時為 1 小時），無事時不輸出，可重複呼叫 |
+| `munin update --auto` | 供平台接入、管理流程或 Keeper 觸發。依設定執行，24 小時內最多檢查一次（上次無法檢查時為 1 小時），無事時不輸出，可重複呼叫。已接入的 Claude Code 在新對話啟動時於背景觸發 |
 
 結束碼：`0` 完成或無事，`1` 失敗，`2` 用法錯誤，`3` 有新版本待使用者決定。
 

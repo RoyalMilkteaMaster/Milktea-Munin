@@ -39,6 +39,10 @@ go build -buildvcs=false -o munin ./cmd/munin    # Windows 改為 -o munin.exe
 
 接著依使用的 AI 安裝。安裝命令在上述資料夾執行，Windows 以 `.\munin.exe` 代替 `./munin`。它會把程式複製到家目錄的 `.munin/app/`，完成後可以刪除下載的資料夾。
 
+- **可重複執行。** 只更新 Munin 自己的部分，原有指令、Skills 與工具設定不變。
+- **安裝入口不等於使用共同記憶。** 需要時才另外接入，從新對話開始生效。執行初始化入口時，它會在完成後詢問是否接入目前的帳號，也可以自己執行各平台的接入命令。
+- **多個帳號分別安裝。** 每個帳號有自己的設定目錄，需要共用記憶的才接入，並各取不同的名稱。
+
 ## Codex
 
 ```bash
@@ -56,21 +60,40 @@ $munin-settings
 
 Codex 使用 `$`，輸入 `/munin-settings` 不會啟動入口。
 
-**讓 Codex 使用共同記憶。** 執行 `$munin-memory-init`，它會在完成後詢問是否接入目前的 Codex 帳號。也可以自己執行：
+接入共同記憶，會在該帳號的 `AGENTS.md` 加入一段 Munin 指引：
 
 ```bash
 ~/.munin/app/munin codex-install --connect work   # work 是你為這個帳號取的名稱
+~/.munin/app/munin codex-install --codex-home <另一個設定目錄> --connect home   # 另一個帳號
 ```
 
-接入會在該帳號的 `AGENTS.md` 加入一段 Munin 指引，從新對話開始生效。
+沙箱限制、移除方式與實測範圍見 [ai-platforms/codex/README.md](ai-platforms/codex/README.md)。
 
-**多個帳號。** 每個 Codex 設定目錄分別安裝，需要共用記憶的才接入，各取不同的名稱：
+## Claude Code
 
 ```bash
-~/.munin/app/munin codex-install --codex-home <另一個設定目錄> --connect home
+./munin claude-install
 ```
 
-安裝可重複執行，只更新 Munin 自己的入口與指引，原有指令、Skills 與工具設定不變。沙箱限制、移除方式與實測範圍見 [ai-platforms/codex/README.md](ai-platforms/codex/README.md)。
+開啟新的 Claude Code 對話，在任何專案輸入：
+
+```text
+/munin-memory-init
+/munin-make-a-requirement-backup
+/munin-newpc-requirement-setup
+/munin-settings
+```
+
+名稱沒有命名空間前綴。
+
+接入共同記憶，會在該帳號的 `CLAUDE.md` 加入一段 Munin 指引，並在 `settings.json` 加入新對話啟動時的 Hook：
+
+```bash
+~/.munin/app/munin claude-install --connect work   # work 是你為這個帳號取的名稱
+CLAUDE_CONFIG_DIR=<另一個設定目錄> ~/.munin/app/munin claude-install --connect home   # 另一個帳號
+```
+
+命令許可、限制、移除方式與實測範圍見 [ai-platforms/claude/README.md](ai-platforms/claude/README.md)。
 
 ## 資料與隱私
 

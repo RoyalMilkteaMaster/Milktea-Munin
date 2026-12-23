@@ -26,7 +26,7 @@ func useHome(t *testing.T, home string) {
 	t.Helper()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	for _, name := range []string{"MUNIN_RUNTIME_ROOT", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CODEX_THREAD_ID"} {
+	for _, name := range []string{"MUNIN_RUNTIME_ROOT", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CLAUDECODE", "CODEX_THREAD_ID"} {
 		t.Setenv(name, "")
 	}
 }

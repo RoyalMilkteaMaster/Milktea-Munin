@@ -21,6 +21,9 @@ func init() {
 
 // detectPlatforms 依環境變數列出這個命令所在的 AI 平台。由另一個 AI 啟動時可能不只一個。
 func detectPlatforms() (found []memory.Context) {
+	if c, ok := claudeContext(); ok {
+		found = append(found, c)
+	}
 	if c, ok := codexContext(); ok {
 		found = append(found, c)
 	}
