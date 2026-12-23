@@ -250,8 +250,12 @@ func printBothSides(w io.Writer, current, proposal *memory.StoredEntry, currentO
 		unclear = printEntry(w, "現值", current, currentOK)
 	}
 	unclear = printEntry(w, "待確認內容", proposal, proposalOK) || unclear
-	refused := memory.CheckAccept(current, proposal) != nil
-	if refused && proposal.ID == "" {
+	refused := memory.CheckAccept(current, proposal)
+	var duplicated memory.InvalidInput
+	reason := "檔案內的整個 PEM 區塊移除以前不能採用"
+	if errors.As(refused, &duplicated) {
+		reason = "目前不能採用：" + visible(refused.Error(), false)
+	} else if refused != nil && proposal.ID == "" {
 		fmt.Fprintln(w, "其中可能有待確認內容。整個 PEM 區塊移除以前不能採用，也不能以命令捨棄。")
 		return
 	}
@@ -271,8 +275,8 @@ func printBothSides(w io.Writer, current, proposal *memory.StoredEntry, currentO
 	if current != nil {
 		both += " --current " + current.Version()
 	}
-	if refused {
-		fmt.Fprintf(w, "檔案內的整個 PEM 區塊移除以前不能採用。使用者決定捨棄時執行下列命令，並加上這次對話的存取情境參數：\n  捨棄：%s --discard\n", base)
+	if refused != nil {
+		fmt.Fprintf(w, "%s。使用者決定捨棄時執行下列命令，並加上這次對話的存取情境參數：\n  捨棄：%s --discard\n", reason, base)
 	} else {
 		fmt.Fprintf(w, "使用者決定後執行其中一項，並加上這次對話的存取情境參數：\n  採用：%s --accept\n  捨棄：%s --discard\n", both, base)
 	}

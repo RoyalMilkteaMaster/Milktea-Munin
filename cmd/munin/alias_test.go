@@ -247,10 +247,12 @@ func TestAliasesNeverWeakenTheOverviewGuard(t *testing.T) {
 						t.Errorf("%s：memory-search 列出多種判定\n%s", label, out)
 					}
 				}
+				offered := map[string]bool{}
 				if pending {
 					out := munin(t, exitOK, "memory-pending", "--id", id, "--seen", version)
 					for _, choice := range []string{"--accept", "--discard"} {
-						if strings.Contains(out, choice) && !strings.Contains(listed, choice) {
+						offered[choice] = strings.Contains(out, choice)
+						if offered[choice] && !strings.Contains(listed, choice) {
 							t.Errorf("%s：清單仍提供 %s\n%s", label, choice, out)
 						}
 					}
@@ -269,6 +271,8 @@ func TestAliasesNeverWeakenTheOverviewGuard(t *testing.T) {
 						switch want := plain[op]; {
 						case got.code != exitOK && changes(before, after) != "":
 							t.Errorf("%s，%s（%s）：結束碼 %d，但有變更\n%s", label, op, file, got.code, changes(before, after))
+						case got.code == exitFailed && (op == "採用" && offered["--accept"] || op == "捨棄" && offered["--discard"]):
+							t.Errorf("%s，%s：清單提供的命令被拒", label, op)
 						case got.code == exitOK && want.code != exitOK:
 							t.Errorf("%s，%s（%s）：沒有別名時結束碼 %d，經別名卻成功\n%s", label, op, file, want.code, changes(before, after))
 						case got.code == exitOK && got.shown != want.shown && !(strings.HasPrefix(form, "硬連結") && file != own): // 改寫會讓硬連結分開，另一個名稱維持原內容
@@ -453,4 +457,115 @@ func TestAliasedFilesHaveOneJudgement(t *testing.T) {
 	out := munin(t, exitOK, "memory-search", "--deep", "--budget", "2000", "不換位置")
 	wantContains(t, out, "preferences/x.md")
 	wantLacks(t, out, "archive/x.md")
+}
+
+// 候選所在的檔案是連到概覽目錄內其他檔案的連結，而且含標記時，執行會被拒，因此清單也不提供命令。
+func TestPendingOffersOnlyWhatWillRun(t *testing.T) {
+	g := newOverviewGuard(t)
+	at := func(name string) string { return filepath.Join(g.library, filepath.FromSlash(name)) }
+	stray := item(0xe1, "偏好", "preference", `"project:`+g.idA+`"`, "pending", "", "正文")
+	decide := []string{"memory-pending", "--id", "m-00000000000000e1", "--seen", memory.ParseDocument([]byte(stray)).Entries()[0].Version()}
+	write(t, at("project-overviews/note.txt"), stray)
+	if err := os.Symlink(filepath.FromSlash("../project-overviews/note.txt"), at("preferences/link.md")); err != nil {
+		t.Skip("無法建立符號連結：", err)
+	}
+	wantContains(t, munin(t, exitOK, decide...), "--accept", "--discard")
+	write(t, at("project-overviews/note.txt"), stray+guardMark)
+	out := munin(t, exitOK, decide...)
+	wantContains(t, out, "正文", "目前不能採用，也不能捨棄", "preferences/link.md", "整個 PEM 區塊")
+	wantLacks(t, out, "--accept", "--discard")
+	for _, how := range []string{"--accept", "--discard"} {
+		before := tree(t, g.home)
+		wantContains(t, munin(t, exitFailed, append(decide, how)...), "preferences/link.md")
+		if diff := changes(before, tree(t, g.home)); diff != "" {
+			t.Errorf("%s 被拒但有變更：\n%s", how, diff)
+		}
+	}
+
+	// 不在概覽目錄的檔案含標記時，標記之前的候選仍可捨棄。
+	os.Remove(at("preferences/link.md"))
+	g.add(t, "preferences/plain.md", stray+guardMark)
+	wantContains(t, munin(t, exitOK, decide...), "--discard")
+	munin(t, exitOK, append(decide, "--discard")...)
+}
+
+// F17：現值的識別由多筆條目使用時（例如硬連結的兩個名稱），採用與更正的檢查相同。只改其中一筆會留下另一筆有效的舊值。
+func TestAcceptingNeedsAUniqueCurrentEntry(t *testing.T) {
+	g := newOverviewGuard(t)
+	at := func(name string) string { return filepath.Join(g.library, filepath.FromSlash(name)) }
+	version := func(text string) string { return memory.ParseDocument([]byte(text)).Entries()[0].Version() }
+	current := item(0xe2, "縮排", "preference", `"global"`, "active", "", "用兩格")
+	const id, both = "m-00000000000000e2", "多筆條目使用識別 m-00000000000000e2，請先修正："
+	refused := func(name string, args ...string) string {
+		t.Helper()
+		before := tree(t, g.home)
+		out := munin(t, exitUsage, args...)
+		if diff := changes(before, tree(t, g.home)); diff != "" {
+			t.Errorf("%s 被拒但有變更：\n%s", name, diff)
+		}
+		return out
+	}
+	for name, second := range map[string]func() error{
+		"硬連結": func() error { return os.Link(at("decisions/h.md"), at("preferences/real.md")) },
+		"副本":  func() error { write(t, at("preferences/real.md"), current); return nil },
+	} {
+		for how, replaces := range map[string]string{"指定現值": `,"replaces":"` + id + `"`, "同主題": ""} {
+			name := name + "，" + how
+			restore(t, g.home, g.base)
+			proposal := item(0xe3, "縮排", "preference", `"global"`, "pending", replaces, "用四格")
+			write(t, at("decisions/h.md"), current)
+			if err := second(); err != nil {
+				t.Skip("無法建立硬連結：", err)
+			}
+			g.add(t, "notes.md", proposal)
+			decide := []string{"memory-pending", "--id", "m-00000000000000e3", "--seen", version(proposal)}
+
+			out := munin(t, exitOK, decide...)
+			wantContains(t, out, both+"decisions/h.md、preferences/real.md", "用兩格", "用四格", "--discard")
+			wantLacks(t, out, "--accept", "PEM")
+			accept := append(slices.Clone(decide), "--current", version(current), "--accept")
+			wantContains(t, refused(name, accept...), both+"decisions/h.md、preferences/real.md")
+			wantContains(t, refused(name, "memory-write", "--basis", "requested", "--id", id, "--seen", version(current), "--body", "用四格"), both+"decisions/h.md、preferences/real.md")
+
+			// 沒有看過的同主題內容另存為候選時，也不提供會被拒的命令。
+			out = munin(t, exitNeedsConfirm, "memory-write", "--basis", "requested", "--kind", "preference", "--scope", "global", "--title", "縮排", "--body", "用八格")
+			wantContains(t, out, both, "--discard")
+			wantLacks(t, out, "--accept", "PEM")
+
+			// 只留一筆後恢復正常，而且只有新值有效。
+			os.Remove(at("preferences/real.md"))
+			wantContains(t, munin(t, exitOK, decide...), "--accept")
+			munin(t, exitOK, accept...)
+			out = munin(t, exitOK, "memory-search", "--budget", "2000", "縮排")
+			wantContains(t, out, "用四格")
+			wantLacks(t, out, "用兩格")
+		}
+	}
+
+	// 候選本身由多筆條目使用時，採用與捨棄都會被拒，因此兩個命令都不提供。
+	restore(t, g.home, g.base)
+	proposal := item(0xe4, "引號", "preference", `"global"`, "pending", "", "用單引號")
+	write(t, at("decisions/h.md"), proposal)
+	write(t, at("preferences/real.md"), proposal)
+	decide := []string{"memory-pending", "--id", "m-00000000000000e4", "--seen", version(proposal)}
+	out := munin(t, exitOK, decide...)
+	wantContains(t, out, "目前不能採用，也不能捨棄", "多筆條目使用識別 m-00000000000000e4，請先修正：decisions/h.md、preferences/real.md")
+	wantLacks(t, out, "--accept", "--discard")
+	for _, how := range []string{"--accept", "--discard"} {
+		refused("候選重複", append(slices.Clone(decide), how)...)
+	}
+
+	// 另一筆在這次對話無權得知的位置時，不能說出它在哪裡。
+	restore(t, g.home, g.base)
+	proposal = item(0xe3, "縮排", "preference", `"global"`, "pending", `,"replaces":"`+id+`"`, "用四格")
+	write(t, at("decisions/h.md"), current)
+	write(t, at("project-overviews/"+g.idB+".md"), strings.Replace(current, `"global"`, `"project:`+g.idB+`"`, 1))
+	g.add(t, "notes.md", proposal)
+	memoryAccess(t, exitOK, "--limit", "project:"+g.idB+"=isolated")
+	more := []string{"--project", g.idA, "--ai", "codex"}
+	decide = slices.Concat([]string{"memory-pending", "--id", "m-00000000000000e3", "--seen", version(proposal)}, more)
+	for _, out := range []string{munin(t, exitOK, decide...), refused("隔離", append(decide, "--current", version(current), "--accept")...)} {
+		wantContains(t, out, both+"decisions/h.md、", "這次對話無權得知")
+		wantLacks(t, out, g.idB)
+	}
 }

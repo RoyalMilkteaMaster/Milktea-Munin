@@ -1,11 +1,14 @@
 package main
 
 import (
+	"cmp"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -132,7 +135,12 @@ func TestMultiFileWritesAreAllOrNothing(t *testing.T) {
 			operations["採用改變等級的候選，來源在"+at+"，"+have] = operation{files, accept("orange"), gone, []string{orange, source, "preferences/z.md"}}
 		}
 	}
-	obstacles, tried := blockers(t), 0
+	// 命令依目前內容產生，因此換成這些識別目前的版本。
+	owners := map[string]string{overview: g.ids[0], version(target("yellow")): "m-0000000000000080"}
+	for _, level := range []string{"yellow", "orange"} {
+		owners[version(candidate.Replace(target(level)))] = "m-0000000000000081"
+	}
+	obstacles, tried, partly, kept := blockers(t), 0, 0, 0
 	for name, op := range operations {
 		t.Run(name, func(t *testing.T) {
 			start := func() map[string]string {
@@ -188,10 +196,136 @@ func TestMultiFileWritesAreAllOrNothing(t *testing.T) {
 					}
 				}
 			}
+
+			// 其中一部分檔案的內容已與寫入後相同，因此可能有檔案不需改變，例如現值已與候選相同。
+			for done := 1; done < 1<<len(wrote)-1; done++ {
+				start()
+				var same []string
+				for i, file := range wrote {
+					if done>>i&1 == 0 {
+						continue
+					}
+					same = append(same, file)
+					if text, ok := after["agents-memory/"+file]; ok {
+						write(t, filepath.Join(g.library, filepath.FromSlash(file)), text)
+					} else {
+						os.Remove(filepath.Join(g.library, filepath.FromSlash(file)))
+					}
+				}
+				before, versions := snapshot(t, g.home), map[string]string{}
+				for _, text := range before {
+					for _, e := range memory.ParseDocument([]byte(text)).Entries() {
+						versions[e.ID] = e.Version()
+					}
+				}
+				args := slices.Clone(op.args)
+				for i, arg := range args {
+					args[i] = cmp.Or(versions[owners[arg]], arg)
+				}
+				code, out, got := attempt(t, g, args)
+				partly++
+				label := fmt.Sprintf("%v 已是寫入後的內容，結束碼 %d", same, code)
+				switch {
+				case code < exitOK || code > exitNeedsConfirm:
+					t.Errorf("%s：\n%s\n%s", label, out, changes(before, got))
+				case code != exitOK:
+					if diff := changes(before, got); diff != "" {
+						t.Errorf("%s，但有變更：\n%s", label, diff)
+					}
+				default:
+					kept++
+					state, accepted := "無變化", slices.Contains(args, "--accept")
+					for _, file := range wrote {
+						at := "agents-memory/" + file
+						text, ok := got[at]
+						want, wanted := after[at]
+						old, had := before[at]
+						if text != old || ok != had {
+							state = "已保存"
+						}
+						if (text != want || ok != wanted) && (accepted || text != old || ok != had) {
+							t.Errorf("%s，但 %s 不是寫入後的內容：\n%s", label, file, text)
+						}
+					}
+					wantContains(t, out, state)
+					if accepted {
+						wantContains(t, out, "有效內容：檢查")
+					}
+				}
+			}
 		})
 	}
-	if tried < 150 {
-		t.Errorf("只檢查了 %d 種情況", tried)
+	t.Logf("%d 種阻礙，%d 種部分檔案已是寫入後的內容（%d 種成功）", tried, partly, kept)
+	if tried < 150 || partly < len(operations)*2 || kept == 0 {
+		t.Errorf("只檢查了 %d 種阻礙與 %d 種部分寫入，後者 %d 種成功", tried, partly, kept)
+	}
+}
+
+// attempt 執行命令，程式崩潰時結束碼為負數。
+func attempt(t *testing.T, g overviewGuard, args []string) (code int, out string, after map[string]string) {
+	t.Helper()
+	defer func() {
+		if p := recover(); p != nil {
+			code, out, after = -1, fmt.Sprint("崩潰：", p), snapshot(t, g.home)
+		}
+	}()
+	return g.run(t, args)
+}
+
+// B28：候選與現值的內容相同而在不同檔案時，現值的檔案不需改變，採用只移除候選。
+func TestAcceptingWhatIsAlreadyCurrent(t *testing.T) {
+	g := newOverviewGuard(t)
+	accept := regexp.MustCompile(`採用：munin (.*--accept)`)
+	check := func(name, id string) {
+		t.Helper()
+		offered := accept.FindStringSubmatch(munin(t, exitOK, "memory-pending"))
+		if offered == nil {
+			t.Fatalf("%s：清單沒有採用命令", name)
+		}
+		before := snapshot(t, g.home)
+		code, out, after := attempt(t, g, strings.Fields(offered[1]))
+		if code != exitOK {
+			t.Errorf("%s：結束碼 %d\n%s", name, code, out)
+			return
+		}
+		wantContains(t, out, "本機：已保存", "有效內容：檢查", "識別："+id, "先備份再驗證。")
+		wantLacks(t, munin(t, exitOK, "memory-pending"), "檢查")
+		if diff := changes(before, after); strings.Contains(diff, id) {
+			t.Errorf("%s：現值不應改變\n%s", name, diff)
+		}
+	}
+	version := func(out string) string {
+		return regexp.MustCompile(`版本：([0-9a-f]{64})`).FindStringSubmatch(out)[1]
+	}
+	clear := func() {
+		restore(t, g.home, g.base)
+		os.Remove(filepath.Join(g.library, "notes.md")) // 只留下這裡建立的候選
+		os.Remove(filepath.Join(g.library, "preferences", "z.md"))
+		os.Remove(filepath.Join(g.library, "project-overviews", g.idB+".md"))
+	}
+
+	// 只用命令產生：以舊版本更正另存候選，之後現值搬到另一個檔案並改成相同的內容。
+	clear()
+	requested := []string{"memory-write", "--basis", "requested"}
+	out := munin(t, exitOK, append(requested, "--kind", "lesson", "--level", "yellow", "--reason", "原因", "--scope", "global", "--title", "檢查", "--body", "先備份。")...)
+	id := regexp.MustCompile(`m-[0-9a-f]{16}`).FindString(out)
+	correct := func(code int, args ...string) string {
+		t.Helper()
+		return munin(t, code, slices.Concat(requested, []string{"--id", id}, args)...)
+	}
+	first := version(out)
+	second := version(correct(exitOK, "--seen", first, "--body", "先驗證。"))
+	correct(exitNeedsConfirm, "--seen", first, "--level", "orange", "--body", "先備份再驗證。")
+	third := version(correct(exitOK, "--seen", second, "--level", "orange"))
+	correct(exitOK, "--seen", third, "--body", "先備份再驗證。")
+	check("由命令產生", id)
+
+	// 手動放置，候選有沒有指定現值都相同。
+	for name, replaces := range map[string]string{"指定現值": `,"replaces":"m-0000000000000090"`, "同主題": ""} {
+		clear()
+		g.add(t, "preferences/a.md", item(0x90, "檢查", "preference", `"global"`, "active", "", "先備份再驗證。"))
+		g.add(t, "notes.md", item(0x91, "檢查", "preference", `"global"`, "pending", replaces, "先備份再驗證。"))
+		check("手動放置，"+name, "m-0000000000000090")
 	}
 }
 

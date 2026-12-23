@@ -48,6 +48,7 @@ type Entry struct {
 	unclear  string // judge 無法辨識的欄位
 	afterPEM bool   // 代表一個檔案中起始標記之後的內容，只有位置與範圍，見 maskedIn
 	fresh    bool   // 專案識別剛產生的概覽，記憶庫不可能已有另一份，見 guardOverviews
+	shared   string // 有多筆條目使用這個識別時，各筆的位置，由 load 填入
 }
 
 // Version 回傳讀取當時的版本，之後修改欄位不影響結果。不是由檔案讀出的條目為空字串。
@@ -415,9 +416,10 @@ func prepareEdits(dataRoot string, changes ...fileChange) ([]*fileEdit, error) {
 var ErrNotRestored = errors.New("已改寫的檔案未能全部還原，請使用者檢查")
 
 // writeFiles 寫入 prepareEdits 的結果。每個檔案都先在原目錄寫好暫存檔，確認能改寫才變更第一個檔案。
-// 任何一步失敗時還原，檔案、內容與目錄都與執行前相同。ready 在確認之後、變更之前執行，可以為 nil。
+// 任何一步失敗時還原檔案、內容與目錄，但不還原權限、硬連結與 ready 的結果。ready 在確認之後、變更之前執行，可以為 nil。
 func writeFiles(edits []*fileEdit, ready func() error) (err error) {
-	edits = slices.DeleteFunc(edits, func(e *fileEdit) bool { return string(e.after.Bytes()) == string(e.before) })
+	// 複製後才略過沒有變化的檔案，呼叫端還要用原來的清單回報結果。
+	edits = slices.DeleteFunc(slices.Clone(edits), func(e *fileEdit) bool { return string(e.after.Bytes()) == string(e.before) })
 	var undo []func() error
 	defer func() {
 		if err == nil {

@@ -305,13 +305,42 @@ func openWriter(runtimeRoot string, c Context) (w *writer, unlock func(), err er
 		err = &Restricted{"接入的記憶庫已改變，請重新執行"}
 	}
 	if err == nil {
-		w.entries, w.broken, w.masked, err = loadEntries(dataRoot)
+		err = w.load()
 	}
 	if err != nil {
 		unlock()
 		return nil, nil, err
 	}
 	return w, unlock, nil
+}
+
+// load 載入所有條目，並標示使用相同識別的各筆位置，這次對話無權得知的不列出。
+func (w *writer) load() (err error) {
+	if w.entries, w.broken, w.masked, err = loadEntries(w.dataRoot); err != nil {
+		return err
+	}
+	places := map[string][]string{}
+	for _, e := range w.entries {
+		path := e.Path
+		if w.access.Check(Read, Resource{Path: path, Scope: e.Scope}) != nil {
+			path = "另一個檔案（這次對話無權得知）"
+		}
+		places[e.ID] = append(places[e.ID], path)
+	}
+	for i, e := range w.entries {
+		if at := places[e.ID]; len(at) > 1 {
+			w.entries[i].shared = strings.Join(at, "、")
+		}
+	}
+	return nil
+}
+
+// duplicated 說明識別由多筆條目使用（例如硬連結的兩個名稱），沒有時為 nil。只改其中一筆時，其他的仍是有效的舊值。
+func (e StoredEntry) duplicated() error {
+	if e.shared == "" {
+		return nil
+	}
+	return InvalidInput(fmt.Sprintf("多筆條目使用識別 %s，請先修正：%s", e.ID, e.shared))
 }
 
 // loadEntries 讀取記憶庫的所有條目，broken 是未能讀取或含有無法解析註解的檔案。
@@ -391,26 +420,19 @@ func (w *writer) maskedTopic(next StoredEntry, private bool) []string {
 
 // byID 找出使用中的條目。
 func (w *writer) byID(id string) (*StoredEntry, error) {
-	var found *StoredEntry
 	for i, e := range w.entries {
-		if e.ID != id {
-			continue
+		if e.ID == id {
+			return &w.entries[i], e.duplicated()
 		}
-		if found != nil {
-			return nil, InvalidInput(fmt.Sprintf("多筆條目使用識別 %s，請先修正：%s、%s", id, found.Path, e.Path))
-		}
-		found = &w.entries[i]
 	}
 	files := w.maskedFiles(nil)
 	switch {
-	case found == nil && len(files) > 0:
+	case len(files) > 0:
 		return nil, fmt.Errorf("找不到指定的識別，它可能在標記之後。%w", maskedError(strings.Join(files, "、")))
-	case found == nil && len(w.broken) > 0:
+	case len(w.broken) > 0:
 		return nil, InvalidInput(fmt.Sprintf("找不到條目 %s。下列檔案含無法解析的註解、不是 UTF-8 文字，或經連結指向記憶庫以外等不供讀取的位置，請先檢查：%s", id, strings.Join(w.broken, "、")))
-	case found == nil:
-		return nil, InvalidInput(fmt.Sprintf("找不到條目 %s，可能已被移除。要重新保存請省略識別", id))
 	}
-	return found, nil
+	return nil, InvalidInput(fmt.Sprintf("找不到條目 %s，可能已被移除。要重新保存請省略識別", id))
 }
 
 // find 在可同步或本機限定的可讀有效條目裡，找第一筆相符的其他條目。path 是 next 的位置。

@@ -28,14 +28,18 @@ func Pending(runtimeRoot string, c Context) ([]PendingEntry, error) {
 	if err := w.access.Check(Read, Resource{}); err != nil {
 		return nil, err
 	}
-	if w.entries, w.broken, w.masked, err = loadEntries(dataRoot); err != nil {
+	if err := w.load(); err != nil {
 		return nil, err
 	}
 	var pending []PendingEntry
 	for _, e := range w.entries {
 		// 正文含標記的候選不能採用也不能捨棄，由所在的檔案代表。
 		if e.Status == "pending" && !hasPEM(e.raw) && w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
-			pending = append(pending, PendingEntry{e, w.currentOf(e), w.lockedOverview(e)})
+			locked := e.duplicated()
+			if locked == nil {
+				locked = w.lockedOverview(e)
+			}
+			pending = append(pending, PendingEntry{e, w.currentOf(e), locked})
 		}
 	}
 	for _, path := range w.maskedFiles(nil) {
@@ -57,7 +61,7 @@ type Decision struct {
 
 const acceptNext = "這是待確認內容，請使用者開啟檔案移除後重新列出，或捨棄這一項"
 
-// CheckAccept 拒絕採用會用到或影響 PEM 起始標記之後內容的候選，列出候選時也以此決定是否提供採用命令。
+// CheckAccept 拒絕採用會用到或影響 PEM 起始標記之後內容，或現值的識別由多筆條目使用的候選，列出候選時也以此決定是否提供採用命令。
 func CheckAccept(current, proposal *StoredEntry) error {
 	if hasPEM(proposal.raw) {
 		return explicitSecret(proposal.raw, "這是待確認內容，"+maskedAdvice)
@@ -67,13 +71,23 @@ func CheckAccept(current, proposal *StoredEntry) error {
 			return maskedError(e.Path)
 		}
 	}
+	if current != nil {
+		return current.duplicated()
+	}
 	return nil
 }
 
 // lockedOverview 提早說明候選為何因概覽的保護而不能採用也不能捨棄，並依授權決定能否提供位置。寫入時另由 guardOverviews 檢查。
 func (w *writer) lockedOverview(e StoredEntry) error {
-	path := e.Path
-	if !slices.ContainsFunc(w.masked, func(m StoredEntry) bool { return m.Path == path && m.Kind == "overview" }) { // 不在概覽目錄內含標記的檔案
+	path, whole := e.Path, false // whole 表示位於概覽目錄內含標記的檔案，判斷與 guardOverviews 相同
+	if slices.ContainsFunc(w.masked, func(m StoredEntry) bool { return m.Path == path }) {
+		file, err := fileAt(w.dataRoot, filepath.Join(w.dataRoot, path))
+		if err != nil {
+			return err
+		}
+		whole = file.overview()
+	}
+	if !whole {
 		if e.Kind != "overview" {
 			return nil
 		}

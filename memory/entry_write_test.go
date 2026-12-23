@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -67,8 +68,19 @@ func TestWriteFilesRestoresEverything(t *testing.T) {
 		t.Errorf("還原後不同：\n前 %v\n後 %v", before, after)
 	}
 
-	if err := writeFiles(edits(), nil); err != nil {
-		t.Fatal(err)
+	// 沒有變化的檔案不論在清單的哪個位置都略過，但不能改動呼叫端的清單，它之後還要用來回報結果。
+	for at := range 3 {
+		list := slices.Insert(edits(), at*2, edit("dir.md/x", "原內容"))
+		want := slices.Clone(list)
+		if err := writeFiles(list, func() error { return stop }); !errors.Is(err, stop) || !slices.Equal(list, want) {
+			t.Errorf("清單被改動：%v，%v", list, err)
+		}
+	}
+
+	list := append([]*fileEdit{edit("dir.md/x", "原內容")}, edits()...)
+	want := slices.Clone(list)
+	if err := writeFiles(list, nil); err != nil || !slices.Equal(list, want) {
+		t.Fatalf("清單被改動：%v，%v", list, err)
 	}
 	after := files()
 	if _, kept := after[at("gone.md")]; kept || after[at("old.md")] != "新" || after[at("a/b/new.md")] != "新" || len(after) != len(before)+3 { // 兩個新檔與兩個新目錄，少一個移除的檔案
