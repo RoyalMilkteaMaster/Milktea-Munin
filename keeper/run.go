@@ -74,6 +74,12 @@ func (k *Keeper) Status() (*Status, error) {
 	if err != nil {
 		return nil, err
 	}
+	// 停用後不再喚醒，由查詢狀態時補做。
+	if !settings.Enabled {
+		if err := k.SyncRecord(); err != nil {
+			status.Gaps = append(status.Gaps, fmt.Sprintf("Keeper 已停用，但記憶庫中的啟用紀錄尚未移除，換機時可能誤判為啟用：%v", err))
+		}
+	}
 	for _, s := range k.Schedulers {
 		if !settings.Enabled || s.Name() != settings.Scheduler {
 			continue
@@ -202,6 +208,10 @@ func (k *Keeper) run(ctx context.Context, scheduler string) (report Report, prob
 	status, err := k.plan(settings)
 	if err != nil {
 		return report, nil, err
+	}
+	// 啟用後才接入記憶庫時，在這裡補上紀錄。
+	if err := k.SyncRecord(); err != nil {
+		problems = append(problems, "啟用紀錄："+errorKind(err))
 	}
 	for _, t := range status.Tasks {
 		// 時鐘曾被往回調時，未來的紀錄不能擋住工作。

@@ -9,7 +9,8 @@
 | 共用需求 | `<Data Root>/environment/common/requirements.yaml` | 可同步 |
 | 個別清單 | `<Data Root>/environment/profiles/<名稱>.yaml`，有差異時才建立 | 可同步 |
 | 本機基準 | `<Runtime Root>/environment/baseline.json`，含日期、已安裝版本、位置與各來源盤點結果 | 只留本機 |
-| 清單選擇 | `<Runtime Root>/config.json` 的 `environment` 鍵，例如 `{"mode":"layered","profile":"laptop"}`。有此鍵表示已使用過環境備份 | 只留本機 |
+| 清單選擇 | `<Runtime Root>/config.json` 的 `environment` 鍵，例如 `{"mode":"layered","profile":"laptop"}`。有此鍵表示已使用過環境備份或建置 | 只留本機 |
+| 建置紀錄 | `<Runtime Root>/environment/setup.json`，依項目與環境記錄上次未勾選、本人回報已完成、失敗與不相容的結果。是否已安裝一律以重新盤點為準 | 只留本機 |
 
 ## 需求檔案
 
@@ -42,7 +43,7 @@ items:
 
 項目以 `id` 與 `aliases` 辨識。套件類項目另以 `source` 辨識，因此改填 `source` 就能換成另一個套件。MCP、Skill 與外掛的 `source` 只說明取得方式，與同名套件是不同項目。
 
-忽略以外的分類必須有名稱、類型、用途、來源與適用環境。寫入時拒絕本機路徑與疑似憑證。可以手動編輯，程式只改動有變更的條目，保留註解與不認得的欄位。
+忽略以外的分類必須有名稱、類型、用途、來源與適用環境。寫入時拒絕本機路徑與疑似憑證。手動編輯的內容若疑似含憑證，備份與建置報告都會隱藏該內容並提醒移除。可以手動編輯，程式只改動有變更的條目，保留註解與不認得的欄位。
 
 ## 清單模式
 
@@ -81,6 +82,49 @@ keep: [npm:synthetic-tool]              # 本機已移除或改變，但需求�
 - 各環境的來源不同，或只有部分適用環境的來源改變時，必須指明 `source`。要分別保存，第二筆使用自己的 `id`，並把原識別放入 `aliases`。
 - 同一項可以同時列在 `items` 與 `keep`：依 `items` 修改需求，不採用本機的變動。
 - 沒有寫到的待決項目維持待決，下次會再列出。任何一項不合格時全部不套用。
+
+## 建置與確認檔
+
+`munin requirement-setup` 比對需求與這台電腦，不變更資料。使用者確認後以 `--apply` 套用確認檔，用後刪除。
+
+```yaml
+install:                                 # 各環境這次要安裝或設定的項目
+  wsl: [npm:synthetic-tool]
+  windows: [winget:Synthetic.Editor]
+done:                                    # 本人已處理，但盤點無法確認。之後列入 install 即取消
+  windows: ["user:Synthetic Portal"]
+restore: [memory, keeper]                # 要接回的功能
+keeper: {frequency: balanced, agent: codex, scheduler: orca, workspace: synthetic}   # 可省略
+```
+
+同一項需求在各環境分開勾選，只執行 `install` 在該環境明列的項目。有清單沒有的識別、專案限定或忽略的項目、不認得的欄位或沒有啟用紀錄的功能時，全部不執行。
+
+| 需求 | 處理 |
+|---|---|
+| `required`、`recommended` 的選用 | 預設勾選，上次未勾選者除外 |
+| 其他選用 | 不預選 |
+| `project`、`ignored` | 延後、不安裝 |
+| 版本過舊，且由同一來源安裝 | 列為更新。版本過新、版本不明或由其他方式安裝時由本人處理 |
+| 只有名稱相同的工具，且需求是 `package` 或範圍套件（例如 `npm:@types/node`） | 不能確認是同一項，列為缺項但不預選 |
+| 安裝工具回報不相容 | 列為不相容並保留結果，主動列入 `install` 才會重試 |
+| Git 偏好 | 未設定時寫入。已有不同的值時不預選，勾選才改寫 |
+| `apt`、`snap` | 需要管理員授權，只列出指令，由本人執行 |
+| MCP、Skill、外掛、WSL 發行版、ORCA 設定、官方網址 | 沒有可靠的自動方式，列為人工處理 |
+
+- 可自動安裝的來源為 `winget`、`npm`、`pip`、`uv`、`cargo`、`flatpak`、`brew`、`cask`、`pipx`。程式不代為同意授權條款。
+- `winget`、`brew`、`cask`、`flatpak` 只能安裝最新版，版本條件含上限或指定版本時由本人處理。
+- 確認前以唯讀查詢驗證來源：`npm install --dry-run`、`apt-get install -s`、`flatpak remote-info`、`snap info`、`brew info`、`winget show`。前三者會依處理器架構判斷，其他來源與查詢失敗的項目列為「硬體相容性未能事先確認」。處理器架構以外的硬體需求（例如顯示卡、記憶體）不在檢查範圍。
+- `done` 只用於盤點看不到、版本不明或只有同名工具的項目。盤點能看到的項目一律以當次結果為準。
+- `=1.2` 涵蓋 `1.2.x`。其他條件省略的部分視為 0，因此 `<=1.2` 不含 `1.2.9`。比對只看開頭的數字，不分辨預覽版。
+- 安裝後會重新盤點，仍不符合需求就列為失敗。
+- Claude Code、Codex 與 GitHub CLI 以官方指令查詢及執行登入（`--login <識別>`），憑證由官方工具保存。其他 AI 工具的登入狀態由本人確認。
+
+原先啟用的功能依下列紀錄判斷。這台電腦已停用的功能不接回：
+
+| 功能 | 紀錄 |
+|---|---|
+| Memory | 本機的 `memory_enabled`，或 Data Root 有 `MEMORY.md` |
+| Keeper | 本機的 `keeper` 設定，或 Data Root 的 `keeper-devices/` 有任一設備的啟用紀錄，見 [Keeper](keeper.md)。`keeper.json` 只表示管理電腦，不作為依據 |
 
 ## 盤點來源
 

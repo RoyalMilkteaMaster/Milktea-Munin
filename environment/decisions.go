@@ -60,7 +60,7 @@ type decider struct {
 }
 
 func (d *decider) fail(id, problem string) {
-	d.problems = append(d.problems, fmt.Errorf("%s：%s", id, problem))
+	d.problems = append(d.problems, fmt.Errorf("%s：%s", shown(id), problem))
 }
 
 func (d *decider) once(id string) bool {
@@ -143,11 +143,11 @@ func (d *decider) target(id, scope string, existing bool) *document {
 	case d.settings.Mode == Single && scope == "profile":
 		d.fail(id, "單一共用清單沒有個別設定，請改用 --mode layered")
 	case d.settings.Mode == Single && existing && scope == "":
-		d.question = fmt.Sprintf("修改 %s 會影響使用同一份清單的所有電腦。確認後在決定檔加上 scope: common，或改用 --mode layered --profile <名稱> 只改這台。", id)
+		d.question = fmt.Sprintf("修改 %s 會影響使用同一份清單的所有電腦。確認後在決定檔加上 scope: common，或改用 --mode layered --profile <名稱> 只改這台。", shown(id))
 	case d.settings.Mode == Single || scope == "common" || d.settings.Mode == Layered && scope == "" && !existing:
 		return common
 	case d.settings.Profile == "":
-		d.question = fmt.Sprintf("%s 是共用需求。只改這台電腦請以 --profile 指定個別清單名稱，要影響所有電腦請在決定檔加上 scope: common。", id)
+		d.question = fmt.Sprintf("%s 是共用需求。只改這台電腦請以 --profile 指定個別清單名稱，要影響所有電腦請在決定檔加上 scope: common。", shown(id))
 	default:
 		if profile.raw == nil && profile.base == "" {
 			profile.setBase("common")

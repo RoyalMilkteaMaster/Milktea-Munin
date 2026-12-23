@@ -36,7 +36,7 @@ func (m *machine) use() {
 	now = func() time.Time { return time.Date(2026, 1, 5, 9, 0, 0, 0, time.UTC) }
 	scanEnvironment = func() environment.Inventory {
 		inventory := environment.Inventory{Items: slices.Clone(m.items)}
-		for _, source := range []string{"apt", "npm", "command", "git-config", "claude-mcp", "winget", "windows-app"} {
+		for _, source := range []string{"apt", "npm", "pip", "command", "git-config", "claude-mcp", "winget", "windows-app"} {
 			env, status := "wsl", environment.Scanned
 			if strings.HasPrefix(source, "win") {
 				env = "windows"
@@ -686,4 +686,41 @@ func TestSimultaneousSourceChanges(t *testing.T) {
 	m.items[1].Source = b
 	wantContains(t, m.backup(exitNeedsConfirm), "環境 windows", "來源 "+b, "需求為 "+a)
 	wantContains(t, m.apply(exitFailed, confirm), "缺少 source")
+}
+
+// 可攜需求與本人清單可以手動編輯，報告與錯誤訊息都不顯示其中的憑證。
+func TestBackupHidesCredentials(t *testing.T) {
+	setting := environment.Item{ID: "git-config:core.eol", Name: "core.eol", Kind: "git", Environment: "wsl", Value: "lf", Source: "git-config:core.eol"}
+	m := newMachine(t, apt("ripgrep", "14.1.0"), setting)
+	m.apply(exitOK, `items:
+  - {id: apt:ripgrep, purpose: 搜尋文字, category: required}
+  - {id: "git-config:core.eol", purpose: 換行, category: required}
+`)
+	good := m.read(commonFile)
+	write(t, m.path(commonFile), strings.Replace(strings.Replace(good, "搜尋文字", "token=synthetic-secret-1", 1), "value: lf", "value: password=synthetic-secret-2", 1)+
+		`  - {id: "user:https://name:synthetic-secret-3@a.example.com", name: x, kind: app, purpose: x, source: x, category: required, environments: [wsl]}
+  - {id: "npm:quiet", name: x, kind: cli, purpose: x, source: "https://name:synthetic-secret-4@b.example.com", category: ignored}
+  - {id: "claude-mcp:token=synthetic-secret-8", name: odd, kind: mcp, purpose: x, source: x, category: required, environments: [windows]}
+`)
+	m.items[1].Value = "crlf"
+	list := filepath.Join(t.TempDir(), "list.yaml")
+	write(t, list, `items: [{name: other, purpose: "api_key: synthetic-secret-5"}, {id: "apt:ripgrep", aliases: ["secret=synthetic-secret-6"]}]`)
+	m.remove("apt:ripgrep")
+	out := m.backup(exitNeedsConfirm, "--list", list)
+	out += m.apply(exitFailed, `items: [{id: "user:https://name:synthetic-secret-7@c.example.com", category: optional}, {id: "user:https://name:synthetic-secret-7@c.example.com", category: optional}]`)
+	if strings.Contains(out, "synthetic-secret") {
+		t.Errorf("不應顯示憑證：\n%s", out)
+	}
+	wantContains(t, out, "可攜需求疑似含憑證，會隨私人資料同步，請移除：\n  - apt:ripgrep\n  - git-config:core.eol\n  - （疑似含憑證，已隱藏）\n  - npm:quiet\n  - （疑似含憑證，已隱藏）\n",
+		"用途 （疑似含憑證，已隱藏）", "- git-config:core.eol｜")
+
+	// 只隱藏顯示內容，識別仍可用來修正，未決項目下次仍會列出。
+	m.items = append(m.items, environment.Item{ID: "claude-mcp:token=synthetic-secret-8", Name: "odd", Kind: "mcp", Environment: "wsl"}, npm("odd", "1.0"))
+	m.apply(exitOK, `{items: [{id: "git-config:core.eol", value: crlf, scope: common}], keep: [apt:ripgrep]}`)
+	wantContains(t, m.read(commonFile), "value: crlf", "token=synthetic-secret-1")
+	out = m.backup(exitNeedsConfirm)
+	wantContains(t, out, "出現在未列入的環境：\n  - （疑似含憑證，已隱藏）｜名稱 odd", "npm:odd｜", "需判斷是否相關 （疑似含憑證，已隱藏）")
+	if strings.Contains(out, "synthetic-secret") {
+		t.Errorf("不應顯示憑證：\n%s", out)
+	}
 }
