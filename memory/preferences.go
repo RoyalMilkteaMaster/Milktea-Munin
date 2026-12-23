@@ -30,7 +30,7 @@ const (
 // 受限的對話略過不可讀的層級。偏好只影響行為，不影響 Check 的結果。
 func (a *Access) Preference(key, productDefault string) (string, PreferenceLayer, error) {
 	for _, layer := range []PreferenceLayer{ProjectPreference, LocalPreference, GlobalPreference} {
-		err := a.checkPreference(Read, layer)
+		err := a.checkPreference(Read, layer, settingsFile)
 		var restricted *Restricted
 		if errors.Is(err, errNoProject) || errors.As(err, &restricted) {
 			continue
@@ -55,57 +55,48 @@ func (a *Access) Preference(key, productDefault string) (string, PreferenceLayer
 
 // SetPreference 設定目前專案、本機或全域的偏好，空字串表示清除，改由下一層決定。
 func (a *Access) SetPreference(layer PreferenceLayer, key, value string) error {
-	if err := a.checkPreference(Write, layer); err != nil {
+	if err := a.checkPreference(Write, layer, settingsFile); err != nil {
 		return err
 	}
 	// 未啟用 Memory 的模組也能保存本機偏好。
 	if err := os.MkdirAll(a.runtimeRoot, 0o700); err != nil {
 		return err
 	}
-	edit := func(file map[string]json.RawMessage) error {
-		// 等待鎖的期間授權可能已收緊，以目前設定重新核對。
-		current, err := OpenAccess(a.runtimeRoot, a.context)
+	// 授權與記憶庫位置都在 config.json。持有它的鎖直到寫完，核對過的狀態就不會在寫入前改變。
+	return UpdateConfig(a.runtimeRoot, func(config map[string]json.RawMessage) error {
+		current, err := openAccess(a.runtimeRoot, config, a.context)
 		if err != nil {
 			return err
 		}
-		if err := current.checkPreference(Write, layer); err != nil {
-			return err
+		if layer != LocalPreference && current.dataRoot != a.dataRoot {
+			return &Restricted{"接入的記憶庫已改變，請重新執行"}
 		}
-		values, save, err := a.preferences(file, layer)
-		if err != nil {
-			return err
-		}
-		if value == "" {
-			delete(values, key)
-		} else {
-			values[key] = value
-		}
-		return save()
-	}
-	if layer == LocalPreference {
-		return UpdateConfig(a.runtimeRoot, edit)
-	}
+		return current.writePreference(config, layer, key, value)
+	})
+}
 
-	// 鎖留在本機，不進記憶庫。
-	unlock, err := Lock(filepath.Join(a.runtimeRoot, settingsFile+".lock"))
-	if err != nil {
-		return err
+// writePreference 須在 config.json 的鎖內，由同一份 config 建立的授權呼叫。
+func (a *Access) writePreference(config map[string]json.RawMessage, layer PreferenceLayer, key, value string) error {
+	if layer == LocalPreference {
+		if err := a.checkPreference(Write, layer, ""); err != nil {
+			return err
+		}
+		return a.editPreference(config, layer, key, value)
 	}
-	defer unlock()
 	// 只解析一次實際位置，核對、讀取與寫入都用它。寫到連結本身會讓 private/ 內的內容變成可同步的一般檔案。
 	target := realPath(filepath.Join(a.dataRoot, settingsFile))
 	inLibrary, err := filepath.Rel(realPath(a.dataRoot), target)
 	if err != nil {
 		return err
 	}
-	if err := a.checkPath(Write, inLibrary); err != nil {
+	if err := a.checkPreference(Write, layer, inLibrary); err != nil {
 		return err
 	}
 	file, err := readSettings(target)
 	if err != nil {
 		return err
 	}
-	if err := edit(file); err != nil {
+	if err := a.editPreference(file, layer, key, value); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(file, "", "  ")
@@ -115,20 +106,34 @@ func (a *Access) SetPreference(layer PreferenceLayer, key, value string) error {
 	return WriteFileAtomic(target, append(data, '\n'))
 }
 
+func (a *Access) editPreference(file map[string]json.RawMessage, layer PreferenceLayer, key, value string) error {
+	values, save, err := a.preferences(file, layer)
+	if err != nil {
+		return err
+	}
+	if value == "" {
+		delete(values, key)
+	} else {
+		values[key] = value
+	}
+	return save()
+}
+
 var errNoProject = errors.New("目前對話沒有可辨識的專案，無法設定專案偏好")
 
-func (a *Access) checkPreference(op Operation, layer PreferenceLayer) error {
+// checkPreference 核對該層的授權，path 是共用偏好在記憶庫中的位置。
+func (a *Access) checkPreference(op Operation, layer PreferenceLayer, path string) error {
 	project := a.context.Project
 	switch layer {
 	case LocalPreference:
 		return a.Check(op, Resource{Path: LocalState})
 	case GlobalPreference:
-		return a.Check(op, Resource{Path: settingsFile, Scope: []string{"global"}})
+		return a.Check(op, Resource{Path: path, Scope: []string{"global"}})
 	case ProjectPreference:
 		if project == "" || project == None {
 			return errNoProject
 		}
-		return a.Check(op, Resource{Path: settingsFile, Scope: []string{"project:" + project}})
+		return a.Check(op, Resource{Path: path, Scope: []string{"project:" + project}})
 	}
 	return fmt.Errorf("偏好層級 %q 無法設定", layer)
 }
