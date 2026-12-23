@@ -43,7 +43,7 @@ type Decision struct {
 	ID, Seen    string // 待確認條目與所見的版本
 	Current     string // 採用時，所見現值的版本，沒有現值時為空字串
 	Accept      bool   // 否則捨棄
-	NotSecret   bool   // 使用者本人已確認無法判斷的內容不是憑證
+	NotSecret   bool   // 使用者本人已確認所見的雙方版本不是憑證
 	Now         time.Time
 }
 
@@ -76,7 +76,11 @@ func Decide(d Decision) (*WriteResult, error) {
 	if d.Seen != proposal.Version() || d.Accept && d.Current != currentVersion {
 		return &WriteResult{State: Undecided, Reason: "內容與所見的版本不同，尚未執行決定", Current: current, Proposal: proposal, Remote: w.remote(proposal.Path, false)}, nil
 	}
-	if !d.Accept {
+	if d.Accept {
+		if err := explicitSecret(proposal.plain(), "這是待確認內容，請使用者開啟檔案移除後重新列出，或捨棄這一項"); err != nil {
+			return nil, err
+		}
+	} else {
 		if err := w.remove(proposal); err != nil {
 			return nil, err
 		}

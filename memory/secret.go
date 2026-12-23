@@ -1,16 +1,23 @@
 package memory
 
 import (
+	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 )
 
-// 憑證規則的完整定義與不涵蓋的情況見 docs/memory-write.md。
-// 有標示詞就不會靜默保存：明確指定值時拒絕，其他情況由使用者判斷，因此不需逐一列舉分隔方式與值的格式。
+// 憑證規則的完整定義與不涵蓋的情況見 docs/memory-write.md。結果只有兩種：
+// 明確的憑證一律拒絕，任何旗標都不能放行；只提到標示詞時待確認，由使用者對看過的內容放行。
+// 有標示詞就不會靜默保存，因此不需逐一列舉分隔方式與值的格式。
 
-// ErrSecret 表示內容含憑證，不能由使用者放行。
-const ErrSecret InvalidInput = "內容含密碼、金鑰或存取代碼，這類資料不保存為記憶。請移除後重試，若只是說明文字，請改寫成不在標示詞後接冒號或等號"
+// SecretError 表示文字含明確的憑證。訊息只含標示詞，不含原文。
+type SecretError struct{ Reason, Next string }
+
+func (e *SecretError) Error() string {
+	return "含明確的憑證，任何參數都不能放行：" + e.Reason + "。" + e.Next
+}
 
 const (
 	// secretLabel 是憑證的標示詞。英文長詞不限前後文字，DB_PASSWORD 與 dbPassword 也算；短詞須獨立出現。
@@ -31,37 +38,71 @@ const (
 	value   = `[^\s"'` + "`" + `*_~\\()\[\]<>「」『』【】“”‘’|,，.。;；、-]`
 )
 
-var (
-	labelled = regexp.MustCompile(`(?i)` + secretLabel)
+const rewordAdvice = "若是憑證請移除。若只是說明文字，請拿掉標示詞後面的冒號、等號、箭頭，或「是、為、is」等連接詞，再執行一次，之後可由使用者以 --not-secret 確認"
 
-	assigned = []*regexp.Regexp{
-		regexp.MustCompile(`(?i)` + secretLabel + secretSuffix + closing + assign + opening + value),
-		// 以文字連接時，值含數字或加上引號才算明確，例如「密碼是 123」。
-		regexp.MustCompile(`(?i)` + secretLabel + secretSuffix + closing + `(?:is|are|was|是|為|为)(?:\s*["'` + "`" + `「『“‘]\S|\s*\S*\d)`),
-		// 沒有標示詞也能辨認的固定格式。
-		regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|sk-|xox[abprs]-|AKIA|AIza)[A-Za-z0-9_-]{12,}|\beyJ[A-Za-z0-9_-]{10,}\.`),
-		regexp.MustCompile(`://[^/\s:@]+:[^/\s@]+@`),
-	}
+// explicit 是一律拒絕的情況。有標示詞時，第一個群組是標示詞。
+// 拿掉連接符號後仍會成為 Bearer 固定格式的寫法列在第一項，避免給出行不通的改寫建議。
+var explicit = []struct {
+	pattern      *regexp.Regexp
+	reason, next string
+}{
+	{regexp.MustCompile(`-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|sk-|xox[abprs]-|AKIA|AIza)[A-Za-z0-9_-]{12,}|\beyJ[A-Za-z0-9_-]{10,}\.` +
+		`|://[^/\s:@]+:[^/\s@]+@|(?i:bearer(?:\s+|` + closing + `(?:` + assign + `|is|are|was|是|為|为)` + opening + `))(?:\S*\d|[A-Za-z0-9._~+/=-]{16,})`),
+		"內容符合私鑰、存取代碼、Bearer 或含密碼網址的固定格式", "請移除後再執行"},
+	{regexp.MustCompile(`(?i)(` + secretLabel + `)` + secretSuffix + closing + assign + opening + value),
+		"%s後面以冒號、等號或箭頭指定了值", rewordAdvice},
+	// 以文字連接時，值含數字或加上引號才算明確，例如「密碼是 123」。「是否」不是指定值。
+	{regexp.MustCompile(`(?i)(` + secretLabel + `)` + secretSuffix + closing + `(?:is|are|was|是|為|为)\s*(?:["'` + "`" + `「『“‘]\S|(?:[^\s否]\S*)?\d)`),
+		"%s後面以「是、為、is」等連接詞接上含數字或引號的值", rewordAdvice},
+}
 
-	// 這些詞常有其他意義，明確指定值時才由使用者判斷。
-	ambiguous = regexp.MustCompile(`(?i)(?:pass|key|auth|pin|otp|pw)` + secretSuffix + closing + assign + opening + value +
-		`|(?:code|代[碼码])` + secretSuffix + closing + assign + opening + `\S*\d`)
-)
+// mentions 是待確認的情況，標示詞在其中一個群組。後兩項常有其他意義，指定值時才算。
+var mentions = regexp.MustCompile(`(?i)(` + secretLabel + `)` +
+	`|(pass|key|auth|pin|otp|pw)` + secretSuffix + closing + assign + opening + value +
+	`|(code|代[碼码])` + secretSuffix + closing + assign + opening + `\S*\d`)
 
-// CheckSecret 檢查要保存或輸出的文字。含憑證時為 ErrSecret，無法判斷時為 *NeedsConfirmation，訊息都不含原文。
-// notSecret 表示使用者本人已確認無法判斷的內容不是憑證，不能放行明確的憑證。
+// CheckSecret 檢查要保存或輸出的文字。明確的憑證為 *SecretError，無法判斷時為 *NeedsConfirmation。
+// notSecret 表示使用者本人看過這份文字並確認不是憑證，只影響後者。
 func CheckSecret(text string, notSecret bool) error {
-	text = normalizeWidth(text)
-	for _, pattern := range assigned {
-		if pattern.MatchString(text) {
-			return ErrSecret
-		}
+	if err := explicitSecret(text, ""); err != nil {
+		return err
 	}
-	if !notSecret && (labelled.MatchString(text) || ambiguous.MatchString(text)) {
-		return &NeedsConfirmation{"內容提到密碼、金鑰或存取代碼，無法確認是否含有憑證。請使用者檢查，確認不含後以相同參數加上 --not-secret 執行"}
+	if words := SecretWords(text); words != "" && !notSecret {
+		return &NeedsConfirmation{"內容提到" + words + "，無法確認是否含有憑證。請使用者檢查，確認不是憑證後，以相同參數加上 --not-secret 執行"}
 	}
 	return nil
 }
+
+// explicitSecret 只檢查一律拒絕的情況。next 是下一步，空字串表示採用該情況的一般建議。
+func explicitSecret(text, next string) error {
+	text = normalizeWidth(text)
+	for _, e := range explicit {
+		if m := e.pattern.FindStringSubmatch(text); m != nil {
+			if next == "" {
+				next = e.next
+			}
+			if len(m) > 1 {
+				return &SecretError{fmt.Sprintf(e.reason, quoteWord(m[1])), next}
+			}
+			return &SecretError{e.reason, next}
+		}
+	}
+	return nil
+}
+
+// SecretWords 列出觸發待確認的標示詞，沒有時為空字串。
+func SecretWords(text string) string {
+	var words []string
+	for _, m := range mentions.FindAllStringSubmatch(normalizeWidth(text), -1) {
+		if word := quoteWord(m[1] + m[2] + m[3]); !slices.Contains(words, word) {
+			words = append(words, word)
+		}
+	}
+	return strings.Join(words, "、")
+}
+
+// quoteWord 去除短詞比對時帶到的相鄰數字與底線，不輸出值的任何部分。
+func quoteWord(word string) string { return "「" + strings.Trim(word, "_0123456789") + "」" }
 
 // normalizeWidth 將全形字元與相似符號轉為半形，並移除看不見的字元。
 func normalizeWidth(text string) string {

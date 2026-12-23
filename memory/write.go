@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -49,7 +50,7 @@ type WriteRequest struct {
 	Context     Context
 	Basis       Basis
 	Confirmed   bool // 使用者本人已確認這份內容，不略過版本比對
-	NotSecret   bool // 使用者本人已確認無法判斷的內容不是憑證，見 CheckSecret
+	NotSecret   bool // 使用者本人已確認輸入與所見版本不是憑證，見 CheckSecret
 
 	// Entry.ID 為空字串表示新增。更正時，空的欄位表示不變更，適用範圍與種類固定不變。
 	Entry   Entry
@@ -87,10 +88,21 @@ type writer struct {
 func Remember(r WriteRequest) (*WriteResult, error) {
 	// 先檢查所有輸入，之後的錯誤與提示才能引用它們。
 	e := r.Entry
-	input := slices.Concat([]string{e.Title, e.Body, e.Reason, e.Time, e.Level, e.Kind, e.ID, r.Seen, string(r.Basis)}, e.Exceptions, e.Sources, e.Scope)
-	if err := CheckSecret(strings.Join(input, "\n"), r.NotSecret); err != nil {
-		return nil, err
+	input := strings.Join(slices.Concat([]string{e.Title, e.Body, e.Reason, e.Time, e.Level, e.Kind, e.ID, r.Seen, string(r.Basis)}, e.Exceptions, e.Sources, e.Scope), "\n")
+	asked := CheckSecret(input, r.NotSecret)
+	var question *NeedsConfirmation
+	if asked != nil && (e.ID == "" || !errors.As(asked, &question)) {
+		return nil, asked
 	}
+	result, err := remember(r, SecretWords(input))
+	// 更正時等到讀出既有內容才一併詢問。提早失敗的訊息可能引用輸入，仍以詢問優先。
+	if invalid := InvalidInput(""); asked != nil && errors.As(err, &invalid) {
+		return nil, asked
+	}
+	return result, err
+}
+
+func remember(r WriteRequest, words string) (*WriteResult, error) {
 	if err := r.validate(); err != nil {
 		return nil, err
 	}
@@ -105,7 +117,7 @@ func Remember(r WriteRequest) (*WriteResult, error) {
 		return nil, err
 	}
 	if r.Entry.ID != "" {
-		return w.correct(r, policy)
+		return w.correct(r, policy, words)
 	}
 	return w.add(r, policy)
 }
@@ -178,7 +190,7 @@ func (w *writer) add(r WriteRequest, policy WritePolicy) (*WriteResult, error) {
 	return w.save(next, nil, path)
 }
 
-func (w *writer) correct(r WriteRequest, policy WritePolicy) (*WriteResult, error) {
+func (w *writer) correct(r WriteRequest, policy WritePolicy, words string) (*WriteResult, error) {
 	target, err := w.byID(r.Entry.ID)
 	if err != nil {
 		return nil, err
@@ -188,6 +200,9 @@ func (w *writer) correct(r WriteRequest, policy WritePolicy) (*WriteResult, erro
 	}
 	next, err := r.applyTo(target.Entry)
 	if err != nil {
+		return nil, err
+	}
+	if err := r.checkKept(target, words); err != nil {
 		return nil, err
 	}
 	if r.Private && !w.isPrivate(target.Path) {
@@ -206,6 +221,49 @@ func (w *writer) correct(r WriteRequest, policy WritePolicy) (*WriteResult, erro
 		return w.undecided(question, next, target, target.Path, policy.Density != DensityMinimal)
 	}
 	return w.save(next, target, w.destination(next, target, r.Now))
+}
+
+// checkKept 檢查更正後會沿用的既有內容。使用者只能確認看過的版本，之後才出現的內容不輸出也不另存。
+// words 是這次輸入提到的標示詞。
+func (r *WriteRequest) checkKept(target *StoredEntry, words string) error {
+	kept := target.Entry
+	for _, field := range []struct {
+		to    *string
+		value string
+	}{{&kept.Title, r.Entry.Title}, {&kept.Body, r.Entry.Body}, {&kept.Reason, r.Entry.Reason}, {&kept.Time, r.Entry.Time}} {
+		if field.value != "" {
+			*field.to = ""
+		}
+	}
+	if len(r.Entry.Exceptions) > 0 {
+		kept.Exceptions = nil
+	}
+	extra, err := json.Marshal(kept.extra)
+	if err != nil {
+		return err
+	}
+	text := kept.plain() + "\n" + string(extra)
+	name := "既有內容（識別 " + r.Entry.ID + "）"
+	if err := explicitSecret(text, "這是"+name+"，請使用者開啟檔案移除，或在更正時以新內容取代含憑證的欄位"); err != nil {
+		return err
+	}
+	existing := SecretWords(text)
+	unseen := existing != "" && r.Seen != target.Version()
+	if words+existing == "" || r.NotSecret && !unseen {
+		return nil
+	}
+	var found []string
+	if words != "" {
+		found = append(found, "這次輸入提到"+words)
+	}
+	if existing != "" {
+		found = append(found, name+"提到"+existing+"，請開啟檔案查看")
+	}
+	how := "以相同參數加上 --not-secret 執行"
+	if unseen {
+		how = "改用 --seen " + target.Version() + " 並加上 --not-secret 執行，會以這次輸入更正該版本"
+	}
+	return &NeedsConfirmation{strings.Join(found, "；") + "。無法確認是否含有憑證，請使用者檢查，確認不是憑證後，" + how}
 }
 
 // keepConflict 決定版本衝突時是否另存新內容。極簡密度只略過推測，其他依據一律保留雙方。
@@ -703,6 +761,11 @@ func mergeSources(existing []string, added ...string) []string {
 	return merged
 }
 
+// plain 是未經 JSON 跳脫的文字，只供檢查。
+func (e Entry) plain() string {
+	return strings.Join(slices.Concat([]string{e.Title, e.Body, e.Reason, e.Time}, e.Exceptions, e.Sources, e.Scope), "\n")
+}
+
 // checkContent 是保存任何內容前的共同檢查，候選與手動改過的候選也要經過。
 // 拒絕會破壞檔案結構的內容與憑證，並避免把這台電腦的路徑寫進可同步的檔案。
 func (w *writer) checkContent(e Entry, path string) error {
@@ -710,7 +773,7 @@ func (w *writer) checkContent(e Entry, path string) error {
 	if err != nil {
 		return InvalidInput(err.Error())
 	}
-	raw := strings.Join(slices.Concat([]string{e.Title, e.Body, e.Reason}, e.Exceptions, e.Sources, e.Scope), "\n") // 未經 JSON 跳脫
+	raw := e.plain()
 	if err := CheckSecret(raw+"\n"+text, w.notSecret); err != nil {
 		return err
 	}

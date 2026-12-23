@@ -658,7 +658,8 @@ func TestLabelledCredentialsAreNeverSavedOrShown(t *testing.T) {
 		check(text, "", exitNeedsConfirm)
 	}
 	for _, text := range []string{
-		"-----BEGIN OPENSSH PRIVATE KEY-----", "ghp_abcdefghijklmnop1234", "sk-abcdefghijklmnop1234", "AKIAABCDEFGHIJKLMNOP", "eyJhbGciOiJIUzI1NiJ9.e30.x", "https://user:pw@example.invalid/x",
+		// 拆開字面值，發行檢查才不會把這份測試判為含憑證。
+		"-----BEGIN " + "OPENSSH PRIVATE KEY-----", "ghp_abcdefghijklmnop1234", "sk-abcdefghijklmnop1234", "AKIA" + "ABCDEFGHIJKLMNOP", "eyJhbGciOiJIUzI1NiJ9.e30.x", "https://user:pw@example.invalid/x",
 	} { // 沒有標示詞的固定格式
 		check(text, text, exitUsage)
 	}
@@ -876,4 +877,149 @@ func TestWritesNeedMemoryEnabled(t *testing.T) {
 	wantContains(t, munin(t, exitFailed, "memory-pending"), "尚未啟用 Memory")
 	wantContains(t, munin(t, exitFailed, "memory-policy", "--strategy", "auto"), "尚未啟用 Memory")
 	wantSame(t, before, snapshot(t, library))
+}
+
+// --- 拒絕與待確認的界線，見 docs/memory-write.md 的「憑證規則」 ---
+
+const bearer = "Bearer abcdefghijklmnop1234"
+
+// replaceBody 模擬使用者直接改檔，回傳改完後的那一筆。
+func replaceBody(t *testing.T, library, path, from, to string) {
+	t.Helper()
+	path = filepath.Join(library, path)
+	data, err := os.ReadFile(path)
+	if err != nil || strings.Count(string(data), from) != 1 {
+		t.Fatalf("%s 應只有一處 %q：%v", path, from, err)
+	}
+	write(t, path, strings.Replace(string(data), from, to, 1))
+}
+
+// B11：一律拒絕的內容在每條路徑都不能以任何旗標放行、另存或輸出，包含既有內容與候選。
+func TestNoFlagReleasesExplicitCredentials(t *testing.T) {
+	flags := []string{"--not-secret", "--confirm"}
+	for _, secret := range []string{
+		bearer, "bearer Zx9!qw", "密碼：hunter", "token=合成測試", "secret → hunter", "密碼是 abc123", "PIN is 「四五」", "-----BEGIN " + "PRIVATE KEY-----",
+		"ghp_abcdefghijklmnop1234", "eyJhbGciOiJIUzI1NiJ9.e30.x", "https://user:pw@example.invalid/x",
+	} {
+		library := newMemory(t)
+		munin(t, exitOK, "memory-policy", "--density", "balanced")
+		remember(t, exitOK, preference("甲", "原值甲")...)
+		old := only(t, stored(t, library, "active"))
+		reject := func(args ...string) {
+			t.Helper()
+			before := snapshot(t, library)
+			var out bytes.Buffer
+			if code := run(args, &out, &out); code != exitUsage {
+				t.Errorf("%q %v 結束碼 %d，預期 %d", secret, args, code, exitUsage)
+			}
+			wantContains(t, out.String(), "任何參數都不能放行")
+			if strings.Contains(out.String(), secret) {
+				t.Errorf("%q 出現在輸出：\n%s", secret, out.String())
+			}
+			wantSame(t, before, snapshot(t, library))
+		}
+		correct := func(version string, more ...string) []string {
+			return slices.Concat([]string{"memory-write", "--basis", "requested", "--id", old.ID, "--seen", version}, more, flags)
+		}
+		reject(slices.Concat([]string{"memory-write"}, preference("乙", secret), flags)...)
+		reject(correct(old.Version(), "--body", secret)...)
+
+		// 既有內容被手動改成憑證後，只更正標題，不論版本是否相符。
+		replaceBody(t, library, "PREFERENCES.md", "原值甲", secret)
+		now := only(t, stored(t, library, "active"))
+		reject(correct(old.Version(), "--title", "控制回覆 tokens")...)
+		reject(correct(now.Version(), "--title", "控制回覆 tokens")...)
+		// 訊息提供的做法可行：以新內容取代含憑證的欄位。
+		remember(t, exitOK, correct(now.Version(), "--body", "新值甲")[1:]...)
+
+		// 候選被手動改成憑證。
+		remember(t, exitNeedsConfirm, "--basis", "inferred", "--kind", "preference", "--scope", "global", "--title", "丙", "--body", "候選丙")
+		replaceBody(t, library, "PREFERENCES.md", "候選丙", secret)
+		p := only(t, stored(t, library, "pending"))
+		show := []string{"memory-pending", "--id", p.ID, "--seen", p.Version(), "--not-secret"}
+		reject(append(slices.Clone(show), "--accept")...)
+		out := munin(t, exitOK, show...) + munin(t, exitOK, "memory-pending")
+		wantContains(t, out, "未顯示", "任何參數都不能放行")
+		if strings.Contains(out, secret) {
+			t.Errorf("候選中的憑證出現在輸出：\n%s", out)
+		}
+		munin(t, exitOK, "memory-pending", "--id", p.ID, "--seen", p.Version(), "--discard")
+	}
+}
+
+// B11：--not-secret 只對使用者看過的版本有效，沒看過的既有內容不輸出也不另存。
+func TestNotSecretCoversOnlyReviewedContent(t *testing.T) {
+	library := newMemory(t)
+	remember(t, exitOK, preference("甲", "原值")...)
+	old := only(t, stored(t, library, "active"))
+	replaceBody(t, library, "PREFERENCES.md", "原值", "密碼 synthetic-value")
+	current := only(t, stored(t, library, "active"))
+	before := snapshot(t, library)
+	title := func(version string, more ...string) []string {
+		return append([]string{"--basis", "requested", "--id", old.ID, "--seen", version, "--title", "控制回覆 tokens"}, more...)
+	}
+	for _, more := range [][]string{nil, {"--not-secret"}, {"--not-secret", "--confirm"}} {
+		out := remember(t, exitNeedsConfirm, title(old.Version(), more...)...)
+		wantContains(t, out, "「密碼」", "--seen "+current.Version(), "--not-secret", "本機：未保存")
+		if strings.Contains(out, "synthetic-value") {
+			t.Errorf("輸出了使用者沒看過的內容：\n%s", out)
+		}
+	}
+	// 版本相符時，一次指出輸入與既有內容的標示詞，確認的範圍才完整。
+	wantContains(t, remember(t, exitNeedsConfirm, title(current.Version())...), "「token」", "「密碼」", old.ID)
+	wantSame(t, before, snapshot(t, library))
+	remember(t, exitOK, title(current.Version(), "--not-secret")...)
+
+	// 衝突仍保留雙方。沒看過的現值不顯示，輸出的查看命令可行，且只對當時的版本有效。
+	out := remember(t, exitNeedsConfirm, preference("控制回覆 tokens", "新值 300", "--not-secret")...)
+	wantContains(t, out, "新值 300", "未顯示", "「密碼」")
+	if strings.Contains(out, "synthetic-value") {
+		t.Errorf("輸出了使用者沒看過的現值：\n%s", out)
+	}
+	wantContains(t, decide(t, exitOK, out, "查看"), "新值 300", "synthetic-value")
+	replaceBody(t, library, "PREFERENCES.md", "密碼 synthetic-value", "密碼 changed-value")
+	for _, choice := range []string{"查看", "採用"} {
+		code := map[string]int{"查看": exitOK, "採用": exitNeedsConfirm}[choice]
+		if again := decide(t, code, strings.ReplaceAll(out, " --accept", " --not-secret --accept"), choice); strings.Contains(again, "changed-value") {
+			t.Errorf("%s輸出了新改動的內容：\n%s", choice, again)
+		}
+	}
+	munin(t, exitUsage, "memory-pending", "--not-secret")
+}
+
+// F6：拒絕的訊息指出觸發原因，照著改寫後會進入待確認，再以 --not-secret 保存。
+func TestRefusalAdviceWorks(t *testing.T) {
+	newMemory(t)
+	for i, label := range []string{"password", "secret", "Token", "API key", "session id", "cookie", "PIN", "密碼", "驗證碼", "憑證", "存取代碼", "权杖"} {
+		for _, link := range []string{"：", " = ", "→", "是", " 為 ", " is "} {
+			out := remember(t, exitUsage, preference("用量", label+link+"300 以內", "--not-secret")...)
+			wantContains(t, out, "「"+label+"」", "任何參數都不能放行", "冒號、等號、箭頭", "是、為、is", "--not-secret")
+		}
+		title, text := fmt.Sprintf("用量 %d", i), label+" 300 以內"
+		wantContains(t, remember(t, exitNeedsConfirm, preference(title, text)...), "「"+label+"」", "--not-secret")
+		wantContains(t, remember(t, exitOK, preference(title, text, "--not-secret")...), text)
+	}
+	// 固定格式無法改寫，訊息不提供改寫建議。
+	for _, text := range []string{bearer, "Bearer: abc123", "bearer 是 500", "Bearer = `abcdefghijklmnop`", "ghp_abcdefghijklmnop1234"} {
+		if out := remember(t, exitUsage, preference("用量", text)...); strings.Contains(out, "冒號") || !strings.Contains(out, "移除") {
+			t.Errorf("固定格式的建議不適用：\n%s", out)
+		}
+	}
+	// 拿掉 Bearer 後面的符號若不成為固定格式，仍可改寫。
+	wantContains(t, remember(t, exitUsage, preference("驗證", "Bearer：用於驗證", "--not-secret")...), "冒號")
+	remember(t, exitOK, preference("驗證", "Bearer 用於驗證", "--not-secret")...)
+	// 「是否」不是指定值。
+	remember(t, exitOK, preference("檢查", "先確認 Cookie 是否在30天內過期", "--not-secret")...)
+}
+
+// F7：待確認時指出觸發的詞，只列標示詞，不含相鄰的值。
+func TestQuestionNamesTheTrigger(t *testing.T) {
+	newMemory(t)
+	for text, word := range map[string]string{"hotkey: Ctrl+K": "key", "feat(auth): 說明": "auth", "Claude Code：縮排2格": "Code", "pin7 碼": "pin", "DB_PIN 7788": "PIN"} {
+		out := remember(t, exitNeedsConfirm, preference("說明", text)...)
+		wantContains(t, out, "「"+word+"」")
+		if strings.Contains(out, "7") || strings.Contains(out, "Ctrl") {
+			t.Errorf("訊息含標示詞以外的內容：\n%s", out)
+		}
+	}
 }

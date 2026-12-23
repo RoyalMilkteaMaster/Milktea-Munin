@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"milktea-munin/memory"
@@ -16,7 +17,7 @@ func init() {
 	commands["memory-policy"] = command{"查看或調整記憶的寫入策略與保存密度", runMemoryPolicy}
 }
 
-const notSecretUsage = "使用者本人已確認被指出的內容不是憑證，不能放行明確的憑證"
+const notSecretUsage = "使用者本人看過待確認訊息指出的內容，確認不是憑證。只對 --seen 與 --current 的版本有效，不能放行明確的憑證"
 
 // parseFlags 與 flags.Parse 相同，但錯誤訊息引用的參數含憑證時不輸出。
 func parseFlags(flags *flag.FlagSet, args []string, stderr io.Writer) error {
@@ -105,9 +106,10 @@ func runMemoryPending(args []string, stdout, stderr io.Writer) int {
 	if err := parseFlags(flags, args, stderr); err != nil {
 		return exitUsage
 	}
-	deciding := d.ID != "" || d.Seen != "" || d.Current != "" || d.Accept || *discard
-	if flags.NArg() > 0 || deciding && (d.ID == "" || d.Seen == "" || d.Accept == *discard) {
-		fmt.Fprintln(stderr, "用法：munin memory-pending [--id <識別> --seen <版本> (--accept [--current <現值版本>] | --discard)]")
+	deciding := d.Accept || *discard
+	named := deciding || d.ID != "" || d.Seen != "" || d.Current != "" || d.NotSecret
+	if flags.NArg() > 0 || d.Accept && *discard || named && (d.ID == "" || d.Seen == "") {
+		fmt.Fprintln(stderr, "用法：munin memory-pending [--id <識別> --seen <版本> [--current <現值版本>] [--accept | --discard] [--not-secret]]")
 		return exitUsage
 	}
 	d.Context = *context
@@ -120,15 +122,19 @@ func runMemoryPending(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return writeFailure(err, stdout, stderr)
 		}
-		return printWriteResult(stdout, result, d.NotSecret)
+		return printWriteResult(stdout, result, d.NotSecret && result.State == memory.Saved) // 其他結果的雙方不一定是所見的版本
 	}
 	pending, err := memory.Pending(d.RuntimeRoot, d.Context)
 	if err != nil {
 		return writeFailure(err, stdout, stderr)
 	}
+	if named {
+		pending = slices.DeleteFunc(pending, func(p memory.PendingEntry) bool { return p.Proposal.ID != d.ID })
+	}
 	fmt.Fprintf(stdout, "待確認：%d 項\n", len(pending))
 	for _, p := range pending {
-		printBothSides(stdout, p.Current, &p.Proposal, d.NotSecret)
+		// 只顯示使用者指定的版本，之後又改動的內容仍須重新確認。
+		printBothSides(stdout, p.Current, &p.Proposal, d.NotSecret && p.Current != nil && d.Current == p.Current.Version(), d.NotSecret && d.Seen == p.Proposal.Version())
 	}
 	return exitOK
 }
@@ -169,10 +175,11 @@ func writeFailure(err error, stdout, stderr io.Writer) int {
 	var restricted *memory.Restricted
 	var invalid memory.InvalidInput
 	var question *memory.NeedsConfirmation
+	var secret *memory.SecretError
 	switch {
 	case errors.As(err, &question):
 		fmt.Fprintln(stdout, "待確認：", err)
-	case errors.Is(err, memory.ErrSecret):
+	case errors.As(err, &secret):
 		fmt.Fprintln(stderr, "輸入不符：", err)
 	case errors.As(err, &restricted):
 		fmt.Fprintln(stdout, err)
@@ -185,12 +192,13 @@ func writeFailure(err error, stdout, stderr io.Writer) int {
 	switch {
 	case question != nil:
 		return exitNeedsConfirm
-	case errors.As(err, &invalid):
+	case secret != nil, errors.As(err, &invalid):
 		return exitUsage
 	}
 	return exitFailed
 }
 
+// printWriteResult 的 notSecret 只及於使用者確認過的內容，衝突時的現值不在其中。
 func printWriteResult(w io.Writer, r *memory.WriteResult, notSecret bool) int {
 	code := exitOK
 	switch r.State {
@@ -214,49 +222,59 @@ func printWriteResult(w io.Writer, r *memory.WriteResult, notSecret bool) int {
 		fmt.Fprintf(w, "注意：%s\n", visible(note, notSecret))
 	}
 	if r.State == memory.Undecided {
-		printBothSides(w, r.Current, r.Proposal, notSecret)
+		printBothSides(w, r.Current, r.Proposal, false, notSecret)
 	} else if r.Current != nil {
 		printEntry(w, "有效內容", r.Current, notSecret)
 	}
 	return code
 }
 
-// printBothSides 列出雙方內容，並指出使用者決定後要執行的命令。
-func printBothSides(w io.Writer, current, proposal *memory.StoredEntry, notSecret bool) {
+// printBothSides 列出雙方內容，並指出使用者決定後要執行的命令。兩個布林值表示使用者已確認該方不是憑證。
+func printBothSides(w io.Writer, current, proposal *memory.StoredEntry, currentOK, proposalOK bool) {
+	unclear := false
 	if current != nil {
-		printEntry(w, "現值", current, notSecret)
+		unclear = printEntry(w, "現值", current, currentOK)
 	}
-	printEntry(w, "待確認內容", proposal, notSecret)
+	unclear = printEntry(w, "待確認內容", proposal, proposalOK) || unclear
 	if proposal.ID == "" {
 		fmt.Fprintln(w, "使用者確認後，以相同參數加上 --confirm 執行。")
 		return
 	}
 	base := fmt.Sprintf("munin memory-pending --id %s --seen %s", proposal.ID, proposal.Version())
-	accept := base + " --accept"
+	both := base
 	if current != nil {
-		accept += " --current " + current.Version()
+		both += " --current " + current.Version()
 	}
-	fmt.Fprintf(w, "使用者決定後執行其中一項，並加上這次對話的存取情境參數：\n  採用：%s\n  捨棄：%s --discard\n", accept, base)
+	fmt.Fprintf(w, "使用者決定後執行其中一項，並加上這次對話的存取情境參數：\n  採用：%s --accept\n  捨棄：%s --discard\n", both, base)
+	if unclear {
+		fmt.Fprintf(w, "  查看：%s --not-secret\n", both)
+	}
 }
 
-// printEntry 以整筆內容判斷是否顯示，標示詞與值可能分在不同欄位。
-func printEntry(w io.Writer, label string, e *memory.StoredEntry, notSecret bool) {
+// printEntry 以整筆內容判斷是否顯示，標示詞與值可能分在不同欄位。unclear 表示因無法判斷而未顯示。
+func printEntry(w io.Writer, label string, e *memory.StoredEntry, notSecret bool) (unclear bool) {
 	all := strings.Join(append([]string{e.Title, e.Body, e.Level, e.Reason}, e.Exceptions...), "\n")
-	hidden := memory.CheckSecret(all, notSecret) != nil
+	hidden := memory.CheckSecret(all, notSecret)
 	title := e.Title
-	if hidden {
+	if hidden != nil {
 		title = "（疑似含憑證，未顯示）"
 	}
 	fmt.Fprintf(w, "%s：%s（%s）\n", label, title, visible(e.Path, notSecret))
 	if e.ID != "" {
 		fmt.Fprintf(w, "識別：%s\n版本：%s\n", visible(e.ID, notSecret), e.Version())
 	}
-	if hidden {
-		fmt.Fprintln(w, "請使用者直接查看該檔案。確認不是憑證時可加上 --not-secret 顯示，仍未顯示表示含明確的憑證，請移除。")
-		return
+	var secret *memory.SecretError
+	switch {
+	case errors.As(hidden, &secret):
+		fmt.Fprintf(w, "未顯示原因：含明確的憑證，任何參數都不能放行：%s。請使用者以識別在記憶庫中找到這一筆，直接移除。\n", secret.Reason)
+		return false
+	case hidden != nil:
+		fmt.Fprintf(w, "未顯示原因：提到%s，無法確認是否含有憑證。請使用者以識別在記憶庫中找到這一筆查看。\n", memory.SecretWords(all))
+		return true
 	}
 	if e.Level != "" {
 		fmt.Fprintf(w, "等級：%s，原因：%s，例外：%s\n", e.Level, e.Reason, listOrNone(e.Exceptions))
 	}
 	fmt.Fprintf(w, "%s\n", e.Body)
+	return false
 }
