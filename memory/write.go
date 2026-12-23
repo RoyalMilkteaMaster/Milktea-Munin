@@ -122,9 +122,11 @@ func remember(r WriteRequest, words string) (*WriteResult, error) {
 		return nil, err
 	}
 	if r.imported != nil {
-		if err := r.imported.prepare(w, r, policy); err != nil {
+		release, err := r.imported.prepare(w, r, policy)
+		if err != nil {
 			return nil, err
 		}
+		defer release()
 	}
 	if r.Entry.ID != "" {
 		return w.correct(r, policy, words)

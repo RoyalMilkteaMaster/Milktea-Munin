@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 )
 
@@ -27,20 +26,28 @@ type sourceItem struct {
 	stamp string // 對話檔案的大小。檔案只會附加，大小相同時不需重讀
 
 	title, place string // place 是所在的標題，供使用者辨識
-	text         string // 對話以外的正文
+	text         string // 對話以外的正文，已遮蔽
 	time         time.Time
 
 	conversation string
 	dirs         []string // 工作目錄，不明時為空
 	side         bool     // 由另一個對話派出的子代理
 	messages     []message
+	keeper       bool // 由 Keeper 喚醒的維護對話
+
+	redact   redactor
+	previous string // 前一則的說話者與原文，用來略過重複的紀錄
 }
 
+// message 是一則訊息，或長訊息的其中一段。
 type message struct {
 	user bool
-	text string
+	text string // 已遮蔽
 	time time.Time
-	pos  int64 // 在來源中的位置，只會增加，用來只處理新增的部分
+	pos  int64 // 在來源中的位置，只會增加，用來只處理未提供過的部分
+	from int64 // 前一段之後的位置，pos 與它之間沒有其他內容
+	more bool  // 接續同一則訊息的前一段
+	own  bool  // Munin 自己的輸出
 }
 
 // sourceReader 讀取一個來源。各格式只負責解析，授權、範圍與去敏由 importScan 處理。
@@ -52,7 +59,7 @@ type sourceReader struct {
 	skip   func(id, stamp string) bool
 	yield  func(sourceItem)
 
-	unreadable, unknown int // 無法讀取，以及沒有可辨識內容的檔案
+	unreadable, unknown, outside int // 無法讀取、沒有可辨識的內容，以及不在授權位置內的檔案
 }
 
 func shortHash(parts ...string) string {
@@ -70,15 +77,28 @@ func (r *sourceReader) files(match func(rel string) bool, read func(path, rel st
 			r.unreadable++
 			return nil
 		}
-		if rel, _ := filepath.Rel(realPath(r.source.Path), path); d.Type().IsRegular() && match(filepath.ToSlash(rel)) {
+		if rel, _ := filepath.Rel(realPath(r.source.Path), path); !d.IsDir() && match(filepath.ToSlash(rel)) {
+			if !d.Type().IsRegular() {
+				r.outside++
+				return nil
+			}
 			read(path, filepath.ToSlash(rel))
 		}
 		return nil
 	})
 }
 
+// allowed 確認解開連結後仍在授權的位置內，也不是 Munin 自己的資料。
+func (r *sourceReader) allowed(path string) bool {
+	ok := contains(r.source.Path, path) && !r.own(path)
+	if !ok {
+		r.outside++
+	}
+	return ok
+}
+
 func (r *sourceReader) readText(path string) (text string, modified time.Time, ok bool) {
-	if r.own(path) { // 平台的記憶檔可能是連到記憶庫的連結
+	if !r.allowed(path) {
 		return "", time.Time{}, false
 	}
 	info, err := os.Stat(path)
@@ -95,7 +115,7 @@ func (r *sourceReader) readText(path string) (text string, modified time.Time, o
 var (
 	frontmatter    = regexp.MustCompile(`(?s)\A---\n(.*?)\n---(?:\n|\z)`)
 	originSession  = regexp.MustCompile(`(?m)^\s*originSessionId:\s*["']?([\w-]+)`)
-	frontmatterKey = regexp.MustCompile(`(?m)^(name|description):\s*["']?(.*?)["']?\s*$`)
+	frontmatterKey = regexp.MustCompile(`(?m)^(name|title|description):\s*["']?(.*?)["']?\s*$`)
 	siblingLink    = regexp.MustCompile(`\]\(([^)\s]+\.md)\)`)
 	pathSeparators = regexp.MustCompile(`[^A-Za-z0-9]`)
 )
@@ -112,8 +132,8 @@ func readClaudeMemory(r *sourceReader) error {
 			return
 		}
 		item := sourceItem{time: modified, dirs: r.projectOfFolder(strings.Split(rel, "/")[0])}
-		head := frontmatter.FindStringSubmatch(text)
-		if head == nil {
+		head := frontmatter.FindString(text)
+		if head == "" {
 			// 索引只指向同目錄的檔案，內容由那些檔案提供。
 			r.notes(item, path, text, func(note string) bool {
 				link := siblingLink.FindStringSubmatch(note)
@@ -125,15 +145,36 @@ func readClaudeMemory(r *sourceReader) error {
 			})
 			return
 		}
-		for _, field := range frontmatterKey.FindAllStringSubmatch(head[1], -1) {
-			item.place = cmp.Or(item.place, field[2])
+		if names := namesOf(path, head); len(names) > 1 {
+			item.place = plainText(names[1])
 		}
-		if session := originSession.FindStringSubmatch(head[1]); session != nil {
+		if session := originSession.FindStringSubmatch(head); session != nil {
 			item.conversation = session[1]
 		}
-		item.id, item.text = r.tag+":"+shortHash(realPath(path)), strings.Trim(text[len(head[0]):], blank)
-		r.yield(item)
+		item.id, item.text = r.tag+":"+shortHash(realPath(path)), redactFile(path, text)
+		if strings.TrimSpace(item.text) != "" {
+			r.yield(item)
+		}
 	})
+}
+
+// namesOf 是檔名與 frontmatter 中說明整份內容的名稱。
+func namesOf(path, head string) []string {
+	names := []string{strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))}
+	for _, field := range frontmatterKey.FindAllStringSubmatch(head, -1) {
+		if field[2] != "" {
+			names = append(names, field[2])
+		}
+	}
+	return names
+}
+
+// redactFile 遮蔽整份檔案，並去除 frontmatter 與 Munin 的指引區段。
+func redactFile(path, text string) string {
+	head := frontmatter.FindString(text)
+	var r redactor
+	r.hideAll(namesOf(path, head)...)
+	return strings.Trim(r.clean(text, muninSection.ReplaceAllStringFunc(blankOut(head)+text[len(head):], blankOut)), blank)
 }
 
 // projectOfFolder 由已登記的專案反推平台的資料夾名稱。名稱本身無法還原路徑，不符時視為不明。
@@ -167,7 +208,7 @@ func readDocument(r *sourceReader) error {
 		return errors.New("指定文件須為 .md 或 .txt 檔案")
 	}
 	if text, modified, ok := r.readText(r.source.Path); ok {
-		r.notes(sourceItem{time: modified, dirs: []string{filepath.Dir(realPath(r.source.Path))}}, r.source.Path, frontmatter.ReplaceAllString(text, ""), nil)
+		r.notes(sourceItem{time: modified, dirs: []string{filepath.Dir(realPath(r.source.Path))}}, r.source.Path, text, nil)
 	}
 	return nil
 }
@@ -178,24 +219,30 @@ var (
 	headingLine  = regexp.MustCompile(`^(#{1,6})\s+(.*?)\s*#*\s*$`)
 )
 
-// notes 將 Markdown 依標題、段落與最上層清單分項。識別含所在標題與內容，
+// notes 將遮蔽後的 Markdown 依標題、段落與最上層清單分項。識別含所在標題與內容，
 // 因此加入或移動其他項目不影響既有項目，相同文字在不同標題下仍是不同情境。
 func (r *sourceReader) notes(base sourceItem, path, text string, ignore func(string) bool) {
 	var headings, block []string
+	withheld := 0
 	flush := func() {
 		note := strings.Trim(strings.Join(block, "\n"), blank)
 		note = note[len(listItem.FindString(note)):]
 		block = nil
-		if !strings.ContainsFunc(note, func(c rune) bool { return unicode.IsLetter(c) || unicode.IsDigit(c) }) || ignore != nil && ignore(note) {
+		hidden := !visible(note) && strings.Contains(note, Hidden)
+		if !hidden && (!visible(note) || ignore != nil && ignore(note)) {
 			return
 		}
 		item := base
 		item.place, item.text = strings.Join(slices.DeleteFunc(slices.Clone(headings), func(h string) bool { return h == "" }), " > "), note
 		item.id = r.tag + ":" + shortHash(realPath(path), item.place, gist(note))
+		if hidden { // 遮蔽後的文字都相同，以順序區分才能計數
+			withheld++
+			item.id = r.tag + ":" + shortHash(realPath(path), Hidden, strconv.Itoa(withheld))
+		}
 		r.yield(item)
 	}
 	fence := ""
-	for line := range strings.SplitSeq(muninSection.ReplaceAllString(text, ""), "\n") {
+	for line := range strings.SplitSeq(redactFile(path, text), "\n") {
 		if fence == "" {
 			indented := strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")
 			inList := len(block) > 0 && listItem.MatchString(block[0])
@@ -268,6 +315,7 @@ func (r *sourceReader) sessions(name *regexp.Regexp, line func(item *sourceItem,
 				m.pos = pos
 				item.add(m)
 			})
+			item.seal(data)
 		}
 		if len(item.messages) == 0 {
 			r.unknown++
@@ -278,16 +326,54 @@ func (r *sourceReader) sessions(name *regexp.Regexp, line func(item *sourceItem,
 	})
 }
 
-// add 加入一則訊息，略過平台注入的內容。
+// add 遮蔽並加入一則訊息，略過平台注入的內容。過長時分段，每一段各有位置。
 func (i *sourceItem) add(m message) {
-	m.text = strings.Trim(reminder.ReplaceAllString(toLF(m.text), ""), blank)
-	if m.text == "" || m.user && injected.MatchString(m.text) {
+	raw := toLF(m.text)
+	shown := reminder.ReplaceAllStringFunc(raw, blankOut)
+	text := strings.Trim(shown, blank)
+	if text == "" || m.user && injected.MatchString(text) {
+		i.redact.sealed = i.redact.sealed || pemStart.MatchString(normalizeWidth(raw))
 		return
 	}
-	if last := len(i.messages) - 1; last >= 0 && i.messages[last].user == m.user && i.messages[last].text == m.text {
+	same := strconv.FormatBool(m.user) + raw
+	if i.previous == same {
 		return // Codex 可能以兩種紀錄保存同一則
 	}
-	i.messages = append(i.messages, m)
+	i.previous = same
+	i.keeper = i.keeper || m.user && strings.HasPrefix(text, KeeperPrompt)
+	m.own = fromMunin(plainText(text))
+	parts := split(strings.Trim(i.redact.clean(raw, shown), blank))
+	end := m.pos
+	for at, part := range parts {
+		// 一段文字在檔案中至少占一個位元組，因此這些位置仍在這則訊息之內。
+		m.text, m.pos, m.from, m.more = part, end-int64(len(parts)-1-at), i.end()+1, at > 0
+		i.messages = append(i.messages, m)
+	}
+}
+
+// split 將過長的訊息分段，優先在換行處分開。
+func split(text string) (parts []string) {
+	for utf8.RuneCountInString(text) > maxMessage {
+		cut := len(string([]rune(text)[:maxMessage]))
+		if line := strings.LastIndex(text[:cut], "\n"); line > cut/2 {
+			cut = line + 1
+		}
+		parts, text = append(parts, strings.TrimRight(text[:cut], "\n")), text[cut:]
+	}
+	return append(parts, text)
+}
+
+// seal 在沒有讀取的部分出現私鑰起始標記時，不再提供這個對話之後的內容，後面的訊息可能引用它。
+func (i *sourceItem) seal(raw []byte) {
+	i.redact.sealed = i.redact.sealed || bytes.Contains(raw, pemMarker)
+}
+
+// end 是最後一則訊息的位置。
+func (i *sourceItem) end() int64 {
+	if len(i.messages) == 0 {
+		return 0
+	}
+	return i.messages[len(i.messages)-1].pos
 }
 
 func (i *sourceItem) addDir(dir string) {
@@ -340,9 +426,9 @@ func readCodexSessions(r *sourceReader) error {
 		item.side = item.side || line.Type == "session_meta" && bytes.HasPrefix(p.Source, []byte("{"))
 		switch {
 		case line.Type == "event_msg" && p.Type == "user_message":
-			add(message{true, p.Message, at, 0})
+			add(message{user: true, text: p.Message, time: at})
 		case line.Type == "response_item" && p.Type == "message" && (p.Role == "user" || p.Role == "assistant"):
-			add(message{p.Role == "user", contentText(p.Content), at, 0})
+			add(message{user: p.Role == "user", text: contentText(p.Content), time: at})
 		}
 	})
 }
@@ -383,6 +469,9 @@ func (r *sourceReader) export(read func(raw json.RawMessage) (sourceItem, bool))
 		}
 	}
 	for _, path := range paths {
+		if !r.allowed(path) {
+			continue
+		}
 		file, err := os.Open(path)
 		if err != nil {
 			return err
@@ -414,9 +503,11 @@ func (r *sourceReader) export(read func(raw json.RawMessage) (sourceItem, bool))
 				if !m.time.IsZero() {
 					m.pos = m.time.UnixMilli()
 				}
-				if m.pos = max(m.pos, 1); i > 0 {
-					m.pos = max(m.pos, item.messages[i-1].pos+1)
+				m.from = 1
+				if i > 0 {
+					m.from = item.messages[i-1].pos + 1
 				}
+				m.pos = max(m.pos, m.from)
 			}
 			item.id = r.tag + ":" + shortHash(strings.ToLower(item.conversation))
 			r.yield(item)
@@ -441,8 +532,9 @@ func readClaudeExport(r *sourceReader) error {
 		item.conversation, item.title = chat.UUID, chat.Name
 		for _, m := range chat.Messages {
 			if m.Sender == "human" || m.Sender == "assistant" {
-				item.add(message{m.Sender == "human", cmp.Or(m.Text, contentText(m.Content)), parseTime(m.Created), 0})
+				item.add(message{user: m.Sender == "human", text: cmp.Or(m.Text, contentText(m.Content)), time: parseTime(m.Created)})
 			}
+			item.seal(m.Content)
 		}
 		return item, true
 	})
@@ -480,7 +572,13 @@ func readChatGPTExport(r *sourceReader) error {
 		}
 		for _, n := range slices.Backward(branch) {
 			m := n.Message
-			if m == nil || m.Metadata.Hidden || m.Author.Role != "user" && m.Author.Role != "assistant" || m.Content.Type != "text" && m.Content.Type != "multimodal_text" {
+			if m == nil {
+				continue
+			}
+			if m.Metadata.Hidden || m.Author.Role != "user" && m.Author.Role != "assistant" || m.Content.Type != "text" && m.Content.Type != "multimodal_text" {
+				for _, part := range m.Content.Parts {
+					item.seal(part)
+				}
 				continue
 			}
 			var parts []string
@@ -494,7 +592,7 @@ func readChatGPTExport(r *sourceReader) error {
 			if m.Created > 0 {
 				at = time.UnixMilli(int64(m.Created * 1000))
 			}
-			item.add(message{m.Author.Role == "user", strings.Join(parts, "\n"), at, 0})
+			item.add(message{user: m.Author.Role == "user", text: strings.Join(parts, "\n"), time: at})
 		}
 		return item, true
 	})

@@ -361,7 +361,7 @@ func TestHistoryIsIndexedAndReadOnlyOnDemand(t *testing.T) {
 
 	item := regexp.MustCompile(`claude-chat:[0-9a-f]{16}`).FindString(index)
 	out = munin(t, exitOK, "memory-history", item)
-	wantContains(t, out, "第二行細節", "AI：採用單檔快取", "一律不執行", "3 則訊息疑似含憑證")
+	wantContains(t, out, "第二行細節", "AI：採用單檔快取", "一律不執行", "3 段疑似含憑證")
 	wantLacks(t, out, "synthetic-value", "abc123xyz")
 	out = munin(t, exitOK, "memory-history", item, "單檔")
 	wantContains(t, out, "採用單檔快取")
@@ -407,13 +407,13 @@ func TestLongHistoryIsReadInParts(t *testing.T) {
 	}
 }
 
-func TestSecretsAreRemovedBeforeClassification(t *testing.T) {
+func TestSensitiveTextIsRemovedBeforeClassification(t *testing.T) {
 	f := newImport(t)
 	token := "ghp_" + "abcdefghijklmnop"
 	f.document(t, "notes.md", "2026-01-02", "# 部署\n- 部署前先備份\n- 主機用 "+token+" 登入\n- 說明第一行\n  密碼\n  hunter\n  說明第四行\n")
 	out, items := wantWaiting(t, 2)
-	wantContains(t, out, "| 部署前先備份", "| 說明第一行", "說明第四行", "全部疑似含憑證 1 項", "部分內容疑似含憑證")
-	wantLacks(t, out, token, "hunter")
+	wantContains(t, out, "| 部署前先備份", "| 說明第一行", "全部疑似含憑證 1 項", "部分內容疑似含憑證")
+	wantLacks(t, out, token, "hunter", "說明第四行") // 值可能在同一段的任何一行
 	apply(t, exitUsage, items[0], asPreference("global", "部署", "用 "+token+" 登入")...)
 	apply(t, exitOK, items[0], asPreference("global", "部署", "部署前先備份。")...)
 	apply(t, exitOK, items[1], "--skip")
@@ -435,7 +435,7 @@ func TestSameMeaningMergesAndDifferentContextsStay(t *testing.T) {
 			old = e
 		}
 	}
-	f.document(t, "one.md", "2026-01-02", "- 程式碼縮排都用兩個空格\n- 程式碼使用兩格縮排\n")
+	f.document(t, "one.md", "2026-01-02", "- 程式碼縮排都用兩個空格\n\n# 縮排\n- 程式碼使用兩格縮排\n")
 	f.document(t, "two.md", "2026-01-03", "# 甲專案\n- 縮排四格\n\n# 乙專案\n- 縮排四格\n")
 	out, items := wantWaiting(t, 3)
 	wantContains(t, out, "已有相同內容 1 項", "可能相關的既有內容：縮排（PREFERENCES.md）", "，甲專案，", "，乙專案，", old.ID, old.Version())
@@ -589,7 +589,7 @@ func TestRepeatedImportAddsNothingAndTracesNewItems(t *testing.T) {
 	saved := remember(t, exitOK, preference("語言", "使用繁體中文回覆。")...)
 	projects := f.path(".claude", "projects")
 	note := f.path(".claude", "projects", "synthetic", "memory", "MEMORY.md")
-	write(t, note, "- 偏好深色主題\n- 使用繁體中文回覆\n- 條目 "+entryID.FindString(saved)+" 說明語言\n")
+	write(t, note, "- 偏好深色主題\n- 條目 "+entryID.FindString(saved)+" 說明語言\n\n# 語言\n- 使用繁體中文回覆\n")
 	// 指引檔的 Munin 區段、讀到的共同記憶、Keeper 的對話與記憶庫本身都不回流。
 	f.document(t, "guide.md", "2026-01-02", "專案使用 Go\n\n"+memory.GuidanceMarker+" -->\n合成的 Munin 指引\n<!-- munin:end -->\n")
 	claudeChat(t, projects, 1, f.a, said{"assistant", "2026-01-02", shown}, said{"user", "2026-01-02", "部署使用藍綠切換"})
@@ -770,4 +770,344 @@ func TestKeeperIndexesHistoryAndLeavesClassificationToTheUser(t *testing.T) {
 		t.Error("沒有增量時不應改寫紀錄")
 	}
 	wantContains(t, readFile(t, state), `"idle"`)
+}
+
+// A1、B05：標示詞與值可能在不同的標題、段落、清單項目或表格列，去敏須在分項之前完成。
+func TestSensitiveTextSplitAcrossStructureIsNotOffered(t *testing.T) {
+	const value = "hunter2zebra"
+	for name, c := range map[string]struct {
+		text string
+		keep []string // 不應一併失去的內容
+	}{
+		"標題與清單":       {"# 資料庫密碼\n- 位置在甲\n- " + value + "\n\n## 細節\n" + value + "\n\n# 部署\n- 先備份\n", []string{"| 先備份"}},
+		"段落":          {"正式機的密碼如下：\n\n" + value + "\n\n部署前先備份\n", []string{"| 部署前先備份"}},
+		"單獨的標示詞":      {"先備份\n\n驗證碼\n\n" + value + "\n\n部署在甲\n", []string{"| 先備份", "| 部署在甲"}},
+		"相鄰清單":        {"- 測試機密碼：\n- " + value + "\n- 部署前先備份\n", []string{"| 部署前先備份"}},
+		"介紹整份清單":      {"各主機的密碼：\n\n- 甲 one\n- 乙 " + value + "\n\n部署前先備份\n", []string{"| 部署前先備份"}},
+		"巢狀清單":        {"- 主機密碼\n  - 甲 one\n\n  - 乙 " + value + "\n- 部署前先備份\n- 縮排兩格\n", []string{"| 縮排兩格"}},
+		"表格":          {"| 帳號 | 密碼 |\n|---|---|\n| 甲 | one |\n| 乙 | " + value + " |\n\n另一段\n\n部署前先備份\n", []string{"| 部署前先備份"}},
+		"程式碼區塊":       {"密碼\n\n```\n甲\n\n" + value + "\n```\n\n部署前先備份\n", []string{"| 部署前先備份"}},
+		"英文與全形":       {"## ＡＰＩ ｔｏｋｅｎ\n" + value + "\n", nil},
+		"看不見的控制字元":    {"pass\x01word\n\n" + value + "\n", nil},
+		"frontmatter": {"---\ntitle: 資料庫密碼\n---\n" + value + "\n", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newImport(t)
+			f.document(t, "notes.md", "2026-01-02", c.text)
+			out, _ := waiting(t)
+			wantLacks(t, out, value, "one")
+			wantContains(t, out, c.keep...)
+			for name, content := range snapshot(t, f.home) {
+				if !strings.HasPrefix(name, "docs/") {
+					wantLacks(t, name+content, value)
+				}
+			}
+		})
+	}
+	t.Run("檔名", func(t *testing.T) {
+		f := newImport(t)
+		f.document(t, "資料庫密碼.md", "2026-01-02", value+"\n")
+		out, _ := wantWaiting(t, 0)
+		wantContains(t, out, "全部疑似含憑證 1 項")
+	})
+	t.Run("原生記憶", func(t *testing.T) {
+		f := newImport(t)
+		root := f.path(".claude", "projects")
+		write(t, filepath.Join(root, "x", "memory", "db.md"), "---\nname: db\ndescription: 資料庫密碼\nmetadata:\n  originSessionId: "+conversation(9)+"\n---\n"+value+"\n")
+		write(t, filepath.Join(root, "x", "memory", "ok.md"), "---\nname: ok\ndescription: 部署\nmetadata:\n  originSessionId: "+conversation(9)+"\n---\n部署前先備份\n")
+		write(t, f.path(".codex", "memories", "MEMORY.md"), "# 登入密碼\n- "+value+"\n")
+		allow(t, "claude-memory", root)
+		allow(t, "codex-memory", f.path(".codex", "memories"))
+		out, _ := wantWaiting(t, 1)
+		wantContains(t, out, "| 部署前先備份")
+		wantLacks(t, out, value)
+	})
+}
+
+// 私鑰起始標記之後的內容一律不提供，包含同一份檔案的其他段落與同一個對話之後的訊息。
+func TestNothingAfterAPrivateKeyMarkerIsImported(t *testing.T) {
+	f := newImport(t)
+	prefer(t, "history_import=full")
+	marker := "-----BEGIN " + "PRIVATE KEY-----"
+	f.document(t, "notes.md", "2026-01-02", "# 部署\n- 先備份\n\n"+marker+"\nU1lOVEhF\n\n# 其他\n- 後面的內容\n")
+	f.document(t, "guide.md", "2026-01-02", "前面的說明\n\n"+memory.GuidanceMarker+" -->\n"+marker+"\n<!-- munin:end -->\n\nVElDVEVT\n")
+	root := f.path(".claude", "projects")
+	claudeChat(t, root, 1, f.a, said{"user", "2026-01-02", "先說明\n" + marker}, said{"user", "2026-01-03", "VElDVEVT"})
+	tool := claudeChat(t, root, 2, f.a, said{"user", "2026-01-02", "讀取設定"})
+	write(t, tool, readFile(t, tool)+jsonLine(map[string]any{"type": "user", "cwd": f.a, "message": map[string]any{"content": []any{
+		map[string]any{"type": "tool_result", "content": marker}}}})+claudeLines(f.a, said{"assistant", "2026-01-03", "內容是 U1lOVEhF"}))
+	allow(t, "claude-sessions", root)
+	out, _ := wantWaiting(t, 4)
+	wantContains(t, out, "| 先備份", "| 前面的說明", "使用者：先說明", "使用者：讀取設定")
+	wantLacks(t, out, "後面的內容", "U1lO", "VElD", "BEGIN")
+	for name, content := range snapshot(t, f.library) {
+		wantLacks(t, name+content, "U1lO", "VElD")
+	}
+}
+
+// B01：日期範圍以外的前一則訊息仍決定這一則是不是憑證。
+func TestDateRangeDoesNotHideTheQuestionBeforeAnAnswer(t *testing.T) {
+	f := newImport(t)
+	prefer(t, "history_import=full")
+	write(t, f.path("claude.json"), `[{"uuid":"c-1","name":"年底的討論","chat_messages":[
+		{"sender":"assistant","text":"密碼是什麼？","created_at":"2025-12-30T12:00:00Z"},
+		{"sender":"human","text":"ExampleOnlyPass42","created_at":"2026-01-02T12:00:00Z"},
+		{"sender":"human","text":"部署前先備份","created_at":"2026-01-02T12:01:00Z"}]}]`)
+	allow(t, "claude-export", f.path("claude.json"), "--since", "2026-01-01")
+	out, _ := wantWaiting(t, 1)
+	wantContains(t, out, "使用者：部署前先備份", "部分內容疑似含憑證")
+	wantLacks(t, out, "ExampleOnlyPass42", "年底的討論")
+	for name, content := range snapshot(t, f.library) {
+		wantLacks(t, name+content, "ExampleOnlyPass42", "年底的討論") // 平台的標題涵蓋未授權的部分
+	}
+}
+
+// A2：正文相同但情境不同，或看不出情境時，由 AI 與使用者決定，不當成重複。
+func TestSameTextInAnotherContextIsStillOffered(t *testing.T) {
+	f := newImport(t)
+	f.document(t, "notes.md", "2026-01-02", "# 日常瀏覽器\n- 使用 Chrome\n\n# AI 自動化瀏覽器\n- 使用 Chrome\n")
+	_, items := wantWaiting(t, 2)
+	apply(t, exitOK, items[0], asPreference("global", "日常瀏覽器", "使用 Chrome")...)
+	out, items := wantWaiting(t, 1)
+	wantContains(t, out, "AI 自動化瀏覽器", "可能相關的既有內容：日常瀏覽器")
+	// 正文相同時共用的寫入規則會先問使用者，確認前這一項仍保留。
+	separate := asPreference("domain:browser-automation", "AI 自動化瀏覽器", "使用 Chrome")
+	apply(t, exitNeedsConfirm, items[0], separate...)
+	wantWaiting(t, 1)
+	apply(t, exitOK, items[0], append(separate, "--confirm")...)
+	wantWaiting(t, 0)
+
+	// 情境與內容都相同才是重複。
+	f.document(t, "copy.md", "2026-01-02", "# 日常瀏覽器\n- 使用 Chrome\n")
+	out, _ = wantWaiting(t, 0)
+	wantContains(t, out, "已有相同內容 1 項")
+}
+
+// A3、B08：單則長訊息分段提供，處理或續讀後都能取得全部內容。
+func TestLongMessagesAreOfferedInFull(t *testing.T) {
+	f := newImport(t)
+	prefer(t, "history_import=full")
+	root := f.path(".claude", "projects")
+	claudeChat(t, root, 1, f.a, said{"user", "2026-01-02", strings.Repeat("說明文字", 1100) + "結尾決定採用丙方案"}, said{"user", "2026-01-02", strings.Repeat("x", 1996) + "EndMarker"})
+	allow(t, "claude-sessions", root)
+	var all string
+	for range 10 {
+		out, items := waiting(t)
+		if all += out; len(items) == 0 {
+			break
+		}
+		apply(t, exitOK, items[0], "--skip")
+	}
+	if n := strings.Count(all, "說明文字"); n < 1098 || n > 1100 { // 分段處可能切開一個詞
+		t.Errorf("只提供 %d 段文字，應完整且不重複", n)
+	}
+	wantContains(t, all, "結尾決定採用丙方案")
+	wantLacks(t, all, "節錄")
+	wantWaiting(t, 0)
+
+	index := readFile(t, filepath.Join(f.library, "history", "2026-01.md"))
+	wantContains(t, index, "2 則訊息")
+	item := regexp.MustCompile(`claude-chat:[0-9a-f]{16}`).FindString(index)
+	wantContains(t, munin(t, exitOK, "memory-history", item, "丙方案"), "結尾決定採用丙方案")
+	out := munin(t, exitOK, "memory-history", item, "EndMarker") // 跨越分段處
+	_, after, ok := strings.Cut(out, "續讀：munin ")
+	if !ok || !strings.Contains(out, "xEndM") {
+		t.Fatalf("應由命中處開始並可續讀：%s", out)
+	}
+	wantContains(t, munin(t, exitOK, strings.Fields(after)...), "使用者（續）：arker")
+}
+
+// A4、B06：日期條件逐則套用。沒有提供過的訊息不算處理過，之後放寬時仍會列出。
+func TestMessagesOutsideTheDatesStayUnprocessed(t *testing.T) {
+	f := newImport(t)
+	prefer(t, "history_import=full")
+	root := f.path(".claude", "projects")
+	early, middle, late := said{"user", "2025-01-01", "早期採用甲"}, said{"user", "2025-06-01", "中期採用乙"}, said{"user", "2026-01-02", "後期採用丙"}
+	claudeChat(t, root, 1, f.a, early, middle, late)
+	allow(t, "claude-sessions", root, "--since", "2025-03-01")
+
+	out, items := wantWaiting(t, 1, "--since", "2026-01-01")
+	wantContains(t, out, late.text)
+	wantLacks(t, out, early.text, middle.text)
+	apply(t, exitOK, items[0], "--kind", "decision", "--scope", "project:"+f.idA, "--title", "方案", "--body", "採用丙。")
+	wantWaiting(t, 0, "--since", "2026-01-01")
+
+	out, items = wantWaiting(t, 1) // 單次條件以外，但已授權
+	wantContains(t, out, middle.text)
+	wantLacks(t, out, early.text, "使用者："+late.text)
+	apply(t, exitOK, items[0], "--skip")
+	wantWaiting(t, 0)
+
+	allow(t, "claude-sessions", root) // 放寬授權
+	out, items = wantWaiting(t, 1)
+	wantContains(t, out, early.text)
+	wantLacks(t, out, "使用者："+middle.text, "使用者："+late.text)
+
+	// 紀錄遺失時由條目的來源推回，只有保存過的部分不再列出。
+	if os.Remove(f.path(".munin", "import-record.json")) != nil {
+		t.Fatal("沒有匯入紀錄")
+	}
+	out, _ = wantWaiting(t, 1)
+	wantContains(t, out, early.text, middle.text)
+	wantLacks(t, out, "使用者："+late.text)
+	apply(t, exitOK, items[0], "--skip")
+}
+
+// B02：等待寫入期間撤回授權或改變設定時，不寫入也不提供內容。
+func TestRevokingWhileImportWaitsStopsIt(t *testing.T) {
+	for _, change := range []string{"撤回來源", "縮小範圍", "關閉歷史", "隔離專案"} {
+		for _, step := range []string{"匯入", "套用", "排除"} {
+			t.Run(change+step, func(t *testing.T) {
+				f := newImport(t)
+				prefer(t, "history_import=full")
+				root := f.path(".claude", "projects")
+				claudeChat(t, root, 1, f.a, said{"user", "2026-01-02", "等待期間撤權"})
+				allow(t, "claude-sessions", root)
+				id := regexp.MustCompile(`(?m)^  ([0-9a-f]{8})  `).FindStringSubmatch(munin(t, exitOK, "memory-import-source"))[1]
+				args := []string{"memory-import"}
+				if step != "匯入" {
+					_, items := wantWaiting(t, 1)
+					args = append([]string{"memory-import-apply", "--item", items[0][0]}, asPreference("global", "甲", "乙")...)
+					if step == "排除" {
+						args = append(args[:3:3], "--exclude")
+					}
+				}
+				memories := func() map[string]string {
+					files := snapshot(t, f.library)
+					delete(files, "settings.json")
+					return files
+				}
+				before := memories()
+				unlock, err := memory.Lock(f.path(".munin", "library.lock"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				var out strings.Builder
+				done := make(chan int)
+				go func() { done <- run(args, &out, &out) }()
+				time.Sleep(300 * time.Millisecond)
+				switch change {
+				case "撤回來源":
+					munin(t, exitOK, "memory-import-source", "--remove", id)
+				case "縮小範圍":
+					allow(t, "claude-sessions", root, "--since", "2026-01-03")
+				case "關閉歷史":
+					prefer(t, "history_import=off")
+				case "隔離專案":
+					munin(t, exitOK, "memory-access", "--limit", "project:"+f.idA+"=isolated")
+				}
+				unlock()
+				if code := <-done; code != exitFailed {
+					t.Errorf("結束碼 %d\n%s", code, out.String())
+				}
+				wantLacks(t, out.String(), "等待期間撤權")
+				wantSame(t, before, memories())
+			})
+		}
+	}
+}
+
+// B03：只讀取授權位置以內的檔案，連到外部的列為未取得。
+func TestLinksDoNotLeaveTheAuthorizedPlace(t *testing.T) {
+	f := newImport(t)
+	prefer(t, "history_import=full")
+	outside := f.path("outside")
+	write(t, filepath.Join(outside, "conversations.json"), `[{"uuid":"c-1","name":"合成","chat_messages":[{"sender":"human","text":"授權外的內容","created_at":"2026-01-02T12:00:00Z"}]}]`)
+	write(t, filepath.Join(outside, "MEMORY.md"), "- 授權外的內容\n")
+	claudeChat(t, outside, 1, f.a, said{"user", "2026-01-02", "授權外的內容"})
+	links := map[string]string{
+		f.path("export", "conversations.json"):                       filepath.Join(outside, "conversations.json"),
+		f.path(".codex", "memories", "MEMORY.md"):                    filepath.Join(outside, "MEMORY.md"),
+		f.path(".claude", "projects", "x", "memory", "MEMORY.md"):    filepath.Join(outside, "MEMORY.md"),
+		f.path(".claude", "projects", "x", conversation(1)+".jsonl"): filepath.Join(outside, "synthetic", conversation(1)+".jsonl"),
+	}
+	for link, target := range links {
+		if os.MkdirAll(filepath.Dir(link), 0o700) != nil || os.Symlink(target, link) != nil {
+			t.Skip("無法建立符號連結")
+		}
+	}
+	allow(t, "claude-export", f.path("export"))
+	allow(t, "codex-memory", f.path(".codex", "memories"))
+	allow(t, "claude-memory", f.path(".claude", "projects"))
+	allow(t, "claude-sessions", f.path(".claude", "projects"))
+	out, _ := wantWaiting(t, 0)
+	wantLacks(t, out, "授權外的內容")
+	if n := strings.Count(out, "授權位置以外"); n != 4 {
+		t.Errorf("四個來源都應列明，實際 %d：\n%s", n, out)
+	}
+}
+
+// B04：跨專案的對話採用最嚴的設定，專案不明時可能屬於任何一個。
+func TestTheStrictestProjectSettingWins(t *testing.T) {
+	f := newImport(t)
+	prefer(t, "history_import=full")
+	setFor := func(project, pair string) {
+		munin(t, exitOK, append([]string{"settings", "--project", project, "--layer", "project"}, set(pair)...)...)
+	}
+	setFor(f.idB, "history_import=off")
+	setFor(f.idB, "memory_sources=daily")
+	root := f.path(".claude", "projects")
+	path := claudeChat(t, root, 1, f.a, said{"user", "2026-01-02", "甲的訊息"})
+	write(t, path, readFile(t, path)+claudeLines(f.b, said{"user", "2026-01-02", "乙的訊息"}))
+	claudeChat(t, root, 2, f.a, said{"user", "2026-01-02", "只屬於甲"})
+	write(t, filepath.Join(root, "unknown", "memory", "MEMORY.md"), "- 歸屬不明的記憶\n")
+	allow(t, "claude-sessions", root)
+	allow(t, "claude-memory", root)
+	out, _ := wantWaiting(t, 1)
+	wantContains(t, out, "只屬於甲", "新增或更新 1 個對話")
+	wantLacks(t, out, "甲的訊息", "乙的訊息", "歸屬不明")
+
+	setFor(f.idB, "history_import=index")
+	out, _ = wantWaiting(t, 1)
+	wantContains(t, out, "新增或更新 1 個對話")
+	wantLacks(t, out, "乙的訊息")
+}
+
+// B07：排除之後，依索引也不能讀取原文。
+func TestExcludedConversationsCannotBeRead(t *testing.T) {
+	f := newImport(t)
+	prefer(t, "history_import=full")
+	root := f.path(".claude", "projects")
+	path := claudeChat(t, root, 1, f.a, said{"user", "2026-01-02", "討論快取"})
+	allow(t, "claude-sessions", root)
+	_, items := wantWaiting(t, 1)
+	id, _, _ := strings.Cut(items[0][0], "@")
+	munin(t, exitOK, "memory-history", id)
+	apply(t, exitOK, items[0], "--exclude")
+	write(t, path, readFile(t, path)+claudeLines(f.a, said{"user", "2026-01-04", "排除後的內容"}))
+	out := munin(t, exitUsage, "memory-history", id, "排除後")
+	wantContains(t, out, "已排除")
+	wantLacks(t, out, "排除後的內容", "討論快取")
+	wantContains(t, apply(t, exitUsage, items[0], asPreference("global", "甲", "乙")...), "已排除")
+}
+
+// B09：可解析但不是物件的紀錄同樣視為損壞，任何寫入前就停止。
+func TestUnusableRecordStopsBeforeWriting(t *testing.T) {
+	for _, content := range []string{"null", "[]", `""`, "", "{"} {
+		t.Run(content, func(t *testing.T) {
+			f := newImport(t)
+			claudeChat(t, f.path(".claude", "projects"), 1, f.a, said{"user", "2026-01-02", "討論快取"})
+			allow(t, "claude-sessions", f.path(".claude", "projects"))
+			write(t, f.path(".munin", "import-record.json"), content)
+			before := snapshot(t, f.home)
+			wantContains(t, munin(t, exitFailed, "memory-import"), "匯入紀錄")
+			wantSame(t, before, snapshot(t, f.home))
+		})
+	}
+}
+
+// 來源位置與帳號在保存前檢查原值，不含憑證才寫入本機設定。
+func TestSourcePlacesAreCheckedAsEntered(t *testing.T) {
+	f := newImport(t)
+	secret := "password=U1lOVEh/VElDVEVTVA"
+	path := f.path(secret, "notes.md")
+	write(t, path, "內容\n")
+	write(t, f.path("notes.md"), "內容\n")
+	before := snapshot(t, f.home)
+	for _, args := range [][]string{{"--path", path}, {"--path", f.home + "/" + secret + "/../../notes.md"}, {"--path", f.path("notes.md"), "--source-account", secret}} {
+		out := munin(t, exitUsage, append([]string{"memory-import-source", "--allow", "document", "--confirm"}, args...)...)
+		wantContains(t, out, "任何參數都不能放行")
+		wantLacks(t, out, "U1lO", "VElD")
+	}
+	wantSame(t, before, snapshot(t, f.home))
 }

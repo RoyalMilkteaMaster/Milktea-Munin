@@ -126,6 +126,10 @@ func AllowImportSource(runtimeRoot string, s ImportSource, confirmed bool) error
 	if err := s.validate(); err != nil {
 		return err
 	}
+	// 整理路徑可能拆開或去除憑證，因此先檢查原值。
+	if err := explicitSecret(s.Path+"\n"+s.Account, "它在來源位置或帳號中，請改用不含憑證的名稱"); err != nil {
+		return err
+	}
 	if !filepath.IsAbs(s.Path) {
 		return InvalidInput("來源位置須為完整路徑")
 	}
