@@ -67,5 +67,5 @@
 - `Outcome.Decisions` 是該工作目前未決的總數，包含先前的事項。使用者決定後以 `Finish` 或 `munin keeper-done --decisions <剩餘數量>` 更新，不影響下次到期時間。
 - `Run` 的錯誤只含工作名稱與類別，因為排程平台可能保存輸出。
 - 執行模組在 `cmd/munin` 的 `init()` 將 `keeper.Job` 登記到 `keeperJobs`。錯誤以 `keeper.Failure` 標明類別：`offline`、`auth`、`storage`、`timeout`。
-- 通知由 `Keeper.Notify` 接手，每次喚醒最多一次。
+- 排程沒有對話可以回覆，結果留在狀態檔，由 `munin notices` 依通知模式合併告知，見[設定中心與通知](settings.md)。`Keeper.Notify` 供日後有主動通知管道時接手，每次喚醒最多一次。
 - 其他模組以 `keeper.LocalDevice` 取得設備識別，以 `memory.HasRemote` 查詢有無遠端。

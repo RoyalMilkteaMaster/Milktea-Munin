@@ -8,12 +8,12 @@
 |---|---|
 | Runtime Root | 預設為家目錄下的 `.munin/`，可用環境變數 `MUNIN_RUNTIME_ROOT` 指定完整路徑 |
 | Data Root | 記在 `.munin/config.json` 的 `data_root`，必須是完整路徑。首次使用預設為家目錄下的 `agents-memory/`，程式以 `memory.ConnectedDataRoot` 取得 |
-| `config.json` | 各模組共用的 JSON 物件，各用自己的鍵，改寫時保留不認得的鍵。`memory_enabled` 表示已啟用 Memory，`keeper` 見 [Keeper](keeper.md)，`environment` 見[可攜需求格式](environment-format.md)。只有 `data_root` 時，表示其他功能使用同一位置，Memory 尚未啟用。改寫一律經過 `memory.UpdateConfig`，它會取得跨程序鎖 |
+| `config.json` | 各模組共用的 JSON 物件，各用自己的鍵，改寫時保留不認得的鍵。`memory_enabled` 表示已啟用 Memory，`keeper` 見 [Keeper](keeper.md)，`environment` 見[可攜需求格式](environment-format.md)，`connected_accounts` 是已接入的平台設定目錄與帳號識別的對照。只有 `data_root` 時，表示其他功能使用同一位置，Memory 尚未啟用。改寫一律經過 `memory.UpdateConfig`，它會取得跨程序鎖 |
 | 可攜工作環境需求 | Data Root 的 `environment/`，格式見[可攜需求格式](environment-format.md) |
 
 初始化只建立 `MEMORY.md`、`USER.md`、`PREFERENCES.md`、`RULES.md` 與排除 `/private/` 的 `.gitignore`。其他分類在有內容時才建立。檔案為 UTF-8，須容許使用者手動編輯及 CRLF 換行。
 
-`settings.json` 位於 Data Root，保存可跨設備沿用的一般偏好，不含記憶內容，首次設定時才建立。授權設定與偏好順序見 [access-scope.md](access-scope.md)。
+`settings.json` 位於 Data Root，保存可跨設備沿用的一般偏好，不含記憶內容，首次設定時才建立。可用的設定見 [settings.md](settings.md)，授權設定與偏好順序見 [access-scope.md](access-scope.md)。
 
 ## 條目
 
@@ -71,4 +71,4 @@
 
 ## 平台指引區段
 
-平台接入以 `<!-- munin:begin -->` 與 `<!-- munin:end -->` 包住自己在全域指引中的區段，只更新區段內的內容。初始化在 Codex 的 `AGENTS.md` 與 Claude Code 的 `CLAUDE.md` 尋找起始標記，據此列出已接入的帳號。
+平台接入以 `<!-- munin:begin -->` 與 `<!-- munin:end -->` 包住自己在全域指引中的區段，只更新區段內的內容。初始化在 Codex 的 `AGENTS.md` 與 Claude Code 的 `CLAUDE.md` 尋找起始標記，據此列出已接入的帳號。設定目錄另須由平台安裝命令以 `memory.ConnectAccount` 登記，只有標記不算接入，因此共用或複製指引檔不會傳遞授權。同一識別不能由兩個接入中的目錄使用。

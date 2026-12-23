@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"milktea-munin/keeper"
+	"milktea-munin/memory"
 )
 
 // keeperJobs 由各執行模組在自己的檔案以 init() 登記，工作名稱見 keeper.Tasks。
@@ -122,6 +123,9 @@ func runKeeperStatus(args []string, stdout, stderr io.Writer) int {
 		return exitFailed
 	}
 	printKeeperStatus(stdout, status)
+	if noticeMode(k.RuntimeRoot, memory.Context{Project: memory.None}) == noticeQuiet {
+		fmt.Fprintln(stdout, "通知模式：安靜，待決事項留在設定入口，不需另外向使用者說明")
+	}
 	return exitOK
 }
 

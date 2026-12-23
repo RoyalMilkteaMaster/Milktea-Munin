@@ -32,16 +32,7 @@ func runUpdate(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "失敗：", err)
 		return exitFailed
 	}
-	executable, err := os.Executable()
-	if err == nil {
-		executable, err = filepath.EvalSymlinks(executable)
-	}
-	if err != nil {
-		fmt.Fprintln(stderr, "失敗，未變更：", err)
-		return exitFailed
-	}
-	state, err := release.Update(release.UpdateOptions{RuntimeRoot: runtimeRoot, Executable: executable,
-		Version: version, Source: updateSource, Auto: *auto, Confirm: *confirm, Rollback: *rollback})
+	state, err := updateMunin(release.UpdateOptions{RuntimeRoot: runtimeRoot, Auto: *auto, Confirm: *confirm, Rollback: *rollback})
 
 	code := exitOK
 	if err != nil {
@@ -84,4 +75,17 @@ func runUpdate(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "原因：", err)
 	}
 	return code
+}
+
+// updateMunin 以目前執行檔的位置、版本與來源執行更新，供 update 與設定入口共用。
+func updateMunin(o release.UpdateOptions) (release.State, error) {
+	executable, err := os.Executable()
+	if err == nil {
+		executable, err = filepath.EvalSymlinks(executable)
+	}
+	if err != nil {
+		return release.State{}, err
+	}
+	o.Executable, o.Version, o.Source = executable, version, updateSource
+	return release.Update(o)
 }

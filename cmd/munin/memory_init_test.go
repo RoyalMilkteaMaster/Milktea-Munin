@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -25,7 +26,7 @@ func useHome(t *testing.T, home string) {
 	t.Helper()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	for _, name := range []string{"MUNIN_RUNTIME_ROOT", "CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
+	for _, name := range []string{"MUNIN_RUNTIME_ROOT", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "CLAUDECODE", "CODEX_THREAD_ID"} {
 		t.Setenv(name, "")
 	}
 }
@@ -253,6 +254,7 @@ func TestReportsDetectedPlatformsPerAccount(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", second)
 	write(t, filepath.Join(home, ".claude", "CLAUDE.md"), "既有指令\n")
 	write(t, filepath.Join(second, "CLAUDE.md"), "既有指令\n<!-- munin:begin -->\n<!-- munin:end -->\n")
+	write(t, filepath.Join(home, ".munin", "config.json"), fmt.Sprintf(`{"connected_accounts":{%q:"claude/second"}}`, second))
 	out := memoryInit(t, exitOK)
 	wantContains(t, out, "已接入 AI：Claude Code（"+second+"）\n", "未在此驗證",
 		"Claude Code（"+filepath.Join(home, ".claude")+"）：已偵測到，尚未接入", "Codex：未偵測到")

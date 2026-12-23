@@ -416,6 +416,19 @@ func TestAIAndNoticeAreBatched(t *testing.T) {
 	}
 }
 
+// 沒有使用者看得到這段對話，因此標明無人值守，通知留給下一個對話。
+func TestAIIsMarkedUnattended(t *testing.T) {
+	c := newComputer(t)
+	seen := filepath.Join(t.TempDir(), "seen")
+	c.useAI("printf %s \"$MUNIN_UNATTENDED\" > '" + seen + "'")
+	c.apply(Settings{Enabled: true, Agent: "codex", Scheduler: "crontab", Tasks: []string{"tool-inventory"}})
+	c.changed["tool-inventory"], c.outcome = true, Outcome{NeedsAI: true}
+	c.wake()
+	if data, err := os.ReadFile(seen); err != nil || string(data) != "1" {
+		t.Errorf("AI 收到的標識為 %q（%v）", data, err)
+	}
+}
+
 // 原生排程啟動的 AI 在喚醒期間回報，結果與待決數量計入同一次通知。
 func TestAIReportsWhileWakeIsWaiting(t *testing.T) {
 	c := newComputer(t)

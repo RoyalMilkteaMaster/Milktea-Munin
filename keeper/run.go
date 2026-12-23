@@ -344,6 +344,9 @@ var agentArgs = map[string]func(k *Keeper) []string{
 	},
 }
 
+// UnattendedEnv 標明對話由 Keeper 啟動、沒有使用者在看，通知因此留給下一個對話。
+const UnattendedEnv = "MUNIN_UNATTENDED"
+
 func (k *Keeper) startAI(ctx context.Context, s Settings) error {
 	ctx, cancel := context.WithTimeout(ctx, aiTimeout)
 	defer cancel()
@@ -351,7 +354,7 @@ func (k *Keeper) startAI(ctx context.Context, s Settings) error {
 	cmd.Dir = k.RuntimeRoot
 	// 排程環境的 PATH 很短，AI 需要的執行環境通常與它裝在同一處。
 	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(v, "PATH=") }),
-		"PATH="+filepath.Dir(s.AgentPath)+string(os.PathListSeparator)+os.Getenv("PATH"))
+		"PATH="+filepath.Dir(s.AgentPath)+string(os.PathListSeparator)+os.Getenv("PATH"), UnattendedEnv+"=1")
 	err := cmd.Run()
 	if ctx.Err() != nil {
 		return ctx.Err()

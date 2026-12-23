@@ -2,6 +2,7 @@ package release
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -71,11 +72,55 @@ func LoadState(runtimeRoot string) (State, error) {
 	return state, json.Unmarshal(data, &state)
 }
 
-// settings 是 config.json 的 update 鍵。
-type settings struct {
-	Mode      string `json:"mode"`       // confirm、manual 或 auto
-	AutoAllow string `json:"auto_allow"` // auto 模式可自動套用的範圍：patch 或 minor
-	Source    string `json:"source"`
+const settingsKey = "update"
+
+// Settings 是 config.json 的 update 鍵。
+type Settings struct {
+	Mode      string `json:"mode,omitempty"`       // confirm、manual 或 auto
+	AutoAllow string `json:"auto_allow,omitempty"` // auto 模式可自動套用的範圍：patch 或 minor
+	Source    string `json:"source,omitempty"`
+}
+
+// ReadSettings 讀取更新設定並補上預設值，source 是未指定來源時使用的網址。
+func ReadSettings(runtimeRoot, source string) (Settings, error) {
+	s := Settings{Mode: "confirm", AutoAllow: "patch", Source: source}
+	if err := memory.ReadConfigKey(runtimeRoot, settingsKey, &s); err != nil {
+		return s, err
+	}
+	return s, s.validate()
+}
+
+func (s Settings) validate() error {
+	if !slices.Contains([]string{"confirm", "manual", "auto"}, s.Mode) || !slices.Contains([]string{"patch", "minor"}, s.AutoAllow) {
+		return fmt.Errorf("本機設定的 update 無效：mode=%q，auto_allow=%q", s.Mode, s.AutoAllow)
+	}
+	return nil
+}
+
+// ChangeSettings 修改更新設定。change 取得的內容不含預設值，改成空字串表示恢復預設。
+func ChangeSettings(runtimeRoot string, change func(*Settings)) error {
+	if err := os.MkdirAll(runtimeRoot, 0o700); err != nil {
+		return err
+	}
+	return memory.UpdateConfig(runtimeRoot, func(config map[string]json.RawMessage) (err error) {
+		var s Settings
+		if raw := config[settingsKey]; raw != nil {
+			if err := json.Unmarshal(raw, &s); err != nil {
+				return fmt.Errorf("本機設定的 %s 無效，未變更：%w", settingsKey, err)
+			}
+		}
+		change(&s)
+		if s.Source != "" {
+			if err := checkSourceURL(s.Source); err != nil {
+				return err
+			}
+		}
+		if err := (Settings{Mode: cmp.Or(s.Mode, "confirm"), AutoAllow: cmp.Or(s.AutoAllow, "patch")}).validate(); err != nil {
+			return err
+		}
+		config[settingsKey], err = json.Marshal(s)
+		return err
+	})
 }
 
 // UpdateOptions 指定一次更新。Auto、Confirm、Rollback 都未指定時只檢查。
@@ -108,16 +153,13 @@ func Update(o UpdateOptions) (State, error) {
 		}
 		return State{}, fmt.Errorf("目前的執行檔（%s）不是發行版本，請以原來的方式更新原始碼並重新建置", o.Version)
 	}
-	config := settings{Mode: "confirm", AutoAllow: "patch", Source: o.Source}
-	if err := memory.ReadConfigKey(o.RuntimeRoot, "update", &config); err != nil {
+	config, err := ReadSettings(o.RuntimeRoot, o.Source)
+	if err != nil {
 		return State{}, err
-	}
-	if !slices.Contains([]string{"confirm", "manual", "auto"}, config.Mode) || !slices.Contains([]string{"patch", "minor"}, config.AutoAllow) {
-		return State{}, fmt.Errorf("本機設定的 update 無效：mode=%q，auto_allow=%q", config.Mode, config.AutoAllow)
 	}
 
 	dir := filepath.Join(o.RuntimeRoot, "update")
-	_, err := os.Lstat(filepath.Join(dir, applying))
+	_, err = os.Lstat(filepath.Join(dir, applying))
 	if o.Auto && config.Mode == "manual" && err != nil {
 		return State{}, nil
 	}

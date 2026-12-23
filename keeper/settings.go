@@ -205,6 +205,6 @@ func (k *Keeper) command(name string) string {
 // prompt 是交給 AI 的固定指示，工作內容由 keeper-status 提供，不寫進排程項目。
 func (k *Keeper) prompt() string {
 	return "這是 Munin Keeper 的排程喚醒。執行 `" + k.command("keeper-status") + "`，只處理標示為「" + resultText[NeedsAI] +
-		"」的工作。沒有這類工作就直接結束，不寫入記憶也不通知。不安裝或移除任何工具。每完成一項就執行 `" + k.command("keeper-done") +
+		"」的工作。沒有這類工作就直接結束，不寫入記憶也不通知，不執行 `memory-read`、`notices` 與 `update`。不安裝或移除任何工具。每完成一項就執行 `" + k.command("keeper-done") +
 		" <工作名稱>`。需要使用者決定時，在工作名稱前加上 `--decisions <數量>`，數量是目前仍未決的總數，包含先前的事項，最後把待決事項合併成一次說明。"
 }

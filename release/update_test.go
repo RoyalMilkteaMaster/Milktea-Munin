@@ -29,6 +29,10 @@ func serve(h http.Handler) {
 	requests.Store(0)
 }
 
+func skillText(version string) string {
+	return "---\nname: munin-memory-init\ndescription: 合成\n---\n\n合成 Skill " + version + "\n"
+}
+
 // published 回傳指定版本的真實發行目錄，同一版本只建置一次。各版的 Skill 內容不同。
 func published(t *testing.T, version string) string {
 	t.Helper()
@@ -37,7 +41,9 @@ func published(t *testing.T, version string) string {
 		return dist
 	}
 	root := checkout(t)
-	write(t, filepath.Join(root, skillFile), "合成 Skill "+version+"\n")
+	write(t, filepath.Join(root, skillFile), skillText(version))
+	entry := filepath.Join(root, "ai-platforms", "codex", "entry.md")
+	write(t, entry, read(t, entry)+"入口外殼 "+version+"\n")
 	return build(t, root, buildDir, version, server.URL)
 }
 
@@ -48,7 +54,7 @@ func fakeRelease(t *testing.T, version, script string, extra map[string]string) 
 		t.Skip("以 shell 腳本模擬損壞的新版")
 	}
 	dist := t.TempDir()
-	files := map[string]string{exeName: "#!/bin/sh\n" + script, skillFile: "合成 Skill " + version + "\n"}
+	files := map[string]string{exeName: "#!/bin/sh\n" + script, skillFile: skillText(version)}
 	for name, content := range extra {
 		if files[name] = content; content == "" {
 			delete(files, name)
@@ -124,7 +130,7 @@ func (u *user) wantVersion(version string) {
 	if got := strings.TrimSpace(u.munin(0, "version")); got != version {
 		u.t.Errorf("執行檔版本 %s，預期 %s", got, version)
 	}
-	if got := read(u.t, filepath.Join(u.install, skillFile)); got != "合成 Skill "+version+"\n" {
+	if got := read(u.t, filepath.Join(u.install, skillFile)); got != skillText(version) {
 		u.t.Errorf("Skill 內容為 %q，預期 %s", got, version)
 	}
 	now := u.privateData()
@@ -606,4 +612,47 @@ func TestBackupWithoutValidTokenDeletesNothing(t *testing.T) {
 			}
 		})
 	}
+}
+
+// 平台安裝把發行包複製到固定位置，之後由該位置更新，入口指向的流程隨之更新。
+func TestPlatformInstallCanUpdateAndIsNotDowngraded(t *testing.T) {
+	home, download := t.TempDir(), filepath.Join(t.TempDir(), "download")
+	for name, content := range readZip(t, filepath.Join(published(t, "v1.0.0"), assetName("v1.0.0"))) {
+		write(t, filepath.Join(download, name), content)
+	}
+	if err := os.Chmod(filepath.Join(download, exeName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(home, ".codex", "config.toml"), "")
+	execute(t, filepath.Join(download, exeName), home, 0, "codex-install")
+
+	app := filepath.Join(home, ".munin", "app")
+	// 同版本重裝可以補回遺失的檔案。
+	if err := os.Remove(filepath.Join(app, skillFile)); err != nil {
+		t.Fatal(err)
+	}
+	execute(t, filepath.Join(download, exeName), home, 0, "codex-install")
+	serve(http.FileServer(http.Dir(published(t, "v1.0.1"))))
+	execute(t, filepath.Join(app, exeName), home, 0, "update", "--confirm", "v1.0.1")
+	wantNew := func() {
+		t.Helper()
+		if got := strings.TrimSpace(execute(t, filepath.Join(app, exeName), home, 0, "version")); got != "v1.0.1" {
+			t.Errorf("安裝的版本 %s", got)
+		}
+		if got := read(t, filepath.Join(app, skillFile)); got != skillText("v1.0.1") {
+			t.Errorf("流程內容 %q", got)
+		}
+	}
+	wantNew()
+	// 舊下載檔保留新版程式，入口也由新版產生，不混用兩個版本。
+	execute(t, filepath.Join(download, exeName), home, 0, "codex-install")
+	wantNew()
+	wantContains(t, read(t, filepath.Join(home, ".codex", skillFile)), "入口外殼 v1.0.1")
+
+	other := t.TempDir()
+	write(t, filepath.Join(other, ".codex", "config.toml"), "")
+	if err := os.Remove(filepath.Join(download, skillFile)); err != nil {
+		t.Fatal(err)
+	}
+	wantContains(t, execute(t, filepath.Join(download, exeName), other, 1, "codex-install"), "缺少 "+skillFile)
 }

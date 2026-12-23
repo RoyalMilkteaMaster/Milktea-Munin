@@ -32,9 +32,12 @@ type InitReport struct {
 	Created   bool
 	Added     []string
 	Kept      []string
-	Connected []string // 已有 Munin 指引區段的 AI
+	Connected []string // 已接入的 AI 帳號
 	Sync      string
 	Gaps      []string
+
+	Unwritable bool // 記憶庫不存在或無法寫入，新內容無法保存
+	Exposed    bool // private/ 已被 Git 追蹤
 }
 
 // NeedsConfirmation 表示必須由使用者決定，且尚未變更任何資料。
@@ -62,7 +65,28 @@ func Init(o InitOptions) (*InitReport, error) {
 		return nil, err
 	}
 	checkAccess(root, report)
-	checkPlatforms(o.Home, report)
+	checkPlatforms(o.Home, o.RuntimeRoot, report)
+	checkSync(root, report)
+	return report, nil
+}
+
+// Inspect 檢查已接入的記憶庫與平台，不改動既有內容，只以暫存檔確認能否寫入。尚未接入時 DataRoot 為空字串。
+func Inspect(home, runtimeRoot string) (*InitReport, error) {
+	root, err := ConnectedDataRoot(runtimeRoot)
+	if err != nil {
+		return nil, err
+	}
+	report := &InitReport{DataRoot: root, Sync: "尚未接入記憶庫"}
+	checkPlatforms(home, runtimeRoot, report)
+	if root == "" {
+		return report, nil
+	}
+	if exists, err := hasContent(root); err != nil || !exists {
+		report.Unwritable, report.Sync = true, "無法確認"
+		report.Gaps = append(report.Gaps, "記憶庫位置無法讀取或沒有內容，可能已移動或尚未掛載")
+		return report, nil
+	}
+	checkAccess(root, report)
 	checkSync(root, report)
 	return report, nil
 }
@@ -271,6 +295,7 @@ func excludePrivate(root string, report *InitReport) error {
 func checkAccess(root string, report *InitReport) {
 	probe, err := os.CreateTemp(root, ".munin-write-check-*")
 	if err != nil {
+		report.Unwritable = true
 		report.Gaps = append(report.Gaps, "記憶庫目前無法寫入，只能讀取")
 	} else {
 		probe.Close()
