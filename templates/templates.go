@@ -7,3 +7,8 @@ import "embed"
 //
 //go:embed agents-memory/*.md
 var AgentsMemory embed.FS
+
+// MemoryGuidance 是平台接入放進全域指引 Munin 區段的記憶讀取規則。
+//
+//go:embed memory-guidance.md
+var MemoryGuidance string

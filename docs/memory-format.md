@@ -42,6 +42,8 @@
 - 沒有註解的二級標題與其他文字是使用者手寫內容。讀取時可用，沒有穩定識別，任何模組都不得覆寫或刪除。
 - 本機限定由位置決定，放在 `private/` 下。
 
+供應給對話時一律經過 `memory.ReadMemory`，見 [memory-reading.md](memory-reading.md)。
+
 程式以 `memory.ParseDocument` 讀取、`memory.SaveEntry` 寫入條目。後者比對所見版本，不符時回傳 `ErrVersionChanged` 且不變更檔案。寫入在 Runtime Root 的 `library.lock` 跨程序鎖內進行。`private/` 本身及其下的路徑不可是連結，否則拒絕寫入。
 
 ## 專案識別與概覽

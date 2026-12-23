@@ -1,0 +1,507 @@
+package memory
+
+import (
+	"cmp"
+	"errors"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode/utf8"
+)
+
+// 每次讀取的日常額度，單位見 EstimateTokens。實驗以 ReadRequest.Budget 逐次指定，不保存。
+const (
+	BackgroundBudget = 300
+	LookupBudget     = 500
+)
+
+// ReadStage 是讀取時機。核心只在被呼叫時讀取，不輪詢、不推送，也不記錄對話讀過什麼。
+type ReadStage int
+
+const (
+	Background   ReadStage = iota // 新對話初載，或使用者要求重讀
+	BeforeAction                  // 操作前檢查紅燈與橘燈
+	Lookup                        // 資訊不足時依關鍵詞補讀
+)
+
+// ReadRequest 描述一次讀取。Context.Project 留空時由 Context.Dir 辨識。
+type ReadRequest struct {
+	RuntimeRoot string
+	Context     Context
+	Stage       ReadStage
+	Domains     []string // 任務所屬領域，對應 domain: 範圍。留空表示未提供
+	Terms       []string // Lookup 必填，BeforeAction 用來排序
+	Known       []string // 已在對話中的版本，至少前 8 碼。內容改變後版本不同，會再提供
+	Deep        bool     // Lookup 一併查找封存、待確認與歷史索引
+	Budget      int      // 0 表示日常額度
+}
+
+// Found 是一筆讀取結果。手寫內容沒有 ID，種類、等級與範圍由位置決定。
+type Found struct {
+	Entry
+	Path    string // 相對於記憶庫，以 / 分隔
+	Excerpt bool   // Body 只是節錄，不可直接存回
+
+	hits    int
+	inTitle bool
+}
+
+// ReadResult 是可供應給對話的結果，String 是實際送入的文字。
+type ReadResult struct {
+	Project      string // 辨識出的專案，None 表示不屬於任何專案，空字串表示無法辨識
+	Items        []Found
+	Omitted      []Found  // 適用但沒有供應正文
+	Gaps         []string // 讀取缺口
+	RulesMissing bool     // 有規則讀不到或無法判斷是否適用，高風險操作前須說明並確認
+
+	stage                  ReadStage
+	dataRoot               string
+	known, partial, hidden int
+}
+
+// ReadMemory 依目前授權與本機最新內容取得記憶，不寫入記憶庫。
+func ReadMemory(r ReadRequest) (*ReadResult, error) {
+	_, dataRoot, err := openLibrary(r.RuntimeRoot)
+	if err != nil {
+		return nil, err
+	}
+	enabled := true
+	if err := ReadConfigKey(r.RuntimeRoot, keyMemoryEnabled, &enabled); err != nil {
+		return nil, err
+	}
+	if !enabled {
+		return nil, &Restricted{"記憶功能已停用"}
+	}
+	if r.Context.Project = foldTag(r.Context.Project); r.Context.Project == "" {
+		r.Context.Project = identify(r.RuntimeRoot, r.Context.Dir)
+	}
+	access, err := OpenAccess(r.RuntimeRoot, r.Context)
+	if err != nil {
+		return nil, err
+	}
+	if err := access.Check(Read, Resource{}); err != nil {
+		return nil, err
+	}
+	budget := r.Budget
+	if budget == 0 {
+		budget = LookupBudget
+		if r.Stage == Background {
+			budget = BackgroundBudget
+		}
+	}
+	terms := strings.Fields(strings.ToLower(strings.Join(r.Terms, " ")))
+	result := &ReadResult{Project: r.Context.Project, stage: r.Stage, dataRoot: dataRoot}
+	if access.settings.Ephemeral == Isolated { // 其他等級不影響讀取，不占用額度
+		result.Gaps = append(result.Gaps, access.Gaps...)
+	}
+	found := result.collect(r, access, terms)
+	result.choose(found, r, terms, budget)
+	return result, nil
+}
+
+// identify 回傳目錄所屬的專案，歸屬不明時為空字串，確定不屬於任何已登記專案時為 None。
+func identify(runtimeRoot, dir string) string {
+	if dir == "" {
+		return ""
+	}
+	p, err := IdentifyProject(runtimeRoot, dir)
+	if err != nil || p.ID == "" && len(p.Candidates) > 0 {
+		return ""
+	}
+	return cmp.Or(p.ID, None)
+}
+
+// collect 讀取全部 Markdown，只留下已授權、適用且符合這次讀取時機的內容。
+func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Found {
+	var found []Found
+	withheld, otherDomain := 0, 0
+	seen := map[string]bool{}
+	hidesProjects := slices.ContainsFunc(limitKinds, func(kind string) bool { return access.settings.limitOf(kind, "") == Isolated })
+	problem := func(name, reason string) {
+		if dir := path.Dir(name); hidesProjects && dir != "." {
+			name = dir // 檔名可能透露隔離對象
+		}
+		if gap := name + "：" + reason; !slices.Contains(r.Gaps, gap) {
+			r.Gaps = append(r.Gaps, gap)
+		}
+		r.RulesMissing = true
+	}
+	// 隔離或其他專案的檔案，連損壞也不提。
+	relevant := func(name string, scope []string) bool {
+		return access.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: scope}) == nil &&
+			match(scope, q.Context, q.Domains) != matchNo
+	}
+
+	files, unreadable := markdownFiles(r.dataRoot)
+	if !slices.Contains(files, "RULES.md") {
+		problem("RULES.md", "找不到共同規則")
+	}
+	for _, name := range files {
+		data, err := os.ReadFile(filepath.Join(r.dataRoot, filepath.FromSlash(name)))
+		if err != nil || !utf8.Valid(data) {
+			unreadable = append(unreadable, name)
+			continue
+		}
+		sections := ParseDocument(data).sections
+		for _, section := range sections {
+			place := locate(name)
+			e := place
+			switch {
+			case section.broken:
+				if relevant(name, place.Scope) {
+					problem(name, "條目註解無法解析，內容未提供")
+				}
+				continue
+			case section.entry != nil:
+				e = *section.entry
+				e.Kind, e.Level, e.Status = foldTag(e.Kind), foldTag(e.Level), foldTag(e.Status)
+				if place.Status == "archived" {
+					e.Status = "archived"
+				}
+				if e.Kind == "" || !slices.Contains(lookupOrder, e.Kind) {
+					e.Kind = place.Kind
+				}
+			default:
+				e.raw = section.raw
+				depth := 0
+				depth, e.Title, e.Body = handwritten(section.raw)
+				// 只有檔案標題時沒有內容，但整個教訓檔只有一行標題時，標題就是教訓。
+				if e.Body == "" && (e.Title == "" || depth == 1 && (e.Kind != "lesson" || len(sections) > 1)) {
+					continue
+				}
+			}
+			if access.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: e.Scope}) != nil {
+				continue
+			}
+			fits := match(e.Scope, q.Context, q.Domains)
+			if fits == matchNo {
+				if e.Level == "red" && e.Status == "active" && q.Stage != Lookup && match(e.Scope, q.Context, nil) != matchNo {
+					otherDomain++
+				}
+				continue
+			}
+			if !slices.Contains([]string{"active", "pending", "archived"}, e.Status) {
+				problem(name, "條目「"+e.Title+"」的狀態無法辨識，未當成有效內容")
+			} else if e.ID != "" && e.Kind == "lesson" && e.Status == "active" && levelNamesZH[e.Level] == "" {
+				problem(name, "教訓「"+e.Title+"」的等級無法辨識，暫以所在目錄判斷")
+				e.Level = place.Level
+			}
+
+			f := Found{Entry: e, Path: name}
+			f.countHits(terms)
+			if !f.wanted(q, fits) {
+				continue
+			}
+			if fits == matchHidden {
+				withheld++
+				r.RulesMissing = r.RulesMissing || e.Kind == "rule" || e.Level == "red" || e.Level == "orange"
+				continue
+			}
+			// 同一筆可能經連結讀到兩次。
+			if key := e.ID + "\n" + e.Kind + e.Level + e.Status + f.Version(); !seen[key] {
+				seen[key] = true
+				found = append(found, f)
+			}
+		}
+	}
+	for _, name := range unreadable {
+		if relevant(name, locate(name).Scope) {
+			problem(name, "無法讀取")
+		}
+	}
+	if r.Project == "" {
+		r.Gaps = append(r.Gaps, "無法辨識目前專案，未載入專案限定的記憶。可執行 munin project-show 確認歸屬")
+	}
+	if withheld > 0 {
+		r.Gaps = append(r.Gaps, plural(withheld, "因專案或適用範圍無法辨識而未提供"))
+	}
+	if otherDomain > 0 {
+		r.Gaps = append(r.Gaps, plural(otherDomain, "紅燈限定其他領域，工作涉及時以 --domain 重讀"))
+	}
+	return found
+}
+
+// choose 依優先順序放入額度內的內容。紅燈不受額度限制，也不節錄。
+func (r *ReadResult) choose(found []Found, q ReadRequest, terms []string, budget int) {
+	if q.Stage == Lookup {
+		best := 0
+		for _, f := range found {
+			if q.Deep || !f.deep() {
+				best = max(best, f.hits)
+			}
+		}
+		found = slices.DeleteFunc(found, func(f Found) bool {
+			switch {
+			case f.deep() && !q.Deep:
+				if f.hits >= best {
+					r.hidden++
+				}
+				return true
+			case f.hits < best:
+				r.partial++
+				return true
+			}
+			return false
+		})
+	}
+	found = slices.DeleteFunc(found, func(f Found) bool {
+		known := slices.ContainsFunc(q.Known, func(v string) bool { return len(v) >= 8 && strings.HasPrefix(f.Version(), v) })
+		if known {
+			r.known++
+		}
+		return known
+	})
+	slices.SortStableFunc(found, func(a, b Found) int { // 同等優先時先看較新的
+		return cmp.Or(slices.Compare(a.rank(q.Stage), b.rank(q.Stage)), cmp.Compare(b.date(), a.date()))
+	})
+
+	r.Omitted = found
+	for i, others := 0, 0; i < len(r.Omitted); {
+		f := r.Omitted[i]
+		trial := *r
+		trial.Omitted = slices.Delete(slices.Clone(r.Omitted), i, i+1)
+		fits := func(f Found) bool {
+			trial.Items = append(slices.Clone(r.Items), f)
+			return EstimateTokens(trial.String()) <= budget
+		}
+		contextual := q.Stage == Background && f.contextual()
+		ok := f.Level == "red" || !contextual && fits(f)
+		if ok {
+			trial.Items = append(slices.Clone(r.Items), f)
+		} else if !contextual && (q.Stage == Background && f.Kind == "rule" || q.Stage == Lookup && others == 0) {
+			ok = f.excerpt(terms, fits) && fits(f)
+		}
+		if ok {
+			*r = trial
+			if f.Level != "red" {
+				others++
+			}
+			continue
+		}
+		if q.Stage == Lookup {
+			break // 依相關程度排序，後面較短的不拿來湊滿額度
+		}
+		i++
+	}
+}
+
+const (
+	matchNo      = iota
+	matchHidden  // 專案或寫法無法辨識，可能屬於別的專案，不提供
+	matchUnknown // 只缺領域、平台、帳號或環境，可標明範圍後提供
+	matchYes
+)
+
+// match 判斷 scope 是否適用，須全部符合。
+func match(scope []string, c Context, domains []string) int {
+	result := matchYes
+	for _, tag := range scope {
+		kind, id := splitTag(tag)
+		one := matchHidden
+		for _, d := range c.dimensions() {
+			if d.kind != kind {
+				continue
+			}
+			switch _, current := splitTag(kind + ":" + d.id); {
+			case current != "" && current != id:
+				one = matchNo
+			case current != "":
+				one = matchYes
+			case kind != "project":
+				one = matchUnknown
+			}
+		}
+		switch {
+		case kind == "global":
+			one = matchYes
+		case kind == "domain" && len(domains) == 0:
+			one = matchUnknown
+		case kind == "domain":
+			one = matchNo
+			if slices.ContainsFunc(domains, func(d string) bool { return foldTag(d) == id }) {
+				one = matchYes
+			}
+		}
+		result = min(result, one)
+	}
+	return result
+}
+
+func foldTag(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+
+// locate 由位置決定手寫內容的種類、等級與範圍，分類見核准需求 M1。
+func locate(name string) Entry {
+	e := Entry{Scope: []string{"global"}, Status: "active"}
+	parts := strings.Split(strings.ToLower(name), "/")
+	if parts[0] == "private" {
+		parts = parts[1:]
+	}
+	if len(parts) == 0 {
+		return e
+	}
+	switch parts[0] {
+	case "memory.md":
+		e.Kind = "index"
+	case "user.md":
+		e.Kind = "profile"
+	case "preferences.md", "preferences":
+		e.Kind = "preference"
+	case "rules.md":
+		e.Kind = "rule"
+	case "decisions":
+		e.Kind = "decision"
+	case "lessons":
+		e.Kind = "lesson"
+		if len(parts) > 2 && levelNamesZH[parts[1]] != "" {
+			e.Level = parts[1]
+		}
+	case "project-overviews":
+		e.Kind = "overview"
+		e.Scope = []string{scopeProject + strings.TrimSuffix(parts[len(parts)-1], ".md")}
+	case "daily", "history":
+		e.Kind = parts[0]
+	case "archive":
+		e.Status = "archived"
+	}
+	return e
+}
+
+// handwritten 將手寫段落分成標題與正文，沒有標題時標題為空字串。
+func handwritten(raw string) (depth int, title, body string) {
+	body = strings.Trim(toLF(strings.TrimPrefix(raw, "\ufeff")), blank)
+	first, rest, _ := strings.Cut(body, "\n")
+	heading := strings.TrimLeft(first, "#")
+	depth = len(first) - len(heading)
+	if (depth == 1 || depth == 2) && (heading == "" || strings.ContainsAny(heading[:1], blank)) {
+		return depth, strings.TrimSpace(heading), strings.Trim(rest, blank)
+	}
+	return 0, "", body
+}
+
+// wanted 判斷內容是否屬於這次讀取時機。
+func (f Found) wanted(q ReadRequest, fits int) bool {
+	red := f.Level == "red"
+	switch q.Stage {
+	case Lookup:
+		return f.hits > 0
+	case BeforeAction:
+		return f.Status == "active" && (red || f.Level == "orange")
+	}
+	if f.Status != "active" || fits == matchUnknown && !red {
+		return false
+	}
+	return red || slices.Contains([]string{"rule", "overview", "preference", "profile", "index"}, f.Kind) && !f.isDefaultIndex()
+}
+
+// contextual 是 preferences/ 內沒有限定範圍的情境偏好，初載只列標題。
+func (f Found) contextual() bool {
+	return f.Kind == "preference" && strings.HasPrefix(strings.ToLower(strings.TrimPrefix(f.Path, "private/")), "preferences/") &&
+		!slices.ContainsFunc(f.Scope, func(tag string) bool { kind, _ := splitTag(tag); return kind != "global" })
+}
+
+// deep 是退出日常查找、需要主動追溯的內容。
+func (f Found) deep() bool { return f.Status != "active" || f.Kind == "history" }
+
+var backgroundOrder = []string{"rule", "overview", "preference", "profile", "index"}
+var lookupOrder = []string{"lesson", "decision", "rule", "preference", "overview", "profile", "", "index", "daily", "history"}
+
+// rank 越小越優先。紅燈永遠最先，範圍較小的先於共用內容。
+func (f Found) rank(stage ReadStage) []int {
+	is := func(first bool) int {
+		if first {
+			return 0
+		}
+		return 1
+	}
+	general := 2
+	if strings.HasPrefix(f.Path, "private/") {
+		general = 1
+	}
+	if projectOf(f.Entry) != "" {
+		general = 0
+	}
+	switch stage {
+	case Lookup:
+		return []int{is(f.Level == "red"), is(f.inTitle), is(!f.deep()), slices.Index(lookupOrder, f.Kind)}
+	case BeforeAction:
+		return []int{is(f.Level == "red"), -f.hits, general}
+	}
+	return []int{is(f.Level == "red"), slices.Index(backgroundOrder, f.Kind), is(!f.contextual()), general}
+}
+
+var datePattern = regexp.MustCompile(`\d{4}-\d{2}-\d{2}`)
+
+func (f Found) date() string {
+	return datePattern.FindString(f.Time + " " + strings.Join(f.Sources, " ") + " " + f.Path)
+}
+
+func (f *Found) countHits(terms []string) {
+	title := strings.ToLower(f.Title + " " + f.ID)
+	text := strings.ToLower(strings.Join([]string{title, f.Body, f.Reason, strings.Join(f.Exceptions, " "),
+		strings.Join(f.Sources, " "), strings.Join(f.Scope, " "), f.Path}, "\n"))
+	for _, term := range terms {
+		if termIndex(text, term) >= 0 {
+			f.hits++
+			f.inTitle = f.inTitle || termIndex(title, term) >= 0
+		}
+	}
+}
+
+// termIndex 直接比對文字，中文短詞不需斷詞。兩個字元以內的英數詞須為完整詞，避免 ai 命中 email。
+func termIndex(text, term string) int {
+	word := len(term) <= 2 && isWord(term[0]) && isWord(term[len(term)-1])
+	for from := 0; ; {
+		i := strings.Index(text[from:], term)
+		if i < 0 {
+			return -1
+		}
+		i += from
+		end := i + len(term)
+		if !word || (i == 0 || !isWord(text[i-1])) && (end == len(text) || !isWord(text[end])) {
+			return i
+		}
+		from = end
+	}
+}
+
+func isWord(b byte) bool { return 'a' <= b && b <= 'z' || '0' <= b && b <= '9' }
+
+// markdownFiles 列出記憶庫內的 Markdown，會跟隨使用者設定的連結。
+// 略過點開頭的項目與可攜需求 environment/。unreadable 是無法列出的目錄與失效的連結。
+func markdownFiles(root string) (files, unreadable []string) {
+	var walk func(rel string, parents []string)
+	walk = func(rel string, parents []string) {
+		full := filepath.Join(root, filepath.FromSlash(rel))
+		real := realPath(full)
+		if slices.Contains(parents, real) {
+			return // 連結繞回上層
+		}
+		entries, err := os.ReadDir(full)
+		if err != nil {
+			unreadable = append(unreadable, rel)
+			return
+		}
+		for _, entry := range entries {
+			name := path.Join(rel, entry.Name())
+			if strings.HasPrefix(entry.Name(), ".") || name == "environment" {
+				continue
+			}
+			info, err := os.Stat(filepath.Join(full, entry.Name()))
+			switch {
+			case err == nil && info.IsDir():
+				walk(name, append(slices.Clone(parents), real))
+			case err == nil && !info.Mode().IsRegular():
+			case strings.EqualFold(path.Ext(name), ".md"):
+				files = append(files, name)
+			case err != nil && !errors.Is(err, fs.ErrNotExist) || entry.Type()&fs.ModeSymlink != 0 && err != nil:
+				unreadable = append(unreadable, name)
+			}
+		}
+	}
+	walk("", nil)
+	return files, unreadable
+}
