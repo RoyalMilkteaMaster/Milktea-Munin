@@ -27,14 +27,45 @@ var buildMunin = sync.OnceValues(func() (string, error) {
 		return "", err
 	}
 	buildDir = dir
-	for _, version := range []string{"v1.0.0", "v1.1.0"} {
+	overlay, err := newerGuidance(dir)
+	if err != nil {
+		return "", err
+	}
+	for version, overlay := range map[string]string{"v1.0.0": "", "v1.1.0": overlay} {
 		out := filepath.Join(dir, version)
-		if message, err := exec.Command("go", "build", "-buildvcs=false", "-ldflags", "-X main.version="+version, "-o", out, ".").CombinedOutput(); err != nil {
+		if message, err := exec.Command("go", "build", "-buildvcs=false", "-overlay="+overlay, "-ldflags", "-X main.version="+version, "-o", out, ".").CombinedOutput(); err != nil {
 			return "", &exec.Error{Name: string(message), Err: err}
 		}
 	}
 	return dir, nil
 })
+
+const newerMark = "合成的新版內容"
+
+// newerGuidance 讓 v1.1.0 內嵌的入口與指引和 v1.0.0 不同，不更動原始碼。
+func newerGuidance(dir string) (string, error) {
+	replace := map[string]string{}
+	for _, name := range []string{"entry.md", "guidance.md"} {
+		source, err := filepath.Abs(filepath.Join("../../ai-platforms/claude", name))
+		if err != nil {
+			return "", err
+		}
+		text, err := os.ReadFile(source)
+		if err != nil {
+			return "", err
+		}
+		replace[source] = filepath.Join(dir, name)
+		if err := os.WriteFile(replace[source], append(text, "- "+newerMark+"\n"...), 0o600); err != nil {
+			return "", err
+		}
+	}
+	data, err := json.Marshal(map[string]any{"Replace": replace})
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, "overlay.json")
+	return path, os.WriteFile(path, data, 0o600)
+}
 
 func TestMain(m *testing.M) {
 	code := m.Run()
@@ -571,12 +602,28 @@ func TestClaudeUpdateCheckStaysSilent(t *testing.T) {
 	wantContains(t, u.read(".munin/update/state.json"), "check_failed")
 }
 
+// 舊下載檔保留新版程式，入口與指引也須維持新版，不混用兩個版本。
 func TestClaudeReinstallNeverDowngrades(t *testing.T) {
-	u := newClaudeUser(t)
-	old := u.download("v1.0.0")
-	u.run(old, exitOK, "claude-install")
+	u, old := connected(t)
+	files := []string{".claude/CLAUDE.md", ".claude/skills/munin-settings/SKILL.md"}
+	for _, name := range files {
+		if strings.Contains(u.read(name), newerMark) {
+			t.Fatalf("%s 不應已是新版", name)
+		}
+	}
 	u.run(u.download("v1.1.0"), exitOK, "claude-install")
 	wantContains(t, u.run(u.installed(), exitOK, "version"), "v1.1.0")
-	u.run(old, exitOK, "claude-install")
+	for _, name := range files {
+		wantContains(t, u.read(name), newerMark)
+	}
+	before := snapshot(t, u.path(".claude"))
+	wantContains(t, u.run(old, exitOK, "claude-install"), "claude/default")
 	wantContains(t, u.run(u.installed(), exitOK, "version"), "v1.1.0")
+	wantSame(t, before, snapshot(t, u.path(".claude")))
+	// 其他帳號由舊下載檔接入時同樣取得新版，結束碼照常傳回。
+	u.mkdir("work-profile")
+	work := u.inClaude("work-profile")
+	work.run(old, exitNeedsConfirm, "claude-install", "--connect", "default")
+	work.run(old, exitOK, "claude-install", "--connect", "work")
+	wantContains(t, u.read("work-profile/CLAUDE.md"), newerMark)
 }

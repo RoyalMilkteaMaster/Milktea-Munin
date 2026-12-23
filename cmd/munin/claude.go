@@ -48,7 +48,21 @@ func runClaudeInstall(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "帳號名稱只能使用英數字與 . _ @ -，並以英數字開頭")
 		return exitUsage
 	}
-	report, err := installClaude(*connect)
+	home, runtimeRoot, err := localRoots()
+	if err == nil && *connect != "" {
+		err = requireMemory(runtimeRoot, "/munin-memory-init")
+	}
+	var executable string
+	if err == nil {
+		var installed bool
+		if executable, installed, err = installApp(runtimeRoot); err == nil && !installed {
+			return runInstalled(executable, append([]string{"claude-install"}, args...), stdout, stderr)
+		}
+	}
+	var report *claude.Report
+	if err == nil {
+		report, err = claude.Install(claude.Options{Home: home, RuntimeRoot: runtimeRoot, Executable: executable, Connect: *connect})
+	}
 	var question *memory.NeedsConfirmation
 	if errors.As(err, &question) {
 		fmt.Fprintf(stdout, "需要處理，這個 Claude Code 帳號尚未變更\n%s\n", question.Question)
@@ -73,23 +87,6 @@ func runClaudeInstall(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, "未啟用 Memory 或 Keeper，未變更其他指令、Skills 與工具設定。")
 	return exitOK
-}
-
-func installClaude(connect string) (*claude.Report, error) {
-	home, runtimeRoot, err := localRoots()
-	if err != nil {
-		return nil, err
-	}
-	if connect != "" {
-		if err := requireMemory(runtimeRoot, "/munin-memory-init"); err != nil {
-			return nil, err
-		}
-	}
-	executable, _, err := installApp(runtimeRoot)
-	if err != nil {
-		return nil, err
-	}
-	return claude.Install(claude.Options{Home: home, RuntimeRoot: runtimeRoot, Executable: executable, Connect: connect})
 }
 
 // hookOutputLimit 低於 Claude Code 的 10,000 字元上限，超過時平台只提供開頭的預覽。

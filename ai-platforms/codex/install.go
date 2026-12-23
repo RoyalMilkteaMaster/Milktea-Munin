@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 
 	"milktea-munin/memory"
@@ -29,7 +30,8 @@ var (
 	guidance string
 
 	accountName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@-]*$`)
-	skillName   = regexp.MustCompile(`(?m)\A---\n(?:.*\n)*?name:[ \t]*["']?([^"'\n]*?)["']?[ \t]*$`)
+	skillHeader = regexp.MustCompile(`(?s)\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\z)`)
+	skillName   = regexp.MustCompile(`(?m)^name[ \t]*:(.*(?:\n[ \t]+.*)*)`)
 	plainPath   = regexp.MustCompile(`^[A-Za-z0-9_./:-]+$`)
 )
 
@@ -126,6 +128,7 @@ func Install(o Options) (*Report, error) {
 		}
 		return err
 	}
+	existing := o.skills()
 	app := filepath.Dir(o.Executable)
 	for _, name := range Entries {
 		flow, folder := filepath.Join(app, "skills", name, "SKILL.md"), filepath.Join(o.Folder, "skills", name)
@@ -141,9 +144,10 @@ func Install(o Options) (*Report, error) {
 		if current.content != "" && !strings.Contains(current.content, entryMark) {
 			return nil, fmt.Errorf("%s 不是由 Munin 安裝，為避免覆寫已停止。請先移走或改名", skill)
 		}
-		if other := duplicate(o, name, skill); other != "" {
+		others := slices.DeleteFunc(existing[name], func(path string) bool { return samePath(path, skill) })
+		if len(others) > 0 {
 			return nil, &memory.NeedsConfirmation{Question: fmt.Sprintf(
-				"已有同名的 Skill：%s。Codex 不會合併，會列出兩份。請本人確認後移走或改名，再重新安裝。", other)}
+				"已有同名的 Skill：%s。Codex 不會合併，會列出兩份。請本人確認後移走或改名，再重新安裝。", strings.Join(others, "、"))}
 		}
 		body := entry
 		if name == memoryInit {
@@ -183,26 +187,59 @@ func Install(o Options) (*Report, error) {
 	return report, nil
 }
 
-// duplicate 找出另一處同名的全域 Skill。名稱以 Skill 自己的說明為準，沒有時為資料夾名稱。
-func duplicate(o Options, name, own string) string {
+// skillDepth 是 Codex 由各個 skills 目錄往下搜尋的層數。
+const skillDepth = 6
+
+// skills 依名稱列出 Codex 在任何專案都會載入的 Skill。
+// 範圍依 Codex CLI 0.179.0 實測：略過隱藏目錄，跟隨目錄連結，不讀取本身是連結的 SKILL.md。
+func (o Options) skills() map[string][]string {
+	found := map[string][]string{}
 	for _, root := range []string{filepath.Join(o.Folder, "skills"), filepath.Join(o.Home, ".agents", "skills"), "/etc/codex/skills"} {
-		entries, _ := os.ReadDir(root) // 不存在或無法讀取時 Codex 同樣不會載入
-		for _, e := range entries {
-			path := filepath.Join(root, e.Name(), "SKILL.md")
-			data, err := os.ReadFile(path)
-			if err != nil || samePath(path, own) {
-				continue
+		seen := map[string]bool{} // 逐層搜尋，同一目錄經由連結重複出現時以最淺的為準
+		for depth, level := 0, []string{root}; depth <= skillDepth; depth++ {
+			var next []string
+			for _, dir := range level {
+				real, err := filepath.EvalSymlinks(dir)
+				if err != nil || seen[real] {
+					continue
+				}
+				seen[real] = true
+				entries, _ := os.ReadDir(real) // 無法讀取時 Codex 同樣不會載入
+				for _, e := range entries {
+					path := filepath.Join(dir, e.Name())
+					if e.Name() == "SKILL.md" && e.Type().IsRegular() {
+						if name := nameOf(filepath.Join(real, e.Name())); name != "" {
+							found[name] = append(found[name], path)
+						}
+					} else if info, err := os.Stat(path); err == nil && info.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+						next = append(next, path)
+					}
+				}
 			}
-			found := e.Name()
-			if match := skillName.FindStringSubmatch(lf(string(data))); match != nil {
-				found = match[1]
-			}
-			if found == name {
-				return path
-			}
+			level = next
 		}
 	}
-	return ""
+	return found
+}
+
+// nameOf 回傳 Codex 顯示的 Skill 名稱，沒有填寫時為資料夾名稱，不是 Skill 時為空字串。
+func nameOf(path string) string {
+	data, err := os.ReadFile(path)
+	header := skillHeader.FindStringSubmatch(lf(string(data)))
+	if err != nil || header == nil {
+		return ""
+	}
+	var words []string
+	if match := skillName.FindStringSubmatch(header[1]); match != nil {
+		words = strings.Fields(match[1])
+	}
+	if len(words) > 0 && strings.ContainsAny(words[0][:1], ">|") {
+		words = words[1:] // YAML 多行文字的起始符號
+	}
+	if i := slices.IndexFunc(words, func(w string) bool { return strings.HasPrefix(w, "#") }); i >= 0 {
+		words = words[:i]
+	}
+	return cmp.Or(strings.Trim(strings.Join(words, " "), `"'`), filepath.Base(filepath.Dir(path)))
 }
 
 // fill 代入路徑。

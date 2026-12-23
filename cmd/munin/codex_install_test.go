@@ -407,24 +407,52 @@ func TestCodexInstallChecksAccountRecordsFirst(t *testing.T) {
 	u.install(exitOK, "--connect", "work")
 }
 
-// Codex 不合併同名 Skill，已有同名全域入口時不建立第二份。
+// Codex 不合併同名 Skill，已有同名全域入口時不建立第二份。範圍與名稱規則依 Codex CLI 0.179.0 的 skills/list 實測。
 func TestCodexInstallDoesNotDuplicateExistingEntries(t *testing.T) {
-	const skill = "---\nname: munin-settings\ndescription: 合成\n---\n"
-	for name, path := range map[string]string{
-		"共用位置":      ".agents/skills/munin-settings/SKILL.md",
-		"共用位置的其他目錄": ".agents/skills/other/SKILL.md",
-		"同一帳號的其他目錄": ".codex/skills/other/SKILL.md",
-	} {
-		t.Run(name, func(t *testing.T) {
-			u := newCodexUser(t)
-			write(t, filepath.Join(u.home, filepath.FromSlash(path)), skill)
-			before := snapshot(t, u.codex)
-			wantContains(t, u.install(exitNeedsConfirm), filepath.Join(u.home, filepath.FromSlash(path)), "尚未變更")
-			wantSame(t, before, snapshot(t, u.codex))
-		})
-	}
-	// skills 整個連到共用位置時是同一份，不算重複。
+	const named, unnamed = "---\nname: munin-settings\ndescription: 合成\n---\n", "---\ndescription: 合成\n---\n"
 	u := newCodexUser(t)
+	shared := filepath.Join(u.home, ".agents", "skills")
+	for _, c := range []struct{ name, path, content string }{
+		{"第一層", ".agents/skills/munin-settings", named},
+		{"資料夾名稱不同", ".agents/skills/other", named},
+		{"分組資料夾", ".agents/skills/group/munin-settings", named},
+		{"最深的第六層", ".agents/skills/1/2/3/4/5/6", named},
+		{"其他 Skill 之內", ".agents/skills/other/inner", named},
+		{"根目錄本身", ".agents/skills", named},
+		{"同一帳號的分組資料夾", ".codex/skills/group/other", named},
+		{"沒有名稱時用資料夾名稱", ".agents/skills/group/munin-settings", unnamed},
+		{"加引號與註解", ".agents/skills/other", "---\r\ndescription: 合成\r\nname : \"munin-settings\" # 註解\r\n---"},
+		{"多行寫法", ".agents/skills/other", "---\nname: >-\n  munin-settings\ndescription: 合成\n---\n"},
+	} {
+		path := filepath.Join(u.home, filepath.FromSlash(c.path), "SKILL.md")
+		write(t, path, c.content)
+		before := snapshot(t, u.codex)
+		t.Log(c.name)
+		wantContains(t, u.install(exitNeedsConfirm), path, "尚未變更")
+		wantSame(t, before, snapshot(t, u.codex))
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Codex 不會載入的位置與寫法不阻擋安裝。
+	for _, folder := range []string{"1/2/3/4/5/6/7", ".hidden/munin-settings"} {
+		write(t, filepath.Join(shared, filepath.FromSlash(folder), "SKILL.md"), named)
+	}
+	write(t, filepath.Join(shared, "body", "SKILL.md"), unnamed+"name: munin-settings\n")
+	elsewhere := filepath.Join(u.home, "dotfiles", "munin-settings")
+	write(t, filepath.Join(elsewhere, "SKILL.md"), unnamed)
+	write(t, filepath.Join(shared, "linked-file", "notes.md"), "")
+	if err := os.Symlink(filepath.Join(elsewhere, "SKILL.md"), filepath.Join(shared, "linked-file", "SKILL.md")); err != nil {
+		t.Skip("無法建立符號連結")
+	}
+	os.Symlink(shared, filepath.Join(shared, "loop"))
+	u.install(exitOK)
+	// 跟隨目錄連結，名稱取自實際的資料夾。
+	os.Symlink(elsewhere, filepath.Join(shared, "link"))
+	wantContains(t, u.install(exitNeedsConfirm), filepath.Join(shared, "link", "SKILL.md"))
+
+	// skills 整個連到共用位置時是同一份，不算重複。
+	u = newCodexUser(t)
 	if err := os.Rename(filepath.Join(u.codex, "skills"), filepath.Join(u.home, "skills")); err != nil {
 		t.Fatal(err)
 	}

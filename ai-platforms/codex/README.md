@@ -12,7 +12,8 @@
 | `<設定目錄>/skills/munin-*/` | 四個入口，指向上述流程，並設為只能手動呼叫 |
 | `<設定目錄>/AGENTS.md` | 只在指定 `--connect` 後，加入 `munin:begin` 與 `munin:end` 標記之間的區段 |
 
-- 任何全域位置已有同名 Skill、標記不完整，或 `AGENTS.md` 是失效的連結時，停止並說明，不覆寫也不建立第二份。
+- 檢查範圍與 Codex 相同：`<設定目錄>/skills/`、`~/.agents/skills/` 與 `/etc/codex/skills/`，各往下六層，包含分組資料夾與目錄連結，以 Skill 填寫的名稱為準。
+- 上述位置已有同名 Skill、標記不完整，或 `AGENTS.md` 是失效的連結時，停止並說明，不覆寫也不建立第二份。
 - 接入須先啟用 Memory。帳號識別為 `codex/<名稱>`，接入後固定，授權限制以它為準，見 `munin memory-access`。
 - 接入以設定目錄為單位登記在 `~/.munin/config.json`。多個帳號共用同一份 `AGENTS.md` 時，指引會一起載入，但只有登記過的帳號能讀寫記憶。
 - 在 Codex 內執行時，帳號依 `CODEX_HOME`、對話依 `CODEX_THREAD_ID` 判斷。`--ai`、`--account`、`--environment` 與 `--conversation` 只能讓限制變嚴，不能放寬，與 Claude Code 相同。`--project` 不在此列，目前仍採用參數值。
