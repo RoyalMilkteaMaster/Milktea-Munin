@@ -133,7 +133,11 @@ func printRemaining(w io.Writer, r memory.Remaining) {
 	}
 }
 
+// shownTitle 不顯示歷史索引的標題，它可能是對話的原文。
 func shownTitle(e memory.StoredEntry) string {
+	if e.Kind == "history" {
+		return "歷史索引，標題取自對話，未顯示"
+	}
 	if e.Withheld() != "" {
 		return memory.Hidden
 	}
@@ -210,6 +214,7 @@ func runMemoryPurge(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	fmt.Fprintf(stdout, "對象：%s（識別 %s）\n", shownTitle(report.Target), visible(report.Target.ID, false))
+	fmt.Fprintf(stdout, "記憶庫位置：%s\n", visible(report.Library, false))
 	if report.Done {
 		list("已清除，無法復原：", report.Clear)
 		fmt.Fprintf(stdout, "遠端：%s\n", report.Remote)

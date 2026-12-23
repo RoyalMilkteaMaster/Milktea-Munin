@@ -17,6 +17,7 @@ import (
 // PurgeReport 是徹底刪除的範圍，或執行後的結果。
 type PurgeReport struct {
 	Target  StoredEntry
+	Library string // 記憶庫實際的位置
 	Done    bool
 	Code    string   // 代表這個範圍，範圍改變時不同
 	Changed bool     // 提供了代碼，但範圍已改變
@@ -26,14 +27,94 @@ type PurgeReport struct {
 	Remote RemoteState
 }
 
+// purgeScope 是確認代碼綁定的全部項目，其中任何一項改變都須重新確認。
+type purgeScope struct {
+	ID       string
+	Library  string         // 記憶庫實際的位置
+	Runtime  string         // 復原內容與匯入紀錄所在的本機狀態
+	Access   AccessSettings // 全部授權設定
+	Level    Level          // 這個對話的等級
+	Clear    []purgeItem    // 要清除的每一項，包含隔離中的
+	Unlisted []string       // 因授權不能處理或不能顯示的相關內容，只進入代碼，不輸出
+	Commits  []string       // 含有這些內容的提交，以及已由哪個遠端追蹤
+	Devices  []string       // 遠端設定與登記的設備
+	Others   []string       // 列出但不清除的內容與其版本
+	Text     []string       // 顯示給使用者的說明
+}
+
+type purgeItem struct {
+	Batch, At         string // 所屬的遺忘，在記憶庫中時為空字串
+	Path, Real        string
+	ID, Version, Body string
+}
+
+// purgePlan 是一次盤點的結果與清除所需的內容。
+type purgePlan struct {
+	report  *PurgeReport
+	list    []forgotten
+	found   map[int]piece
+	start   int // found 中隔離內容的起點
+	pieces  []piece
+	current []piece // pieces 中位於記憶庫的部分
+	sources []string
+}
+
 // Purge 盤點一筆內容的副本。code 與目前範圍相符時才清除 Munin 能處理的部分，不留復原內容。
 // 不改寫 Git 歷史，也不變更原始來源、其他設備與備份，只如實列出。
+//
+// 盤點可能較久，期間不阻擋使用者收緊授權。代碼相符後才持有授權設定的鎖，以當下的狀態完整再盤點一次，
+// 仍然相符才清除，並持有到清除完成。
 func Purge(r LifecycleRequest, code string) (*PurgeReport, error) {
-	w, unlock, err := r.open()
+	w, unlock, err := r.openLibrary()
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+	history := &gitHistory{root: realPath(w.dataRoot)}
+	p, err := w.planPurge(r, history)
+	if err != nil {
+		return nil, err
+	}
+	if code == p.report.Code {
+		release, err := w.hold()
+		if err != nil {
+			return nil, err
+		}
+		defer release()
+		if p, err = w.planPurge(r, history); err != nil {
+			return nil, err
+		}
+	}
+	if code != p.report.Code {
+		p.report.Changed = code != ""
+		return p.report, nil
+	}
+
+	rest, err := without(p.list, p.found, p.start, p.sources)
+	if err != nil {
+		return nil, err
+	}
+	added, err := exclude(r.RuntimeRoot, p.sources, true)
+	if err != nil {
+		return nil, err
+	}
+	undo, err := w.rewrite(takeOuts(p.current))
+	if err != nil {
+		_, undone := exclude(r.RuntimeRoot, added, false)
+		return nil, errors.Join(err, undone)
+	}
+	if err := saveForgotten(r.RuntimeRoot, rest); err != nil {
+		_, undone := exclude(r.RuntimeRoot, added, false)
+		return nil, errors.Join(err, undone, undo())
+	}
+	p.report.Done, p.report.Remote = true, w.remote(p.report.Target.Path, len(p.current) > 0)
+	w.reload()
+	p.report.Remaining = w.remaining(p.pieces, p.current)
+	return p.report, nil
+}
+
+// planPurge 以 w 目前的授權與條目盤點範圍，不變更任何資料。
+func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan, error) {
 	list, _, err := loadForgotten(r.RuntimeRoot, r.Now)
 	if err != nil {
 		return nil, err
@@ -41,10 +122,10 @@ func Purge(r LifecycleRequest, code string) (*PurgeReport, error) {
 
 	// seeds 是這一筆在記憶庫與隔離中的所有版本。pool 先是記憶庫的條目，再依序是各次遺忘的內容。
 	var seeds []StoredEntry
-	e, missing := w.byID(r.ID)
+	e, missing := w.visibleByID(r.ID)
 	if missing == nil {
 		seeds = append(seeds, *e)
-	} else if slices.ContainsFunc(w.entries, func(e StoredEntry) bool { return e.ID == r.ID }) || latest(list, r.ID) < 0 {
+	} else if invalid := InvalidInput(""); !errors.As(missing, &invalid) || w.has(r.ID) || latest(list, r.ID) < 0 {
 		return nil, missing
 	}
 	pool := slices.Clone(w.entries)
@@ -63,12 +144,15 @@ func Purge(r LifecycleRequest, code string) (*PurgeReport, error) {
 		}
 		return &batches[i-len(w.entries)]
 	}
-	restricted, denied := false, false
+	scope := purgeScope{ID: r.ID, Library: history.root, Runtime: realPath(r.RuntimeRoot), Access: w.access.settings, Level: w.access.Level}
+	denied := false
 	allow := func(i int) bool {
 		if w.checkWrite(pool[i].Path, pool[i].Entry, nil) == nil {
 			return true
 		}
-		restricted, denied = restricted || batch(i) == nil, denied || batch(i) != nil
+		if denied = denied || batch(i) != nil; batch(i) == nil {
+			scope.Unlisted = append(scope.Unlisted, pool[i].ID+" "+pool[i].Version())
+		}
 		return false
 	}
 	found := related(seeds, pool, allow)
@@ -77,7 +161,7 @@ func Purge(r LifecycleRequest, code string) (*PurgeReport, error) {
 			found[i] = whole(e)
 		}
 	}
-	report := &PurgeReport{Target: seeds[0]}
+	report := &PurgeReport{Target: seeds[0], Library: scope.Library}
 	if err := w.checkWrite(report.Target.Path, report.Target.Entry, nil); err != nil {
 		return nil, err
 	}
@@ -85,76 +169,55 @@ func Purge(r LifecycleRequest, code string) (*PurgeReport, error) {
 		return nil, &Restricted{"隔離中的復原內容有部分不允許這項操作，未變更任何資料"}
 	}
 
-	// 代碼涵蓋每一項的位置、完整版本與遺忘時間，以及當下的授權。
-	access, err := json.Marshal(w.access.settings)
-	if err != nil {
-		return nil, err
-	}
-	scope := []string{r.ID, string(access)}
-	var pieces, current []piece
+	p := &purgePlan{report: report, list: list, found: found, start: len(w.entries)}
 	for _, i := range slices.Sorted(maps.Keys(found)) {
-		p, where := found[i], "記憶庫目前的內容"
+		x, where := found[i], "記憶庫目前的內容"
+		item := purgeItem{Path: x.Path, Real: realPath(filepath.Join(w.dataRoot, x.Path)), ID: x.ID, Version: x.whole.Version(), Body: x.Body}
 		if f := batch(i); f != nil {
 			where = "隔離中的復原內容"
-			scope = append(scope, f.ID, f.At.String())
+			item.Batch, item.At = f.ID, f.At.String()
 		} else {
-			current = append(current, p)
+			p.current = append(p.current, x)
 		}
-		pieces = append(pieces, p)
-		scope = append(scope, p.Path, p.whole.Version(), p.Body)
-		report.Clear = append(report.Clear, fmt.Sprintf("%s：%s，%s（識別 %s，版本 %.8s）", where, p.label(), p.Path, p.ID, p.whole.Version()))
+		p.pieces = append(p.pieces, x)
+		scope.Clear = append(scope.Clear, item)
+		report.Clear = append(report.Clear, fmt.Sprintf("%s：%s，%s（識別 %s，版本 %.8s）", where, x.label(), x.Path, x.ID, x.whole.Version()))
 	}
-	if restricted {
+	if len(scope.Unlisted) > 0 {
 		report.Keep = append(report.Keep, "相關內容：記憶庫中有部分因授權限制不能處理")
 	}
-	like := alikeTo(pieces)
-	for i, e := range pool[len(w.entries):] {
-		if _, cleared := found[i+len(w.entries)]; !cleared && like.entry(e) {
+	like := alikeTo(p.pieces)
+	for i, e := range pool[p.start:] {
+		if _, cleared := found[i+p.start]; !cleared && like.entry(e) {
+			scope.Others = append(scope.Others, e.ID+" "+e.Version()+" "+batch(i+p.start).At.String())
 			name := "有一筆因授權限制不能顯示"
-			if w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
+			if w.canRead(e) {
 				name = "識別 " + e.ID
 			}
 			report.Keep = append(report.Keep, "隔離中的其他復原內容："+name+"，可能含相同資訊，期滿才移除")
 		}
 	}
-	report.Remaining = w.remaining(pieces)
-	report.Keep = append(report.Keep, gitCopies(w.dataRoot, contents(pieces)), w.deviceCopies())
-	sources := itemsOf(contents(pieces))
-	origins, err := originalCopies(r.RuntimeRoot, sources)
-	if err != nil {
-		return nil, err
-	}
-	report.Keep = append(append(report.Keep, origins...), "備份：系統備份、雲端硬碟與自行複製的副本，Munin 無法得知")
-	scope = slices.Concat(scope, report.Clear, report.Keep, report.Files)
+	report.Remaining = w.remaining(p.pieces, p.current)
 	for _, e := range report.Entries {
-		scope = append(scope, e.ID+e.Version())
+		scope.Others = append(scope.Others, e.Path+" "+e.ID+" "+e.Version())
 	}
-	report.Code = shortHash(scope...)
-	if report.Changed = code != "" && code != report.Code; code != report.Code {
-		return report, nil
-	}
-
-	rest, err := without(list, found, len(w.entries), sources)
+	scope.Others = append(scope.Others, report.fileVersions...)
+	var copies, devices string
+	copies, scope.Commits = history.copies(contents(p.pieces))
+	devices, scope.Devices = w.deviceCopies()
+	p.sources = itemsOf(contents(p.pieces))
+	origins, err := originalCopies(r.RuntimeRoot, p.sources)
 	if err != nil {
 		return nil, err
 	}
-	added, err := exclude(r.RuntimeRoot, sources, true)
+	report.Keep = append(append(append(report.Keep, copies, devices), origins...), "備份：系統備份、雲端硬碟與自行複製的副本，Munin 無法得知")
+	scope.Text = slices.Concat(report.Clear, report.Keep)
+	data, err := json.Marshal(scope)
 	if err != nil {
 		return nil, err
 	}
-	undo, err := w.rewrite(takeOuts(current))
-	if err != nil {
-		_, undone := exclude(r.RuntimeRoot, added, false)
-		return nil, errors.Join(err, undone)
-	}
-	if err := saveForgotten(r.RuntimeRoot, rest); err != nil {
-		_, undone := exclude(r.RuntimeRoot, added, false)
-		return nil, errors.Join(err, undone, undo())
-	}
-	report.Done, report.Remote = true, w.remote(report.Target.Path, len(current) > 0)
-	w.reload()
-	report.Remaining = w.remaining(pieces)
-	return report, nil
+	report.Code = shortHash(string(data))
+	return p, nil
 }
 
 // without 是清除 found 之後的隔離內容，found 的鍵由 start 起依序對應 list 的內容。
@@ -205,12 +268,18 @@ func (p piece) label() string {
 	return "條目"
 }
 
-// gitCopies 說明本機 Git 歷史與遠端追蹤分支中是否有這些內容。只讀取，不連線。
+// gitHistory 盤點一個儲存庫的提交。提交集合相同時沿用先前的比對，持有鎖的再次盤點因此很快。
+type gitHistory struct {
+	root  string
+	key   string
+	found map[string]bool
+}
+
+// copies 說明本機 Git 歷史與遠端追蹤分支中是否有這些內容，bound 是相關的提交與追蹤它的遠端。只讀取，不連線。
 // 正文不能出現在程序參數中，因此取出全部變更，在程式內比對，不使用 git log -S。
-func gitCopies(dataRoot string, entries []StoredEntry) string {
-	root := realPath(dataRoot)
-	if _, err := os.Lstat(filepath.Join(root, ".git")); err != nil {
-		return "Git 歷史：記憶庫沒有 Git 歷史"
+func (h *gitHistory) copies(entries []StoredEntry) (text string, bound []string) {
+	if _, err := os.Lstat(filepath.Join(h.root, ".git")); err != nil {
+		return "Git 歷史：記憶庫沒有 Git 歷史", nil
 	}
 	var texts []string
 	for _, e := range entries {
@@ -227,21 +296,42 @@ func gitCopies(dataRoot string, entries []StoredEntry) string {
 			}
 		}
 	}
-	all, err := commitsWith(root, texts)
-	pushed, failed := git(root, "rev-list", "--remotes")
-	if err != nil || failed != nil {
-		return "Git 歷史：無法讀取，不能確認是否含有副本"
+	const unknown = "Git 歷史：無法讀取，不能確認是否含有副本"
+	commits, err := git(h.root, "rev-list", "--all", "--reflog")
+	if err != nil {
+		return unknown, nil
 	}
-	if len(all) == 0 {
-		return "Git 歷史：本機的提交中沒有找到。只暫存而未提交過的內容，以及遠端尚未取回的提交，無法確認"
+	slices.Sort(commits)
+	if key := shortHash(append(texts, commits...)...); h.found == nil || h.key != key {
+		if h.found, err = commitsWith(h.root, texts); err != nil {
+			h.found = nil
+			return unknown, nil
+		}
+		h.key = key
 	}
-	remote := 0
-	for _, id := range pushed {
-		if all[id] {
-			remote++
+	bound = slices.Sorted(maps.Keys(h.found))
+	remotes, err := git(h.root, "for-each-ref", "--format=%(refname)", "refs/remotes")
+	if err != nil {
+		return unknown, bound
+	}
+	pushed := map[string]bool{}
+	for _, ref := range remotes {
+		reached, err := git(h.root, "rev-list", ref)
+		if err != nil {
+			return unknown, bound
+		}
+		slices.Sort(reached)
+		for _, id := range reached {
+			if h.found[id] {
+				pushed[id] = true
+				bound = append(bound, ref+" "+id)
+			}
 		}
 	}
-	return fmt.Sprintf("Git 歷史：%d 個提交曾加入或變更這些內容，其中 %d 個已在遠端。Munin 不改寫歷史，舊提交仍可取回內容。要清除須由使用者自行改寫本機歷史、強制推送，並讓每台設備重新複製", len(all), remote)
+	if len(h.found) == 0 {
+		return "Git 歷史：本機的提交中沒有找到。只暫存而未提交過的內容，以及遠端尚未取回的提交，無法確認", bound
+	}
+	return fmt.Sprintf("Git 歷史：%d 個提交曾加入或變更這些內容，其中 %d 個已在遠端。Munin 不改寫歷史，舊提交仍可取回內容。要清除須由使用者自行改寫本機歷史、強制推送，並讓每台設備重新複製", len(h.found), len(pushed)), bound
 }
 
 // commitsWith 找出訊息或變更中含任一段文字的提交，涵蓋所有分支、標籤與 reflog。
@@ -275,14 +365,19 @@ func commitsWith(root string, texts []string) (map[string]bool, error) {
 	return found, cmd.Wait()
 }
 
-func (w *writer) deviceCopies() string {
+// deviceCopies 的 bound 是遠端設定與登記的設備。遠端網址可能含憑證，不輸出。
+func (w *writer) deviceCopies() (text string, bound []string) {
 	if has, err := HasRemote(w.dataRoot); err != nil {
-		return "其他設備：無法讀取遠端設定，不能確認"
+		return "其他設備：無法讀取遠端設定，不能確認", nil
 	} else if !has {
-		return "其他設備：未設定遠端。曾以其他方式複製記憶庫的設備，Munin 無法得知"
+		return "其他設備：未設定遠端。曾以其他方式複製記憶庫的設備，Munin 無法得知", nil
+	}
+	remotes, err := git(realPath(w.dataRoot), "remote", "-v")
+	if err != nil {
+		return "其他設備：無法讀取遠端設定，不能確認", nil
 	}
 	known, _ := filepath.Glob(filepath.Join(w.dataRoot, "keeper-devices", "*.json"))
-	return fmt.Sprintf("其他設備：接入同一遠端的設備與遠端本身都可能有副本，記憶庫登記了 %d 台啟用 Keeper 的設備。離線或尚未連線的設備無法確認，目前檔案的移除須在同步後才會到達", len(known))
+	return fmt.Sprintf("其他設備：接入同一遠端的設備與遠端本身都可能有副本，記憶庫登記了 %d 台啟用 Keeper 的設備。離線或尚未連線的設備無法確認，目前檔案的移除須在同步後才會到達", len(known)), append(remotes, known...)
 }
 
 // originalCopies 列出已知的匯入來源。Munin 不變更平台的原生記憶、對話與文件。

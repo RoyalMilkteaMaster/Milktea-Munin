@@ -56,7 +56,7 @@ func derived(e, other StoredEntry) (p piece, ok bool) {
 		var kept []string
 		lines := strings.Split(other.Body, "\n")
 		for _, line := range lines {
-			if line != progress {
+			if strings.TrimSpace(line) != progress {
 				kept = append(kept, line)
 			}
 		}
@@ -73,9 +73,10 @@ func derived(e, other StoredEntry) (p piece, ok bool) {
 	return p, false
 }
 
-// isDailyOf 表示這是 project-update 為專案寫入的每日摘要。
+// isDailyOf 表示 project-update 可能為專案寫入進度的每日摘要。它會沿用使用者已有的一筆而不改來源，
+// 因此適用範圍或來源任一含有專案就算，須涵蓋 prepareDaily 選擇的所有條目。
 func (e StoredEntry) isDailyOf(project string) bool {
-	return e.Kind == "daily" && project != "" && slices.Contains(e.Sources, scopeProject+project)
+	return e.Kind == "daily" && project != "" && (slices.Contains(e.Scope, scopeProject+project) || slices.Contains(e.Sources, scopeProject+project))
 }
 
 func fieldOf(body, label string) string {

@@ -3,6 +3,7 @@ package memory
 import (
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -16,11 +17,82 @@ type LifecycleRequest struct {
 	Now         time.Time
 }
 
-func (r LifecycleRequest) open() (w *writer, unlock func(), err error) {
+// openLibrary 取得記憶庫的鎖。要變更資料時另須 hold。
+func (r LifecycleRequest) openLibrary() (w *writer, unlock func(), err error) {
 	if err := CheckSecret(r.ID, false); err != nil { // 之後的錯誤會引用識別
 		return nil, nil, err
 	}
 	return openWriter(r.RuntimeRoot, inProject(r.RuntimeRoot, r.Context))
+}
+
+// open 取得記憶庫與授權設定的鎖，直到變更完成。
+func (r LifecycleRequest) open() (w *writer, unlock func(), err error) {
+	w, unlockLibrary, err := r.openLibrary()
+	if err != nil {
+		return nil, nil, err
+	}
+	release, err := w.hold()
+	if err != nil {
+		unlockLibrary()
+		return nil, nil, err
+	}
+	return w, func() { release(); unlockLibrary() }, nil
+}
+
+// hold 取得本機設定的鎖，再重新讀取授權與條目。持有期間授權與接入的記憶庫不會改變，
+// 撤回授權的命令結束後，就不會再有依舊授權進行的變更。須在記憶庫的鎖之後取得。
+func (w *writer) hold() (release func(), err error) {
+	if release, err = Lock(filepath.Join(w.access.runtimeRoot, configFile) + ".lock"); err != nil {
+		return nil, err
+	}
+	w.access, err = OpenAccess(w.access.runtimeRoot, w.access.context)
+	if err == nil {
+		err = w.access.Check(Write, Resource{Path: LocalState})
+	}
+	if err == nil && w.access.dataRoot != w.dataRoot {
+		err = &Restricted{"接入的記憶庫已改變，請重新執行"}
+	}
+	if err == nil {
+		w.entries, w.broken, err = loadEntries(w.dataRoot)
+	}
+	if err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+func (w *writer) canRead(e StoredEntry) bool {
+	return w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil
+}
+
+func (w *writer) has(id string) bool {
+	return slices.ContainsFunc(w.entries, func(e StoredEntry) bool { return e.ID == id })
+}
+
+// visibleByID 是 byID，但錯誤訊息不含這個對話不能讀取的條目與檔案。
+func (w *writer) visibleByID(id string) (*StoredEntry, error) {
+	for _, e := range w.entries {
+		if e.ID == id && !w.canRead(e) {
+			return nil, &Restricted{"內容所屬範圍的授權不允許這項操作"}
+		}
+	}
+	visible := *w
+	visible.broken = slices.DeleteFunc(slices.Clone(w.broken), func(path string) bool {
+		return !w.canRead(StoredEntry{locate(filepath.ToSlash(path)), path})
+	})
+	if len(visible.broken) < len(w.broken) {
+		visible.broken = append(visible.broken, "因授權限制不能顯示的檔案")
+	}
+	return visible.byID(id)
+}
+
+// named 是錯誤訊息中其他條目的名稱，不能讀取時不含識別與位置。
+func (w *writer) named(e StoredEntry) string {
+	if !w.canRead(e) {
+		return "因授權限制不能顯示的一筆"
+	}
+	return e.ID + "（" + e.Path + "）"
 }
 
 // inProject 在沒有指明專案時由工作目錄辨識，與讀取相同。
@@ -33,7 +105,7 @@ func inProject(runtimeRoot string, c Context) Context {
 
 // target 找出條目，並確認有權變更且與所見的版本相同。
 func (w *writer) target(r LifecycleRequest) (*StoredEntry, error) {
-	e, err := w.byID(r.ID)
+	e, err := w.visibleByID(r.ID)
 	if err != nil {
 		return nil, err
 	}

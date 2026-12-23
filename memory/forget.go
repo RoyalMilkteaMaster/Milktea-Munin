@@ -159,6 +159,8 @@ type ForgetResult struct {
 type Remaining struct {
 	Entries []StoredEntry
 	Files   []string // 手寫內容與記憶庫內的其他檔案
+
+	fileVersions []string // Files 的路徑與內容摘要，供確認代碼使用
 }
 
 // Forget 依設定遺忘或封存一筆條目，action 為空字串時採用 forget_action。
@@ -231,7 +233,7 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 	}
 	w.reload()
 	result := &ForgetResult{Entry: pieces[0].StoredEntry, Until: f.until(), Restricted: restricted, Sources: len(sources),
-		Remaining: w.remaining(pieces), Remote: w.remote(pieces[0].Path, true)}
+		Remaining: w.remaining(pieces, pieces), Remote: w.remote(pieces[0].Path, true)}
 	for _, p := range pieces[1:] {
 		switch {
 		case p.Kind == "history":
@@ -381,19 +383,19 @@ func (a alike) entry(other StoredEntry) bool {
 // file 比對手寫內容與其他檔案，它們沒有來源，因此也比對標題。
 func (a alike) file(text string) bool { return saysAny(text, a.texts) || saysAny(text, a.titles) }
 
-// remaining 列出處理 pieces 之後，記憶庫中仍可能含相同資訊的內容。
+// remaining 列出處理 pieces 之後，記憶庫中仍可能含相同資訊的內容。current 是 pieces 中位於記憶庫的部分。
 // 只列出目前對話可讀的部分，是否處理由使用者決定。
-func (w *writer) remaining(pieces []piece) (r Remaining) {
+func (w *writer) remaining(pieces, current []piece) (r Remaining) {
 	like := alikeTo(pieces)
 	for _, e := range w.entries {
 		kept := e
-		if i := slices.IndexFunc(pieces, func(p piece) bool { return p.ID == e.ID }); i >= 0 {
-			if pieces[i].left == nil {
+		if i := slices.IndexFunc(current, func(p piece) bool { return p.ID == e.ID }); i >= 0 {
+			if current[i].left == nil {
 				continue
 			}
-			kept.Entry = *pieces[i].left
+			kept.Entry = *current[i].left
 		}
-		if w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil && like.entry(kept) {
+		if w.canRead(e) && like.entry(kept) {
 			r.Entries = append(r.Entries, e)
 		}
 	}
@@ -424,6 +426,7 @@ func (w *writer) remaining(pieces []piece) (r Remaining) {
 		}
 		if like.file(text) {
 			r.Files = append(r.Files, rel)
+			r.fileVersions = append(r.fileVersions, rel+" "+shortHash(text))
 		}
 		return nil
 	})
@@ -475,18 +478,19 @@ func Restore(r LifecycleRequest) (*WriteResult, error) {
 	f := list[i]
 	rest := slices.Delete(slices.Clone(list), i, i+1)
 	e := f.Items[0].entry()
-	if j := holder(rest, r.ID, e); j >= 0 {
-		from := "另一筆仍在遺忘中的內容"
-		if first := rest[j].Items[0].entry(); w.access.Check(Read, Resource{Path: first.Path, Scope: first.Scope}) == nil {
-			from = "仍在遺忘中的 " + first.ID
+	for _, item := range f.entries() { // 先確認有權處理，之後的檢查才能說明細節
+		if err := w.checkWrite(item.Path, item.Entry, nil); err != nil {
+			return nil, err
 		}
-		return nil, InvalidInput("這筆衍生自" + from + "，放回會讓那筆內容重新出現，未變更。請先復原那一筆")
+	}
+	if j := holder(rest, r.ID, e); j >= 0 {
+		return nil, InvalidInput("這筆衍生自仍在遺忘中的" + w.named(rest[j].Items[0].entry()) + "，放回會讓那筆內容重新出現，未變更。請先復原那一筆")
 	}
 	if e.Kind == "overview" { // 專案只能有一份概覽，標題與保存位置不同也算
 		if i := slices.IndexFunc(w.entries, func(x StoredEntry) bool {
 			return x.Kind == "overview" && x.ID != e.ID && projectOf(x.Entry) == projectOf(e.Entry)
 		}); i >= 0 {
-			return nil, InvalidInput("這個專案已有另一份概覽，未變更：" + w.entries[i].ID + "（" + w.entries[i].Path + "）。請由使用者決定保留哪一份，先遺忘另一份")
+			return nil, InvalidInput("這個專案已有另一份概覽，未變更：" + w.named(w.entries[i]) + "。請由使用者決定保留哪一份，先遺忘另一份")
 		}
 	}
 	if !e.deep() {
@@ -505,9 +509,6 @@ func Restore(r LifecycleRequest) (*WriteResult, error) {
 	var changes []rewriting
 	for _, s := range f.Items {
 		item := s.entry()
-		if err := w.checkWrite(item.Path, item.Entry, nil); err != nil {
-			return nil, err
-		}
 		if j := holder(rest, r.ID, item); j >= 0 {
 			if !slices.ContainsFunc(rest[j].Items, func(x setAside) bool { return x.entry().ID == item.ID }) {
 				rest[j].Items = append(slices.Clone(rest[j].Items), s)
@@ -560,21 +561,19 @@ func Restore(r LifecycleRequest) (*WriteResult, error) {
 	return result, nil
 }
 
-// sameDaily 找出 e 應併入的每日摘要：同一筆，或遺忘期間為同專案同一天新建的一筆。
+// sameDaily 找出 e 應併入的每日摘要：同一筆，或遺忘期間由 project-update 為同專案同一天新建的一筆。
 func (w *writer) sameDaily(e StoredEntry) *StoredEntry {
 	project := projectOf(e.Entry)
 	if !e.isDailyOf(project) {
 		return nil
 	}
+	generated := func(x StoredEntry) bool { return slices.Contains(x.Sources, scopeProject+project) }
 	var sameDay *StoredEntry
 	for i, x := range w.entries {
-		if !x.isDailyOf(project) {
-			continue
-		}
-		if x.ID == e.ID {
+		if x.ID == e.ID && x.isDailyOf(project) {
 			return &w.entries[i]
 		}
-		if x.Path == e.Path && !x.deep() && !e.deep() {
+		if x.Kind == "daily" && x.Path == e.Path && generated(x) && generated(e) && !x.deep() && !e.deep() {
 			sameDay = &w.entries[i]
 		}
 	}
@@ -604,7 +603,7 @@ func (w *writer) putBack(s setAside, item StoredEntry) ([]rewriting, error) {
 		if sameContent(w.entries[j].Entry, item.Entry) { // 上次復原中斷，接著完成
 			return nil, nil
 		}
-		return nil, InvalidInput("記憶庫已有相同識別但內容不同的條目，未復原：" + w.entries[j].Path)
+		return nil, InvalidInput("記憶庫已有相同識別但內容不同的條目，未復原：" + w.named(w.entries[j]))
 	}
 	return []rewriting{{item.Path, func(doc *Document) error { return doc.Put(ParseDocument([]byte(s.Text)).Entries()[0]) }}}, nil
 }

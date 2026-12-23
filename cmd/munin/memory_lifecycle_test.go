@@ -908,3 +908,294 @@ func TestImportInProgressDoesNotShowForgottenContent(t *testing.T) {
 		wantLacks(t, out, "可能相關的既有內容", "| 偏好合成字型")
 	})
 }
+
+// 確認代碼屬於特定的記憶庫、提交與遠端，等量替換也須重新確認。
+func TestPurgeCodeIsBoundToTheActualCopies(t *testing.T) {
+	setup := func(t *testing.T) (library string, target []string, code, refused func()) {
+		library = newMemory(t)
+		target = saved(t, "編輯器", "使用合成編輯器設定。")
+		old := ""
+		return library, target, func() {
+				t.Helper()
+				old = field(t, lifecycle(t, exitNeedsConfirm, "memory-purge", target[:2]), "範圍代碼：")
+			}, func() {
+				t.Helper()
+				before := snapshot(t, filepath.Dir(library))
+				wantContains(t, lifecycle(t, exitNeedsConfirm, "memory-purge", target[:2], "--confirm", old), "範圍已改變")
+				wantSame(t, before, snapshot(t, filepath.Dir(library)))
+			}
+	}
+	t.Run("另一個記憶庫", func(t *testing.T) {
+		library, target, code, refused := setup(t)
+		wantContains(t, lifecycle(t, exitNeedsConfirm, "memory-purge", target[:2]), "記憶庫位置："+library)
+		code()
+		other := filepath.Join(filepath.Dir(library), "other-memory")
+		if err := os.CopyFS(other, os.DirFS(library)); err != nil {
+			t.Fatal(err)
+		}
+		munin(t, exitOK, "memory-init", "--data-root", other, "--confirm")
+		refused()
+	})
+	t.Run("等量替換提交", func(t *testing.T) {
+		library, _, code, refused := setup(t)
+		gitIn(t, library, "init", "-q")
+		gitIn(t, library, "add", ".")
+		tree := strings.TrimSpace(gitIn(t, library, "write-tree"))
+		commit := func(message string) string {
+			return strings.TrimSpace(gitIn(t, library, "commit-tree", tree, "-m", message))
+		}
+		gitIn(t, library, "tag", "only", commit("first"))
+		code()
+		gitIn(t, library, "tag", "-f", "only", commit("second"))
+		refused()
+	})
+	t.Run("遠端歸屬", func(t *testing.T) {
+		library, _, code, refused := setup(t)
+		gitIn(t, library, "init", "-q")
+		gitIn(t, library, "add", ".")
+		gitIn(t, library, "commit", "-qm", "synthetic")
+		gitIn(t, library, "remote", "add", "one", "/tmp/synthetic-one.git")
+		gitIn(t, library, "remote", "add", "two", "/tmp/synthetic-two.git")
+		gitIn(t, library, "update-ref", "refs/remotes/one/main", "HEAD")
+		code()
+		gitIn(t, library, "update-ref", "-d", "refs/remotes/one/main")
+		gitIn(t, library, "update-ref", "refs/remotes/two/main", "HEAD")
+		refused()
+		code()
+		gitIn(t, library, "remote", "set-url", "two", "/tmp/synthetic-three.git")
+		refused()
+	})
+	t.Run("登記的設備", func(t *testing.T) {
+		library, _, code, refused := setup(t)
+		gitIn(t, library, "init", "-q")
+		gitIn(t, library, "remote", "add", "one", "/tmp/synthetic-one.git")
+		write(t, filepath.Join(library, "keeper-devices", "a.json"), "{}")
+		code()
+		if err := os.Rename(filepath.Join(library, "keeper-devices", "a.json"), filepath.Join(library, "keeper-devices", "b.json")); err != nil {
+			t.Fatal(err)
+		}
+		refused()
+	})
+	t.Run("列出的其他檔案", func(t *testing.T) {
+		library, _, code, refused := setup(t)
+		write(t, filepath.Join(library, "note.txt"), "使用合成編輯器設定。甲")
+		code()
+		write(t, filepath.Join(library, "note.txt"), "使用合成編輯器設定。乙")
+		refused()
+	})
+}
+
+// pausedGit 讓第 n 次執行的 git 子命令停下來，直到呼叫 resume。
+func pausedGit(t *testing.T, command string, n int) (reached func(), resume func()) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("需要 shell 包裝程式")
+	}
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("需要 git")
+	}
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, "bin", "git"), fmt.Sprintf(`#!/bin/sh
+for a in "$@"; do
+  if [ "$a" = %s ]; then
+    echo x >> '%[2]s/count'
+    if [ "$(wc -l < '%[2]s/count')" -eq %d ]; then
+      : > '%[2]s/reached'
+      while [ ! -e '%[2]s/resume' ]; do sleep 0.02; done
+    fi
+    break
+  fi
+done
+exec '%[4]s' "$@"
+`, command, dir, n, real))
+	if err := os.Chmod(filepath.Join(dir, "bin", "git"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Join(dir, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
+	resume = func() { write(t, filepath.Join(dir, "resume"), "") }
+	t.Cleanup(resume)
+	return func() {
+		t.Helper()
+		for range 500 {
+			if _, err := os.Stat(filepath.Join(dir, "reached")); err == nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("沒有執行到 git " + command)
+	}, resume
+}
+
+func background(args ...string) chan string {
+	done := make(chan string, 1)
+	go func() {
+		var out bytes.Buffer
+		code := run(args, &out, &out)
+		done <- fmt.Sprintf("結束碼 %d\n%s", code, out.String())
+	}()
+	return done
+}
+
+// 執行途中撤回的授權對尚未發生的清除有效。最後的核對與清除之間，授權不能改變。
+func TestAccessCannotChangeUnderneathAPurge(t *testing.T) {
+	setup := func(t *testing.T) (f importFixture, confirmed, limit []string) {
+		f, target := chatDecision(t)
+		gitIn(t, f.library, "init", "-q")
+		gitIn(t, f.library, "add", ".")
+		gitIn(t, f.library, "commit", "-qm", "synthetic")
+		lifecycle(t, exitOK, "memory-forget", target[:4])
+		code := field(t, lifecycle(t, exitNeedsConfirm, "memory-purge", target[:2]), "範圍代碼：")
+		return f, append([]string{"memory-purge", "--confirm", code}, target[:2]...), []string{"memory-access", "--limit", "project:" + f.idA + "=isolated"}
+	}
+	t.Run("盤點期間", func(t *testing.T) {
+		f, confirmed, limit := setup(t)
+		before := snapshot(t, f.library)
+		reached, resume := pausedGit(t, "log", 1)
+		done := background(confirmed...)
+		reached()
+		munin(t, exitOK, limit...)
+		quarantined := readFile(t, forgottenFile(f.library))
+		resume()
+		wantContains(t, <-done, "結束碼 1", "受限")
+		wantSame(t, before, snapshot(t, f.library))
+		if readFile(t, forgottenFile(f.library)) != quarantined {
+			t.Error("隔離內容不應變更")
+		}
+	})
+	t.Run("最後核對之後", func(t *testing.T) {
+		_, confirmed, limit := setup(t)
+		reached, resume := pausedGit(t, "--reflog", 3) // 盤點用兩次，持有授權鎖後再核對一次
+		done := background(confirmed...)
+		reached()
+		limited := background(limit...)
+		select {
+		case out := <-limited:
+			t.Fatal("清除完成前授權已改變", out)
+		case <-time.After(300 * time.Millisecond):
+		}
+		resume()
+		wantContains(t, <-done, "結束碼 0", "已清除")
+		wantContains(t, <-limited, "結束碼 0")
+	})
+	t.Run("提交期間改變", func(t *testing.T) {
+		f, confirmed, _ := setup(t)
+		reached, resume := pausedGit(t, "--reflog", 3)
+		done := background(confirmed...)
+		reached()
+		replacement := strings.TrimSpace(gitIn(t, f.library, "commit-tree", "HEAD^{tree}", "-m", "other"))
+		gitIn(t, f.library, "tag", "other", replacement)
+		resume()
+		wantContains(t, <-done, "結束碼 3", "範圍已改變")
+	})
+	// 遺忘、復原與封存等待期間撤回的授權同樣有效。
+	for _, command := range []string{"memory-forget", "memory-archive", "memory-restore"} {
+		t.Run(command, func(t *testing.T) {
+			f := newImport(t)
+			out := remember(t, exitOK, "--basis", "requested", "--kind", "decision", "--scope", "project:"+f.idA, "--title", "甲的決定", "--body", "甲的決定正文。")
+			args := []string{command, "--id", idOf(t, out), "--seen", versionOf(t, out)}
+			if command == "memory-restore" {
+				lifecycle(t, exitOK, "memory-forget", args[1:])
+				args = args[:3]
+			}
+			before := snapshot(t, f.library)
+			config := f.path(".munin", "config.json")
+			unlock, err := memory.Lock(config + ".lock")
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := background(args...)
+			time.Sleep(300 * time.Millisecond)
+			write(t, config, strings.Replace(readFile(t, config), "{", `{"access_limits":{"project:`+f.idA+`":"isolated"},`, 1))
+			unlock()
+			wantContains(t, <-done, "結束碼 1", "受限")
+			wantSame(t, before, snapshot(t, f.library))
+		})
+	}
+}
+
+// project-update 會把進度加進使用者已有的當日摘要，關聯不能只看來源。
+func TestProgressInTheUsersOwnDailySummaryIsDerived(t *testing.T) {
+	setup := func(t *testing.T) (f importFixture, target []string, daily string) {
+		f = newImport(t)
+		remember(t, exitOK, "--basis", "requested", "--kind", "daily", "--scope", "project:"+f.idA, "--title", "自訂摘要", "--body", "使用者的合成記錄")
+		progress(t, f, "完成合成模組甲")
+		daily = filepath.Join(f.library, "daily", "2026-01-05.md")
+		wantContains(t, readFile(t, daily), "使用者的合成記錄\n- 完成合成模組甲")
+		return f, overviewOf(t, f, f.idA), daily
+	}
+	f, target, daily := setup(t)
+	wantContains(t, lifecycle(t, exitOK, "memory-forget", target), "相同進度的每日摘要 1 筆", "仍可能含相同資訊")
+	wantLacks(t, munin(t, exitOK, "memory-search", "--deep", "--project", f.idA, "合成模組甲"), "- 完成合成模組甲")
+	wantContains(t, readFile(t, daily), "自訂摘要", "使用者的合成記錄")
+	munin(t, exitOK, "memory-restore", "--id", target[1])
+	wantContains(t, readFile(t, daily), "使用者的合成記錄\n- 完成合成模組甲")
+
+	f, target, daily = setup(t)
+	out := lifecycle(t, exitNeedsConfirm, "memory-purge", target[:2])
+	lifecycle(t, exitOK, "memory-purge", target[:2], "--confirm", field(t, out, "範圍代碼："))
+	for name, text := range snapshot(t, f.home) {
+		wantLacks(t, name+text, "合成模組甲")
+	}
+	wantContains(t, readFile(t, daily), "使用者的合成記錄")
+
+	// 使用者同一天的另一份摘要主題不同，復原時不併在一起。
+	f, _, daily = setup(t)
+	out = remember(t, exitOK, "--basis", "requested", "--kind", "daily", "--scope", "project:"+f.idA, "--title", "另一份", "--body", "另一份合成記錄")
+	other := []string{"--id", idOf(t, out), "--seen", versionOf(t, out)}
+	lifecycle(t, exitOK, "memory-forget", other)
+	munin(t, exitOK, "memory-restore", "--id", other[1])
+	wantContains(t, readFile(t, daily), "## 另一份")
+}
+
+// 沒有讀取權的對話只得到受限，錯誤訊息不含其他內容的識別與位置。
+func TestLifecycleErrorsNameNothingRestricted(t *testing.T) {
+	f := newImport(t)
+	old := overviewOf(t, f, f.idA)
+	lifecycle(t, exitOK, "memory-forget", old)
+	munin(t, exitOK, "project-update", "--dir", f.a, "--name", "新名稱")
+	current := overviewOf(t, f, f.idA)
+
+	// 同一識別重複，以及同一識別但內容不同。
+	const twice = "m-00000000000000aa"
+	secret := `"project:` + f.idA + `"`
+	write(t, filepath.Join(f.library, "decisions", f.idA+".md"), item(0xaa, "甲一", "decision", secret, "active", "", "甲的正文一")+item(0xbb, "甲二", "decision", secret, "active", "", "甲的正文二"))
+	write(t, filepath.Join(f.library, "decisions", "hidden-"+f.idA+".md"), item(0xaa, "甲三", "decision", secret, "active", "", "甲的正文三"))
+	open := saved(t, "公開", "公開內容正文。")
+	lifecycle(t, exitOK, "memory-forget", open)
+	write(t, filepath.Join(f.library, "decisions", "taken-"+f.idA+".md"), strings.Replace(item(0xcc, "甲四", "decision", secret, "active", "", "甲的正文四"), "m-00000000000000cc", open[1], 1))
+	write(t, filepath.Join(f.library, "project-overviews", "p-00000000000000dd.md"), "## 壞\n<!-- munin {\"id\": -->\n")
+	munin(t, exitOK, "memory-access", "--limit", "project:"+f.idA+"=isolated", "--limit", "project:p-00000000000000dd=isolated")
+
+	before := snapshot(t, f.home)
+	for _, c := range []struct {
+		code int
+		args []string
+	}{
+		{exitFailed, []string{"memory-restore", "--id", old[1]}},
+		{exitFailed, []string{"memory-purge", "--id", old[1]}},
+		{exitFailed, []string{"memory-purge", "--id", twice}},
+		{exitFailed, []string{"memory-forget", "--id", twice, "--seen", "x"}},
+		{exitFailed, []string{"memory-archive", "--id", twice, "--seen", "x"}},
+		{exitUsage, []string{"memory-restore", "--id", open[1]}},
+		{exitUsage, []string{"memory-forget", "--id", "m-0000000000000000", "--seen", "x"}},
+		{exitUsage, []string{"memory-purge", "--id", "m-0000000000000000"}},
+	} {
+		out := munin(t, c.code, append(c.args, "--project", "none")...)
+		wantLacks(t, out, f.idA, current[1], "p-00000000000000dd", "甲")
+	}
+	wantSame(t, before, snapshot(t, f.home))
+}
+
+// 索引的標題取自對話首句，盤點、復原清單與相關內容都不顯示。
+func TestLifecycleNeverPrintsTheTitleOfAnIndex(t *testing.T) {
+	f, _ := chatDecision(t)
+	index := only(t, historyIndexes(t, f))
+	id := []string{"--id", index.ID, "--seen", index.Version()}
+	out := lifecycle(t, exitNeedsConfirm, "memory-purge", id[:2])
+	out += lifecycle(t, exitOK, "memory-forget", id)
+	out += munin(t, exitOK, "memory-restore")
+	out += munin(t, exitOK, "memory-restore", "--id", index.ID)
+	wantContains(t, out, index.ID, "標題取自對話")
+	wantLacks(t, out, "選用單檔")
+}
