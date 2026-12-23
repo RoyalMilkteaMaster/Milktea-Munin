@@ -49,8 +49,6 @@ const (
 // tokenPattern 是 rand.Text 的格式：至少 26 個 base32 字元。
 var tokenPattern = regexp.MustCompile(`^[A-Z2-7]{26,}$`)
 
-var errBusy = errors.New("另一個更新正在進行")
-
 // State 是 .munin/update/state.json 的內容，供設定中心與 Keeper 顯示版本狀態。
 type State struct {
 	CheckedAt time.Time `json:"checked_at"`
@@ -111,7 +109,7 @@ func Update(o UpdateOptions) (State, error) {
 		return State{}, fmt.Errorf("目前的執行檔（%s）不是發行版本，請以原來的方式更新原始碼並重新建置", o.Version)
 	}
 	config := settings{Mode: "confirm", AutoAllow: "patch", Source: o.Source}
-	if err := memory.ReadSetting(o.RuntimeRoot, "update", &config); err != nil {
+	if err := memory.ReadConfigKey(o.RuntimeRoot, "update", &config); err != nil {
 		return State{}, err
 	}
 	if !slices.Contains([]string{"confirm", "manual", "auto"}, config.Mode) || !slices.Contains([]string{"patch", "minor"}, config.AutoAllow) {
@@ -126,9 +124,12 @@ func Update(o UpdateOptions) (State, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return State{}, err
 	}
-	unlock, err := lock(filepath.Join(dir, "lock"))
-	if o.Auto && errors.Is(err, errBusy) {
-		return State{}, nil
+	unlock, err := memory.TryLock(filepath.Join(dir, "lock"))
+	if errors.Is(err, memory.ErrLocked) {
+		if o.Auto {
+			return State{}, nil
+		}
+		return State{}, errors.New("另一個更新正在進行")
 	}
 	if err != nil {
 		return State{}, err

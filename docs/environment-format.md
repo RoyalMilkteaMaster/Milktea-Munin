@@ -1,0 +1,98 @@
+# 可攜需求格式
+
+本文定義工作環境盤點與可攜需求的資料。範例皆為合成資料。
+
+## 位置
+
+| 內容 | 位置 | 同步 |
+|---|---|---|
+| 共用需求 | `<Data Root>/environment/common/requirements.yaml` | 可同步 |
+| 個別清單 | `<Data Root>/environment/profiles/<名稱>.yaml`，有差異時才建立 | 可同步 |
+| 本機基準 | `<Runtime Root>/environment/baseline.json`，含日期、已安裝版本、位置與各來源盤點結果 | 只留本機 |
+| 清單選擇 | `<Runtime Root>/config.json` 的 `environment` 鍵，例如 `{"mode":"layered","profile":"laptop"}`。有此鍵表示已使用過環境備份 | 只留本機 |
+
+## 需求檔案
+
+```yaml
+version: 1
+items:
+  - id: apt:ripgrep
+    name: ripgrep
+    kind: cli
+    purpose: 搜尋文字
+    source: apt:ripgrep
+    category: required
+    environments: [wsl]
+    version: '>=14'
+```
+
+| 欄位 | 內容 |
+|---|---|
+| `id` | 穩定識別，格式為 `來源:名稱`。之後改用其他安裝來源也不變 |
+| `name`、`purpose` | 名稱與用途 |
+| `kind` | `app`、`ai`、`cli`、`mcp`、`skill`、`language`、`package`、`git`、`wsl`、`terminal`、`browser`、`orca` |
+| `source` | 取得方式。套件管理器寫成 `winget:`、`apt:`、`snap:`、`flatpak:`、`brew:`、`cask:`、`npm:`、`pip:`、`pipx:`、`uv:`、`cargo:` 加套件名，也可用官方網址。設定類項目與 `id` 相同 |
+| `category` | `required` 必要、`optional` 選用、`project` 專案限定、`ignored` 永久忽略 |
+| `recommended` | `true` 表示推薦的選用項目 |
+| `environments` | `windows`、`wsl`、`linux`、`macos`。省略表示全部 |
+| `version` | 必要的版本條件，例如 `>=1.2` 或 `>=1.2,<2`。省略表示不限，不會自動填入已安裝版本 |
+| `value` | 設定類項目的值，例如 Git 或 ORCA 偏好。自動化為排程與 AI，Bot 為 AI |
+| `values` | 各環境的值不同時使用，例如 `{windows: "true", wsl: input}`。有列出的環境以此為準，其餘沿用 `value`。程式以 `Requirement.ValueIn` 取值 |
+| `aliases` | 視為同一項的其他識別，用於改名、合併或替代 |
+
+項目以 `id` 與 `aliases` 辨識。套件類項目另以 `source` 辨識，因此改填 `source` 就能換成另一個套件。MCP、Skill 與外掛的 `source` 只說明取得方式，與同名套件是不同項目。
+
+忽略以外的分類必須有名稱、類型、用途、來源與適用環境。寫入時拒絕本機路徑與疑似憑證。可以手動編輯，程式只改動有變更的條目，保留註解與不認得的欄位。
+
+## 清單模式
+
+| 模式 | 生效內容 |
+|---|---|
+| `layered`（預設） | 共用需求加個別清單。個別清單中相同 `id` 的條目整筆取代共用條目 |
+| `single` | 只用共用需求 |
+| `independent` | 只用個別清單 |
+
+個別清單以 `base` 記錄模式，`common` 為共用加差異，`none` 為完全獨立。其他電腦使用同名清單時依此判斷。
+
+`layered` 模式的新需求預設寫入共用清單。修改既有共用需求預設只寫入個別清單，要影響其他電腦必須指明 `scope: common`。某台電腦移除工具不會改動任何需求，需由使用者決定。
+
+## 本人清單與決定檔
+
+兩者都是一次性輸入，放在暫存位置，用後刪除。
+
+```yaml
+# 本人清單（--list）。欄位同需求檔案，每項至少有 name 或 id
+items:
+  - {name: ripgrep, purpose: 搜尋文字, category: required}
+```
+
+```yaml
+# 決定檔（--apply）
+items:                                  # 分類或修改，沒寫到的欄位沿用盤點建議或現有內容
+  - {id: apt:ripgrep, purpose: 搜尋文字, category: required}
+  - {id: "winget:Synthetic.Old", source: "winget:Synthetic.New", scope: common}   # 改名
+ignore: [apt:synthetic-noise]           # 永久忽略，不再詢問
+keep: [npm:synthetic-tool]              # 本機已移除或改變，但需求維持不變
+```
+
+- 本人清單明列的欄位會覆蓋盤點建議。與已確認的需求不同時列為待決，不直接改寫需求。只寫名稱的項目若先前已忽略，會重新詢問。
+- 各環境的設定值不同時，待決清單逐一列出，直接確認就會存成 `values`。指定 `value` 表示所有環境使用同一個值，縮小 `environments` 表示只確認部分環境。
+- 同一項在多個環境各有變動時，確認一次會套用全部變動。只列出部分 `environments` 時，其餘新環境維持待決。
+- 各環境的來源不同，或只有部分適用環境的來源改變時，必須指明 `source`。要分別保存，第二筆使用自己的 `id`，並把原識別放入 `aliases`。
+- 同一項可以同時列在 `items` 與 `keep`：依 `items` 修改需求，不採用本機的變動。
+- 沒有寫到的待決項目維持待決，下次會再列出。任何一項不合格時全部不套用。
+
+## 盤點來源
+
+| 環境 | 來源 |
+|---|---|
+| WSL、Linux | apt（手動安裝的套件）、snap、flatpak、brew |
+| macOS | brew、cask |
+| 上述各環境 | npm、pip、pipx、uv、cargo、常用指令、全域 Git 偏好 |
+| Windows（可由 WSL 查詢） | winget、已安裝應用程式、Microsoft Store 套件、npm、pip、uv、cargo、常用指令、全域 Git 偏好、WSL 發行版 |
+| AI 設定 | Claude Code 與 Codex 的 MCP、Skills、外掛，Claude Desktop、Gemini、Antigravity 的 MCP |
+| ORCA | 可攜偏好、自動化的名稱與排程、Bot 名稱 |
+
+- MCP 只取名稱、套件名、指定的版本與網址主機，不讀環境變數與其他參數。ORCA 自動化的指示內容不複製。
+- 盤點失敗或找不到來源時，不會把該來源的項目判斷為已移除。
+- 未涵蓋：平台帳號端的連接器、瀏覽器擴充功能、專案內的 MCP、其他套件管理器，以及存在 ORCA 資料庫中的偏好。由本人清單補充。

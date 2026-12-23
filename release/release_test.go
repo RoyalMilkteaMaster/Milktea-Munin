@@ -140,6 +140,8 @@ var privateFiles = []string{
 	"state.sqlite",
 	".env", // 憑證
 	"cmd/munin/server.key",
+	"keeper/runs.log", // 核准目錄內的執行狀態
+	"environment/scan.db",
 	".claude/settings.local.json",
 }
 
@@ -294,7 +296,7 @@ func TestPackageContainsOnlyApprovedFiles(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
-	if want := []string{exeName, skillFile}; !slices.Equal(names, want) {
+	if want := []string{exeName, "skills/munin-make-a-requirement-backup/SKILL.md", skillFile}; !slices.Equal(names, want) {
 		t.Fatalf("發行包內容 %v，預期 %v", names, want)
 	}
 	wantContains(t, read(t, filepath.Join(dist, "SHA256SUMS")), assetName("v1.0.0"))

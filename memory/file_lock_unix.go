@@ -1,22 +1,23 @@
 //go:build !windows
 
-package release
+package memory
 
 import (
+	"errors"
 	"os"
 	"syscall"
 )
 
-// lock 使用系統檔案鎖，程序結束時由系統釋放。
-func lock(path string) (unlock func(), err error) {
+// TryLock 嘗試取得跨程序鎖，已被持有時立即回傳 ErrLocked。
+func TryLock(path string) (unlock func(), err error) {
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
 	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		file.Close()
-		if err == syscall.EWOULDBLOCK {
-			return nil, errBusy
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, ErrLocked
 		}
 		return nil, err
 	}

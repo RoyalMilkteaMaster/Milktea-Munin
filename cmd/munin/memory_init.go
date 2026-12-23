@@ -69,8 +69,10 @@ func localRoots() (home, runtimeRoot string, err error) {
 	if runtimeRoot = os.Getenv("MUNIN_RUNTIME_ROOT"); runtimeRoot == "" {
 		runtimeRoot = filepath.Join(home, ".munin")
 	}
-	runtimeRoot, err = filepath.Abs(runtimeRoot)
-	return home, runtimeRoot, err
+	if !filepath.IsAbs(home) || !filepath.IsAbs(runtimeRoot) {
+		return "", "", fmt.Errorf("家目錄 %q 與本機狀態目錄 %q 必須是完整路徑", home, runtimeRoot)
+	}
+	return home, runtimeRoot, nil
 }
 
 func printInitReport(w io.Writer, r *memory.InitReport) {
@@ -82,6 +84,9 @@ func printInitReport(w io.Writer, r *memory.InitReport) {
 	fmt.Fprintf(w, "  新增：%s\n", listOrNone(r.Added))
 	fmt.Fprintf(w, "  保留：%s\n", listOrNone(r.Kept))
 	fmt.Fprintln(w, "  其他分類在有內容時才建立")
+	if r.Created {
+		fmt.Fprintln(w, "  未搜尋其他位置。若已有記憶庫，請用 --data-root 指定以改接")
+	}
 	fmt.Fprintf(w, "已接入 AI：%s\n", listOrNone(r.Connected))
 	if len(r.Connected) > 0 {
 		fmt.Fprintln(w, "  依全域指引中的 Munin 區段判斷，新對話是否實際載入未在此驗證")
