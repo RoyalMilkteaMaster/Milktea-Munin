@@ -43,6 +43,7 @@
 - JSON 由 Go `encoding/json` 產生，會跳脫 `>`，內容不會提早結束註解。讀取時忽略不認得的欄位，改寫時保留。
 - 沒有註解的二級標題與其他文字是使用者手寫內容。讀取時可用，沒有穩定識別，任何模組都不得覆寫或刪除。
 - 本機限定由位置決定，放在 `private/` 下。
+- `history` 條目須有來源。經授權並篩選後的歷史內容另加 `"filtered":true`，沒有這個欄位時視為索引，見[同步的內容](git-sync.md#同步的內容)。
 - 來源 `sync:conflict` 的 `pending` 條目是[同步](git-sync.md#合併)時保留的另一方，由使用者以 `munin memory-pending` 決定。
 
 供應給對話時一律經過 `memory.ReadMemory`，見 [memory-reading.md](memory-reading.md)。

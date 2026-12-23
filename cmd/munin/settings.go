@@ -1,13 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -89,8 +92,51 @@ var layerNames = map[memory.PreferenceLayer]string{
 }
 
 func init() {
+	memory.RegisterPortable("settings.json", checkSharedSettings)
 	commands["settings"] = command{"設定中心：查看有效設定與健康狀態，或以 --set 調整", runSettings}
 }
+
+// checkSharedSettings 只接受設定中心認得的偏好與值，供同步前檢查。
+func checkSharedSettings(data []byte) error {
+	var file struct {
+		Preferences map[string]string            `json:"preferences"`
+		Projects    map[string]map[string]string `json:"project_preferences"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&file); err != nil {
+		return err
+	}
+	check := func(values map[string]string, project bool) error {
+		for key, value := range values {
+			i := slices.IndexFunc(preferences, func(p preferenceSetting) bool { return p.key == key })
+			if i < 0 {
+				return fmt.Errorf("沒有名為 %q 的偏好", key)
+			}
+			if _, ok := preferences[i].meaning(value); !ok {
+				return fmt.Errorf("%s 可用 %s", key, preferences[i].values())
+			}
+			if project && preferences[i].shared {
+				return fmt.Errorf("%s 作用於整個記憶庫，不能依專案設定", key)
+			}
+		}
+		return nil
+	}
+	if err := check(file.Preferences, false); err != nil {
+		return err
+	}
+	for id, values := range file.Projects {
+		if !sharedProjectID.MatchString(id) {
+			return fmt.Errorf("專案識別 %q 無效", id)
+		}
+		if err := check(values, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+var sharedProjectID = regexp.MustCompile(`^p-[0-9a-f]{16}$`)
 
 // settingsCenter 是一次查看或調整的共同資料。設定留在各模組，這裡不另外保存。
 type settingsCenter struct {

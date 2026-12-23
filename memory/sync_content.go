@@ -1,9 +1,11 @@
 package memory
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -27,7 +29,7 @@ const (
 type syncClass int
 
 const (
-	classOther    syncClass = iota // 不認得的檔案，Munin 不提交，也不移除使用者自己的追蹤
+	classOther    syncClass = iota // 不認得的檔案，Munin 不提交也不推送，但保留使用者自己的追蹤
 	classNever                     // 本機限定、執行狀態與憑證檔，一律不追蹤
 	classFormal                    // 正式記憶
 	classDaily                     // 工作摘要
@@ -51,6 +53,8 @@ func classify(name string) syncClass {
 		return classIgnore
 	case portableFiles.MatchString(name):
 		return classPortable
+	case top == "environment": // 其餘是這台電腦的盤點與快照
+		return classNever
 	case neverRead(name) || !strings.EqualFold(path.Ext(name), ".md"):
 		return classOther
 	case top == "daily":
@@ -67,24 +71,54 @@ func (c syncClass) markdown() bool {
 	return c == classFormal || c == classDaily || c == classHistory
 }
 
-// syncPolicy 是一次同步的授權與內容選擇，提交前與推送前使用同一份檢查。
+// 歷史條目以這個註解欄位標明是經授權並篩選後的內容，沒有時視為索引。
+const keyFiltered = "filtered"
+
+// syncPolicy 是目前的設定與授權。提交、合併與推送前都以它的 verdict 決定什麼可以進 Git。
 type syncPolicy struct {
-	access        *Access
-	content       string
-	memoryEnabled bool
-	private       []string        // 本機限定條目的識別，以及本機限定檔案相對於記憶庫的路徑
-	privateIDs    map[string]bool // 其中的識別
-	local         []string        // 這台電腦的路徑
+	access           *Access
+	storage, timing  string
+	content, history string
+	memoryEnabled    bool
+	local            []string // 這台電腦的路徑
+
+	// 本機限定的內容，供辨識衍生資料。
+	private         []string        // 識別與路徑，已由 plainReference 整理
+	privateIDs      map[string]bool // 條目識別
+	privateFiles    map[string]bool // 相對於 private/ 的路徑
+	privateText     map[string]bool // 手寫正文
+	privateProjects map[string]bool // 概覽為本機限定的專案
+}
+
+// syncSettings 只取得設定，尚未讀取本機限定的內容。
+func syncSettings(access *Access) (*syncPolicy, error) {
+	p := &syncPolicy{access: access, privateIDs: map[string]bool{}, privateFiles: map[string]bool{}, privateText: map[string]bool{}, privateProjects: map[string]bool{}}
+	for _, setting := range []struct {
+		key    string
+		into   *string
+		values []string // 第一個是產品預設
+	}{
+		{"sync_storage", &p.storage, []string{"git", "local"}},
+		{"sync_timing", &p.timing, []string{"auto", "manual"}},
+		{"sync_content", &p.content, []string{contentStandard, contentMemoryOnly, contentWithHistory}},
+		{"history_import", &p.history, []string{"index", "off", "full"}},
+	} {
+		value, err := access.LibraryPreference(setting.key, setting.values[0])
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Contains(setting.values, value) {
+			return nil, InvalidInput(fmt.Sprintf("%s 的設定值 %q 無效，請執行 munin settings 修正", setting.key, value)) // 不退回較寬的預設
+		}
+		*setting.into = value
+	}
+	return p, nil
 }
 
 func openSyncPolicy(runtimeRoot, dataRoot string, access *Access) (*syncPolicy, error) {
-	p := &syncPolicy{access: access, privateIDs: map[string]bool{}}
-	var err error
-	if p.content, _, err = access.Preference("sync_content", contentStandard); err != nil {
+	p, err := syncSettings(access)
+	if err != nil {
 		return nil, err
-	}
-	if !slices.Contains([]string{contentStandard, contentMemoryOnly, contentWithHistory}, p.content) {
-		return nil, InvalidInput(fmt.Sprintf("同步內容 %q 無效，須為 standard、memory-only 或 with-history", p.content)) // 不退回較寬的預設
 	}
 	config, err := readConfig(runtimeRoot)
 	if err == nil {
@@ -102,157 +136,350 @@ func openSyncPolicy(runtimeRoot, dataRoot string, access *Access) (*syncPolicy, 
 	for _, l := range locations {
 		p.local = append(p.local, l.Root, l.Git)
 	}
-	// 最上層目錄（例如 /tmp）不足以識別這台電腦。
-	p.local = slices.DeleteFunc(p.local, func(dir string) bool {
-		return dir == "" || filepath.Dir(filepath.Dir(dir)) == filepath.Dir(dir)
-	})
+	return p, p.readPrivate(dataRoot)
+}
 
-	files, _, _ := markdownFiles(dataRoot)
+// readPrivate 蒐集本機限定的內容。任何一處讀不到，就無法判斷其他檔案是否衍生自它，因此整個同步停止。
+func (p *syncPolicy) readPrivate(dataRoot string) error {
+	fail := func(name string, err error) error {
+		return errors.Join(fmt.Errorf("無法讀取本機限定的內容，不能確認其他檔案是否衍生自它，未提交也未推送。請使用者檢查 %s", name), err)
+	}
+	top, err := os.ReadDir(dataRoot)
+	if err != nil {
+		return err
+	}
+	for _, folder := range top {
+		if !namedPrivate(folder.Name()) {
+			continue
+		}
+		root := realPath(filepath.Join(dataRoot, folder.Name()))
+		err := filepath.WalkDir(root, func(full string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return fail(folder.Name()+"/", err)
+			}
+			if rel, err := filepath.Rel(root, full); err == nil && !d.IsDir() {
+				rel = filepath.ToSlash(rel)
+				p.privateFiles[rel] = true
+				p.private = append(p.private, plainReference("private/"+rel))
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+
+	files, unreadable, blocked := markdownFiles(dataRoot)
+	for _, name := range append(unreadable, blocked...) {
+		if namedPrivate(name) {
+			return fail(name, nil)
+		}
+	}
 	for _, f := range files {
 		if !namedPrivate(f.name) && !namedPrivate(f.real) {
 			continue
 		}
-		if namedPrivate(f.name) {
-			p.private = append(p.private, f.name)
-		}
 		data, err := os.ReadFile(filepath.Join(dataRoot, filepath.FromSlash(f.name)))
 		if err != nil {
-			return nil, fmt.Errorf("無法讀取本機限定的內容，不能確認可同步的檔案是否引用它：%w", err)
+			return fail(f.name, err)
 		}
-		for _, e := range ParseDocument(data).Entries() {
-			if !p.privateIDs[e.ID] {
-				p.private, p.privateIDs[e.ID] = append(p.private, e.ID), true
+		if !utf8.Valid(data) {
+			return fail(f.name, errors.New("不是 UTF-8 文字"))
+		}
+		doc := ParseDocument(data)
+		if strayComments(doc, string(data)) != nil {
+			return fail(f.name, errors.New("條目註解無法解析"))
+		}
+		for _, s := range doc.sections {
+			if _, _, body := handwritten(s.raw); s.entry == nil && body != "" {
+				p.privateText[body] = true
+			}
+			e := placeOf(f)
+			if s.entry != nil {
+				e = judge(f, *s.entry)
+				p.privateIDs[e.ID] = true
+				p.private = append(p.private, plainReference(e.ID))
+			}
+			if id := projectOf(e); e.Kind == "overview" && id != "" {
+				p.privateProjects[id] = true
 			}
 		}
 	}
-	return p, nil
+	p.private = slices.DeleteFunc(p.private, func(ref string) bool { return ref == "" })
+	return nil
 }
 
-// includes 判斷這類內容是否在使用者選擇的同步內容內。
-func (p *syncPolicy) includes(name string, data []byte) bool {
-	switch class := classify(name); class {
-	case classIgnore:
-		return true
-	case classPortable:
-		return p.content != contentMemoryOnly
-	case classFormal:
-		return p.memoryEnabled
-	case classDaily:
-		return p.memoryEnabled && p.content != contentMemoryOnly
-	case classHistory:
-		return p.memoryEnabled && (p.content == contentWithHistory || p.content == contentStandard && isHistoryIndex(data))
-	}
-	return false
+var slashes = regexp.MustCompile(`[\\/]+`)
+
+// plainReference 讓同一個位置的不同寫法相同：反斜線、重複的斜線與大小寫。
+func plainReference(text string) string {
+	return strings.ToLower(slashes.ReplaceAllString(text, "/"))
 }
 
-// isHistoryIndex 表示檔案只含 history 條目與檔案標題。其他內容視為歷史原文，須使用者另外選擇才同步。
-func isHistoryIndex(data []byte) bool {
-	for _, s := range ParseDocument(data).sections {
-		if s.entry != nil && foldTag(s.entry.Kind) == "history" {
-			continue
-		}
-		if _, _, body := handwritten(s.raw); s.entry != nil || s.broken || body != "" {
-			return false
-		}
-	}
-	return true
-}
-
-// heldReason 是一個檔案不能提交的原因。
+// heldReason 是一個檔案不進 Git 的原因。
 type heldReason struct {
 	text       string
-	leak       bool // 內容不得離開這台電腦。其他原因只是無法核對
 	restricted bool // 授權限制，不列出檔名
+	outside    bool // 使用者沒有選擇同步這類內容，不逐檔回報
+}
+
+func held(text string) *heldReason { return &heldReason{text: text} }
+
+// verdict 是「能不能進 Git」唯一的判定，nil 才可以。預設拒絕：分類不明、無法解析或無法核對授權的都有原因。
+// 目前的工作檔、既有提交與合併結果都經過這裡，呼叫端不另外放行。
+func (p *syncPolicy) verdict(name string, data []byte) *heldReason {
+	class, text := classify(name), string(data)
+	switch class {
+	case classNever:
+		return held("屬於本機限定、執行狀態或憑證檔")
+	case classOther:
+		return held("不是可辨識的記憶或設定")
+	}
+	if !utf8.Valid(data) {
+		return held("不是 UTF-8 文字，無法檢查")
+	}
+	if reason := p.restricted(name, data); reason != nil {
+		return reason
+	}
+	if reason := p.unsafeText(name + "\n" + text); reason != nil {
+		return reason
+	}
+	switch class {
+	case classIgnore:
+		return nil
+	case classPortable:
+		if reason := p.portable(name, data); reason != nil {
+			return reason
+		}
+	default:
+		if reason := p.document(name, text); reason != nil {
+			return reason
+		}
+	}
+	return p.outside(name, data)
+}
+
+// change 判定一項變更。取代或刪除受限的內容也是處理該範圍，因此原有的版本同樣核對授權。data 為 nil 表示刪除。
+func (p *syncPolicy) change(name string, data []byte, before ...[]byte) *heldReason {
+	for _, old := range before {
+		if old != nil {
+			if reason := p.restricted(name, old); reason != nil {
+				return reason
+			}
+		}
+	}
+	if data != nil {
+		return p.verdict(name, data)
+	}
+	for _, old := range before {
+		if old != nil && classify(name).syncable() {
+			if reason := p.outside(name, old); reason != nil {
+				return reason
+			}
+		}
+	}
+	return nil
+}
+
+// restricted 逐筆核對授權。設定與需求檔以其中出現的專案識別核對。
+func (p *syncPolicy) restricted(name string, data []byte) *heldReason {
+	class := classify(name)
+	if !class.syncable() {
+		return nil
+	}
+	scopes := [][]string{nil}
+	if !class.markdown() {
+		text := string(data)
+		if file, err := decodePortable(data); err == nil { // 識別可能以跳脫字元寫成
+			text += "\n" + strings.Join(valueLines("", file), "\n")
+		}
+		for _, id := range projectMention.FindAllString(text, -1) {
+			scopes = append(scopes, []string{scopeProject + id})
+		}
+	} else {
+		doc := ParseDocument(data)
+		for _, s := range doc.sections {
+			scopes = append(scopes, sectionOf(name, s).Scope)
+		}
+		for _, id := range projectMention.FindAllString(strings.Join(strayComments(doc, string(data)), "\n"), -1) {
+			scopes = append(scopes, []string{scopeProject + id})
+		}
+	}
+	for _, scope := range scopes {
+		if err := p.access.Check(Sync, Resource{Path: filepath.FromSlash(name), Scope: scope}); err != nil {
+			return &heldReason{text: err.Error(), restricted: true}
+		}
+	}
+	return nil
 }
 
 var (
-	// homePath 是任何電腦的使用者目錄，涵蓋 Linux、macOS、Windows 與 WSL 的寫法。
-	homePath      = regexp.MustCompile(`(?:^|[^\w.~-])(?:/(?:home|Users)/|/mnt/[a-z]/(?i:users)/|[A-Za-z]:[\\/]+(?i:users)[\\/]+)[\p{L}\w]`)
-	conflictMarks = regexp.MustCompile(`(?m)^(<<<<<<<|>>>>>>>) `)
+	projectMention = regexp.MustCompile(`p-[0-9a-f]{16}`)
+	muninComments  = regexp.MustCompile(`(?is)<!--\s*munin\s.*?(-->|$)`)
+	conflictMarks  = regexp.MustCompile(`(?m)^(<<<<<<<|>>>>>>>)( |$)`)
 )
 
-// problem 檢查一個檔案的內容能否離開這台電腦，可以時為 nil。任一筆條目不允許，整個檔案就不能提交。
-func (p *syncPolicy) problem(name string, data []byte) *heldReason {
-	text, class := string(data), classify(name)
-	leak := func(text string) *heldReason { return &heldReason{text: text, leak: true} }
-	switch {
-	case class == classNever:
-		return leak("屬於本機限定、執行狀態或憑證檔")
-	case explicitSecret(name, "") != nil || explicitSecret(text, "") != nil:
-		return leak("疑似含憑證")
-	case homePath.MatchString(name+"\n"+text) || slices.ContainsFunc(p.local, func(dir string) bool {
-		return strings.Contains(text, dir) || strings.Contains(text, strings.ReplaceAll(dir, `\`, `\\`)) // JSON 會跳脫反斜線
-	}):
-		return leak("含這台電腦或使用者目錄的路徑")
-	case class == classOther:
-		return nil
-	case !utf8.Valid(data):
-		return leak("不是 UTF-8 文字，無法檢查")
-	case slices.ContainsFunc(p.private, func(ref string) bool { return strings.Contains(text, ref) }):
-		return leak("引用本機限定的內容")
-	case conflictMarks.MatchString(text):
-		return &heldReason{text: "含未處理的 Git 衝突標記"}
+// strayComments 在註解數與條目數不同時回傳全部 munin 註解。損壞或不在條目位置的註解會被當成手寫內容，看不出授權範圍。
+func strayComments(doc *Document, text string) []string {
+	if found := muninComments.FindAllString(text, -1); len(found) != len(doc.Entries()) {
+		return found
 	}
-	restricted := func(scope []string) *heldReason {
-		if err := p.access.Check(Sync, Resource{Path: filepath.FromSlash(name), Scope: scope}); err != nil {
-			return &heldReason{err.Error(), true, true}
+	return nil
+}
+
+// sectionOf 以讀取與寫入共用的判定，說明一段內容是什麼。
+func sectionOf(name string, s section) Entry {
+	if file := (markdown{name, name}); s.entry != nil {
+		return judge(file, *s.entry)
+	} else {
+		return placeOf(file)
+	}
+}
+
+// unsafeText 沿用記憶寫入的憑證與本機路徑規則，另辨識對本機限定內容的引用。
+func (p *syncPolicy) unsafeText(text string) *heldReason {
+	switch plain := plainReference(text); {
+	case explicitSecret(text, "") != nil:
+		return held("疑似含憑證")
+	case HasMachinePath(text, p.local...):
+		return held("含這台電腦或使用者目錄的路徑")
+	case slices.ContainsFunc(p.private, func(ref string) bool { return strings.Contains(plain, ref) }):
+		return held("引用本機限定的內容")
+	}
+	return nil
+}
+
+func (p *syncPolicy) document(name, text string) *heldReason {
+	if conflictMarks.MatchString(text) {
+		return held("含未處理的 Git 衝突標記")
+	}
+	doc := ParseDocument([]byte(text))
+	if strayComments(doc, text) != nil {
+		return held("條目註解無法解析，不能核對授權範圍")
+	}
+	for _, s := range doc.sections {
+		e := sectionOf(name, s)
+		_, _, body := handwritten(s.raw)
+		past := e.past || e.Kind == "history"
+		switch {
+		case s.entry == nil && past && strings.Trim(s.raw, blank) != "", past && s.entry != nil && (e.Kind != "history" || len(e.Sources) == 0):
+			return held("歷史內容沒有可核對的條目格式與來源")
+		case s.entry == nil && p.privateText[body]:
+			return held("與本機限定的內容相同")
+		case s.entry == nil:
+			continue
+		case e.unresolved() != "":
+			return held("條目的種類、等級或狀態無法辨識")
+		case slices.ContainsFunc(e.Sources, func(source string) bool {
+			id, ok := strings.CutPrefix(foldTag(source), scopeProject)
+			return ok && p.privateProjects[id]
+		}), e.Kind == "daily" && p.privateProjects[projectOf(e)]:
+			return held("衍生自本機限定的專案概覽")
 		}
-		return nil
-	}
-	if class.markdown() {
-		file, doc := markdown{name, name}, ParseDocument(data)
-		for _, s := range doc.sections {
-			e := placeOf(file)
-			if s.entry != nil {
-				e = judge(file, *s.entry)
-				if (StoredEntry{e, name}).Withheld() != "" {
-					return leak("疑似含憑證")
-				}
+		// 註解中的文字可能以跳脫字元寫成，解碼後再檢查一次。
+		lines := []string{e.plain(), e.ID, e.Replaces, strings.Join(e.Sources, "\n"), strings.Join(e.Scope, "\n")}
+		for key, raw := range e.extra {
+			var value any
+			if json.Unmarshal(raw, &value) != nil {
+				return held("條目註解無法解析，不能核對授權範圍")
 			}
-			if held := restricted(e.Scope); held != nil {
-				return held
+			if marked, isBool := value.(bool); key == keyFiltered && !(isBool && marked) {
+				return held("歷史內容的篩選標示無效")
 			}
+			lines = append(lines, valueLines(key, value)...)
 		}
-		if doc.Broken() {
-			return &heldReason{text: "條目註解無法解析，不能核對授權範圍"}
-		}
-		return nil
-	}
-	if held := restricted(nil); held != nil {
-		return held
-	}
-	switch path.Ext(name) {
-	case ".json":
-		var file map[string]json.RawMessage
-		var projects map[string]json.RawMessage
-		if err := json.Unmarshal(data, &file); err != nil || decodeKey(file, keyProjectPreferences, &projects) != nil {
-			return &heldReason{text: "格式無法解析"}
-		}
-		if name == settingsFile {
-			for id := range projects {
-				if held := restricted([]string{scopeProject + id}); held != nil {
-					return held
-				}
-			}
-		}
-	case ".yaml":
-		var file map[string]any
-		if yaml.Unmarshal(data, &file) != nil {
-			return &heldReason{text: "格式無法解析"}
+		if reason := p.unsafeText(strings.Join(lines, "\n")); reason != nil {
+			return reason
 		}
 	}
 	return nil
 }
 
-// blocks 是一個檔案的某個版本不能推送的原因，包含提交之後才改窄的同步內容。
-func (p *syncPolicy) blocks(name string, data []byte) *heldReason {
-	if reason := p.problem(name, data); reason != nil && reason.leak {
+// outside 判斷內容是否在使用者選擇的同步範圍外。種類以條目為準，放在其他目錄的摘要與歷史也算。
+func (p *syncPolicy) outside(name string, data []byte) *heldReason {
+	chosen, more := true, p.content != contentMemoryOnly
+	switch class := classify(name); {
+	case class == classPortable:
+		chosen = more
+	case class.markdown():
+		chosen = p.memoryEnabled && (more || class == classFormal)
+		for _, s := range ParseDocument(data).sections {
+			if e := sectionOf(name, s); e.Kind == "daily" {
+				chosen = chosen && more
+			} else if e.Kind == "history" || e.past {
+				chosen = chosen && more && (e.extra[keyFiltered] == nil || p.content == contentWithHistory && p.history == "full")
+			}
+		}
+	}
+	if chosen {
+		return nil
+	}
+	return &heldReason{text: "不在目前選擇的同步內容內", outside: true}
+}
+
+// portableChecks 由各格式的擁有者登記，以檔案的最上層名稱為鍵。檢查須拒絕不認得的欄位。
+var portableChecks = map[string]func(data []byte) error{}
+
+// RegisterPortable 登記一種可攜檔案的檢查。data 是解碼後重新編成的 JSON，不含 sync_conflicts。沒有登記的格式不同步。
+func RegisterPortable(top string, check func(data []byte) error) { portableChecks[top] = check }
+
+// decodePortable 解碼 JSON 或 YAML。JSON 也以 YAML 解碼，因為它會拒絕重複的鍵。
+func decodePortable(data []byte) (file map[string]any, err error) {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	if err := decoder.Decode(&file); err != nil {
+		return nil, err
+	}
+	if decoder.Decode(new(any)) != io.EOF {
+		return nil, errors.New("含多份文件")
+	}
+	return file, nil
+}
+
+// portable 解碼後逐欄檢查，跳脫字元、重複的鍵與第二份文件都不能藏住內容。
+func (p *syncPolicy) portable(name string, data []byte) *heldReason {
+	broken := held("格式無法解析")
+	if path.Ext(name) == ".json" && !json.Valid(data) {
+		return broken
+	}
+	file, err := decodePortable(data)
+	if err != nil {
+		return broken
+	}
+	if reason := p.unsafeText(strings.Join(valueLines("", file), "\n")); reason != nil {
 		return reason
 	}
-	if classify(name).syncable() && !p.includes(name, data) {
-		return &heldReason{text: "不在目前選擇的同步內容內"}
+	if conflicts, ok := file[keySyncConflicts]; ok {
+		if _, isMap := conflicts.(map[string]any); !isMap {
+			return broken
+		}
+		delete(file, keySyncConflicts)
+	}
+	check := portableChecks[topFolder(name)]
+	content, err := json.Marshal(file)
+	if err != nil || check == nil {
+		return held("沒有可用的格式檢查")
+	}
+	if err := check(content); err != nil {
+		return held("含不可同步或不認得的欄位：" + err.Error())
 	}
 	return nil
+}
+
+// valueLines 把解碼後的每個值寫成「鍵: 值」，讓憑證規則看得到標示詞與值。
+func valueLines(key string, value any) (lines []string) {
+	switch value := value.(type) {
+	case map[string]any:
+		for name, item := range value {
+			lines = append(append(lines, name), valueLines(name, item)...)
+		}
+	case []any:
+		for _, item := range value {
+			lines = append(lines, valueLines(key, item)...)
+		}
+	default:
+		lines = append(lines, fmt.Sprintf("%s: %v", key, value), fmt.Sprint(value))
+	}
+	return lines
 }
 
 // workFile 是記憶庫中可能同步的一個檔案。
@@ -264,7 +491,7 @@ type workFile struct {
 // readWork 讀取記憶庫目前的內容。tracked 中讀不到的檔案不會被當成已刪除。others 是不認得的檔案數。
 func readWork(root string, tracked gitTree) (files map[string]workFile, others int, err error) {
 	files = map[string]workFile{}
-	unreadable, link := &heldReason{text: "無法讀取"}, &heldReason{text: "是連結，只同步實際的檔案"}
+	unreadable, link := held("無法讀取"), held("是連結，只同步實際的檔案")
 	var links []string
 	err = filepath.WalkDir(root, func(full string, d fs.DirEntry, err error) error {
 		rel, relErr := filepath.Rel(root, full)
@@ -277,7 +504,7 @@ func readWork(root string, tracked gitTree) (files map[string]workFile, others i
 			links = append(links, name+"/")
 		}
 		switch {
-		case class == classNever && (err != nil || d.IsDir()):
+		case class == classNever && (err != nil || d.IsDir()) && !strings.EqualFold(topFolder(name), "environment"):
 			return fs.SkipDir
 		case err != nil: // 其中已追蹤的檔案在下面保留
 			files[name] = workFile{held: unreadable}

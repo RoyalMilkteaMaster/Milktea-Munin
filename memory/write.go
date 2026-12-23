@@ -834,11 +834,8 @@ func (w *writer) checkContent(e Entry, path string) error {
 		return nil
 	}
 	home, _ := os.UserHomeDir()
-	for _, local := range []string{home, w.dataRoot, w.access.context.Dir} {
-		// 最上層目錄（例如 /tmp）不足以識別這台電腦。
-		if local != "" && filepath.Dir(filepath.Dir(local)) != filepath.Dir(local) && strings.Contains(raw, local) {
-			return InvalidInput("可同步的記憶不可包含本機路徑。請改用專案內相對路徑，或以 --private 保存為本機限定")
-		}
+	if HasMachinePath(raw, home, w.dataRoot, w.access.context.Dir) {
+		return InvalidInput("可同步的記憶不可包含本機路徑。請改用專案內相對路徑，或以 --private 保存為本機限定")
 	}
 	return nil
 }

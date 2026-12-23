@@ -526,9 +526,7 @@ func mergeFields(name string, b, o, t []byte) ([]byte, int, error) {
 			root.Content = append(root.Content, scalar(keySyncConflicts), record)
 		}
 		for i := 0; i < len(m.conflicts); i += 2 {
-			if lookup(record, m.conflicts[i].Value) == nil {
-				record.Content = append(record.Content, m.conflicts[i], m.conflicts[i+1])
-			}
+			addConflict(record, m.conflicts[i].Value, m.conflicts[i+1])
 		}
 	}
 	var out bytes.Buffer
@@ -549,6 +547,22 @@ func mergeFields(name string, b, o, t []byte) ([]byte, int, error) {
 		HeadComment: cmp.Or(documents[2].HeadComment, documents[1].HeadComment), FootComment: cmp.Or(documents[2].FootComment, documents[1].FootComment)}
 	err := errors.Join(encoder.Encode(&document), encoder.Close())
 	return out.Bytes(), len(m.conflicts) / 2, err
+}
+
+// addConflict 保留同一欄位先前尚未決定的版本，另一個版本加上編號。
+func addConflict(record *yaml.Node, key string, value *yaml.Node) {
+	name := key
+	for n := 2; ; n++ {
+		existing := lookup(record, name)
+		if existing == nil {
+			record.Content = append(record.Content, scalar(name), value)
+			return
+		}
+		if sameNode(existing, value) {
+			return
+		}
+		name = fmt.Sprintf("%s (%d)", key, n)
+	}
 }
 
 func scalar(value string) *yaml.Node {
@@ -620,7 +634,10 @@ func (m *fieldMerge) merge(at string, b, o, t *yaml.Node) *yaml.Node {
 		}
 		return &result
 	}
-	if strings.HasPrefix(at, keySyncConflicts) {
+	if name, ok := strings.CutPrefix(at, keySyncConflicts+"."); ok {
+		if o != nil && t != nil { // 兩邊各有不同的待決版本
+			m.conflicts = append(m.conflicts, scalar(name), o)
+		}
 		return cmp.Or(t, o)
 	}
 	winner, loser := t, o

@@ -20,6 +20,7 @@ type repository struct {
 	ctx       context.Context
 	root, dir string // 記憶庫的實際位置，以及它的 Git 目錄
 	env       []string
+	remote    string            // 使用者確認過的遠端，空字串時拒絕任何連線命令
 	deadline  time.Time         // 連線命令的期限，本機命令不受影響
 	contents  map[string][]byte // 讀過的 blob，內容由雜湊決定，不會改變
 }
@@ -87,6 +88,9 @@ func (r *repository) run(input []byte, args ...string) ([]byte, error) {
 func (r *repository) runWith(env []string, input []byte, args ...string) ([]byte, error) {
 	ctx := r.ctx
 	if slices.Contains(networkCommands, args[0]) {
+		if r.remote == "" {
+			return nil, &gitError{args[0], "", errors.New("遠端尚未確認，沒有連線")}
+		}
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, r.deadline)
 		defer cancel()
@@ -230,25 +234,69 @@ func (r *repository) commitTree(tree gitTree, message string, parents ...string)
 	return r.line(args...)
 }
 
-// advance 將目前分支由 old 移到 commit，並讓索引與它一致。期間有其他提交時失敗，不覆蓋。
+// advance 將目前分支由 old 移到 commit，索引只更新原本與 old 相同的項目。期間有其他提交時失敗，不覆蓋。
 func (r *repository) advance(commit, old string) error {
+	from, err := r.tree(old)
+	if err != nil {
+		return err
+	}
+	to, err := r.tree(commit)
+	if err != nil {
+		return err
+	}
+	// 索引過時會讓使用者之後的手動提交還原其他設備的修改，因此先更新索引，失敗時再還原。
+	if err := r.updateIndex(from, to); err != nil {
+		return err
+	}
 	if old == "" {
 		old = strings.Repeat("0", len(commit))
 	}
 	if _, err := r.run(nil, "update-ref", "-m", "munin", "HEAD", commit, old); err != nil {
+		return errors.Join(err, r.updateIndex(to, from))
+	}
+	return nil
+}
+
+// updateIndex 把索引中與 from 相同的項目換成 to。其他項目是使用者自己暫存的內容，保留不動。
+func (r *repository) updateIndex(from, to gitTree) error {
+	out, err := r.run(nil, "ls-files", "--stage", "-z")
+	if err != nil {
 		return err
 	}
-	// 索引過時會讓使用者之後的手動提交還原其他設備的修改。
-	_, err := r.run(nil, "read-tree", commit)
+	index := gitTree{}
+	for item := range strings.SplitSeq(strings.TrimSuffix(string(out), "\x00"), "\x00") {
+		about, path, ok := strings.Cut(item, "\t")
+		if fields := strings.Fields(about); ok && len(fields) == 3 {
+			if index[path] = (gitFile{fields[0], fields[1]}); fields[2] != "0" {
+				index[path] = gitFile{"衝突", ""} // 使用者尚未處理完的合併
+			}
+		}
+	}
+	var removed, added bytes.Buffer
+	for path, file := range from {
+		if _, kept := to[path]; !kept && index[path] == file {
+			fmt.Fprintf(&removed, "0 %s\t%s\x00", strings.Repeat("0", len(file.id)), path)
+		}
+	}
+	for path, file := range to {
+		if from[path] != file && index[path] == from[path] {
+			fmt.Fprintf(&added, "%s %s\t%s\x00", file.mode, file.id, path)
+		}
+	}
+	if removed.Len()+added.Len() == 0 {
+		return nil
+	}
+	_, err = r.run(append(removed.Bytes(), added.Bytes()...), "update-index", "-z", "--index-info")
 	return err
 }
 
 type introducedFile struct {
-	path string
-	gitFile
+	path    string
+	gitFile           // 刪除時為零值
+	before  []gitFile // 各個上一個提交中的版本
 }
 
-// introduced 列出 commit 尚未送到 remote 的提交各自加入或改動的檔案，合併提交只列與所有上一個提交都不同者。
+// introduced 列出 commit 尚未送到 remote 的提交各自加入、改動或刪除的檔案，合併提交只列與所有上一個提交都不同者。
 func (r *repository) introduced(commit, remote string) (files []introducedFile, err error) {
 	args := []string{"log", "-c", "--raw", "-z", "--no-abbrev", "--no-renames", "--root", "--no-show-signature", "--format=", commit}
 	if remote != "" {
@@ -270,10 +318,19 @@ func (r *repository) introduced(commit, remote string) (files []introducedFile, 
 			return nil, &gitError{"log", "無法判讀尚未送出的歷史", errors.New(about)}
 		}
 		i++
-		file := gitFile{fields[parents], fields[2*parents+1]}
-		if strings.Trim(file.id, "0") != "" { // 刪除不帶入內容
-			files = append(files, introducedFile{items[i], file})
+		file := introducedFile{path: items[i]}
+		for n := range parents + 1 {
+			version := gitFile{fields[n], fields[parents+1+n]}
+			if strings.Trim(version.id, "0") == "" {
+				version = gitFile{}
+			}
+			if n == parents {
+				file.gitFile = version
+			} else {
+				file.before = append(file.before, version)
+			}
 		}
+		files = append(files, file)
 	}
 	return files, nil
 }

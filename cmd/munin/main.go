@@ -38,7 +38,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 		if c, ok := commands[args[0]]; ok {
 			code := c.run(args[1:], stdout, stderr)
-			if code == exitOK && slices.Contains(syncAfter, args[0]) {
+			if code == exitOK && changesLibrary(args[0], args[1:]) {
 				syncChange(args[1:], stdout)
 			}
 			return code

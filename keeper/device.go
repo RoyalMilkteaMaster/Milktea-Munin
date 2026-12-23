@@ -31,6 +31,36 @@ const (
 
 var deviceIDPattern = regexp.MustCompile(`^d-[0-9a-f]{16}$`)
 
+func init() {
+	strict := func(data []byte, into any) error {
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		return decoder.Decode(into)
+	}
+	memory.RegisterPortable(managerFile, func(data []byte) error {
+		var file struct {
+			Manager string `json:"manager"`
+		}
+		if err := strict(data, &file); err != nil {
+			return err
+		}
+		if !deviceIDPattern.MatchString(file.Manager) {
+			return errors.New("管理電腦識別無效")
+		}
+		return nil
+	})
+	memory.RegisterPortable(enabledDir, func(data []byte) error {
+		var s Settings
+		if err := strict(data, &s); err != nil {
+			return err
+		}
+		if s.Scheduler+s.Workspace+s.AgentPath != "" {
+			return errors.New("排程、工作區與 AI 路徑只適用一台電腦")
+		}
+		return s.validate()
+	})
+}
+
 // LocalDevice 讀取設備識別，尚未建立時產生。
 func LocalDevice(runtimeRoot string) (Device, error) {
 	path := filepath.Join(runtimeRoot, deviceFile)

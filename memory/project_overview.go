@@ -177,7 +177,7 @@ func (u *ProjectUpdate) validate(p *Project) error {
 			return InvalidInput(fmt.Sprintf("每個欄位限單行 %d 字內。細節與正式決策請寫在原專案文件，再以 --doc 指明來源", maxFieldLength))
 		}
 		for _, local := range []string{p.Root, p.at.Root, entered, home} {
-			if len(local) > 1 && strings.Contains(*field, local) {
+			if len(local) > 1 && strings.Contains(*field, local) || HasMachinePath(*field) {
 				return InvalidInput("概覽會同步到其他設備，不可包含本機路徑。文件請以 --doc 加專案內相對路徑指明")
 			}
 		}

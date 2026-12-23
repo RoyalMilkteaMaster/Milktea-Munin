@@ -29,10 +29,20 @@ const (
 // Preference 依專案、本機、使用者全域、產品預設取值，並回傳採用的層級。
 // 受限的對話略過不可讀的層級。偏好只影響行為，不影響 Check 的結果。
 func (a *Access) Preference(key, productDefault string) (string, PreferenceLayer, error) {
-	for _, layer := range []PreferenceLayer{ProjectPreference, LocalPreference, GlobalPreference} {
+	return a.preference(key, productDefault, true, ProjectPreference, LocalPreference, GlobalPreference)
+}
+
+// LibraryPreference 取得作用於整個記憶庫的偏好。專案層不能改變它，任何一層不可讀時停止，不退回可能較寬的預設。
+func (a *Access) LibraryPreference(key, productDefault string) (string, error) {
+	value, _, err := a.preference(key, productDefault, false, LocalPreference, GlobalPreference)
+	return value, err
+}
+
+func (a *Access) preference(key, productDefault string, skipRestricted bool, layers ...PreferenceLayer) (string, PreferenceLayer, error) {
+	for _, layer := range layers {
 		err := a.checkPreference(Read, layer, settingsFile)
 		var restricted *Restricted
-		if errors.Is(err, errNoProject) || errors.As(err, &restricted) {
+		if errors.Is(err, errNoProject) || skipRestricted && errors.As(err, &restricted) {
 			continue
 		}
 		if err != nil {

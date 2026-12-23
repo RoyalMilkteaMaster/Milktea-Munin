@@ -33,11 +33,11 @@ func TestSyncContentChoices(t *testing.T) {
 			for name, text := range map[string]string{
 				"RULES.md":                                "# 規則\n\n" + entryText("m-0001", "rule", "規則", "合成規則。", active),
 				"daily/2026-01-05.md":                     entryText("m-0002", "daily", "2026-01-05", "- 合成進度", active),
-				"history/index.md":                        "# 索引\n\n" + entryText("m-0003", "history", "合成對話", "關鍵詞", active),
-				"history/full.md":                         "# 對話\n合成的完整內容\n",
-				"environment/common/requirements.yaml":    "items:\n  - id: git\n",
+				"history/index.md":                        entryText("m-0003", "history", "合成對話", "關鍵詞", active),
+				"history/full.md":                         entryText("m-0005", "history", "合成全文", "已篩選的完整內容", active+`,"filtered":true`),
+				"environment/common/requirements.yaml":    "version: 1\nitems: []\n",
 				"keeper.json":                             `{"manager": "d-0123456789abcdef"}` + "\n",
-				"settings.json":                           `{"preferences":{"sync_content":"` + choice + `"}}`,
+				"settings.json":                           `{"preferences":{"sync_content":"` + choice + `","history_import":"full"}}`,
 				"private/RULES.md":                        entryText("m-0004", "rule", "私事", "合成私事。", active),
 				"environment/machines/d-1/inventory.json": "{}",
 				"index.sqlite3":                           "快取",
@@ -67,7 +67,7 @@ func TestRequirementOnlySyncsWithoutMemory(t *testing.T) {
 	d, remote := newDevice(t, "agents-memory"), bareRemote(t)
 	config := filepath.Join(d.home, ".munin", "config.json")
 	write(t, config, strings.Replace(readFile(t, config), `"memory_enabled": true`, `"memory_enabled": false`, 1))
-	write(t, filepath.Join(d.library, "environment", "common", "requirements.yaml"), "items:\n  - id: git\n")
+	write(t, filepath.Join(d.library, "environment", "common", "requirements.yaml"), "version: 1\nitems: []\n")
 	connectRemote(t, remote)
 	files := remoteFiles(t, remote)
 	wantContains(t, files, "environment/common/requirements.yaml")
@@ -200,9 +200,12 @@ func TestUnrelatedRemoteIsNotMerged(t *testing.T) {
 func TestChangedRemoteAddressNeedsConfirmationAgain(t *testing.T) {
 	d, remote, other := newDevice(t, "agents-memory"), bareRemote(t), bareRemote(t)
 	connectRemote(t, remote)
-	d.git(t, "remote", "set-url", "--push", "origin", other)
+	d.git(t, "remote", "set-url", "origin", other)
 	remember(t, exitOK, preference("新內容", "合成。")...)
-	wantContains(t, syncNow(t, exitNeedsConfirm), "尚未確認", "--remote origin --confirm")
+	wantContains(t, syncNow(t, exitNeedsConfirm), "尚未確認", other, "--remote origin --confirm")
+	d.git(t, "remote", "set-url", "origin", remote)
+	d.git(t, "remote", "set-url", "--push", "origin", other) // 取得與推送的位址不同
+	wantContains(t, syncNow(t, exitNeedsConfirm, "--remote", "origin", "--confirm"), "多個位址")
 	if refs := gitIn(t, other, "for-each-ref"); refs != "" {
 		t.Errorf("確認前不應推送：%s", refs)
 	}

@@ -124,9 +124,30 @@ func (r Requirement) equal(o Requirement) bool {
 var (
 	idPattern      = regexp.MustCompile(`^[a-z][a-z0-9-]*:\S(.*\S)?$`)
 	versionPattern = regexp.MustCompile(`^(>=|<=|>|<|=)\s*\d[\w.+-]*(\s*,\s*(>=|<=|>|<|=)\s*\d[\w.+-]*)*$`)
-	machinePath    = regexp.MustCompile(`(?i)(^|[\s"'=(:,])(file:|/(home|users|root|mnt|tmp)/|[a-z]:[\\/]|\\\\)`)
 	labelledSecret = regexp.MustCompile(`(?i)(token|password|passwd|secret|api[_-]?key)["']?\s*[=:]\s*\S{6,}`)
 )
+
+func init() {
+	memory.RegisterPortable("environment", func(data []byte) error {
+		var list struct {
+			Version int
+			Base    string
+			Items   []Requirement
+		}
+		if err := strictYAML(data, &list, "可攜需求"); err != nil {
+			return err
+		}
+		if list.Version != formatVersion || !slices.Contains([]string{"", "common", "none"}, list.Base) {
+			return errors.New("version 或 base 無效")
+		}
+		for _, r := range list.Items {
+			if err := r.check(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
 
 func hasCredential(text string) bool {
 	return memory.HasFixedCredential(text) || labelledSecret.MatchString(text)
@@ -194,7 +215,7 @@ func (r Requirement) check() error {
 		add(!slices.Contains(environments, e) || !r.AppliesTo(e), "values 的環境必須列在 environments")
 	}
 	for _, text := range r.texts() {
-		add(machinePath.MatchString(text), "含本機路徑，不可寫入可攜需求")
+		add(memory.HasMachinePath(text), "含本機路徑，不可寫入可攜需求")
 		add(hasCredential(text), "疑似含憑證，不可寫入可攜需求")
 	}
 	if problems == nil {

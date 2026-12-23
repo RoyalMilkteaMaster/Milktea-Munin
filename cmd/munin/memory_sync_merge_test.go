@@ -121,20 +121,20 @@ func TestMergeSettingsAndRequirementsByField(t *testing.T) {
 	}
 	wantContains(t, out, "待確認：2 項", "sync_conflicts")
 
-	base := "# 本人說明\nitems:\n  - id: git\n    name: Git\n"
-	text, out = meet(t, "environment/common/requirements.yaml", base,
-		base+"  - id: jq\n    name: jq\n", "# 本人說明\nitems:\n  - id: git\n    name: Git\n    purpose: 版本管理\n  - id: rg\n    name: ripgrep\n")
-	wantContains(t, text, "# 本人說明", "id: jq", "id: rg", "purpose: 版本管理")
-	if strings.Count(text, "id: git") != 1 {
+	need := func(name, purpose string) string {
+		return "  - id: user:" + name + "\n    name: " + name + "\n    kind: cli\n    purpose: " + purpose + "\n    source: " + name + "\n    category: required\n    environments: [linux]\n"
+	}
+	head := "# 本人說明\nversion: 1\nitems:\n"
+	text, out = meet(t, "environment/common/requirements.yaml", head+need("git", "原本"),
+		head+need("git", "原本")+need("jq", "查詢"), head+need("git", "版本管理")+need("rg", "搜尋"))
+	wantContains(t, text, "# 本人說明", "id: user:jq", "id: user:rg", "purpose: 版本管理")
+	if strings.Count(text, "id: user:git") != 1 {
 		t.Errorf("項目重複：%s", text)
 	}
 	wantMissing(t, out, "待確認：")
 
 	// 同一欄位的矛盾保留雙方，檔案仍可供環境備份與新機設定使用。
-	list := func(purpose string) string {
-		return "version: 1\nitems:\n  - id: git\n    category: " + environment.Required + "\n    purpose: " + purpose + "\n"
-	}
-	text, out = meet(t, "environment/common/requirements.yaml", list("原本"), list("甲的用途"), list("乙的用途"))
+	text, out = meet(t, "environment/common/requirements.yaml", head+need("git", "原本"), head+need("git", "甲的用途"), head+need("git", "乙的用途"))
 	wantContains(t, text, "purpose: 甲的用途", "sync_conflicts:", "乙的用途")
 	wantContains(t, out, "待確認：1 項")
 	library := t.TempDir()

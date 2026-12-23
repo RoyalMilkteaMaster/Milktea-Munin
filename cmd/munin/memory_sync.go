@@ -16,8 +16,16 @@ import (
 	"milktea-munin/memory"
 )
 
-// syncAfter 是成功後可能改變可同步內容的命令，屬於「重要變更」。
-var syncAfter = []string{"memory-write", "memory-pending", "project-update", "requirement-backup"}
+// syncAfter 是成功後屬於「重要變更」的命令。值是代表寫入的參數，沒有這些參數時命令只是查看，不觸發同步。
+var syncAfter = map[string][]string{"memory-write": nil, "project-update": nil, "memory-pending": {"accept", "discard"}, "requirement-backup": {"apply"}}
+
+func changesLibrary(name string, args []string) bool {
+	flags, ok := syncAfter[name]
+	return ok && (flags == nil || slices.ContainsFunc(args, func(arg string) bool {
+		flag, value, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
+		return strings.HasPrefix(arg, "-") && value != "false" && slices.Contains(flags, flag)
+	}))
+}
 
 // contextNames 是 contextFlags 登記的參數。
 var contextNames = []string{"ai", "account", "project", "environment", "conversation"}
@@ -84,7 +92,7 @@ func keeperFailure(err error) error {
 	return err
 }
 
-// syncLibrary 處理開始與重要變更，尚未使用版本管理時不建立。
+// syncLibrary 處理讀取前的取得與重要變更，尚未使用版本管理時不建立。讀取不提交也不推送。
 func syncLibrary(runtimeRoot string, c memory.Context, event memory.SyncEvent) (*memory.SyncResult, error) {
 	dataRoot, err := memory.ConnectedDataRoot(runtimeRoot)
 	if err != nil || !memory.HasRepository(dataRoot) {
@@ -94,6 +102,7 @@ func syncLibrary(runtimeRoot string, c memory.Context, event memory.SyncEvent) (
 	if err != nil {
 		return nil, err
 	}
+	r.ReceiveOnly = event == memory.SyncStart
 	return memory.SyncLibrary(context.Background(), r)
 }
 
@@ -129,8 +138,10 @@ func syncChange(args []string, stdout io.Writer) {
 		fmt.Fprintf(stdout, "同步：遠端尚未同步（%s），本機內容仍保留\n", result.Failure.Kind)
 	case len(result.Held) > 0 || result.Conflicts > 0:
 		fmt.Fprintln(stdout, "同步：有未納入或待確認的內容，執行 munin memory-sync 查看")
-	case result.Remote == memory.RemoteSynced:
+	case result.Pushed && result.Committed:
 		fmt.Fprintln(stdout, "同步：本機 Git 已提交，遠端已同步")
+	case result.Pushed:
+		fmt.Fprintln(stdout, "同步：先前尚未送出的內容已同步到遠端")
 	}
 }
 
@@ -204,6 +215,8 @@ func printSyncResult(w io.Writer, r *memory.SyncResult) int {
 		fmt.Fprintf(w, "本機 Git：未執行，%s\n", r.Skipped)
 	case r.Committed:
 		fmt.Fprintln(w, "本機 Git：已提交")
+	case r.Received:
+		fmt.Fprintln(w, "本機 Git：已取得其他設備的變更，這台沒有新的提交")
 	case r.Checked:
 		fmt.Fprintln(w, "本機 Git：無變化，沒有提交")
 	default:
