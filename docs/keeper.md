@@ -54,6 +54,7 @@
 | `.munin/keeper/state.json` | 最近喚醒時間與各工作的結果 |
 | `.munin/logs/keeper.jsonl` | 執行紀錄，欄位為 `time`、`source`、`event`、`result`、`error`。`error` 只有類別。保留 180 天，上限 256 KB |
 | `agents-memory/keeper.json` | `manager`，管理電腦的 `id`。放在記憶庫才能讓所有設備認定同一台，不含電腦名稱或路徑 |
+| `agents-memory/keeper-devices/<設備識別>.json` | 該設備啟用 Keeper 時的頻率、自訂間隔、工作與 AI，供換機時接回。不含排程方式、工作區與路徑。啟用時建立，停用時移除。當時無法更新時，由下次喚醒、`keeper-status` 或環境備份補做 |
 
 結果為 `idle`（無待辦）、`done`、`pending`（待決）、`needs-ai`、`failed`。
 
@@ -61,6 +62,8 @@
 
 - 設定入口使用 `cmd/munin` 的 `newKeeper` 取得 `*keeper.Keeper`，以 `Settings`、`Apply`、`Status`、`SetManager` 查詢及調整。`Apply` 可重複執行，`Enabled` 決定啟用或停用。更換 AI 也是修改 `Agent` 後再 `Apply`。
 - `SetManager` 會取代原管理電腦，呼叫前先取得使用者確認。`keeper.json` 有同步衝突時會拒絕，需先處理該檔案。
+- `SyncRecord` 在 `Apply` 的鎖內重讀設定，再補寫或移除啟用紀錄。其他模組不可直接寫入 `keeper-devices/`，以免把舊狀態寫回。
+- `EnabledElsewhere` 讀取記憶庫中的啟用紀錄，沒有時為 nil。多台時優先採用管理電腦的設定。
 - `Outcome.Decisions` 是該工作目前未決的總數，包含先前的事項。使用者決定後以 `Finish` 或 `munin keeper-done --decisions <剩餘數量>` 更新，不影響下次到期時間。
 - `Run` 的錯誤只含工作名稱與類別，因為排程平台可能保存輸出。
 - 執行模組在 `cmd/munin` 的 `init()` 將 `keeper.Job` 登記到 `keeperJobs`。錯誤以 `keeper.Failure` 標明類別：`offline`、`auth`、`storage`、`timeout`。

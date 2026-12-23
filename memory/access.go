@@ -2,6 +2,7 @@ package memory
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -89,12 +90,21 @@ type Access struct {
 
 // OpenAccess 依目前設定核對存取情境。
 func OpenAccess(runtimeRoot string, c Context) (*Access, error) {
-	settings, err := ReadAccessSettings(runtimeRoot)
+	config, err := readConfig(runtimeRoot)
 	if err != nil {
 		return nil, err
 	}
-	dataRoot, err := ConnectedDataRoot(runtimeRoot)
+	return openAccess(runtimeRoot, config, c)
+}
+
+// openAccess 的授權與記憶庫位置取自同一份 config，不會混用前後兩個版本。
+func openAccess(runtimeRoot string, config map[string]json.RawMessage, c Context) (*Access, error) {
+	settings, err := decodeAccessSettings(config)
 	if err != nil {
+		return nil, err
+	}
+	var dataRoot string
+	if err := decodeKey(config, keyDataRoot, &dataRoot); err != nil {
 		return nil, err
 	}
 	a := &Access{context: c, settings: settings, runtimeRoot: runtimeRoot, dataRoot: dataRoot}

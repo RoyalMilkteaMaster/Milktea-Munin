@@ -1,6 +1,7 @@
 package keeper
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 
 	"milktea-munin/memory"
 )
@@ -23,6 +25,8 @@ type Device struct {
 const (
 	deviceFile  = "device.json"
 	managerFile = "keeper.json"
+	applyLock   = "apply.lock"
+	enabledDir  = "keeper-devices" // 各設備自己的啟用紀錄，分檔才不會產生同步衝突
 )
 
 var deviceIDPattern = regexp.MustCompile(`^d-[0-9a-f]{16}$`)
@@ -103,6 +107,90 @@ func (k *Keeper) SetManager() error {
 		return err
 	}
 	return memory.WriteFileAtomic(filepath.Join(dataRoot, managerFile), []byte("{\"manager\": \""+device.ID+"\"}\n"))
+}
+
+// SyncRecord 依目前設定補寫或移除記憶庫中的啟用紀錄，用於當時未能更新的情況，例如記憶庫離線。
+// 必須持有 Apply 的鎖並在鎖內重讀設定，否則停用前開始的喚醒會寫回舊狀態。
+func (k *Keeper) SyncRecord() error {
+	device, err := readDevice(filepath.Join(k.RuntimeRoot, deviceFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil // 從未使用 Keeper
+	}
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Join(k.RuntimeRoot, stateDir), 0o700); err != nil {
+		return err
+	}
+	unlock, err := memory.TryLock(k.statePath(applyLock))
+	if errors.Is(err, memory.ErrLocked) {
+		return nil // 另一個程序正在套用設定，會自行更新紀錄
+	}
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	settings, err := k.Settings()
+	if err != nil {
+		return err
+	}
+	return k.recordEnabled(device.ID, settings)
+}
+
+// recordEnabled 在記憶庫記下這台設備啟用 Keeper 時可攜的設定，停用時移除，供換機時判斷是否接回。
+// 內容相同時不寫入。尚未接入記憶庫時沒有可攜的位置，接入後由 SyncRecord 補上。
+// 呼叫端須持有 Apply 的鎖，s 須為目前設定。
+func (k *Keeper) recordEnabled(id string, s Settings) error {
+	dataRoot, err := memory.ConnectedDataRoot(k.RuntimeRoot)
+	if err != nil || dataRoot == "" {
+		return err
+	}
+	// 記憶庫不存在時（例如尚未掛載）必須失敗，不可另建一份，也不可當成紀錄已移除。
+	if _, err := os.Stat(dataRoot); err != nil {
+		return err
+	}
+	path := filepath.Join(dataRoot, enabledDir, id+".json")
+	if !s.Enabled {
+		if err := os.Remove(path); !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	s.Scheduler, s.Workspace, s.AgentPath = "", "", "" // 只適用這台電腦
+	data, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	if current, err := os.ReadFile(path); err == nil && bytes.Equal(current, data) {
+		return nil
+	}
+	if err := os.Mkdir(filepath.Dir(path), 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return memory.WriteFileAtomic(path, data)
+}
+
+// EnabledElsewhere 回傳記憶庫中已啟用 Keeper 的設備所用的設定，沒有時為 nil。多台時優先採用管理電腦。
+func EnabledElsewhere(dataRoot string) (*Settings, error) {
+	paths, err := filepath.Glob(filepath.Join(dataRoot, enabledDir, "d-*.json"))
+	if err != nil || len(paths) == 0 {
+		return nil, err
+	}
+	path := paths[0]
+	if id, err := manager(dataRoot); err == nil && slices.Contains(paths, filepath.Join(dataRoot, enabledDir, id+".json")) {
+		path = filepath.Join(dataRoot, enabledDir, id+".json")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var s Settings
+	if err := json.Unmarshal(data, &s); err != nil {
+		return nil, fmt.Errorf("%s 無效，可能有未處理的同步衝突", path)
+	}
+	s.Scheduler, s.Workspace, s.AgentPath = "", "", ""
+	return &s, s.validate()
 }
 
 // library 回傳記憶庫位置，以及是否已啟用 Memory。

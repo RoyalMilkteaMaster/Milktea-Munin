@@ -98,6 +98,21 @@ func connect(runtimeRoot, dataRoot string) error {
 	})
 }
 
+// LocateDataRoot 依 Init 的歸屬規則決定記憶庫位置，不變更任何資料。
+func LocateDataRoot(o InitOptions) (string, error) {
+	root, _, err := chooseDataRoot(o)
+	return root, err
+}
+
+// AttachDataRoot 記錄記憶庫位置，不啟用 Memory，也不建立記憶根文件。
+func AttachDataRoot(runtimeRoot, dataRoot string) error {
+	return UpdateConfig(runtimeRoot, func(config map[string]json.RawMessage) error {
+		location, err := json.Marshal(dataRoot)
+		config[keyDataRoot] = location
+		return err
+	})
+}
+
 // WriteFileAtomic 先寫暫存檔再更名，中斷時保留原檔案。
 func WriteFileAtomic(path string, data []byte) error {
 	temp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")

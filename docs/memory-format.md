@@ -8,7 +8,8 @@
 |---|---|
 | Runtime Root | 預設為家目錄下的 `.munin/`，可用環境變數 `MUNIN_RUNTIME_ROOT` 指定完整路徑 |
 | Data Root | 記在 `.munin/config.json` 的 `data_root`，必須是完整路徑。首次使用預設為家目錄下的 `agents-memory/`，程式以 `memory.ConnectedDataRoot` 取得 |
-| `config.json` | 各模組共用的 JSON 物件，各用自己的鍵，改寫時保留不認得的鍵。`memory_enabled` 表示已啟用 Memory，`keeper` 見 [Keeper](keeper.md)。改寫一律經過 `memory.UpdateConfig`，它會取得跨程序鎖 |
+| `config.json` | 各模組共用的 JSON 物件，各用自己的鍵，改寫時保留不認得的鍵。`memory_enabled` 表示已啟用 Memory，`keeper` 見 [Keeper](keeper.md)，`environment` 見[可攜需求格式](environment-format.md)。只有 `data_root` 時，表示其他功能使用同一位置，Memory 尚未啟用。改寫一律經過 `memory.UpdateConfig`，它會取得跨程序鎖 |
+| 可攜工作環境需求 | Data Root 的 `environment/`，格式見[可攜需求格式](environment-format.md) |
 
 初始化只建立 `MEMORY.md`、`USER.md`、`PREFERENCES.md`、`RULES.md` 與排除 `/private/` 的 `.gitignore`。其他分類在有內容時才建立。檔案為 UTF-8，須容許使用者手動編輯及 CRLF 換行。
 
@@ -42,6 +43,8 @@
 - JSON 由 Go `encoding/json` 產生，會跳脫 `>`，內容不會提早結束註解。讀取時忽略不認得的欄位，改寫時保留。
 - 沒有註解的二級標題與其他文字是使用者手寫內容。讀取時可用，沒有穩定識別，任何模組都不得覆寫或刪除。
 - 本機限定由位置決定，放在 `private/` 下。
+
+供應給對話時一律經過 `memory.ReadMemory`，見 [memory-reading.md](memory-reading.md)。
 
 程式以 `memory.ParseDocument` 讀取、`memory.SaveEntry` 寫入條目。後者比對所見版本，不符時回傳 `ErrVersionChanged` 且不變更檔案。寫入在 Runtime Root 的 `library.lock` 跨程序鎖內進行。`private/` 本身及其下的路徑不可是連結，否則拒絕寫入。
 
