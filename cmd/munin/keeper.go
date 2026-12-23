@@ -18,7 +18,7 @@ var keeperJobs = map[string]keeper.Job{}
 func init() {
 	commands["keeper-run"] = command{"由排程喚醒，處理到期且有變動的維護工作", runKeeperRun}
 	commands["keeper-status"] = command{"查看 Keeper 的設定、排程與各項工作狀態", runKeeperStatus}
-	commands["keeper-done"] = command{"由 AI 回報待判斷的維護工作已完成", runKeeperDone}
+	commands["keeper-done"] = command{"回報待判斷或待決的維護工作已處理", runKeeperDone}
 }
 
 // newKeeper 組成使用系統排程的 Keeper，供設定入口與排程命令共用。
@@ -67,7 +67,7 @@ func runKeeperRun(args []string, stdout, stderr io.Writer) int {
 	}
 	report, err := k.Run(context.Background(), *scheduler)
 	if err != nil {
-		fmt.Fprintln(stderr, "部分維護工作未完成：", err)
+		fmt.Fprintf(stderr, "部分維護工作未完成（%v），請執行 munin keeper-status 查看\n", err)
 	}
 	if *scheduler == "orca" {
 		if len(report.NeedsAI) > 0 {
@@ -83,11 +83,11 @@ func runKeeperRun(args []string, stdout, stderr io.Writer) int {
 
 func runKeeperDone(args []string, stdout, stderr io.Writer) int {
 	flags, runtimeRoot := keeperFlags("keeper-done", stderr)
-	decisions := flags.Int("decisions", 0, "需要使用者決定的數量")
+	decisions := flags.Int("decisions", keeper.KeepDecisions, "目前仍未決的總數，省略時沿用先前的數量")
 	if err := flags.Parse(args); err != nil {
 		return exitUsage
 	}
-	if flags.NArg() != 1 || *decisions < 0 {
+	if flags.NArg() != 1 || *decisions < keeper.KeepDecisions {
 		fmt.Fprintln(stderr, "用法：munin keeper-done [--decisions <數量>] <工作名稱>")
 		return exitUsage
 	}

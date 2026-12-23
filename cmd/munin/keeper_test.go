@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"milktea-munin/keeper"
@@ -36,6 +38,7 @@ func TestKeeperCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
+	t.Setenv("ORCA_CLI_COMMAND", "")
 	runtimeRoot := filepath.Join(home, "另一個 runtime")
 	root := []string{"--runtime-root", runtimeRoot}
 	wake := append([]string{"keeper-run", "--scheduler", "orca"}, root...)
@@ -82,5 +85,26 @@ func TestKeeperCommands(t *testing.T) {
 	keeperCommand(t, exitFailed, append(done, "tool-inventory")...)
 	if entries, _ := os.ReadDir(home); len(entries) != 1 {
 		t.Errorf("家目錄出現預期外的項目：%v", entries)
+	}
+}
+
+// B1：無人值守的輸出可能被 journal 或排程平台保存，只能有工作名稱與錯誤類別。
+func TestKeeperRunOutputHidesDetails(t *testing.T) {
+	runtimeRoot := filepath.Join(newUser(t), "synthetic-runtime")
+	failure := errors.New("/home/synthetic/token-123")
+	keeperJobs["tool-inventory"] = keeper.Job{Check: func(context.Context) (bool, error) {
+		return false, &keeper.Failure{Kind: "auth", Err: failure}
+	}}
+	t.Cleanup(func() { delete(keeperJobs, "tool-inventory") })
+	write(t, filepath.Join(runtimeRoot, "config.json"), `{"keeper":{"enabled":true,"scheduler":"crontab","frequency":"balanced"}}`)
+	wake := []string{"keeper-run", "--scheduler", "crontab", "--runtime-root", runtimeRoot}
+	out := keeperCommand(t, exitFailed, wake...)
+	wantContains(t, out, "tool-inventory", "auth")
+	write(t, filepath.Join(runtimeRoot, "keeper", "state.json"), "損壞")
+	out += keeperCommand(t, exitFailed, wake...)
+	write(t, filepath.Join(runtimeRoot, "config.json"), "損壞")
+	out += keeperCommand(t, exitFailed, wake...)
+	if strings.Contains(out, "synthetic") || strings.Contains(out, "token") {
+		t.Errorf("輸出含錯誤原文或路徑：\n%s", out)
 	}
 }

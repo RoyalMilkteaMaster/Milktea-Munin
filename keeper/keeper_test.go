@@ -226,7 +226,7 @@ func (c *computer) useAI(script string) {
 
 func (c *computer) aiCallCount() int {
 	data, _ := os.ReadFile(c.aiCalls)
-	return strings.Count(string(data), "keeper-status")
+	return strings.Count(string(data), "\n")
 }
 
 func (c *computer) logFile() string {
@@ -626,5 +626,158 @@ func TestClockMovedBackDoesNotBlockWork(t *testing.T) {
 	c.now = start
 	if _, checked := c.wake(); len(checked) != 1 {
 		t.Error("時鐘調回後工作被擋住")
+	}
+}
+
+// A-2：未決事項在使用者決定前一直保留，不因沒有新增量或失敗而消失，也不重複通知。
+func TestUndecidedItemsStayUntilDecided(t *testing.T) {
+	c := newComputer(t)
+	c.apply(Settings{Enabled: true, Tasks: []string{"tool-inventory"}})
+	want := func(when, result string, decisions int) {
+		t.Helper()
+		if got := c.task("tool-inventory"); got.Result != result || got.Decisions != decisions {
+			t.Errorf("%s：%s %d，預期 %s %d", when, got.Result, got.Decisions, result, decisions)
+		}
+	}
+	c.changed["tool-inventory"], c.outcome = true, Outcome{Decisions: 3}
+	c.wake()
+	want("首次", Pending, 3)
+	log := c.logFile()
+
+	c.changed["tool-inventory"] = false
+	c.now = c.now.AddDate(0, 1, 0)
+	c.wake()
+	want("一個月後沒有增量", Pending, 3)
+	if len(c.notices) != 1 || c.logFile() != log {
+		t.Errorf("沒有增量卻再次通知或記錄：%d 次\n%s", len(c.notices), c.logFile())
+	}
+
+	c.now, c.fail = c.now.AddDate(0, 1, 0), errors.New("合成失敗")
+	c.Run(context.Background(), "orca")
+	want("失敗", Failed, 3)
+	c.fail = nil
+	c.wake()
+	want("失敗後恢復", Pending, 3)
+
+	c.now = c.now.AddDate(0, 1, 0)
+	c.changed["tool-inventory"], c.outcome = true, Outcome{NeedsAI: true}
+	c.wake()
+	want("交給 AI", NeedsAI, 3)
+	must(t, c.Finish("tool-inventory", KeepDecisions))
+	want("AI 未說明數量", Pending, 3)
+
+	due := c.task("tool-inventory").Due
+	c.now = c.now.Add(time.Hour)
+	must(t, c.Finish("tool-inventory", 1))
+	want("決定其中兩項", Pending, 1)
+	must(t, c.Finish("tool-inventory", 0))
+	want("全部決定", Done, 0)
+	if got := c.task("tool-inventory").Due; !got.Equal(due) {
+		t.Errorf("使用者決定不應延後下次檢查：%v → %v", due, got)
+	}
+}
+
+// B2：指定結果有未解決的衝突時不得覆寫，雙方內容都要留給使用者處理。
+func TestSetManagerKeepsUnresolvedConflict(t *testing.T) {
+	c := newComputer(t)
+	library := t.TempDir()
+	c.connect(library, false)
+	path := filepath.Join(library, "keeper.json")
+	conflict := "<<<<<<< HEAD\n{\"manager\": \"d-1111111111111111\"}\n=======\n{\"manager\": \"d-2222222222222222\"}\n>>>>>>> other\n"
+	must(t, os.WriteFile(path, []byte(conflict), 0o600))
+	if c.SetManager() == nil {
+		t.Error("有衝突時應回報錯誤")
+	}
+	if data, _ := os.ReadFile(path); string(data) != conflict {
+		t.Errorf("衝突內容被覆寫：%s", data)
+	}
+	must(t, os.WriteFile(path, []byte("{\"manager\": \"d-1111111111111111\"}\n"), 0o600))
+	must(t, c.SetManager())
+}
+
+// B3：設定存不進去時，排程回到與原設定一致的狀態。
+func TestSaveFailureRestoresSchedule(t *testing.T) {
+	block := func(c *computer) {
+		lock := filepath.Join(c.RuntimeRoot, "config.json.lock")
+		os.Remove(lock)
+		must(t, os.Mkdir(lock, 0o700))
+	}
+	c := newComputer(t)
+	c.useAI("")
+	c.apply(Settings{Enabled: true, Agent: "codex", Scheduler: "crontab"})
+	block(c)
+	for _, s := range []Settings{{Agent: "claude", Scheduler: "crontab"}, {Agent: "claude", Scheduler: "orca"}} {
+		s.Enabled = true
+		if _, err := c.Apply(s); err == nil {
+			t.Error("保存失敗應回報")
+		}
+		saved, err := c.Settings()
+		must(t, err)
+		if len(c.orca.entries) != 0 || len(c.os.entries) != 1 {
+			t.Fatalf("排程 ORCA %v、原生 %v", c.orca.entries, c.os.entries)
+		}
+		for _, entry := range c.os.entries {
+			if saved.Agent != "codex" || entry.Agent != saved.Agent {
+				t.Errorf("設定 %s，排程 %s", saved.Agent, entry.Agent)
+			}
+		}
+	}
+
+	c = newComputer(t)
+	block(c)
+	if _, err := c.Apply(Settings{Enabled: true}); err == nil || len(c.orca.entries) != 0 {
+		t.Errorf("首次啟用保存失敗後殘留排程：%v %v", err, c.orca.entries)
+	}
+}
+
+// B4：只使用 Requirement 時沒有啟用 Memory，可攜需求仍要經遠端補同步，記憶工作不執行。
+func TestGitSyncServesRequirementOnly(t *testing.T) {
+	c := newComputer(t)
+	c.connect(t.TempDir(), true)
+	must(t, memory.UpdateConfig(c.RuntimeRoot, func(config map[string]json.RawMessage) error {
+		delete(config, "memory_enabled")
+		return nil
+	}))
+	c.apply(Settings{Enabled: true})
+	_, checked := c.wake()
+	wantTasks(t, "只用 Requirement", checked, slices.Concat(syncTasks, localTidy))
+}
+
+// A-1：AI 在唯讀環境也能查詢待辦，回報所需的權限由啟動參數明確給定。
+func TestAgentCanReadAndReport(t *testing.T) {
+	c := newComputer(t)
+	c.useAI("")
+	c.changed["tool-inventory"], c.outcome = true, Outcome{NeedsAI: true}
+	for agent, want := range map[string]string{
+		"codex":  "exec --skip-git-repo-check --sandbox workspace-write ",
+		"claude": "--allowedTools Bash(/opt/munin/munin keeper-status --runtime-root " + c.RuntimeRoot + ") Bash(/opt/munin/munin keeper-done --runtime-root " + c.RuntimeRoot + " *)",
+	} {
+		c.apply(Settings{Enabled: true, Agent: agent, Scheduler: "crontab", Tasks: []string{"tool-inventory"}})
+		c.now = c.now.AddDate(0, 1, 0)
+		c.wake()
+		if calls, _ := os.ReadFile(c.aiCalls); !strings.Contains(string(calls), want) {
+			t.Errorf("%s 缺少 %q：%s", agent, want, calls)
+		}
+	}
+	if status, err := c.Status(); err != nil || !strings.Contains(strings.Join(status.Gaps, ""), "尚未回報") {
+		t.Errorf("AI 沒有回報應列為缺口：%v %v", status, err)
+	}
+
+	var paths []string
+	must(t, filepath.WalkDir(c.RuntimeRoot, func(path string, _ os.DirEntry, err error) error {
+		paths = append(paths, path)
+		return err
+	}))
+	slices.Reverse(paths) // 先改內層
+	for _, path := range paths {
+		must(t, os.Chmod(path, 0o500))
+	}
+	t.Cleanup(func() {
+		for _, path := range paths {
+			os.Chmod(path, 0o700)
+		}
+	})
+	if _, err := c.Status(); err != nil {
+		t.Errorf("唯讀環境無法查詢：%v", err)
 	}
 }

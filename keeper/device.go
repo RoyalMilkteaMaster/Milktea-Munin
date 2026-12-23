@@ -30,30 +30,39 @@ var deviceIDPattern = regexp.MustCompile(`^d-[0-9a-f]{16}$`)
 // LocalDevice 讀取設備識別，尚未建立時產生。
 func LocalDevice(runtimeRoot string) (Device, error) {
 	path := filepath.Join(runtimeRoot, deviceFile)
+	// 已建立時不取鎖，唯讀環境中的 AI 也能查詢狀態。
+	if device, err := readDevice(path); !errors.Is(err, fs.ErrNotExist) {
+		return device, err
+	}
 	unlock, err := memory.Lock(path + ".lock")
 	if err != nil {
 		return Device{}, err
 	}
 	defer unlock()
-	var device Device
-	data, err := os.ReadFile(path)
-	if err == nil {
-		if err := json.Unmarshal(data, &device); err != nil || !deviceIDPattern.MatchString(device.ID) {
-			return Device{}, fmt.Errorf("設備識別 %s 無效，未變更", path)
-		}
-		return device, nil
-	}
+	device, err := readDevice(path) // 等待期間可能已由另一個程序建立
 	if !errors.Is(err, fs.ErrNotExist) {
-		return Device{}, err
+		return device, err
 	}
 	random := make([]byte, 8)
 	rand.Read(random)
 	device.ID = "d-" + hex.EncodeToString(random)
 	device.Name, _ = os.Hostname()
-	if data, err = json.MarshalIndent(device, "", "  "); err != nil {
+	data, err := json.MarshalIndent(device, "", "  ")
+	if err != nil {
 		return Device{}, err
 	}
 	return device, memory.WriteFileAtomic(path, append(data, '\n'))
+}
+
+func readDevice(path string) (device Device, err error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Device{}, err
+	}
+	if err := json.Unmarshal(data, &device); err != nil || !deviceIDPattern.MatchString(device.ID) {
+		return Device{}, fmt.Errorf("設備識別 %s 無效，未變更", path)
+	}
+	return device, nil
 }
 
 // manager 回傳記憶庫指定的管理電腦識別，尚未指定時為空字串。
@@ -89,8 +98,9 @@ func (k *Keeper) SetManager() error {
 	if err != nil {
 		return err
 	}
-	if current, err := manager(dataRoot); err == nil && current == device.ID {
-		return nil
+	// 讀不懂時可能是同步衝突，不覆寫，由使用者先處理該檔案。
+	if current, err := manager(dataRoot); err != nil || current == device.ID {
+		return err
 	}
 	return memory.WriteFileAtomic(filepath.Join(dataRoot, managerFile), []byte("{\"manager\": \""+device.ID+"\"}\n"))
 }

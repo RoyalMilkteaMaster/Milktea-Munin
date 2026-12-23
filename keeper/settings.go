@@ -130,6 +130,9 @@ func (k *Keeper) Apply(s Settings) (warnings []string, err error) {
 		config[configKey], err = json.Marshal(s)
 		return err
 	}); err != nil {
+		if s.Enabled {
+			err = errors.Join(err, k.restore(device, previous, s.Scheduler))
+		}
 		return nil, err
 	}
 	// 先存設定再移除排程項目。移除失敗時，殘留項目喚醒後會因設定不符而直接結束。
@@ -142,6 +145,23 @@ func (k *Keeper) Apply(s Settings) (warnings []string, err error) {
 		}
 	}
 	return warnings, nil
+}
+
+// restore 在設定未能保存時，讓 changed 排程回到原設定的狀態。
+func (k *Keeper) restore(device Device, previous Settings, changed string) error {
+	for _, s := range k.Schedulers {
+		if s.Name() != changed {
+			continue
+		}
+		restore := func() error { return s.Remove(device.ID) }
+		if previous.Enabled && previous.Scheduler == changed {
+			restore = func() error { return s.Install(k.entry(device, previous)(changed)) }
+		}
+		if err := restore(); err != nil {
+			return fmt.Errorf("%s 的排程項目也未能還原，請重新套用設定：%w", changed, err)
+		}
+	}
+	return nil
 }
 
 // choose 使用指定的排程方式，未指定時依序選擇第一個可用的。
@@ -174,12 +194,14 @@ func (k *Keeper) entry(device Device, s Settings) func(scheduler string) Entry {
 	}
 }
 
+// command 是 AI 要執行的完整命令，權限規則與指示必須使用相同文字。
+func (k *Keeper) command(name string) string {
+	return quoteCommand(runtime.GOOS, []string{k.Program, name, "--runtime-root", k.RuntimeRoot})
+}
+
 // prompt 是交給 AI 的固定指示，工作內容由 keeper-status 提供，不寫進排程項目。
 func (k *Keeper) prompt() string {
-	command := func(name string) string {
-		return quoteCommand(runtime.GOOS, []string{k.Program, name, "--runtime-root", k.RuntimeRoot})
-	}
-	return "這是 Munin Keeper 的排程喚醒。執行 `" + command("keeper-status") + "`，只處理標示為「" + resultText[NeedsAI] +
-		"」的工作。沒有這類工作就直接結束，不寫入記憶也不通知。不安裝或移除任何工具。每完成一項就執行 `" + command("keeper-done") +
-		" <工作名稱>`，需要使用者決定時加上 `--decisions <數量>`，最後把待決事項合併成一次說明。"
+	return "這是 Munin Keeper 的排程喚醒。執行 `" + k.command("keeper-status") + "`，只處理標示為「" + resultText[NeedsAI] +
+		"」的工作。沒有這類工作就直接結束，不寫入記憶也不通知。不安裝或移除任何工具。每完成一項就執行 `" + k.command("keeper-done") +
+		" <工作名稱>`。需要使用者決定時，在工作名稱前加上 `--decisions <數量>`，數量是目前仍未決的總數，包含先前的事項，最後把待決事項合併成一次說明。"
 }

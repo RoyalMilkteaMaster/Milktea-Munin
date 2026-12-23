@@ -94,7 +94,12 @@ func (orca) run(args ...string) (string, error) {
 	if program == "" {
 		program = "orca"
 		if runtime.GOOS == "linux" {
-			program = "orca-ide" // Linux 的 orca 通常是 GNOME 螢幕閱讀器
+			program = "orca-ide" // Linux 的 PATH 中，orca 通常是 GNOME 螢幕閱讀器
+			if home, err := os.UserHomeDir(); err == nil {
+				if _, err := exec.LookPath(program); err != nil {
+					program = filepath.Join(home, ".orca", "cli", "bin", "orca") // WSL 的安裝位置
+				}
+			}
 		}
 	}
 	return output("", program, append([]string{"automations"}, args...)...)
@@ -118,6 +123,9 @@ func (o orca) find(id string) ([]string, error) {
 	}
 	var ids []string
 	for _, a := range *reply.Result.Automations {
+		if a.ID == "" || a.Name == "" {
+			return nil, errors.New("ORCA 的自動化清單缺少識別或名稱，無法確認是否已登記")
+		}
 		if a.Name == entryTitle(id) {
 			ids = append(ids, a.ID)
 		}

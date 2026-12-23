@@ -203,9 +203,30 @@ func TestOrcaAutomation(t *testing.T) {
 	}
 
 	// 看不懂清單時不得建立，否則可能重複。
-	must(t, os.WriteFile(filepath.Join(dir, "list"), []byte(`{"ok":true}`), 0o600))
-	if (orca{}).Install(entry) == nil || len(calls("create")) != 1 {
-		t.Error("無法確認現況時仍建立自動化")
+	for _, list := range []string{
+		`{"ok":true}`,
+		`{"ok":true,"result":{"automations":[{"id":"a1","title":"Munin Keeper ` + testID + `"}]}}`,
+		`{"ok":true,"result":{"automations":[{"name":"Munin Keeper ` + testID + `"}]}}`,
+	} {
+		must(t, os.WriteFile(filepath.Join(dir, "list"), []byte(list), 0o600))
+		if (orca{}).Install(entry) == nil || len(calls("create")) != 1 {
+			t.Errorf("無法確認現況時仍建立自動化：%s", list)
+		}
+	}
+}
+
+// 不在 ORCA 終端機中執行時，沒有環境變數也不在 PATH，改用 ORCA 自己的安裝位置。
+func TestOrcaInstalledInHome(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux 與 WSL 的安裝位置")
+	}
+	dir := fakePrograms(t, map[string]string{"orca": "echo reader > \"$D/reader\""})
+	home := filepath.Join(dir, ".orca", "cli", "bin")
+	must(t, os.MkdirAll(home, 0o700))
+	must(t, os.WriteFile(filepath.Join(home, "orca"), []byte("#!/bin/sh\nD='"+dir+"'\n"+fakeOrca), 0o700))
+	must(t, orca{}.Available(Entry{ID: testID, Agent: "codex", Workspace: "active"}))
+	if _, err := os.Stat(filepath.Join(dir, "reader")); err == nil {
+		t.Error("執行了 PATH 中的 orca，可能是螢幕閱讀器")
 	}
 }
 
