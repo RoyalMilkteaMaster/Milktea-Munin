@@ -80,6 +80,7 @@ type ImportRequest struct {
 	AI          string
 	ImportRange
 	DryRun bool // 只檢查有沒有增量，不寫入任何檔案
+	Locate bool // 只列出所有疑似含憑證而沒有提供的位置，含已處理的項目，不寫入任何檔案
 }
 
 func (r ImportRequest) filtered() bool {
@@ -94,8 +95,9 @@ type Candidate struct {
 	Project string // 空字串表示不明，None 表示未登記
 	Date    string
 	Text    string
-	Hidden  bool // 有疑似憑證的部分未提供
-	More    bool // 對話還有後續內容，處理後再次匯入時提供
+	Hidden  bool     // 有疑似憑證的部分未提供
+	At      []string // 有未提供的部分時，各來源的原處
+	More    bool     // 對話還有後續內容，處理後再次匯入時提供
 	Chat    bool
 	Related []StoredEntry // 先前由同一來源匯入，或文字相近的既有內容
 }
@@ -108,10 +110,13 @@ type ImportReport struct {
 	Own        int // Munin 自己的輸出
 	Withheld   int // 全部內容疑似含憑證
 	Restricted int // 授權不允許或來自隨拋聊天
+	Hidden     int // 疑似含憑證而沒有提供的位置，不論是否處理過
 	Pending    int // 記憶庫中待使用者確認的項目
 	Changed    bool
 	Sources    []string // 這次讀取的來源
 	Gaps       []string
+
+	HiddenParts []HiddenPart // 這次讀取的部分。沒有改變而不重讀的對話只計入 Hidden
 }
 
 // importScan 是一次讀取來源的共同狀態。讀取期間不持有鎖，寫入前以新的授權與紀錄重新核對。
@@ -129,9 +134,14 @@ type importScan struct {
 	special  []string          // 另有設定的專案
 	projects map[string]string // 目錄所屬的專案
 	accounts map[string]string // 來源所屬的帳號
+	key      []byte
+	keyFresh bool // 金鑰尚未保存
+	keyUsed  bool
 
 	report  *ImportReport
 	seen    map[string]bool
+	located map[string]bool // 已列出遮蔽位置的檔案
+	skipped map[string]bool // 沒有改變而不重讀的對話
 	changes map[string]importedItem
 	groups  map[string]int
 	newest  map[string]chatCopy // 各對話最新的一份，同一個對話可能由多個來源提供
@@ -180,7 +190,7 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 		r.Context.Project = identify(r.RuntimeRoot, r.Context.Dir)
 	}
 	s := &importScan{ImportRequest: r, dataRoot: dataRoot, report: &ImportReport{}, projects: map[string]string{}, accounts: map[string]string{},
-		seen: map[string]bool{}, changes: map[string]importedItem{}, groups: map[string]int{}, newest: map[string]chatCopy{}}
+		seen: map[string]bool{}, located: map[string]bool{}, skipped: map[string]bool{}, changes: map[string]importedItem{}, groups: map[string]int{}, newest: map[string]chatCopy{}}
 	if s.access, err = OpenAccess(r.RuntimeRoot, r.Context); err != nil {
 		return nil, err
 	}
@@ -191,6 +201,9 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 		return nil, err
 	}
 	if s.record, err = loadImportRecord(r.RuntimeRoot); err != nil {
+		return nil, err
+	}
+	if s.key, s.keyFresh, err = loadImportKey(r.RuntimeRoot); err != nil {
 		return nil, err
 	}
 	if s.entries, _, err = loadEntries(dataRoot); err != nil {
@@ -213,7 +226,8 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 		return nil, err
 	}
 	s.special = slices.Sorted(maps.Keys(projects))
-	s.settings = shortHash(string(config[keyPreferences]), string(shared[keyPreferences]), string(shared[keyProjectPreferences]), string(config[keyProjectLocations]))
+	s.settings = shortHash(string(config[keyPreferences]), string(shared[keyPreferences]), string(shared[keyProjectPreferences]), string(config[keyProjectLocations]),
+		string(config[keyAccessLimits]), string(config[keyEphemeralAccess]), string(config[keyEphemeralDirs]))
 	s.guard = importGuard(config, shared)
 	return s, nil
 }
@@ -291,6 +305,12 @@ func Import(r ImportRequest) (*ImportReport, error) {
 			return nil, err
 		}
 	}
+	for id := range s.skipped {
+		if _, read := s.newest[id]; !read && !s.record[id].Excluded {
+			s.report.Hidden += s.record[id].Hidden
+		}
+	}
+	s.report.Hidden += len(s.report.HiddenParts)
 	for _, e := range s.entries {
 		if e.Status == "pending" && s.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
 			s.report.Pending++
@@ -300,6 +320,13 @@ func Import(r ImportRequest) (*ImportReport, error) {
 	found.Changed = len(found.Candidates)+found.Indexed+found.Duplicates+found.Own+found.Withheld > 0
 	if r.DryRun {
 		return s.report, nil
+	}
+	if r.Locate {
+		release, err := s.hold()
+		if err == nil {
+			release()
+		}
+		return s.report, err
 	}
 	return s.report, s.commit()
 }
@@ -364,9 +391,16 @@ func (s *importScan) setting(key string, o origin) (string, error) {
 	return order[level], nil
 }
 
-// unchanged 判斷對話檔案與相關設定自上次處理後是否相同。
+// unchanged 判斷對話檔案與相關設定自上次處理後是否相同。需要遮蔽的位置，或依條件計算數量時仍須重讀。
 func (s *importScan) unchanged(src ImportSource) func(id, stamp string) bool {
-	return func(id, stamp string) bool { return s.record[id].Stamp == s.stamp(src, stamp) }
+	return func(id, stamp string) bool {
+		known := s.record[id]
+		if known.Stamp != s.stamp(src, stamp) || known.Hidden > 0 && (s.Locate || s.filtered()) {
+			return false
+		}
+		s.skipped[id] = true
+		return true
+	}
 }
 
 func (s *importScan) stamp(src ImportSource, stamp string) string {
@@ -382,7 +416,7 @@ func (s *importScan) read(src ImportSource, skip func(id, stamp string) bool, us
 		s.gap(name + "：不是可用的來源")
 		return nil
 	}
-	r := &sourceReader{source: src, tag: src.Format, roots: s.roots, own: own, skip: skip}
+	r := &sourceReader{source: src, tag: src.Format, roots: s.roots, own: own, skip: skip, mark: s.digest}
 	if f.chats {
 		r.tag = f.ai + chatTag
 	}
@@ -517,7 +551,8 @@ func (s *importScan) considerNote(src ImportSource, item sourceItem, o origin) e
 	if use, err := s.setting(keyMemorySources, o); err != nil || use == SourcesDaily {
 		return err
 	}
-	version := shortHash(item.text)
+	s.locate(src, item)
+	version := item.version()
 	known, recorded := s.record[item.id]
 	if seen := known.Seen; seen == version || !recorded && s.taken[item.id] == version {
 		return nil
@@ -534,7 +569,8 @@ func (s *importScan) considerNote(src ImportSource, item sourceItem, o origin) e
 		return nil
 	}
 	// 所在的標題與既有條目的標題都是情境，不同時由 AI 判斷是合併還是分開。
-	if slices.ContainsFunc(s.entries, func(e StoredEntry) bool {
+	// 有遮蔽時看不出情境，不能當成相同。
+	if item.mark == "" && slices.ContainsFunc(s.entries, func(e StoredEntry) bool {
 		return e.Kind != "history" && gist(e.Body) == gist(item.text) && gist(e.Title) == gist(item.place) && narrower(o.scope(), e.Scope)
 	}) {
 		s.changes[item.id] = known
@@ -542,14 +578,21 @@ func (s *importScan) considerNote(src ImportSource, item sourceItem, o origin) e
 		return nil
 	}
 	ref := item.id + "@" + version
-	key := gist(item.text) + "\n" + strings.Join(o.scope(), "\n")
+	var at []string
+	if strings.Contains(item.place+item.text, Hidden) {
+		at = []string{s.placeOf(src, item)}
+		if item.line > 0 {
+			at[0] += fmt.Sprintf(" 第 %d 行", item.line)
+		}
+	}
+	key := gist(item.text) + "\n" + strings.Join(append(o.scope(), item.mark), "\n")
 	if i, ok := s.groups[key]; ok && s.report.Candidates[i].Place == item.place {
-		s.report.Candidates[i].Refs = append(s.report.Candidates[i].Refs, ref)
+		s.report.Candidates[i].Refs, s.report.Candidates[i].At = append(s.report.Candidates[i].Refs, ref), append(s.report.Candidates[i].At, at...)
 		return nil
 	}
 	s.groups[key] = len(s.report.Candidates)
 	s.report.Candidates = append(s.report.Candidates, Candidate{Refs: []string{ref}, Source: src.Name(), Place: item.place, Project: o.project,
-		Date: day(item.time), Text: item.text, Hidden: strings.Contains(item.place+item.text, Hidden), Related: s.related(item.id, item.text)})
+		Date: day(item.time), Text: item.text, Hidden: at != nil, At: at, Related: s.related(item.id, item.text)})
 	return nil
 }
 
@@ -565,6 +608,11 @@ func (s *importScan) considerChat(c chatCopy) error {
 		known.Seen = s.taken[item.id]
 	}
 	old := item.end() < position(known.Indexed) // 較舊的副本，索引已涵蓋更新的內容
+	if !item.keeper {
+		if hidden := s.locate(src, item); !old {
+			known.Hidden = hidden
+		}
+	}
 	finish := func(all bool) {
 		if all && !old && item.stamp != "" {
 			known.Stamp = s.stamp(src, item.stamp)
@@ -664,7 +712,7 @@ func (m message) line() string {
 
 // safeTitle 在標題疑似含憑證時改為空字串。
 func safeTitle(title string) string {
-	if title = (&redactor{}).clean(title, title); strings.Contains(title, Hidden) {
+	if title, _ = (&redactor{}).clean(title, title); strings.Contains(title, Hidden) {
 		return ""
 	}
 	return title
@@ -743,7 +791,7 @@ type indexedChat struct {
 
 // commit 在記憶庫鎖內寫入索引與紀錄。等待期間授權可能已收緊，因此逐項重新核對。
 func (s *importScan) commit() error {
-	if len(s.changes)+len(s.chats) == 0 { // 沒有要寫入的內容，但即將提供讀到的內容
+	if len(s.changes)+len(s.chats) == 0 && !(s.keyFresh && s.keyUsed) { // 沒有要寫入的內容，但即將提供讀到的內容
 		release, err := s.hold()
 		if err == nil {
 			release()
@@ -760,6 +808,9 @@ func (s *importScan) commit() error {
 		return err
 	}
 	defer release()
+	if err := s.saveKey(); err != nil {
+		return err
+	}
 	if err := s.writeIndex(w); err != nil {
 		return err
 	}
@@ -1011,7 +1062,7 @@ func DecideImport(d ImportDecision) (*WriteResult, error) {
 func (i *imported) accept(src ImportSource, item sourceItem, o origin) error {
 	key, want, at := keyMemorySources, "", item.time
 	version := i.items[item.id]
-	current := !isChat(item.id) && shortHash(item.text) == version
+	current := !isChat(item.id) && item.version() == version
 	if isChat(item.id) {
 		key, want = keyHistoryImport, HistoryFull
 		for _, part := range parseSpans(version) {

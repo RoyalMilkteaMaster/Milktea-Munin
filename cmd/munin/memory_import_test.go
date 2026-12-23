@@ -1179,6 +1179,189 @@ func TestReferencesDoNotSpanWhatIsNoLongerAuthorized(t *testing.T) {
 	wantWaiting(t, 1)
 }
 
+// A5：標題或正文的一部分被遮蔽後，不同情境仍是不同項目。每次改動後只列出改動的那一項，並指出它在原處的位置。
+func TestHiddenPartsDoNotMergeDifferentContexts(t *testing.T) {
+	const intro = "# 用量\n- 留意 Token 用量\n\n說明一段\n\n"
+	section := func(n int) string { return fmt.Sprintf("# 專案 v%d\n- 縮排使用四格\n\n", n) }
+	item := func(n int) string { return fmt.Sprintf("- 專案 v%d\n  縮排使用四格\n", n) }
+	for name, c := range map[string]struct {
+		text func(int) string
+		line int // 第一項所在的行
+		step int
+	}{"標題": {section, 7, 3}, "正文": {item, 6, 2}} {
+		for change, versions := range map[string][]int{"加在後面": {1, 2, 3}, "加在前面": {3, 1, 2}, "加在中間": {1, 3, 2}, "改名": {1, 3}} {
+			t.Run(name+change, func(t *testing.T) {
+				f := newImport(t)
+				build := func(list ...int) string {
+					text := intro
+					for _, n := range list {
+						text += c.text(n)
+					}
+					return text
+				}
+				f.document(t, "n.md", "2026-01-02", build(1, 2))
+				out, items := wantWaiting(t, 2)
+				at := func(n int) string { return fmt.Sprintf("n.md 第 %d 行", c.line+n*c.step) }
+				wantContains(t, out, at(0), at(1))
+				wantLacks(t, out, "v1", "v2")
+				if name == "標題" {
+					wantContains(t, out, "所在的標題未顯示")
+				}
+				apply(t, exitOK, items[0], asPreference("global", "專案一縮排", "專案一使用四格縮排。")...)
+				_, items = wantWaiting(t, 1)
+				apply(t, exitOK, items[0], "--skip")
+				wantWaiting(t, 0)
+
+				f.document(t, "n.md", "2026-01-02", build(versions...))
+				out, items = wantWaiting(t, 1)
+				wantContains(t, out, at(slices.Index(versions, 3)))
+				wantLacks(t, out, "v3")
+				apply(t, exitOK, items[0], "--skip")
+				wantWaiting(t, 0)
+				for name, content := range snapshot(t, f.home) {
+					if !strings.HasPrefix(name, "docs/") {
+						wantLacks(t, content, "專案 v")
+					}
+				}
+			})
+		}
+	}
+	t.Run("整份為一項的記憶檔", func(t *testing.T) {
+		f := newImport(t)
+		root := f.path(".claude", "projects")
+		file := func(n int) {
+			write(t, filepath.Join(root, "x", "memory", "a.md"), "---\nname: a\n---\n"+intro+section(n))
+		}
+		file(1)
+		allow(t, "claude-memory", root)
+		_, items := wantWaiting(t, 1)
+		apply(t, exitOK, items[0], "--skip")
+		wantWaiting(t, 0)
+		file(2)
+		_, items = wantWaiting(t, 1)
+		apply(t, exitOK, items[0], "--skip")
+		wantWaiting(t, 0)
+	})
+	t.Run("既有條目的標題碰巧相同", func(t *testing.T) {
+		f := newImport(t)
+		remember(t, exitOK, preference("（疑似含憑證，未顯示）", "縮排使用四格", "--not-secret")...)
+		f.document(t, "n.md", "2026-01-02", intro+section(1))
+		wantWaiting(t, 1)
+	})
+}
+
+// A5：項目識別不能用來猜出被遮蔽的內容。相同內容在另一台電腦的識別不同。
+func TestIdentifiersOfHiddenContentCannotBeRecomputed(t *testing.T) {
+	const text = "# 用量\n- 留意 Token 用量\n\n說明一段\n\n# 專案 v1\n- 縮排使用四格\n"
+	f := newImport(t)
+	f.document(t, "n.md", "2026-01-02", text)
+	_, first := wantWaiting(t, 1)
+	_, again := wantWaiting(t, 1)
+	if first[0][0] != again[0][0] {
+		t.Error("同一台電腦的識別應維持相同")
+	}
+	key := f.path(".munin", "import-key")
+	if info, err := os.Stat(key); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("金鑰應只有本人可讀：%v %v", info, err)
+	}
+	if os.Remove(key) != nil {
+		t.Fatal("無法移除")
+	}
+	if _, other := wantWaiting(t, 1); other[0][0] == first[0][0] {
+		t.Error("換一組金鑰後識別應不同")
+	}
+	write(t, key, "損壞")
+	wantContains(t, munin(t, exitFailed, "memory-import"), "import-key")
+
+	// 兩個程序同時產生金鑰時，後到的不能提供以另一組金鑰計算的代號。
+	if os.Remove(key) != nil {
+		t.Fatal("無法移除")
+	}
+	unlock, err := memory.Lock(f.path(".munin", "library.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	done := make(chan int)
+	go func() { done <- run([]string{"memory-import"}, &out, &out) }()
+	time.Sleep(300 * time.Millisecond)
+	other := strings.Repeat("ab", 32) + "\n"
+	write(t, key, other)
+	unlock()
+	if code := <-done; code != exitFailed || readFile(t, key) != other {
+		t.Errorf("結束碼 %d，金鑰不應被覆寫：%s", code, out.String())
+	}
+	wantLacks(t, out.String(), "代號：")
+}
+
+// A6：使用者隨時能查到哪個來源的哪個位置沒有提供，以及原因，但看不到內容。
+func TestHiddenPlacesCanAlwaysBeFound(t *testing.T) {
+	f := newImport(t)
+	prefer(t, "history_import=full")
+	f.document(t, "m.md", "2026-01-02", "# 筆記\n- 控制 Token 用量\n- 使用繁體中文\n\n# 環境\n- Go 版本 1.27\n- 縮排使用兩格\n- 主機用 ghp_"+"abcdefghijklmnop\n")
+	f.document(t, "資料庫密碼 hunter2.md", "2026-01-02", "第一行\n第二行\n")
+	f.document(t, "plain.md", "2026-01-02", "沒有標示詞的 1.99\n")
+	root := f.path(".claude", "projects")
+	claudeChat(t, root, 1, f.a, said{"user", "2025-12-30", "密碼是什麼？"}, said{"assistant", "2026-01-02", "ExampleOnlyPass42"},
+		said{"user", "2026-01-03", "先寫測試"}, said{"user", "2026-01-03", "版本用 1.27"})
+	allow(t, "claude-sessions", root, "--since", "2026-01-01")
+	write(t, f.path("claude.json"), `[{"uuid":"c-1","name":"Token 用量討論","chat_messages":[
+		{"sender":"human","text":"縮短說明","created_at":"2026-01-02T12:00:00Z"},{"sender":"assistant","text":"好的","created_at":"2026-01-02T12:01:00Z"}]}]`)
+	allow(t, "claude-export", f.path("claude.json"))
+
+	const total = "疑似含憑證而未提供：9 處"
+	secrets := []string{"1.27", "abcdefghijklmnop", "hunter2", "第一行\n", "ExampleOnlyPass42", "縮短說明", "用量討論"}
+	check := func() {
+		t.Helper()
+		before := snapshot(t, f.home)
+		out := munin(t, exitOK, "memory-import", "--hidden")
+		wantContains(t, out, total,
+			f.path("docs", "m.md")+"\n  第 2 行，提到「Token」\n  第 3 行，在第 2 行提到「Token」之後\n  第 6 行，在第 2 行提到「Token」之後\n  第 8 行，符合憑證的固定格式\n",
+			f.path("docs")+"/（名稱未顯示）\n  第 1 至 2 行，檔名或說明提到「密碼」\n",
+			conversation(1)+".jsonl\n  第 2 行（2026-01-02，AI），授權範圍以外的訊息提到標示詞\n  第 4 行（2026-01-03，使用者），授權範圍以外的訊息提到標示詞\n",
+			"claude.json，對話 c-1\n  第 1 則（2026-01-02，使用者），對話的標題提到標示詞\n  第 2 則（2026-01-02，AI），對話的標題提到標示詞\n")
+		wantLacks(t, out, append(secrets, "plain.md", "使用繁體", "先寫測試")...)
+		wantSame(t, before, snapshot(t, f.home)) // 只查看，不寫入
+	}
+	check()
+
+	// Keeper 先處理時，使用者之後仍看得到。
+	for _, kind := range []memory.ImportKind{memory.ImportNotes, memory.ImportChats} {
+		if _, err := memory.Import(memory.ImportRequest{RuntimeRoot: f.path(".munin"), Here: "linux", Kind: kind,
+			Context: memory.Context{AI: memory.None, Account: memory.None, Project: memory.None, Environment: "linux", Ephemeral: "0"}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 10 {
+		out, items := waiting(t)
+		wantContains(t, out, total, "munin memory-import --hidden")
+		wantLacks(t, out, secrets...)
+		check()
+		if len(items) == 0 {
+			break
+		}
+		apply(t, exitOK, items[0], "--skip")
+	}
+	wantWaiting(t, 0)
+	wantContains(t, munin(t, exitOK, "memory-import"), total) // 對話沒有改變而不重讀時，數量相同
+
+	// 範圍、設定與授權同樣適用。
+	out := munin(t, exitOK, "memory-import", "--hidden", "--from", "claude-sessions", "--since", "2026-01-03")
+	wantContains(t, out, "未提供：1 處", "第 4 行")
+	wantLacks(t, out, "第 2 行", "m.md")
+	wantContains(t, munin(t, exitOK, "memory-import", "--from", "claude-sessions", "--since", "2026-01-03"), "未提供：1 處")
+	prefer(t, "history_import=off", "memory_sources=daily")
+	wantContains(t, munin(t, exitOK, "memory-import", "--hidden"), "未提供：0 處")
+	prefer(t, "history_import=full", "memory_sources=both")
+	wantContains(t, munin(t, exitOK, "memory-import"), total)
+	munin(t, exitOK, "memory-access", "--limit", "project:"+f.idA+"=isolated")
+	for _, args := range [][]string{{"memory-import"}, {"memory-import", "--hidden"}} {
+		out = munin(t, exitOK, args...)
+		wantContains(t, out, "未提供：7 處")
+		wantLacks(t, out, conversation(1))
+	}
+}
+
 // B02：等待寫入期間撤回授權或改變設定時，不寫入也不提供內容。
 func TestRevokingWhileImportWaitsStopsIt(t *testing.T) {
 	for _, change := range []string{"撤回來源", "縮小範圍", "關閉歷史", "隔離專案"} {

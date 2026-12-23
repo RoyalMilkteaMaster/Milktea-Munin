@@ -22,6 +22,7 @@ type importedItem struct {
 	Seen     string `json:"seen,omitempty"`     // 已分類的版本，沒有保存的項目也算。對話是已分類的位置範圍，見 spans
 	Indexed  string `json:"indexed,omitempty"`  // 對話已建索引的版本
 	Stamp    string `json:"stamp,omitempty"`    // 對話檔案與相關設定的摘要，相同時不需重讀
+	Hidden   int    `json:"hidden,omitempty"`   // 對話中疑似含憑證而沒有提供的訊息數，不重讀時仍能告知
 	Excluded bool   `json:"excluded,omitempty"` // 不論內容是否改變都不再匯入，遺忘時由此防止同源項目回來
 }
 

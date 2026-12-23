@@ -1,8 +1,8 @@
 package memory
 
 import (
+	"cmp"
 	"regexp"
-	"slices"
 	"strings"
 	"unicode"
 )
@@ -14,8 +14,10 @@ import (
 //
 // 必須先於分項、日期過濾與分段，之後的步驟只會看到遮蔽後的文字。
 type redactor struct {
-	sealed bool // 已出現私鑰的起始標記，之後的內容都不提供
-	asked  bool // 已出現標示詞
+	sealed bool       // 已出現私鑰的起始標記，之後的內容都不提供
+	asked  bool       // 已出現標示詞
+	named  string     // sealed 是因為檔名等名稱時，其中的標示詞
+	last   hideReason // 最近一次出現標示詞的位置，供說明原因
 
 	open, answered, asker bool // 對話中提到標示詞的一方在等待回答、對方已開始回答，以及是不是使用者提到的
 }
@@ -28,34 +30,43 @@ var (
 )
 
 // clean 回傳文件 shown 遮蔽後的文字，保留標題與清單的標記供分項。raw 是整理前的原文，兩者的行數相同。
-func (r *redactor) clean(raw, shown string) string {
-	text, _ := r.mask(raw, shown, false, false)
-	return text
+func (r *redactor) clean(raw, shown string) (string, []hideReason) {
+	text, _, reasons := r.mask(raw, shown, 0, false)
+	return text, reasons
 }
 
-// say 遮蔽一則訊息。
-func (r *redactor) say(user bool, raw, shown string) string {
+// say 遮蔽位於 at 的一則訊息，並回傳其中第一個原因。
+func (r *redactor) say(user bool, at int, raw, shown string) (string, hideReason) {
 	if r.answered && user == r.asker {
 		r.open, r.answered = false, false
 	}
-	text, mentioned := r.mask(raw, shown, true, r.open)
+	text, mentioned, reasons := r.mask(raw, shown, at, r.open)
 	if mentioned {
 		r.open, r.answered, r.asker = true, false, user
 	} else if r.open && user != r.asker {
 		r.answered = true
 	}
-	return text
+	for _, reason := range reasons {
+		if reason != (hideReason{}) {
+			return text, reason
+		}
+	}
+	return text, hideReason{}
 }
 
-// mask 的 all 表示整份文字都遮蔽，chat 表示提到標示詞後不再依段落與標題縮小範圍。
-func (r *redactor) mask(raw, shown string, chat, all bool) (text string, mentioned bool) {
+// mask 的 all 表示整份文字都遮蔽。at 是訊息的位置，提到標示詞後不再依段落與標題縮小範圍，文件則為 0。
+// reasons 是各行遮蔽的原因。
+func (r *redactor) mask(raw, shown string, at int, all bool) (text string, mentioned bool, reasons []hideReason) {
 	plain := plainText(shown)
 	original, lines := strings.Split(shown, "\n"), strings.Split(plain, "\n")
-	words := make([]bool, len(lines)) // 各行是否提到標示詞
+	words := make([]string, len(lines)) // 各行提到的標示詞
 	for i, line := range lines {
-		words[i] = SecretWords(line) != "" || original[i] != line && SecretWords(original[i]) != ""
-		mentioned = mentioned || words[i]
+		if words[i] = SecretWords(line); words[i] == "" && original[i] != line {
+			words[i] = SecretWords(original[i])
+		}
+		mentioned = mentioned || words[i] != ""
 	}
+	reasons = make([]hideReason, len(lines))
 	explicitly := func(text string) []string {
 		if mentioned || HasFixedCredential(text) { // 明確的憑證不是固定格式就是含有標示詞，其他文字不需再比對
 			text = MaskSecrets(text)
@@ -101,17 +112,28 @@ func (r *redactor) mask(raw, shown string, chat, all bool) (text string, mention
 		}
 		if heading != nil && (section == 0 || len(heading[1]) <= section) {
 			section = 0
-			if words[i] {
+			if words[i] != "" {
 				section = len(heading[1])
 			}
 		}
-		if words[i] {
-			hide, next, r.asked, all = true, true, true, all || chat
+		reason := r.last
+		if words[i] != "" {
+			hide, next, r.asked, all = true, true, true, all || at > 0
+			reason, r.last = hideReason{kind: hiddenMention, word: words[i]}, hideReason{hiddenAfter, cmp.Or(at, i+1), words[i]}
 		}
 		fresh = heading != nil || fresh && between
 		if i < end && !all && !hide && section == 0 && masked[i] == original[i] && maskedPlain[i] == line && !(r.asked && answers(line)) {
 			continue
 		}
+		switch {
+		case i >= end && r.named != "":
+			reason = hideReason{kind: hiddenName, word: r.named}
+		case i >= end:
+			reason = hideReason{kind: hiddenMarker}
+		case words[i] == "" && (HasFixedCredential(line) || HasFixedCredential(original[i])), reason == hideReason{}:
+			reason = hideReason{kind: hiddenFormat}
+		}
+		reasons[i] = reason
 		switch start := itemStart.FindStringSubmatch(line); {
 		case heading != nil:
 			lines[i] = heading[1] + " " + Hidden
@@ -123,7 +145,7 @@ func (r *redactor) mask(raw, shown string, chat, all bool) (text string, mention
 			lines[i] = Hidden
 		}
 	}
-	return strings.Join(lines, "\n"), mentioned
+	return strings.Join(lines, "\n"), mentioned, reasons
 }
 
 // answers 表示這一行有任何一個詞接在標示詞後會成為明確的憑證，判斷沿用 secret.go。
@@ -135,9 +157,11 @@ func answers(line string) bool {
 
 // hideAll 在標題、檔名等名稱提到標示詞時，不提供它所指的全部內容。
 func (r *redactor) hideAll(names ...string) {
-	r.sealed = r.sealed || slices.ContainsFunc(names, func(name string) bool {
-		return CheckSecret(name, false) != nil || CheckSecret(plainText(name), false) != nil
-	})
+	for _, name := range names {
+		if CheckSecret(name, false) != nil || CheckSecret(plainText(name), false) != nil {
+			r.sealed, r.named = true, cmp.Or(r.named, SecretWords(name), SecretWords(plainText(name)), "憑證")
+		}
+	}
 }
 
 // visible 表示遮蔽後仍有可供分類的內容。

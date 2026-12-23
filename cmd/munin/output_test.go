@@ -182,6 +182,7 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 			check(flags, exitUsage, "未顯示", "memory-import-source", bad)
 			allow(t, "claude-sessions", chats)
 			check(result, exitOK, "樣本筆記|全部疑似含憑證 1 項|新增或更新 1 個對話|"+hidden, "memory-import")
+			check(result, exitOK, "未提供：2 處|匯入.md\n  第 2 行，|.jsonl\n  第 2 行（2026-01-02，使用者），", "memory-import", "--hidden")
 			check(failure, exitUsage, "輸入不符", "memory-import", "--from", secret)
 			check(flags, exitUsage, "未顯示", "memory-import", bad)
 			_, items := waiting(t)

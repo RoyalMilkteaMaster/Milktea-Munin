@@ -84,11 +84,12 @@ func runMemoryImport(args []string, stdout, stderr io.Writer) int {
 	flags.Func("from", "只讀取這個來源`種類或識別`，可重複", appendTo(&r.Sources))
 	flags.StringVar(&r.AI, "only-ai", "", "只讀取這個`平台`的內容，例如 codex")
 	rangeFlags(flags, &r.ImportRange)
+	flags.BoolVar(&r.Locate, "hidden", false, "只列出疑似含憑證而未提供的位置與原因，不匯入也不顯示內容")
 	if err := parseFlags(flags, args, stderr); err != nil {
 		return exitUsage
 	}
 	if flags.NArg() > 0 {
-		fmt.Fprintln(stderr, "用法：munin memory-import [--from <來源>] [--only-ai <平台>] [--only-project <專案識別>] [--since <日期>] [--until <日期>]")
+		fmt.Fprintln(stderr, "用法：munin memory-import [--hidden] [--from <來源>] [--only-ai <平台>] [--only-project <專案識別>] [--since <日期>] [--until <日期>]")
 		return exitUsage
 	}
 	r.Context = *context
@@ -104,6 +105,10 @@ func runMemoryImport(args []string, stdout, stderr io.Writer) int {
 	_, found, err := memory.ImportSources(home, runtimeRoot)
 	if err != nil {
 		return importFailure(err, stdout, stderr)
+	}
+	if r.Locate {
+		printHiddenParts(stdout, report, found)
+		return exitOK
 	}
 	if flagsUsed(flags, "from", "only-ai", "only-project", "since", "until") == 0 {
 		settleImportJobs(runtimeRoot, report)
@@ -161,11 +166,29 @@ func importFailure(err error, stdout, stderr io.Writer) int {
 	return exitFailed
 }
 
-func printImportReport(w io.Writer, r *memory.ImportReport, found []memory.ImportSource) {
-	fmt.Fprintf(w, "已讀取來源：%s\n", listOrNone(r.Sources))
-	fmt.Fprintf(w, "歷史索引：新增或更新 %d 個對話\n", r.Indexed)
-	fmt.Fprintf(w, "未列入分類：已有相同內容 %d 項、Munin 自己的輸出 %d 項、全部疑似含憑證 %d 項、授權不允許或來自隨拋聊天 %d 項\n",
-		r.Duplicates, r.Own, r.Withheld, r.Restricted)
+const findHidden = "位置與原因：munin memory-import --hidden"
+
+// printHiddenParts 讓使用者找到沒有提供的部分。輸出不含內容，也不由 AI 代為開啟。
+func printHiddenParts(w io.Writer, r *memory.ImportReport, found []memory.ImportSource) {
+	fmt.Fprintf(w, "疑似含憑證而未提供：%d 處，含先前處理過的\n", r.Hidden)
+	place := ""
+	for _, h := range r.HiddenParts {
+		if at := h.Source + "，" + h.Place; at != place {
+			place = at
+			fmt.Fprintf(w, "\n%s\n", at)
+		}
+		fmt.Fprintf(w, "  %s，%s\n", h.At, h.Reason)
+	}
+	if len(r.HiddenParts) > 0 {
+		fmt.Fprintln(w, "\n標示詞之後可能是它的值，因此一併不提供。請使用者自行開啟原處查看，確認不含憑證而需要保存的部分，再以 munin memory-write 保存。AI 不要代為開啟或轉述。")
+	}
+	if r.Restricted > 0 {
+		fmt.Fprintf(w, "授權不允許或來自隨拋聊天，未列出位置：%d 項\n", r.Restricted)
+	}
+	printGaps(w, r, found)
+}
+
+func printGaps(w io.Writer, r *memory.ImportReport, found []memory.ImportSource) {
 	fmt.Fprintln(w, "未取得：")
 	for _, gap := range r.Gaps {
 		fmt.Fprintf(w, "  - %s\n", gap)
@@ -174,6 +197,18 @@ func printImportReport(w io.Writer, r *memory.ImportReport, found []memory.Impor
 		fmt.Fprintf(w, "  - %s（%s）：尚未授權，未讀取內容\n", s.Name(), s.Path)
 	}
 	fmt.Fprintln(w, "  - 網頁與桌面應用程式的對話無法直接讀取，須由使用者匯出後指定檔案。ORCA 管理的對話須指定位置")
+}
+
+func printImportReport(w io.Writer, r *memory.ImportReport, found []memory.ImportSource) {
+	fmt.Fprintf(w, "已讀取來源：%s\n", listOrNone(r.Sources))
+	fmt.Fprintf(w, "歷史索引：新增或更新 %d 個對話\n", r.Indexed)
+	fmt.Fprintf(w, "未列入分類：已有相同內容 %d 項、Munin 自己的輸出 %d 項、全部疑似含憑證 %d 項、授權不允許或來自隨拋聊天 %d 項\n",
+		r.Duplicates, r.Own, r.Withheld, r.Restricted)
+	fmt.Fprintf(w, "疑似含憑證而未提供：%d 處，含先前處理過的\n", r.Hidden)
+	if r.Hidden > 0 {
+		fmt.Fprintln(w, "  "+findHidden)
+	}
+	printGaps(w, r, found)
 	if len(r.Sources) == 0 {
 		fmt.Fprintln(w, "授權來源：munin memory-import-source -h")
 	}
@@ -227,6 +262,12 @@ func candidateText(number int, c memory.Candidate) string {
 	}
 	if c.Hidden {
 		b.WriteString("部分內容疑似含憑證，未提供\n")
+		for _, at := range c.At {
+			b.WriteString("  原處：" + at + "\n")
+		}
+		if strings.Contains(c.Place, memory.Hidden) {
+			b.WriteString("  所在的標題未顯示，適用情境須由使用者查看原處後說明，不要自行推測\n")
+		}
 	}
 	if c.More {
 		b.WriteString("這個對話還有後續內容，處理後再次執行 munin memory-import 取得\n")
@@ -401,7 +442,7 @@ func runMemoryHistory(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "  | "+strings.ReplaceAll(line, "\n", "\n  | "))
 	}
 	if text.Hidden > 0 {
-		fmt.Fprintf(stdout, "%d 段疑似含憑證，未提供\n", text.Hidden)
+		fmt.Fprintf(stdout, "%d 段疑似含憑證，未提供\n  %s\n", text.Hidden, findHidden)
 	}
 	if text.Next > 0 {
 		next := []string{"munin memory-history --after", strconv.FormatInt(text.Next, 10), r.Item}
