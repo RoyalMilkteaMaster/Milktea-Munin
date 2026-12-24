@@ -1,7 +1,9 @@
 package memory_test
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -139,6 +141,10 @@ func TestEntryCommentIsRecognizedByEachPart(t *testing.T) {
 	for _, text := range []string{
 		"<!-- munin {}", "<!--munin{", "<!-\tMunin\u3000:\n{", "＜！－－　ＭＵＮＩＮ｛", "<!-- mu\u200bnin\u00a0{", "<!--\u3164munin\u115f{", "<!-- mun\u034fin {", `<!-- munin "id":"x"`,
 		`"scope":["project:p-0123456789abcdef"]`, `'範圍' : ['global', ' Project ： p-0123456789ABCDEF']`, `{"a":"\u0070roject\u003ap-0123456789abcdef"}`, // 專案的正式識別
+		`以 project:p-0123456789abcdef 表示`, "project:\n\n\np-01234567\n\n89abcdef", `"project": "p-0123456789abcdef"`, `{\"scope\":[\"\\u0070roject:p-0123456789abcdef\"]}`, "project:p–0123456789abcdef", // 不需要結構
+		"project:p-0123456789abcdef0", "project:p-0123456789abcdef-example", // 高度相似的字串同樣停供
+		"\"id\":\"m-0123456789abcdef\",\n\n\n\"status\"\n\n:\"a\"", "\"id\":\"x\",\"kind\":\"rule\"\n\n\"status\":\"a\",\"scope\":[\"ai:x\"]", // 不看怎麼分段
+		`{id:m-0123456789abcdef,scop:[account:x]}`,
 		`"id":"m-0123456789abcdef","scop":["account:x"],"kind":"x"`, `“id”：“m-0123456789abcdef”，“status”：“active”`, // 條目的正式識別與另一個欄位
 		`"id":"x","kind":"Rule","status":"a","scop":["ai:x"]`, `munin {"id":"x","kind":"lesson","sources":[]}`, // 種類與三個欄位，另有範圍或 munin
 	} {
@@ -148,8 +154,8 @@ func TestEntryCommentIsRecognizedByEachPart(t *testing.T) {
 	}
 	for _, text := range []string{
 		"<!-- munin 請勿刪除 -->", "<!-- munin:begin -->", "<!-- munin:end --> {}", "munin {", `munin "說明"：`, `"scope":["global"]`, `"scope" 以 project:x 表示`,
-		`munin {"id":`, `munin "Sources" :`, `"scope":["project:x"]`, `"scop":["domain:x"]`, `"id":"m-0123456789abcdef"`, `以 project:p-0123456789abcdef 表示`,
-		"\"id\":\"x\",\"kind\":\"rule\"\n\n\"status\":\"a\",\"scope\":[\"ai:x\"]", // 不相連
+		`munin {"id":`, `munin "Sources" :`, `"scope":["project:x"]`, `"scop":["domain:x"]`, `"id":"m-0123456789abcdef"`,
+		"project:p-0123456789abcde", "munin memory-read --project p-0123456789abcdef", "見 project-overviews/p-0123456789abcdef.md", "條目 m-0123456789abcdef 的 domain 說明",
 		`&lt;!-- munin {&quot;id&quot;:`, "[munin](https://example.invalid/{id})",
 	} {
 		if broken(text) {
@@ -166,14 +172,79 @@ func TestScopeThatDoesNotTakeEffectIsDamage(t *testing.T) {
 	for _, scope := range []string{
 		`"scope":["account:x"],"scope":["global"],`, `"scope":["account:x"],"Scope":["global"],`, `"\u0073cope":["account:x"],"scope":[],`,
 		`"scop":["account:x"],`, `"scop":[" account:x"],`, `"scop":["\u0061ccount\u003ax"],`, `"scop":"account:x",`,
+		`"scop":["account:x"],"scop":[],`, `"scop":["project:p-0123456789abcdef"],"scop":[],`, `"scop":[],"scop":["account:x"],"scop":[],"scope":[],`, // 每一次出現都要看
+		`"scop":["project:p-0123456789abcdef"],"scope":["global"],`, `"sources":["project:p-0123456789abcdef"],`, // 沒有生效的專案識別
 	} {
 		if !broken(scope) {
 			t.Errorf("當成有效條目：%s", scope)
 		}
 	}
-	for _, scope := range []string{`"scope":["global"],"note":"account:x",`, `"scope":["account:x"],"link":"\/scope",`, `"note":"說明",`} {
+	for _, scope := range []string{`"scope":["global"],"note":"account:x",`, `"scope":["account:x"],"link":"\/scope",`, `"note":"說明",`,
+		`"scope":["global"],"sources":["project:p-0123456789abcdef/a.md"],`, `"scope":["project:p-0123456789abcdef"],"note":"project:p-0123456789abcdef",`} {
 		if broken(scope) {
 			t.Errorf("誤認為損壞：%s", scope)
+		}
+	}
+}
+
+// 條目的內容可以提到自己的專案，提到其他專案時無法分辨是說明還是另一筆壞掉的條目。
+func TestEntriesMayMentionOnlyTheirOwnProject(t *testing.T) {
+	runtimeRoot, library := newLibrary(t)
+	const own, other = "project:p-0123456789abcdef", "project:p-fedcba9876543210"
+	for i, c := range []struct {
+		scope, body string
+		ok          bool
+	}{{own, "見 " + own + "/docs/a.md", true}, {own, "見 " + other, false}, {"global", "見 " + own, false}, {"global", "見 project:<識別>", true}} {
+		path := filepath.Join(library, fmt.Sprintf("%d.md", i))
+		err := memory.SaveEntry(runtimeRoot, path, "", memory.Entry{Title: "標題", ID: "m-0000000000000001", Kind: "decision", Scope: []string{c.scope}, Status: "active", Body: c.body})
+		if (err == nil) != c.ok || err != nil && !strings.Contains(err.Error(), "專案識別") {
+			t.Errorf("%s 的條目寫入 %q：%v", c.scope, c.body, err)
+		}
+	}
+}
+
+// 欄位名稱的大小寫與解碼的規則相同，改寫後只留一份。重複的欄位只能由使用者決定保留哪一個。
+func TestRewritingKeepsOneCopyOfEachField(t *testing.T) {
+	runtimeRoot, library := newLibrary(t)
+	path := filepath.Join(library, "a.md")
+	save := func(fields string) (string, error) {
+		before := "## 標題\n<!-- munin {" + fields + "} -->\n舊值\n"
+		if err := os.WriteFile(path, []byte(before), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		entries := memory.ParseDocument([]byte(before)).Entries()
+		if len(entries) != 1 {
+			t.Fatalf("讀不到條目：%s", fields)
+		}
+		e := entries[0]
+		e.Body = "新值"
+		err := memory.SaveEntry(runtimeRoot, path, e.Version(), e)
+		after, _ := os.ReadFile(path)
+		if err != nil && string(after) != before {
+			t.Errorf("拒絕時改變了檔案：%s", after)
+		}
+		return string(after), err
+	}
+	const rest = `,"sources":["user:2026-01-05"],"status":"active"`
+	for _, fields := range []string{
+		`"id":"m-0000000000000077","kind":"rule","Scope":["global"]` + rest, `"ID":"m-0000000000000077","KIND":"rule","\u0053cope":["global"]` + rest,
+		`"id":"m-0000000000000077","kind":"rule","\u017fcope":["global"]` + rest,
+	} {
+		got, err := save(fields + `,"Note":1,"note":2`)
+		if err != nil {
+			t.Errorf("%s：%v", fields, err)
+			continue
+		}
+		var meta map[string]any
+		_, text, _ := strings.Cut(got, "munin ")
+		text, _, _ = strings.Cut(text, " -->")
+		if err := json.Unmarshal([]byte(text), &meta); err != nil || len(meta) != 7 || meta["scope"] == nil || meta["Note"] != 1.0 || meta["note"] != 2.0 || strings.Count(strings.ToLower(text), `scope"`) != 1 {
+			t.Errorf("%s 改寫成 %s", fields, text)
+		}
+	}
+	for _, twice := range []string{`,"Status":"active"`, `,"sources":[]`, `,"note":1,"note":2`, `,"":1,"":2`} {
+		if _, err := save(`"id":"m-0000000000000077","kind":"rule","scope":["global"]` + rest + twice); err == nil || !strings.Contains(err.Error(), "只保留要使用的一個") {
+			t.Errorf("重複的欄位 %s：%v", twice, err)
 		}
 	}
 }

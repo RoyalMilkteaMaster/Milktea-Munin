@@ -299,7 +299,8 @@ type faultCount [faultKinds]int
 func (n faultCount) String() string {
 	var parts []string
 	for kind, text := range []string{unparsed: "條目註解無法解析", misplaced: "條目註解不在二級標題的下一行",
-		extraComment: "條目自己的註解正確，但標題或正文另有條目註解，無法分辨是範例還是另一筆"} {
+		extraComment: "條目自己的註解正確，但標題或正文另有條目註解，無法分辨是範例還是另一筆",
+		identified:   "內容含專案的正式識別（project:p- 開頭），無法確認是否屬於該專案"} {
 		if n[kind] > 1 {
 			text += fmt.Sprintf("（%d 段）", n[kind])
 		}
@@ -310,7 +311,7 @@ func (n faultCount) String() string {
 	if n[afterStray] > 0 {
 		parts = append(parts, fmt.Sprintf("之後沒有註解的 %d 段內容可能屬於它，一併未提供", n[afterStray]))
 	}
-	return strings.Join(parts, "；") + "。請使用者開啟檔案，將註解移到所屬二級標題的下一行並修正格式。若是範例，請移除，或把其中的 < 與所有引號（含單引號與彎引號）改成 HTML 寫法，例如 &lt;、&quot;、&#39;"
+	return strings.Join(parts, "；") + "。請使用者開啟檔案，將註解移到所屬二級標題的下一行並修正格式。若是範例，請移除，或把其中的 < 與所有引號（含單引號與彎引號）改成 HTML 寫法，例如 &lt;、&quot;、&#39;，專案識別改成 project:p-x"
 }
 
 func (r *ReadResult) addGap(name, reason string) {
@@ -386,19 +387,20 @@ func (r *ReadResult) choose(found []Found, q ReadRequest, terms []string, budget
 		found = found[:min(1, len(found))] // 同一版本就是同一份內容
 	}
 
-	// 規則與概覽先以列出前幾個標題的成本決定，標題讓位後省下的額度再補入其餘的規則與概覽，最後才是其他內容。
+	// 優先順序見 docs/memory-reading.md。所有規則都試過全文之後才節錄，片段不擠掉放得下的規則，因此規則再排一次。
 	order := make([]int, 0, len(found))
-	leads := func(f Found) bool {
-		return q.Stage == Background && (f.Kind == "rule" || f.Kind == "overview") && f.Level != "red"
-	}
-	last := 0 // 紅燈、規則與概覽之後的位置
+	lead := func(f Found, kind string) bool { return q.Stage == Background && f.Kind == kind && f.Level != "red" }
+	var rules []int
 	for i, f := range found {
-		if order = append(order, i); leads(f) {
-			last = i + 1
+		if !lead(f, "rule") {
+			order, rules = append(order, rules...), nil
+		} else {
+			rules = append(rules, i)
 		}
+		order = append(order, i)
 	}
-	again := slices.DeleteFunc(slices.Clone(order[:last]), func(i int) bool { return !leads(found[i]) })
-	order = slices.Insert(order, last, again...)
+	order = append(order, rules...)
+	tried := make([]bool, len(found))
 
 	// 項目以換行結尾，估算值可以逐筆相加，不必每次重算全文。
 	used, red, from := 0, 0, 0
@@ -406,7 +408,7 @@ func (r *ReadResult) choose(found []Found, q ReadRequest, terms []string, budget
 	titles := newTitles(found, q.Stage == Background)
 	r.titles.version = titles.version
 	taken := make([]bool, len(found))
-	for at, i := range order {
+	for _, i := range order {
 		if taken[i] {
 			continue
 		}
@@ -424,25 +426,31 @@ func (r *ReadResult) choose(found []Found, q ReadRequest, terms []string, budget
 		}
 		trial.titles.rules = len(trial.first) > 0 && trial.first[0].Kind == "rule" // 規則排在最前
 		frame := EstimateTokens(trial.header() + trial.notes())
+		least := frame
 		if q.Stage == Background {
-			if least := titles.frame(trial, f); at >= last || !leads(f) {
+			least = titles.frame(trial, f)
+			if frame = max(frame, least); !lead(f, "rule") {
 				frame = least
-			} else {
-				frame = max(frame, least)
 			}
 		}
 		cost := func(f Found) int { return EstimateTokens("\n" + r.describe(f)) }
-		fits := func(f Found) bool { return used+frame+cost(f) <= budget }
+		fits := func(frame int) func(Found) bool {
+			return func(f Found) bool { return used+frame+cost(f) <= budget }
+		}
 
 		titleOnly := q.Stage == Background && f.contextual()
-		ok := f.Level == "red" || !titleOnly && q.Offset == 0 && fits(f)
-		// 每種內容只節錄第一筆，不以片段湊滿額度。
+		ok := f.Level == "red" || !titleOnly && q.Offset == 0 && fits(least)(f)
+		// 每種內容只節錄第一筆，不以片段湊滿額度。規則的片段先試著留下前幾個標題的位置。
 		if !ok && !titleOnly && (q.Stage != Background && len(kinds) == 0 ||
-			q.Stage == Background && !kinds[f.Kind] && (f.Kind == "rule" || f.Kind == "preference")) {
-			if part, enough := f.excerpt(q, terms, fits); enough {
-				f, ok = part, true
+			q.Stage == Background && !kinds[f.Kind] && (lead(f, "rule") && tried[i] || f.Kind == "preference")) {
+			for _, room := range slices.Compact([]int{frame, least}) {
+				if part, enough := f.excerpt(q, terms, fits(room)); enough {
+					f, ok = part, true
+					break
+				}
 			}
 		}
+		tried[i] = true
 		if ok {
 			trial.Items[len(trial.Items)-1] = f
 			*r = trial
@@ -474,7 +482,7 @@ func (r *ReadResult) choose(found []Found, q ReadRequest, terms []string, budget
 	}
 	r.Omitted, r.left, r.first = skipped, len(skipped), skipped[:min(titlesShown, len(skipped))]
 	if q.Stage == Background {
-		titles.list(r, used, red, budget)
+		titles.show(r, used, red, budget)
 	}
 }
 

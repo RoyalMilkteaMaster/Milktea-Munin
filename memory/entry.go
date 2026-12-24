@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -26,61 +27,70 @@ const (
 	blank        = " \t\r\n"
 )
 
-// 看得出是條目註解的寫法，界線見 docs/memory-format.md。比對前先經過 foldComment，標點、空白與看不見的字元不影響判斷。
-// 一般 JSON 也有 scope、id 或以 project: 開頭的文字，因此不能只憑其中一項認定。
+// 沒有解析成有效條目的文字，不能只憑位置當成全域的手寫內容，界線見 docs/memory-format.md。比對前一律先經過 foldComment。
+// 專案的正式識別是隨機產生的，出現就足以判斷，不需要任何結構。帳號、環境、AI 與領域沒有這種識別，
+// 一般 JSON 也有 scope、id 或以 project: 開頭的文字，因此須有條目的正式識別，或多個條目欄位一起出現。
 var (
-	quote    = "[\"'“”„‟‘’]"
-	gap      = `[^\pL\pN]*`
-	field    = quote + `(id|kind|scope|sources|status)` + quote + gap + `:`
-	scopeTag = quote + gap + `(?:project|account|environment|ai|domain)` + gap + `:`
+	gap = `[^\pL\pN]*`
 
-	markedComment = regexp.MustCompile(`<[^\pL\pN<]*[!\-–—][^\pL\pN<]*munin` + gap + `(?:\{|` + field + `)`)
+	identity      = regexp.MustCompile(`project` + gap + `:` + gap + `p[\p{Pd}−]+([0-9a-f]{16})`)
+	markedComment = regexp.MustCompile(`<[^\pL\pN<]*[!\-–—][^\pL\pN<]*munin` + gap + `(?:\{|["'“”„‟‘’](?:id|kind|scope|sources|status)["'“”„‟‘’]` + gap + `:)`)
 	bareComment   = regexp.MustCompile(`munin` + gap + `\{`)
-	ownProject    = regexp.MustCompile(`[:\[,{]` + gap + quote + gap + `project` + gap + `:` + gap + `p-[0-9a-f]{16}`)
-	ownID         = regexp.MustCompile(`[:\[,{]` + gap + quote + gap + `m-[0-9a-f]{16}`)
-	ownKind       = regexp.MustCompile(quote + `kind` + quote + gap + `:` + gap + quote + gap + `(?:profile|preference|rule|decision|lesson|overview|daily|history)` + gap + quote)
-	entryField    = regexp.MustCompile(field)
-	anyScope      = regexp.MustCompile(scopeTag)
-	blankLine     = regexp.MustCompile(`\n *\n`)
-	jsonEscape    = regexp.MustCompile(`\\\\|(?:\\u[0-9a-fA-F]{4})+|\\[/"bfnrt]`)
+	ownID         = regexp.MustCompile(`[:\[,{]` + gap + `m[\p{Pd}−]+[0-9a-f]{16}`)
+	ownKind       = regexp.MustCompile(`(?:^|[^\pL\pN])kind` + gap + `:` + gap + `(?:profile|preference|rule|decision|lesson|overview|daily|history)(?:$|[^\pL\pN])`)
+	entryField    = regexp.MustCompile(`(?:^|[^\pL\pN])(id|kind|scope|sources|status)` + gap + `:`)
+	anyScope      = regexp.MustCompile(`[\["'“”„‟‘’]` + gap + `(?:project|account|environment|ai|domain)` + gap + `:`)
+	jsonEscape    = regexp.MustCompile(`\\\\|(?:\\u[0-9a-f]{4})+|\\[/"bfnrt]`)
 )
 
-// hasEntryComment 表示文字含條目註解。所有判斷註解是否存在的地方都以此為準。
+// hasEntryComment 表示經過 foldComment 的文字含條目註解。寫壞的註解通常只壞一兩處，其餘部分仍足以辨識。
 func hasEntryComment(text string) bool {
-	text = foldComment(text)
-	return strings.Contains(text, "munin") && markedComment.MatchString(text) || strings.Contains(text, ":") && slices.ContainsFunc(blankLine.Split(text, -1), entryJSON)
-}
-
-// entryJSON 表示相連的文字含條目的欄位。寫壞的註解通常只壞一兩處，其餘部分仍足以辨識。
-func entryJSON(text string) bool {
-	if ownProject.MatchString(text) { // 隨機產生的專案識別不會出現在一般 JSON 的範圍中
+	if !strings.Contains(text, ":") && !strings.Contains(text, "munin") {
+		return false
+	}
+	if markedComment.MatchString(text) {
 		return true
 	}
 	fields := map[string]bool{}
 	for _, m := range entryField.FindAllStringSubmatch(text, -1) {
 		fields[m[1]] = true
 	}
-	if len(fields) >= 2 && ownID.MatchString(text) {
-		return true
+	if ownID.MatchString(text) {
+		return len(fields) >= 2 || anyScope.MatchString(text)
 	}
 	return len(fields) >= 3 && ownKind.MatchString(text) && (anyScope.MatchString(text) || bareComment.MatchString(text))
 }
 
-// foldComment 先解開 JSON 的跳脫，再沿用憑證檢查的正規化，另移除屬於字母但看不見的字元，例如 U+3164。
+// namesOthers 表示經過 foldComment 的文字含有 scope 以外的正式專案識別。
+func namesOthers(text string, scope []string) bool {
+	return strings.Contains(text, "project") && slices.ContainsFunc(identity.FindAllStringSubmatch(text, -1), func(m []string) bool {
+		return !slices.Contains(scope, "project:p-"+m[1])
+	})
+}
+
+// foldComment 解開 JSON 的跳脫，沿用憑證檢查的正規化，並移除所有空白與看不見的字元，例如屬於字母的 U+3164。
+// 換行與空白行也移除，因此判斷與文字怎麼分段無關。
 func foldComment(text string) string {
-	if strings.Contains(text, `\`) {
-		text = jsonEscape.ReplaceAllStringFunc(text, func(escaped string) string {
+	clean := func(text string) string {
+		return strings.ToLower(strings.Map(func(c rune) rune {
+			if unicode.IsSpace(c) || c > unicode.MaxLatin1 && unicode.Is(unicode.Other_Default_Ignorable_Code_Point, c) {
+				return -1
+			}
+			return c
+		}, normalizeWidth(text)))
+	}
+	text = clean(text)
+	for range 8 { // shortcut: 寫在字串中的 JSON 會重複跳脫，解到八層為止，需要更多層時再提高
+		if !strings.Contains(text, `\`) {
+			break
+		}
+		text = clean(jsonEscape.ReplaceAllStringFunc(text, func(escaped string) string {
 			var plain string
 			json.Unmarshal([]byte(`"`+escaped+`"`), &plain) // 樣式只收合法的跳脫
 			return plain
-		})
+		}))
 	}
-	return strings.ToLower(strings.Map(func(c rune) rune {
-		if c > unicode.MaxLatin1 && unicode.Is(unicode.Other_Default_Ignorable_Code_Point, c) {
-			return -1
-		}
-		return c
-	}, normalizeWidth(text)))
+	return text
 }
 
 // Entry 是一筆有穩定識別的記憶條目，格式見 docs/memory-format.md。
@@ -101,6 +111,7 @@ type Entry struct {
 	Replaces   string   `json:"replaces,omitempty"` // 待確認條目採用後要更新的條目識別
 
 	extra map[string]json.RawMessage // 不認得的欄位，改寫時保留
+	twice []string                   // 註解中出現不只一次的欄位，見 parseEntry。任何文字都是合法的欄名，包含空字串
 	raw   string
 
 	past     bool   // 位於歷史目錄，由 judge 判定
@@ -142,6 +153,7 @@ const (
 	unparsed           // 註解在二級標題的下一行，但無法解析
 	misplaced          // 註解在其他位置
 	extraComment       // 條目自己的註解正確，標題或正文另有一個
+	identified         // 沒有條目註解，但含有專案的正式識別，而且不是條目自己的範圍
 	afterStray         // 沒有自己的註解，前面有位置不對的註解
 	faultKinds
 )
@@ -206,67 +218,91 @@ func (d *Document) add(raw string) {
 		front, back, _ := strings.Cut(raw, comment)
 		if s.entry = parseEntry(raw, lines[0], comment); s.entry != nil {
 			s.scope, rest = s.entry.Scope, front+back
-		} else if hasEntryComment(comment) {
+		} else if hasEntryComment(foldComment(comment)) {
 			s.broken, rest = unparsed, front+back
 		}
 	}
 	// 位置不對的註解看不出範圍屬於哪一段，之後沒有自己註解的內容也可能屬於它，都不能當成全域的手寫內容。
+	rest = foldComment(rest)
 	switch stray := hasEntryComment(rest); {
 	case stray && s.entry != nil:
 		s.broken = extraComment
 	case stray:
 		s.broken = misplaced
+	case namesOthers(rest, s.scope):
+		s.broken = identified
 	case d.stray && s.entry == nil && s.broken == intact:
 		s.broken = afterStray
 	}
-	d.stray = d.stray || s.broken == extraComment || s.broken == misplaced
+	d.stray = d.stray || s.broken == extraComment || s.broken == misplaced || s.broken == identified
 	if s.broken != intact {
 		s.entry = nil
 	}
 	d.sections = append(d.sections, s)
 }
 
+// entryFields 是註解的已知欄位，取自 Entry 的定義。
+var entryFields = func() (names []string) {
+	for _, f := range reflect.VisibleFields(reflect.TypeFor[Entry]()) {
+		if name, _, _ := strings.Cut(f.Tag.Get("json"), ","); name != "" && name != "-" {
+			names = append(names, name)
+		}
+	}
+	return names
+}()
+
+// fieldName 是欄位的正式名稱：已知欄位不分大小寫，其他名稱不變。解析、保留與輸出都以此辨識。
+func fieldName(name string) string {
+	for _, known := range entryFields {
+		if strings.EqualFold(name, known) {
+			return known
+		}
+	}
+	return name
+}
+
+// parseEntry 解析註解。同一欄位出現不只一次時，讀取以最後一個為準，但改寫會遺失其他的值，由 markdown 拒絕。
+// 寫了範圍卻沒有生效時不是有效的條目，因此其他欄位的每一次出現都要檢查。
 func parseEntry(raw, heading, comment string) *Entry {
 	content, closed := strings.CutSuffix(comment[len(commentStart):], commentEnd)
-	e := &Entry{raw: raw, Title: strings.TrimSpace(heading[2:])}
-	if !closed || json.Unmarshal([]byte(content), e) != nil || e.ID == "" {
+	if !closed || !json.Valid([]byte(content)) {
 		return nil
 	}
-	extra, scopes := entryFields(content)
-	if e.extra = extra; scopes > 1 { // 只有最後一個生效
-		return nil
-	}
-	for _, key := range []string{"id", "kind", "scope", "sources", "status", "level", "reason", "time", "exceptions", "replaces"} {
-		delete(e.extra, key)
-	}
-	for _, value := range e.extra { // 欄位名稱打錯時讀不到範圍，不能當成全域
-		if len(e.Scope) == 0 && anyScope.MatchString(foldComment(string(value))) {
+	e := &Entry{raw: raw, Title: strings.TrimSpace(heading[2:]), extra: map[string]json.RawMessage{}}
+	known, seen, custom := map[string]json.RawMessage{}, map[string]bool{}, []string{}
+	fields := json.NewDecoder(strings.NewReader(content))
+	fields.Token() // 開頭的「{」，不是物件時由下面的 e.ID 拒絕
+	for fields.More() {
+		token, _ := fields.Token()
+		written, isName := token.(string)
+		var value json.RawMessage
+		if !isName || fields.Decode(&value) != nil {
 			return nil
 		}
+		name := fieldName(written)
+		if seen[name] {
+			e.twice = append(e.twice, name)
+		}
+		seen[name] = true
+		if slices.Contains(entryFields, name) {
+			known[name] = value
+		} else {
+			e.extra[name] = value
+			custom = append(custom, foldComment(name+":"+string(value)))
+		}
+	}
+	if data, err := json.Marshal(known); err != nil || json.Unmarshal(data, e) != nil || e.ID == "" || slices.Contains(e.twice, "scope") {
+		return nil
+	}
+	if len(e.Scope) == 0 && (slices.ContainsFunc(custom, anyScope.MatchString) || namesOthers(foldComment(content), nil)) {
+		return nil
+	}
+	if slices.ContainsFunc(custom, func(field string) bool { return namesOthers(field, e.Scope) }) {
+		return nil
 	}
 	_, body, _ := strings.Cut(raw, comment)
 	e.Body = strings.Trim(toLF(body), blank)
 	return e
-}
-
-// entryFields 列出註解的所有欄位，並計算 scope 寫了幾次，包含大小寫不同與跳脫的寫法。content 已確認是 JSON 物件。
-func entryFields(content string) (fields map[string]json.RawMessage, scopes int) {
-	fields = map[string]json.RawMessage{}
-	decoder := json.NewDecoder(strings.NewReader(content))
-	decoder.Token() // 開頭的「{」
-	for decoder.More() {
-		key, _ := decoder.Token()
-		var value json.RawMessage
-		if decoder.Decode(&value) != nil {
-			return fields, scopes
-		}
-		name, _ := key.(string)
-		if strings.EqualFold(name, "scope") { // 與 encoding/json 對應欄位的規則相同
-			scopes++
-		}
-		fields[name] = value
-	}
-	return fields, scopes
 }
 
 func isHeading(line string) bool {
@@ -392,6 +428,9 @@ func (d *Document) Remove(id string) {
 // markdown 產生條目文字，並確認重新讀取後仍是同一筆且不影響後面的內容。
 // 所有條目寫入都經過這裡，因此在此拒絕明確的憑證，寫入功能不需各自檢查。待確認的情況由各命令詢問。
 func (e Entry) markdown() (string, error) {
+	if len(e.twice) > 0 {
+		return "", InvalidInput(fmt.Sprintf("條目 %s 的註解有不只一個 %.40q 欄位（已知欄位不分大小寫），改寫會遺失其中的值。請使用者開啟檔案，只保留要使用的一個", e.ID, e.twice[0]))
+	}
 	if e.Scope == nil {
 		e.Scope = []string{}
 	}
@@ -419,7 +458,7 @@ func (e Entry) markdown() (string, error) {
 	}
 	check := ParseDocument([]byte(text + "\n## 後續內容\n")).sections
 	if len(check) != 2 || check[0].entry == nil || check[0].entry.Title != e.Title || check[0].entry.Body != body {
-		return "", errors.New("條目的標題或正文會破壞檔案結構：標題須為單行，正文不得含二級標題、munin 註解或未關閉的程式碼區塊")
+		return "", errors.New("條目的標題或正文會破壞檔案結構：標題須為單行，正文不得含二級標題、munin 註解、適用範圍以外的專案識別（project:p- 開頭）或未關閉的程式碼區塊")
 	}
 	return text, nil
 }

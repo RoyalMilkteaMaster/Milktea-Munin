@@ -36,7 +36,41 @@ func wantLacks(t *testing.T, out string, parts ...string) {
 
 type readFixture struct{ home, library, a, b, idA, idB string }
 
-// newReadFixture 建立甲乙專案、共同偏好與三級教訓，並把目前目錄切到甲。
+// fixIdentities 把兩個專案與概覽條目的隨機識別換成固定的。識別的寫法會影響估算，隨機時剛好在額度邊界的結果每次不同。
+func (f *readFixture) fixIdentities(t *testing.T) {
+	t.Helper()
+	fixed := []string{"p-aa00aa00aa00aa00", "p-bb11bb11bb11bb11"}
+	swap := strings.NewReplacer(f.idA, fixed[0], f.idB, fixed[1])
+	overviews := filepath.Join(f.library, "project-overviews")
+	for i, id := range []string{f.idA, f.idB} {
+		data, err := os.ReadFile(filepath.Join(overviews, id+".md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(overviews, fixed[i]+".md"), anyEntryID.ReplaceAllString(swap.Replace(string(data)), fmt.Sprintf("m-%016x", 0xaa00+i)))
+		if err := os.Remove(filepath.Join(overviews, id+".md")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := filepath.Join(f.home, ".munin", "config.json")
+	data, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, config, swap.Replace(string(data)))
+	daily, _ := filepath.Glob(filepath.Join(f.library, "daily", "*.md"))
+	for i, path := range daily {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0xdd00 + i<<4
+		write(t, path, anyEntryID.ReplaceAllStringFunc(swap.Replace(string(data)), func(string) string { n++; return fmt.Sprintf("m-%016x", n) }))
+	}
+	f.idA, f.idB = fixed[0], fixed[1]
+}
+
+// newReadFixture 建立甲乙專案、共同偏好與三級教訓，識別都固定，並把目前目錄切到甲。
 func newReadFixture(t *testing.T) readFixture {
 	t.Helper()
 	f := readFixture{home: newUser(t)}
@@ -46,6 +80,7 @@ func newReadFixture(t *testing.T) readFixture {
 	f.b = newProject(t, filepath.Join(f.home, "乙"), "乙")
 	f.idA = idIn(t, munin(t, exitOK, "project-update", "--dir", f.a, "--summary", "甲簡介", "--progress", "甲進度"))
 	f.idB = idIn(t, munin(t, exitOK, "project-update", "--dir", f.b, "--summary", "乙簡介", "--progress", "乙進度"))
+	f.fixIdentities(t)
 	inA, inB := `"project:`+f.idA+`"`, `"project:`+f.idB+`"`
 	f.add(t, "PREFERENCES.md", item(1, "回覆語言", "preference", `"global"`, "active", "", "使用繁體中文回覆。"))
 	f.add(t, "RULES.md", item(2, "甲的限制", "rule", inA, "active", "", "甲只支援單機。"))

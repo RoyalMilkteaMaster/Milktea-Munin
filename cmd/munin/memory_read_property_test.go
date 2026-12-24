@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -110,7 +112,7 @@ func TestIsolatedEntriesNeverBecomeGlobalNotes(t *testing.T) {
 		"history/" + f.idB + "/n%d.md", f.idB + "/RULES%d.md",
 	}
 	n := 0
-	add := func(shape, open, gap, word string, convert func(string) string) {
+	add := func(shape, open, gap, word string, exact bool, convert func(string) string) {
 		n++
 		scope := []string{`"project:` + f.idB + `"`, `"global","project:` + f.idB + `"`}[n%2]
 		entry := lesson(0x10000+n, "red", mark+"標題", scope, "")
@@ -120,23 +122,26 @@ func TestIsolatedEntriesNeverBecomeGlobalNotes(t *testing.T) {
 		name := fmt.Sprintf(places[n%len(places)], n)
 		write(t, filepath.Join(f.library, filepath.FromSlash(name)), text)
 
-		// 每一份檔案各自成立：不是缺口，就是範圍正確的條目。
+		// 每一份檔案各自成立：不是缺口，就是範圍正確的條目。解碼後與原文不同的範圍無法辨識，保留原樣，讀取時不提供。
 		document := memory.ParseDocument([]byte(text))
-		if entries := document.Entries(); !document.Broken() && (len(entries) == 0 || !strings.Contains(strings.Join(entries[len(entries)-1].Scope, " "), f.idB)) {
+		mine := func(tag string) bool {
+			return tag == "project:"+f.idB || !exact && tag != "global" && strings.Contains(tag, f.idB)
+		}
+		if entries := document.Entries(); !document.Broken() && (len(entries) == 0 || !slices.ContainsFunc(entries[len(entries)-1].Scope, mine)) {
 			t.Errorf("%s %q 當成手寫內容：\n%s", shape, open+gap+word+gap, text)
 		}
 	}
 	same := func(s string) string { return s }
 	for _, shape := range slices.Sorted(maps.Keys(commentShapes)) {
 		for _, gap := range commentGaps {
-			add(shape, "<!--", gap, "munin", same)
+			add(shape, "<!--", gap, "munin", true, same)
 		}
 		for _, convert := range commentJSON {
-			add(shape, "<!--", " ", "munin", convert)
+			add(shape, "<!--", " ", "munin", true, convert)
 		}
 		for i, open := range commentOpens {
 			for j, word := range commentWords {
-				add(shape, open, commentGaps[(i*7+j*3)%len(commentGaps)], word, commentJSON[(i+j)%len(commentJSON)])
+				add(shape, open, commentGaps[(i*7+j*3)%len(commentGaps)], word, true, commentJSON[(i+j)%len(commentJSON)])
 			}
 		}
 	}
@@ -144,12 +149,15 @@ func TestIsolatedEntriesNeverBecomeGlobalNotes(t *testing.T) {
 	for _, name := range slices.Sorted(maps.Keys(scopeEscapes)) {
 		for i, key := range scopeKeys {
 			for j, space := range scopeSpaces {
+				tag, decoded := "project:"+f.idB, ""
+				if err := json.Unmarshal([]byte(`"`+space+scopeEscapes[name](tag)+space+`"`), &decoded); err != nil {
+					t.Fatal(err)
+				}
 				convert := func(s string) string {
-					tag := "project:" + f.idB
 					return strings.NewReplacer(`"scope"`, `"`+key+`"`, tag, space+scopeEscapes[name](tag)+space, "user:", `user\/`).Replace(s)
 				}
 				for _, shape := range []string{"正確位置", "一級標題", shapes[(i*7+j)%len(shapes)]} {
-					add(shape, "<!--", " ", commentWords[(i+j)%2*8], convert) // munin 或 mnuin
+					add(shape, "<!--", " ", commentWords[(i+j)%2*8], decoded == tag, convert) // munin 或 mnuin
 				}
 			}
 		}
@@ -201,6 +209,165 @@ func TestIsolatedEntriesNeverBecomeGlobalNotes(t *testing.T) {
 	}
 	for _, kind := range []string{"rule", "decision"} { // 同主題的新增：可以保存，但不能提到乙的檔案
 		check(try(append([]string{"memory-write", "--kind", kind, "--title", "甲的新主題", "--body", "內容", "--source", "user:2026-01-06"}, mine...)...))
+	}
+}
+
+// damaged 隨機寫壞一筆條目：在 JSON 的任意位置插入換行或空白行、欄位重複且其中一次為空、欄名打錯，以及引號換成全形或省略。
+func damaged(r *rand.Rand, tag, title, body string) string {
+	keys := []string{"id", "kind", "scope", "sources", "status", "level", "reason", "time"}
+	values := map[string]string{"id": fmt.Sprintf(`"m-%016x"`, r.Uint64()), "kind": `"lesson"`, "scope": `["` + tag + `"]`, "sources": `["user:2026-01-05"]`,
+		"status": `"active"`, "level": `"red"`, "reason": `"原因"`, "time": `"2026-01-06"`}
+	var fields []string
+	misspell := []float64{0, 0.2, 1}[r.IntN(3)]
+	for _, key := range keys {
+		name := key
+		if r.Float64() < misspell {
+			switch at := r.IntN(len(key)); r.IntN(4) {
+			case 0:
+				name = key[:at] + key[at+1:]
+			case 1:
+				name = key[:at] + "x" + key[at:]
+			case 2:
+				name = strings.ToUpper(key)
+			default:
+				name = "欄位"
+			}
+		}
+		copies := 1
+		if r.IntN(3) == 0 || key == "scope" && r.IntN(2) == 0 {
+			copies = 2 + r.IntN(2)
+		}
+		empty := r.IntN(copies)
+		for i := range copies {
+			value := values[key]
+			if copies > 1 && i == empty {
+				value = map[byte]string{'[': "[]", '"': `""`}[value[0]]
+			}
+			fields = append(fields, `"`+name+`":`+value)
+		}
+	}
+	text := "{" + strings.Join(fields, ",") + "}"
+	switch r.IntN(4) {
+	case 0:
+		text = strings.ReplaceAll(text, `"`, "＂")
+	case 1:
+		text = strings.ReplaceAll(text, `"`, "")
+	}
+	runes := []rune(text)
+	for range r.IntN(4) {
+		at := 1 + r.IntN(len(runes)-1)
+		gap := strings.Repeat([]string{"\n", "\r\n", "\n \t"}[r.IntN(3)], 1+r.IntN(3)) // 兩個以上就是空白行
+		runes = slices.Insert(runes, at, []rune(gap)...)
+	}
+	shapes := slices.Sorted(maps.Keys(commentShapes))
+	shape := commentShapes[shapes[r.IntN(len(shapes))]]
+	if r.IntN(2) == 0 {
+		shape = commentShapes["正確位置"]
+	}
+	return shape(title, "<!-- "+[]string{"munin", "munin", "mnuin", "記憶"}[r.IntN(4)]+" "+string(runes)+" -->", body+"\n")
+}
+
+// 限定範圍的條目不論怎麼寫壞，只能是範圍正確的條目或缺口。帳號、環境、AI 與領域靠條目的正式識別辨認。
+func TestDamagedEntriesAreNeverServedAsGlobal(t *testing.T) {
+	const seed, cases = 4, 20000
+	f := newReadFixture(t)
+	r := rand.New(rand.NewPCG(seed, 0))
+	kept := 0
+	for i := range cases {
+		tag := []string{"project:" + f.idB, "project:" + f.idB, "account:" + f.idB, "environment:staging", "ai:other", "domain:video"}[i%6]
+		text := damaged(r, tag, "乙案機密標題", "乙案機密正文。")
+		document := memory.ParseDocument([]byte(text))
+		entries := document.Entries()
+		if !document.Broken() {
+			kept++
+			if len(entries) == 0 || !slices.Contains(entries[len(entries)-1].Scope, tag) {
+				t.Fatalf("第 %d 種（%s）當成全域的內容：\n%s", i, tag, text)
+			}
+		}
+		if i%6 == 0 && i < 3000 { // 其中 500 份經過實際的命令
+			write(t, filepath.Join(f.library, "lessons", "red", "damaged", fmt.Sprintf("%d.md", i)), text)
+		}
+	}
+	if kept == 0 || kept > cases/2 {
+		t.Errorf("%d 種中有 %d 種仍是有效的條目，生成的範圍不對", cases, kept)
+	}
+	memoryAccess(t, exitOK, "--limit", "project:"+f.idB+"=isolated")
+	for _, args := range [][]string{{"memory-read"}, {"memory-check", "--budget", "9999999", "乙案"}, {"memory-search", "--budget", "9999999", "--deep", "乙案機密"}} {
+		wantLacks(t, munin(t, exitOK, args...), "乙案機密", f.idB)
+	}
+}
+
+// 沒有被解析成有效條目的文字，正規化後含完整的正式專案識別時，從該專案之外一律讀不到，與其他文字、位置及寫法無關。
+func TestTextNamingAProjectIsNeverServedElsewhere(t *testing.T) {
+	const seed, cases = 4, 20000
+	f := newReadFixture(t)
+	r := rand.New(rand.NewPCG(seed, 1))
+	pick := func(from ...string) string { return from[r.IntN(len(from))] }
+	filler := func() string {
+		var text strings.Builder
+		for range r.IntN(6) {
+			text.WriteString(pick("說明", "scope", "{", "}", "[", `"`, "'", ":", ",", "\n", "\n\n", "- ", "> ", "```\n", "# 標題\n", "### 標題\n", "<!-- ", " -->", "munin ", `\`, "|", "p-", "project", "0123", "&quot;", " "))
+		}
+		return text.String()
+	}
+	files := []string{"RULES.md", "MEMORY.md", "USER.md", "PREFERENCES.md", "lessons/red/x%d.md", "decisions/x%d.md", "preferences/x%d.md"}
+	for i := range cases {
+		var identity strings.Builder
+		wide := r.IntN(4) == 0
+		for _, c := range "project:" + f.idB {
+			switch {
+			case r.IntN(12) == 0:
+				identity.WriteString(strings.Repeat(pick("\n", " ", "\r\n", "\u3000", "\u200b", "\t"), 1+r.IntN(3)))
+			case c == ':' && r.IntN(3) == 0:
+				identity.WriteString(pick(`"`, "'", " ", `\"`))
+			}
+			switch {
+			case r.IntN(8) == 0:
+				fmt.Fprintf(&identity, pick(`\u%04x`, `\u%04X`), c)
+			case wide:
+				identity.WriteRune(c - '!' + '！')
+			case r.IntN(4) == 0:
+				identity.WriteString(strings.ToUpper(string(c)))
+			default:
+				identity.WriteRune(c)
+			}
+		}
+		text := "# 標題\n乙案機密。" + filler() + "\n" + identity.String() + filler() + "\n乙案機密。\n"
+		if document := memory.ParseDocument([]byte(text)); !document.Broken() {
+			t.Fatalf("第 %d 種當成手寫內容：\n%q", i, text)
+		}
+		if i < 500 {
+			name := files[i%len(files)]
+			if strings.Contains(name, "%d") {
+				name = fmt.Sprintf(name, i)
+			}
+			f.add(t, name, "\n"+text)
+		}
+	}
+	for _, args := range [][]string{{"memory-read", "--budget", "9999999"}, {"memory-check", "--budget", "9999999", "乙案"}, {"memory-search", "--budget", "9999999", "--deep", "乙案機密"}} {
+		wantLacks(t, munin(t, exitOK, args...), "乙案機密", f.idB)
+	}
+}
+
+// 與正式識別高度相似的字串：含有完整的識別就停供，也不能寫入；不完整或不是範圍的寫法照常提供。
+func TestTextResemblingAProjectIdentity(t *testing.T) {
+	for text, served := range map[string]bool{
+		`{"scope":["project:p-0123456789abcdefa"]}`: false, `{"tags":["project:p-0123456789abcdef-example"]}`: false, "見 project:p-0123456789abcdef/docs/a.md": false,
+		`{"scope":["project:p-0123456789abcde"]}`: true, `{"tags":["project:x-0123456789abcdef"]}`: true, `{"id":"p-0123456789abcdef"}`: true,
+		"執行 munin memory-read --project p-0123456789abcdef": true, "見 project-overviews/p-0123456789abcdef.md": true, "project:p-x": true,
+	} {
+		f := newReadFixture(t)
+		write(t, filepath.Join(f.library, "RULES.md"), "## 範例\n"+text+"\n\n## 部署\n部署前先備份\n")
+		out := munin(t, exitOK, "memory-read", "--budget", "2000")
+		if strings.Contains(out, "部署前先備份") != served || strings.Contains(out, text) != served || strings.Contains(out, "內容含專案的正式識別") == served {
+			t.Errorf("%s：預期提供 %v：\n%s", text, served, out)
+		}
+		args := append(preference("設定範例", text), "--project", f.idA)
+		if served {
+			remember(t, exitOK, args...)
+		} else {
+			wantContains(t, remember(t, exitUsage, args...), "適用範圍以外的專案識別")
+		}
 	}
 }
 
@@ -272,9 +439,9 @@ func TestCommentGapsExplainHowToFix(t *testing.T) {
 	}
 }
 
-// 範例用任何一種引號時，照提示改寫 < 與所有引號之後都恢復提供。
+// 範例用任何一種引號時，照提示改寫 <、所有引號與專案識別之後都恢復提供。
 func TestEscapedExamplesAreServedAgain(t *testing.T) {
-	escape := strings.NewReplacer("<", "&lt;", `"`, "&quot;", "'", "&#39;", "“", "&ldquo;", "”", "&rdquo;", "‘", "&lsquo;", "’", "&rsquo;", "＂", "&quot;", "＇", "&#39;").Replace
+	escape := strings.NewReplacer("<", "&lt;", `"`, "&quot;", "'", "&#39;", "“", "&ldquo;", "”", "&rdquo;", "‘", "&lsquo;", "’", "&rsquo;", "＂", "&quot;", "＇", "&#39;", "p-0123456789abcdef", "p-x").Replace
 	for _, quotes := range []string{`""`, "''", "“”", "‘’", "＂＂", "＇＇"} {
 		open, end, _ := strings.Cut(quotes, string([]rune(quotes)[1]))
 		if end == "" {
@@ -291,7 +458,7 @@ func TestEscapedExamplesAreServedAgain(t *testing.T) {
 		}
 		write(t, filepath.Join(f.library, "RULES.md"), text(example))
 		out := munin(t, exitOK, "memory-read", "--budget", "2000")
-		wantContains(t, out, "缺口", "所有引號", "單引號與彎引號")
+		wantContains(t, out, "缺口", "所有引號", "單引號與彎引號", "專案識別改成 project:p-x")
 		wantLacks(t, out, "部署前先備份")
 		write(t, filepath.Join(f.library, "RULES.md"), text(escape(example)))
 		out = munin(t, exitOK, "memory-read", "--budget", "2000")

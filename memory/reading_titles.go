@@ -14,12 +14,12 @@ import (
 // titleReserve 是紅燈用完額度時，仍留給未載入標題的估算。
 const titleReserve = 60
 
-// titles 是一次初載中，尚未供應的標題與成本。
+// titles 是一次初載中，尚未供應的標題與成本。清單的內容見 indexTitles。
 type titles struct {
 	version string
-	total   int            // 還沒供應、須列出的標題估算合計
-	at      map[string]int // 清單中各筆的位置，以版本與檔案辨識
-	every   *titles        // 另含無法確認是否相關的內容，它們被擠掉時才使用這份清單，平常不增加續讀的長度
+	total   int // 還沒供應、須列出的常駐標題估算合計
+	found   []Found
+	list    []Found
 }
 
 // titlePage 是輸出要說明的清單狀態。
@@ -27,7 +27,7 @@ type titlePage struct {
 	version string
 	rules   bool     // 沒有供應的內容含共同規則
 	from    int      // 續讀的起點
-	left    int      // 還沒列出標題、需要續讀的筆數
+	left    int      // 從起點續讀會列出的筆數，可能含已載入的規則或概覽
 	size    int      // 清單的總筆數
 	shown   []string // 續讀時這一頁的標題
 }
@@ -49,25 +49,26 @@ func newTitles(found []Found, background bool) *titles {
 	if !background {
 		return &titles{}
 	}
-	t := indexTitles(found, Found.standing)
-	t.every = indexTitles(found, Found.titled)
+	t := indexTitles(found, 0)
 	for _, f := range found {
 		t.total += t.cost(f)
 	}
 	return t
 }
 
-// titled 是可以列出標題的內容，紅燈一律供應全文。
-func (f Found) titled() bool { return f.Level != "red" }
-
-func indexTitles(found []Found, included func(Found) bool) *titles {
-	t := &titles{at: map[string]int{}}
-	sum := sha256.New()
+// indexTitles 建立續讀的清單：所有常駐內容，加上初載說過可以續讀的 unsure 筆情境標題。
+// 情境內容在初載不供應正文，因此這幾筆一定是順序最前的，只憑筆數就能重建同一份清單。
+func indexTitles(found []Found, unsure int) *titles {
+	t := &titles{found: found}
 	for _, f := range found {
-		if included(f) {
-			t.at[f.key()] = len(t.at)
-			fmt.Fprintln(sum, f.name())
+		if f.standing() {
+			t.list = append(t.list, f)
 		}
+	}
+	t.list = append(t.list, firstUnsure(found, unsure)...)
+	sum := sha256.New()
+	for _, f := range t.list {
+		fmt.Fprintln(sum, f.name())
 	}
 	// 只用 g 到 v，不會與條目版本的十六進位混淆。
 	t.version = strings.Map(func(c rune) rune {
@@ -79,52 +80,55 @@ func indexTitles(found []Found, included func(Found) bool) *titles {
 	return t
 }
 
+// firstUnsure 是 found 中最前面 n 筆情境內容。
+func firstUnsure(found []Found, n int) (unsure []Found) {
+	for _, f := range found {
+		if len(unsure) == n {
+			break
+		}
+		if f.contextual() {
+			unsure = append(unsure, f)
+		}
+	}
+	return unsure
+}
+
 func isTitleList(version string) bool {
 	return len(version) == 8 && strings.Trim(version, "ghijklmnopqrstuv") == ""
 }
 
-// frame 估算供應 f 之後，內容以外的文字。規則與概覽只須留下續讀命令的位置，其他內容須讓出全部標題的位置。
-// 前幾筆中無法確認是否相關的內容原本就會列出，因此連同排在它前面的標題留下位置。
+// frame 估算供應 f 之後，內容以外的文字。規則與概覽只須留下續讀命令的位置，其他正文須讓出所有標題的位置，
+// 包含前幾筆中的情境標題。
 func (t *titles) frame(r ReadResult, f Found) int {
-	first, unsure := r.first, 0
-	for i, f := range slices.Backward(first) {
-		if f.standing() || f.Level == "red" {
-			continue
-		}
-		if unsure == 0 {
-			first = first[:i+1]
-		}
+	unsure := 0
+	for _, f := range firstUnsure(r.first, titlesShown) {
 		unsure += EstimateTokens("、" + f.name())
-	}
-	if unsure == 0 {
-		first = nil
 	}
 	r.first, r.titles.left = nil, 0
 	all := EstimateTokens(r.header()+r.notes()) + t.total - t.cost(f) + unsure
 	if f.Kind != "rule" && f.Kind != "overview" {
 		return all
 	}
-	r.first, r.titles.left = first, r.left
+	r.titles.left = len(t.list) + titlesShown
 	return min(all, EstimateTokens(r.header()+r.notes()))
 }
 
-// list 在剩餘額度內依優先順序列出完整標題，其餘以續讀命令代替。
-func (t *titles) list(r *ReadResult, used, red, budget int) {
+// list 在剩餘額度內依優先順序列出完整標題，情境標題排在常駐標題之後，其餘以續讀命令代替。
+func (t *titles) show(r *ReadResult, used, red, budget int) {
 	r.titles.rules = len(r.Omitted) > 0 && r.Omitted[0].Kind == "rule"
-	var listed []Found
-	for i, f := range r.Omitted {
-		if i < titlesShown || f.standing() {
-			listed = append(listed, f)
-		}
+	unsure := firstUnsure(r.first, titlesShown)
+	listed := append(slices.DeleteFunc(slices.Clone(r.Omitted), func(f Found) bool { return !f.standing() }), unsure...)
+	t = indexTitles(t.found, len(unsure))
+	at := map[string]int{}
+	for i, f := range t.list {
+		at[f.key()] = i
 	}
+	r.titles.version = t.version
 	show := func(n int) int {
-		r.first, r.titles.left = listed[:n], len(listed)-n
+		r.first, r.titles.left = listed[:n], 0
 		if n < len(listed) {
-			from := t
-			if slices.ContainsFunc(listed[n:], Found.contextual) {
-				from = t.every
-			}
-			r.titles.version, r.titles.from = from.version, from.at[listed[n].key()]
+			r.titles.from = at[listed[n].key()]
+			r.titles.left = len(t.list) - r.titles.from
 		}
 		return used + EstimateTokens(r.header()+r.notes())
 	}
@@ -137,12 +141,11 @@ func (t *titles) list(r *ReadResult, used, red, budget int) {
 
 // listTitles 續讀標題清單。每次至少列出一筆，照著輸出的命令一定能讀到最後。
 func (r *ReadResult) listTitles(found []Found, q ReadRequest, budget int) {
-	included := Found.standing
-	if q.Continue == indexTitles(found, Found.titled).version {
-		included = Found.titled
+	t := indexTitles(found, 0)
+	for unsure := 1; t.version != q.Continue && unsure <= titlesShown; unsure++ {
+		t = indexTitles(found, unsure)
 	}
-	t := indexTitles(found, included)
-	found = slices.DeleteFunc(found, func(f Found) bool { return !included(f) })
+	found = t.list
 	r.titles = titlePage{version: t.version, from: q.Offset, size: len(found)}
 	if q.Continue != t.version || q.Offset >= len(found) {
 		return
