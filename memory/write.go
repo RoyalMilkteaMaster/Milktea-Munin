@@ -59,6 +59,8 @@ type WriteRequest struct {
 	Seen    string // 更正時必填，呼叫端所見的版本
 	Private bool   // 新增為本機限定
 	Now     time.Time
+
+	imported *imported // 由匯入流程設定，見 DecideImport
 }
 
 // StoredEntry 是條目與它相對於記憶庫的位置。
@@ -85,6 +87,7 @@ type writer struct {
 	broken    []StoredEntry // 未能讀取或條目註解有問題的檔案，見 loadEntries
 	masked    []StoredEntry // 有內容在 PEM 起始標記之後的位置，見 loadEntries
 	notSecret bool
+	origins   []Context // 匯入內容原本的存取情境
 }
 
 // Remember 新增或更正一筆記憶。與所見版本不同時不覆蓋，另存為待確認條目以保留雙方。
@@ -120,6 +123,13 @@ func remember(r WriteRequest, words string) (result *WriteResult, err error) {
 	policy, err := w.access.WritePolicy()
 	if err != nil {
 		return nil, err
+	}
+	if r.imported != nil {
+		release, err := r.imported.prepare(w, r, policy)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 	}
 	if r.Entry.ID != "" {
 		return w.correct(r, policy, words)
@@ -171,7 +181,7 @@ func (w *writer) add(r WriteRequest, policy WritePolicy) (*WriteResult, error) {
 		return w.undecided(joinReasons("同主題已有內容，未覆蓋", question), next, topic, topic.Path, keepConflict(r, policy))
 	}
 	if question != "" {
-		return w.undecided(question, next, nil, path, policy.Density != DensityMinimal)
+		return w.undecided(question, next, nil, path, policy.Density != DensityMinimal || r.imported != nil)
 	}
 	if !r.Confirmed {
 		// 這些情況沒有要取代的現值，只列出供使用者判斷，不另存候選。
@@ -226,7 +236,7 @@ func (w *writer) correct(r WriteRequest, policy WritePolicy, words string) (*Wri
 		return w.undecided(joinReasons("既有內容與所見的版本不同，未覆蓋", question), next, target, target.Path, keepConflict(r, policy))
 	}
 	if question != "" {
-		return w.undecided(question, next, target, target.Path, policy.Density != DensityMinimal)
+		return w.undecided(question, next, target, target.Path, policy.Density != DensityMinimal || r.imported != nil && !sameContent(target.Entry, next))
 	}
 	return w.save(next, target, w.destination(next, target, r.Now))
 }
@@ -278,9 +288,9 @@ func (r *WriteRequest) checkKept(target *StoredEntry, words string) error {
 	return &NeedsConfirmation{strings.Join(found, "；") + "。無法確認是否含有憑證，請使用者檢查，確認不是憑證後，" + how}
 }
 
-// keepConflict 決定版本衝突時是否另存新內容。極簡密度只略過推測，其他依據一律保留雙方。
+// keepConflict 決定版本衝突時是否另存新內容。極簡密度只略過推測，其他依據與匯入一律保留雙方。
 func keepConflict(r WriteRequest, policy WritePolicy) bool {
-	return r.Basis != Inferred || r.Confirmed || policy.Density != DensityMinimal
+	return r.imported != nil || r.Basis != Inferred || r.Confirmed || policy.Density != DensityMinimal
 }
 
 func joinReasons(conflict, question string) string {
@@ -580,7 +590,7 @@ func (w *writer) handwritten(path, title string) bool {
 func (w *writer) isPrivate(path string) bool { return w.access.isLocal(Resource{Path: path}) }
 
 func (w *writer) checkWrite(path string, next Entry, target *StoredEntry) error {
-	r := Resource{Path: path, Scope: next.Scope}
+	r := Resource{Path: path, Scope: next.Scope, Origins: w.origins}
 	if target != nil {
 		r.From = []Resource{{Path: target.Path, Scope: target.Scope}}
 	}

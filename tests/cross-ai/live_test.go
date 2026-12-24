@@ -23,29 +23,59 @@ const (
 	claudeModel = "haiku"
 )
 
+// 本人的登入位置，只交給真實模型的 CLI。套件變數在 TestMain 之前取得，之後 hosttrap 會換掉整個環境。
+var (
+	claudeLogin = os.Getenv("CLAUDE_CONFIG_DIR")
+	codexLogin  = cmp.Or(os.Getenv("CODEX_HOME"), filepath.Join(os.Getenv("HOME"), ".codex"))
+)
+
 // useProjectCopies 把暫存家目錄的安裝結果複製到專案層級，讓真實登入的 CLI 不需安裝到真實設定目錄。
-// munin 換成包裝程式，只看得到暫存的家目錄，並記錄每次執行的平台與命令。
 func (u *user) useProjectCopies() {
+	u.t.Helper()
+	u.copyToProject()
+	u.wrapMunin()
+}
+
+func (u *user) copyToProject() {
 	u.t.Helper()
 	for from, to := range map[string]string{
 		".claude/skills": ".claude/skills", ".claude/CLAUDE.md": "CLAUDE.md", ".claude/settings.json": ".claude/settings.json",
 		".codex/skills": ".agents/skills", ".codex/AGENTS.md": "AGENTS.md",
 	} {
 		from, to = filepath.Join(u.home, from), filepath.Join(u.projectA, to)
-		if info, err := os.Stat(from); err == nil && info.IsDir() {
+		info, err := os.Stat(from)
+		if os.IsNotExist(err) {
+			continue // 尚未接入時沒有 settings.json
+		}
+		u.must(err)
+		if info.IsDir() {
+			u.must(os.RemoveAll(to))
 			u.must(os.CopyFS(to, os.DirFS(from)))
 		} else {
 			u.write(to, u.read(from))
 		}
 	}
-	real := u.munin() + "-real"
+}
+
+// wrapMunin 把 munin 換成包裝程式，只看得到暫存的家目錄與替代程式，並記錄每次執行的平台與命令，回傳紀錄檔。
+// 安裝命令會轉交給固定位置的程式，也就是包裝程式自己而無限遞迴，因此一律拒絕，需要時先以 unwrapMunin 還原。
+func (u *user) wrapMunin() string {
+	u.t.Helper()
+	log, real := filepath.Join(u.home, "munin.log"), u.munin()+"-real"
 	u.must(os.Rename(u.munin(), real))
 	u.program(u.munin(), fmt.Sprintf(`#!/bin/sh
 echo "${CODEX_THREAD_ID:+codex}${CLAUDECODE:+claude} $*" >> '%s'
+case "$1" in *-install) echo "測試環境不執行安裝" >&2; exit 1;; esac
 unset CLAUDE_CONFIG_DIR CODEX_HOME
-export HOME='%s' MUNIN_RUNTIME_ROOT='%s'
+export HOME='%s' MUNIN_RUNTIME_ROOT='%s' PATH='%s'
 exec '%s' "$@"
-`, filepath.Join(u.home, "munin.log"), u.home, filepath.Join(u.home, ".munin"), real))
+`, log, u.home, filepath.Join(u.home, ".munin"), u.programs, real))
+	return log
+}
+
+func (u *user) unwrapMunin() {
+	u.t.Helper()
+	u.must(os.Rename(u.munin()+"-real", u.munin()))
 }
 
 // reply 是一則使用者訊息之後的結果。
@@ -91,7 +121,7 @@ func (u *user) talk(ai, transcript string) conversation {
 func (u *user) talkClaude(transcript string) conversation {
 	u.t.Helper()
 	// 「請記住」不可寫入真實帳號的原生記憶，因此停用。
-	cmd, problems := u.command("claude", []string{"CLAUDE_CONFIG_DIR=" + os.Getenv("CLAUDE_CONFIG_DIR"), "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"},
+	cmd, problems := u.command("claude", []string{"CLAUDE_CONFIG_DIR=" + claudeLogin, "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"},
 		"-p", "--model", claudeModel, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-hook-events",
 		"--setting-sources", "project", "--strict-mcp-config", "--no-session-persistence", "--max-budget-usd", "1",
 		"--allowedTools", "Bash("+u.munin()+" *)")
@@ -172,10 +202,8 @@ func (u *user) talkCodex(transcript string) conversation {
 		if cmd != nil {
 			send(object{"decision": "block", "reason": message})
 		} else {
-			home, err := os.UserHomeDir()
-			u.must(err)
 			// 記憶庫在 /tmp 之下，workspace-write 可以寫入，等同使用者已核准在沙箱外執行。
-			cmd, problems = u.command("codex", []string{"CODEX_HOME=" + cmp.Or(os.Getenv("CODEX_HOME"), filepath.Join(home, ".codex"))},
+			cmd, problems = u.command("codex", []string{"CODEX_HOME=" + codexLogin},
 				"exec", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "-s", "workspace-write", "-m", codexModel,
 				"-c", `model_reasoning_effort="low"`, "-c", "features.plugins=false", "-c", "features.apps=false", "-c", "features.memories=false",
 				"-c", hook, "-c", fmt.Sprintf("hooks.state={%q={trusted_hash=%q}}", key, hash), "--json", message)
@@ -223,10 +251,30 @@ func (u *user) talkCodex(transcript string) conversation {
 	}}
 }
 
-// hookTrust 在暫存設定目錄取得這個 Hook 的識別與雜湊，不連線也不讀取真實設定。
+// hookTrust 取得這個 Hook 的識別與雜湊。
 func (u *user) hookTrust(hook string) (key, hash string) {
 	u.t.Helper()
-	cmd, _ := u.command("codex", nil, "app-server", "-c", hook, "-c", "features.plugins=false")
+	var result struct {
+		Data []struct {
+			Hooks []struct{ Key, CurrentHash, Source string }
+		}
+	}
+	u.askCodex("hooks/list", &result, "-c", hook)
+	for _, data := range result.Data {
+		for _, h := range data.Hooks {
+			if h.Source == "sessionFlags" {
+				return h.Key, h.CurrentHash
+			}
+		}
+	}
+	u.t.Fatalf("Codex 沒有列出 Hook：%v", result)
+	return "", ""
+}
+
+// askCodex 以暫存設定目錄向 Codex 查詢甲專案，不需登入，不連線也不讀取真實設定。
+func (u *user) askCodex(method string, result any, args ...string) {
+	u.t.Helper()
+	cmd, _ := u.command("codex", nil, append([]string{"app-server", "-c", "features.plugins=false"}, args...)...)
 	in, err := cmd.StdinPipe()
 	u.must(err)
 	out, err := cmd.StdoutPipe()
@@ -235,30 +283,19 @@ func (u *user) hookTrust(hook string) (key, hash string) {
 	defer func() { cmd.Process.Kill(); cmd.Wait() }()
 	fmt.Fprintf(in, `{"id":1,"method":"initialize","params":{"clientInfo":{"name":"munin-test","version":"0"}}}
 {"method":"initialized"}
-{"id":2,"method":"hooks/list","params":{"cwds":[%q]}}
-`, u.projectA)
+{"id":2,"method":%q,"params":{"cwds":[%q]}}
+`, method, u.projectA)
 	for lines := bufio.NewReader(out); ; {
 		line, err := lines.ReadBytes('\n')
 		u.must(err)
 		var answer struct {
 			ID     int
-			Result struct {
-				Data []struct {
-					Hooks []struct{ Key, CurrentHash, Source string }
-				}
-			}
+			Result json.RawMessage
 		}
-		if json.Unmarshal(line, &answer) != nil || answer.ID != 2 {
-			continue
+		if json.Unmarshal(line, &answer) == nil && answer.ID == 2 {
+			u.must(json.Unmarshal(answer.Result, result))
+			return
 		}
-		for _, data := range answer.Result.Data {
-			for _, h := range data.Hooks {
-				if h.Source == "sessionFlags" {
-					return h.Key, h.CurrentHash
-				}
-			}
-		}
-		u.t.Fatalf("Codex 沒有列出 Hook：%s", line)
 	}
 }
 

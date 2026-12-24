@@ -544,6 +544,7 @@ func TestNoInputIsDerivedOrSavedUnchecked(t *testing.T) {
 		"memory-init": {"--confirm"}, "memory-access": {"--confirm"}, "memory-read": nil, "memory-check": nil, "memory-search": {"例"},
 		"memory-write": preference("例", "正文"), "memory-pending": nil, "memory-policy": {"--strategy", "auto", "--layer", "project"},
 		"project-show": nil, "project-update": nil,
+		"memory-import": nil, "memory-import-source": nil, "memory-import-apply": nil, "memory-history": nil, // 前三者的來源與代號在下面準備
 	}
 	option := regexp.MustCompile(`(?m)^  -([a-z-]+) \S`) // 沒有值的開關不列入
 	for kind, secret := range map[string]string{
@@ -564,16 +565,28 @@ func TestNoInputIsDerivedOrSavedUnchecked(t *testing.T) {
 				if len(options) == 0 && name != "memory-read" {
 					t.Errorf("%s 沒有列出參數", name)
 				}
+				home := newUser(t)
+				t.Setenv("MUNIN_EPHEMERAL", "0")
+				if name != "memory-init" {
+					memoryInit(t, exitOK)
+				}
+				if strings.HasPrefix(name, "memory-import") {
+					note := filepath.Join(t.TempDir(), "note.md")
+					write(t, note, "- 合成的筆記\n")
+					allow(t, "document", note)
+					switch name {
+					case "memory-import-source":
+						args = []string{"--allow", "document", "--path", note, "--confirm"}
+					case "memory-import-apply":
+						_, items := wantWaiting(t, 1)
+						args = append([]string{"--item", items[0][0]}, asPreference("global", "例", "正文")...)
+					}
+				}
 				var tries [][]string
 				for _, m := range options {
 					for _, form := range []string{"%s", "project:%s", "account:%s=read-only"} {
 						tries = append(tries, append(slices.Clone(args), "--"+m[1], fmt.Sprintf(form, secret)))
 					}
-				}
-				home := newUser(t)
-				t.Setenv("MUNIN_EPHEMERAL", "0")
-				if name != "memory-init" {
-					memoryInit(t, exitOK)
 				}
 				work := t.TempDir()
 				if os.MkdirAll(filepath.Join(work, secret), 0o700) != nil {
@@ -697,6 +710,7 @@ func TestPathsAreCheckedAsEntered(t *testing.T) {
 				refused(exitUsage, "project-show", "--dir", dir)
 				refused(exitUsage, "project-update", "--dir", dir)
 				refused(exitUsage, "memory-access", "--ephemeral-dir", dir, "--confirm")
+				refused(exitUsage, "memory-import-source", "--allow", "document", "--path", dir, "--confirm")
 			}
 			t.Chdir(filepath.Join(work, "docs"))
 			refused(exitUsage, "project-update", "--doc", secret)
@@ -755,7 +769,8 @@ func TestEveryPathInputIsFullyChecked(t *testing.T) {
 				refused(exitUsage, "memory-access", "--ephemeral-dir", path, "--ephemeral-dir", "plain", "--confirm")
 				refused(exitUsage, "project-update", "--doc", path)
 			}
-			t.Chdir(t.TempDir()) // 文件以專案根目錄為準，與目前的工作目錄無關
+			refused(exitUsage, "memory-import-source", "--allow", "document", "--path", work+"/"+path, "--confirm") // 只接受完整路徑
+			t.Chdir(t.TempDir())                                                                                    // 文件以專案根目錄為準，與目前的工作目錄無關
 			refused(exitUsage, "project-update", "--dir", work, "--doc", path)
 			t.Chdir(work)
 
@@ -1015,6 +1030,8 @@ func TestMaskedContentIsNeverReused(t *testing.T) {
 
 	covered := map[string]bool{ // 不寫入條目的命令
 		"memory-init": true, "memory-access": true, "memory-read": true, "memory-check": true, "memory-search": true, "memory-policy": true, "project-show": true,
+		"memory-import-source": true, "memory-history": true,
+		"memory-import": true, "memory-import-apply": true, // 會寫入，見 TestImportNeverReusesMaskedContent
 	}
 	start := func(t *testing.T) fixture {
 		f := fixture{readFixture: newReadFixture(t)}

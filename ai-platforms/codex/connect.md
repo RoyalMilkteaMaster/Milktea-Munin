@@ -1,1 +1,1 @@
-5. 流程完成後，若輸出顯示 Codex（`{{home}}`）尚未接入，說明接入會在 `{{agents}}` 加入一段 Munin 指引，原有內容不變，之後這個帳號的新對話會讀取共同記憶。使用者同意並決定帳號名稱（例如 `work`）後，執行 `{{munin}} codex-install --codex-home {{folder}} --connect <名稱>`，再重跑一次初始化核對。使用者不同意時保持未接入。
+5. 流程完成後，若 Memory 已啟用，而輸出顯示 Codex（`{{home}}`）尚未接入，說明接入會在 `{{agents}}` 加入一段 Munin 指引，原有內容不變，之後這個帳號的新對話會讀取共同記憶。使用者同意並決定帳號名稱（例如 `work`）後，執行 `{{munin}} codex-install --codex-home {{folder}} --connect <名稱>`，再重跑一次流程的第 1 步核對。使用者不同意時保持未接入。

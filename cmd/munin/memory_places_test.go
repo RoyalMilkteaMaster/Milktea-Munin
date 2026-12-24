@@ -118,6 +118,10 @@ func TestNoFailureNamesIsolatedProjects(t *testing.T) {
 						text := entry + item(0x32, "候選決策", "decision", inA, "pending", "", "候選的內容。") + item(0x33, "甲", "overview", inA, "active", "", "- 簡介：副本")
 						version := memory.ParseDocument([]byte(entry)).Entries()[0].Version()
 						pending := memory.ParseDocument([]byte(item(0x32, "候選決策", "decision", inA, "pending", "", "候選的內容。"))).Entries()[0].Version()
+						sessions := filepath.Join(f.home, "sessions")
+						claudeChat(t, sessions, 1, f.a, said{"user", "2026-02-01", "整理共用決策"}, said{"assistant", "2026-02-02", "好"})
+						allow(t, "claude-sessions", sessions)
+						chat := chatItem("claude", conversation(1))
 						if isolated {
 							memoryAccess(t, exitOK, "--limit", "project:"+f.idB+"=isolated")
 						}
@@ -146,11 +150,16 @@ func TestNoFailureNamesIsolatedProjects(t *testing.T) {
 							append(append([]string{"memory-pending"}, mine...), "--id", "m-0000000000000032", "--seen", pending, "--discard"),
 							{"project-show"}, {"project-show", "--project", f.idA},
 							{"project-update", "--progress", "新進度"}, {"project-update", "--project", f.idA, "--progress", "新進度"},
+							{"memory-import"}, {"memory-import", "--hidden"}, {"memory-history", chat}, {"memory-import-source"},
+							{"memory-import-apply", "--item", chat, "--scope", "global", "--confirm"}, {"memory-import-apply", "--item", chat, "--exclude"},
 						} {
 							var out bytes.Buffer
 							code := run(args, &out, &out)
 							runs++
-							codes[isolated] = append(codes[isolated], code)
+							// 列出來源要有不受限的授權，排除項目要能寫入來源的範圍，有隔離對象時本來就不允許。
+							if args[0] != "memory-import-source" && args[len(args)-1] != "--exclude" {
+								codes[isolated] = append(codes[isolated], code)
+							}
 							for part := range reached {
 								reached[part] = reached[part] || isolated && strings.Contains(out.String(), part)
 							}

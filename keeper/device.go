@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 
+	"milktea-munin/environment"
 	"milktea-munin/memory"
 )
 
@@ -29,7 +30,7 @@ const (
 	enabledDir  = "keeper-devices" // 各設備自己的啟用紀錄，分檔才不會產生同步衝突
 )
 
-var deviceIDPattern = regexp.MustCompile(`^d-[0-9a-f]{16}$`)
+var deviceIDPattern = regexp.MustCompile("^" + environment.KeeperDeviceID + "$")
 
 // LocalDevice 讀取設備識別，尚未建立時產生。
 func LocalDevice(runtimeRoot string) (Device, error) {

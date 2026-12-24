@@ -103,6 +103,12 @@ func namesOthers(text string, scope []string) bool {
 	})
 }
 
+// misread 表示文字含條目註解，或 scope 以外的正式專案識別，寫在條目內時整筆不提供。
+func misread(text string, scope []string) bool {
+	text = foldComment(text)
+	return hasEntryComment(text) || namesOthers(text, scope)
+}
+
 // foldComment 解開 JSON 的跳脫，沿用憑證檢查的正規化，再只留下看得見的字元：文字、數字、標點與符號。
 // 空白、換行與控制字元都移除，因此判斷與文字怎麼分段無關。
 func foldComment(text string) string {

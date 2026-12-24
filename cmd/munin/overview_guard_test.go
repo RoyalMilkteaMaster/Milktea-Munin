@@ -564,6 +564,7 @@ func TestOnlyTheSharedWriterChangesMemory(t *testing.T) {
 		"memory": {
 			"writeFiles",                                                                                             // 共用的寫入處
 			"writeTemp", "WriteFileAtomic", "UpdateConfig", "Access.writePreference", "Access.recordChat", "TryLock", // 本機設定、設定值與鎖
+			"writeState",                                       // 這台電腦的匯入紀錄與金鑰
 			"createIfMissing", "excludePrivate", "checkAccess", // memory-init 只建立缺少的檔案與補上 .gitignore
 		},
 		"cmd/munin": {"tellOnce"}, // 通知的紀錄，由主線的 notices.go 提供

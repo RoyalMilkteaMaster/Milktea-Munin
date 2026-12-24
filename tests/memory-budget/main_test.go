@@ -13,13 +13,14 @@ import (
 	"testing"
 
 	"milktea-munin/memory"
+	"milktea-munin/tests/hosttrap"
 )
 
 const fakeModel = "fake-model" // 測試執行檔兼作替代的模型命令，參數為思考深度與記錄檔
 
 func TestMain(m *testing.M) {
 	if len(os.Args) < 4 || os.Args[1] != fakeModel {
-		os.Exit(m.Run())
+		hosttrap.Run(m)
 	}
 	prompt, _ := io.ReadAll(os.Stdin)
 	if os.WriteFile(os.Args[3], prompt, 0o600) != nil || os.Args[2] != "high" {

@@ -22,6 +22,7 @@ var notEntries = map[string]string{
 	"Access.recordedLevel": "Runtime Root 的對話紀錄", "Access.recordChat": "Runtime Root 的對話紀錄",
 	"Access.brokenLink": "只檢查呼叫端給的路徑", "realPath": "只檢查呼叫端給的路徑", "EnteredPath": "使用者輸入的路徑，不列舉檔案",
 	"Init": "memory-init 只處理記憶庫本身與固定名稱的檔案", "Inspect": "同上", "LocateDataRoot": "同上",
+	"InspectAt": "同上", "ImportSources": "只核對平台的標準資料夾與指引，位置由平台決定",
 	"ConnectAccount": "平台指引",
 }
 

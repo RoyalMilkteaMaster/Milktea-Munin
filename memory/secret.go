@@ -260,9 +260,6 @@ func fixedAdvice(found string) string {
 	return fmt.Sprintf("%s。若只是說明文字，請改寫，在「%s」與後面的字詞之間加上其他字詞，例如「%s」%s", remove, prefix, example, short)
 }
 
-// anyLabel 比 labelled 快得多。labelled 的每一項都以標示詞開頭，沒有標示詞就不會相符。
-var anyLabel = regexp.MustCompile(`(?i)` + secretLabel)
-
 // labelled 是由標示詞認出、一律拒絕的情況，第一個群組是標示詞。固定格式見 eachFixed。
 var labelled = []struct {
 	*regexp.Regexp
@@ -271,6 +268,17 @@ var labelled = []struct {
 	{regexp.MustCompile(`(?i)(` + secretLabel + `)` + secretSuffix + closing + assign + opening + value), "%s後面以冒號、等號或箭頭指定了值"},
 	// 以文字連接時，值含數字或加上引號才算明確，例如「密碼是 123」。「是否」不是指定值。
 	{regexp.MustCompile(`(?i)(` + secretLabel + `)` + secretSuffix + closing + `(?:is|are|was|是|為|为)\s*(?:["'` + "`" + `「『“‘]\S|(?:[^\s否]\S*)?\d)`), "%s後面以「是、為、is」等連接詞接上含數字或引號的值"},
+}
+
+// labelStems 是 secretLabel 的每一種寫法至少含有其中一個的片段，由 TestLabelStemsCoverEveryLabel 逐一核對。
+var labelStems = strings.Fields(`pass pwd secret token credential bearer authorization cookie mnemonic session recovery seed time
+	api access private encryption signing master license ssh client service auth account storage verification security backup login confirmation activation
+	pin otp pw psk cvv cvc 密 口令 鑰 钥 杖 令牌 證 证 詞 词 碼 码`)
+
+// mayHaveLabel 先排除不含任何片段的文字，不改變結果。正規式每筆約需 0.3 毫秒，查找時每筆條目都要檢查。
+func mayHaveLabel(text string) bool {
+	text = strings.ToLower(strings.ReplaceAll(text, "ſ", "s")) // 正規式不分大小寫時，ſ 與 s 相同
+	return slices.ContainsFunc(labelStems, func(stem string) bool { return strings.Contains(text, stem) })
 }
 
 // mentions 是待確認的情況，標示詞在其中一個群組。後兩項常有其他意義，指定值時才算。
@@ -305,7 +313,7 @@ func explicitSecret(text, next string) *SecretError {
 	if fixed != nil {
 		return fixed
 	}
-	if !anyLabel.MatchString(text) {
+	if !mayHaveLabel(text) {
 		return nil
 	}
 	for _, e := range labelled {

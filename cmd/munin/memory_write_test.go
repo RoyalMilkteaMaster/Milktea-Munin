@@ -59,7 +59,7 @@ func only(t *testing.T, entries []memory.Entry) memory.Entry {
 func TestCorrectionKeepsIdentityAndReplacesTheValue(t *testing.T) {
 	library := newMemory(t)
 	out := remember(t, exitOK, preference("回覆語言", "使用繁體中文回覆。")...)
-	wantContains(t, out, "本機：已保存（PREFERENCES.md）", "遠端：未設定遠端，未跨設備同步", "已保存，可回覆使用者")
+	wantContains(t, out, "本機：已保存（PREFERENCES.md）", "遠端：未設定遠端，未跨設備同步", "通知：回覆使用者「已記在共同記憶庫」")
 	first := only(t, stored(t, library, "active"))
 	if first.Kind != "preference" || !slices.Equal(first.Scope, []string{"global"}) || !slices.Equal(first.Sources, []string{"user:2026-01-05"}) {
 		t.Errorf("條目欄位不符：%+v", first)
@@ -111,7 +111,7 @@ func TestBasisDecidesWhatIsSavedByDefault(t *testing.T) {
 	wantSame(t, before, snapshot(t, library))
 
 	out = remember(t, exitOK, append(fields, "--basis", "confirmed")...)
-	wantContains(t, out, "本機：已保存", "例行保存，不需另行通知")
+	wantContains(t, out, "本機：已保存", "通知：例行保存，不需告知使用者")
 	out = remember(t, exitOK, "--basis", "handoff", "--kind", "daily", "--scope", "domain:docs", "--title", "文件整理", "--body", "已完成目錄，下一步補範例。")
 	wantContains(t, out, filepath.Join("daily", "2026-01-05.md"))
 	entries := stored(t, library, "active")
