@@ -24,7 +24,7 @@ var grantedLevel = regexp.MustCompile(`目前授權：(\S+)`)
 // 連結的登記只能加上限制。目標位置依 Ticket 02 的每一種辨識途徑各建立一個（見各情境的說明），
 // 再把甲登記的路徑改成指到它的連結、連結鏈或指到它的子目錄。每一種 × 登記的順序 × 誰受限 × 等級，
 // 比較目標與其子目錄的授權等級，以及能否匯入工作目錄在那裡的對話：
-// 一、不比拿掉甲的登記時寬；二、與登記的順序無關。
+// 一、不比甲登記的路徑仍是實際目錄時寬；二、與登記的順序無關。
 func TestLinkedRegistrationOnlyAddsToHowAPlaceIsIdentified(t *testing.T) {
 	var home, a, forget string // forget 是要從本機登記中拿掉的專案，模擬概覽由其他設備同步而來
 	register := func(dir, name string, more ...string) string {
@@ -197,7 +197,16 @@ func TestLinkedRegistrationOnlyAddsToHowAPlaceIsIdentified(t *testing.T) {
 		if len(locations) > 2 {
 			orders = append(orders, append(slices.Clone(locations[1:]), locations[0]))
 		}
-		without := slices.DeleteFunc(slices.Clone(locations), func(l map[string]string) bool { return l["project"] == idA })
+		// 基準是「甲登記的路徑仍是一個實際的目錄」。拿掉那筆登記不是基準：那會讓甲成為遺失的專案，到處都是可能的候選。
+		if err := os.Mkdir(a, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		baseline := map[string][]int{}
+		for _, limited := range append([]string{idA}, w.others...) {
+			for _, level := range []string{"isolated", "read-only"} {
+				baseline[limited+level] = measure(locations, limited, level, level == "isolated")
+			}
+		}
 		for form, link := range map[string]func() error{
 			"連到根目錄": func() error { return os.Symlink(w.target, a) },
 			"連到子目錄": func() error { return os.Symlink(inside, a) },
@@ -217,7 +226,7 @@ func TestLinkedRegistrationOnlyAddsToHowAPlaceIsIdentified(t *testing.T) {
 				for _, level := range []string{"isolated", "read-only"} {
 					imports := level == "isolated"
 					name := fmt.Sprintf("%s，%s，%s %s", w.name, form, map[bool]string{true: "甲", false: "原有的專案"}[limited == idA], level)
-					plainResult := measure(without, limited, level, imports)
+					plainResult := baseline[limited+level]
 					var first []int
 					for i, order := range orders {
 						got := measure(order, limited, level, imports)
@@ -225,7 +234,7 @@ func TestLinkedRegistrationOnlyAddsToHowAPlaceIsIdentified(t *testing.T) {
 						for k := range got {
 							if got[k] > plainResult[k] {
 								wider++
-								t.Errorf("%s：第 %d 項比沒有甲的登記時寬（%v → %v）", name, k, plainResult, got)
+								t.Errorf("%s：第 %d 項比甲的路徑仍是實際目錄時寬（%v → %v）", name, k, plainResult, got)
 							}
 						}
 						if i == 0 {

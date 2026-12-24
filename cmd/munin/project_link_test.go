@@ -245,3 +245,196 @@ func TestLinkToACopiedOrMovedGitProjectKeepsItsIsolation(t *testing.T) {
 		})
 	}
 }
+
+// movedCheck 確認一個搬移後的專案在 dir 仍被認得：辨識結果、專案記憶，以及匯入時的索引範圍都屬於它。
+func movedCheck(t *testing.T, when, dir, id, memo string) {
+	t.Helper()
+	t.Chdir(dir)
+	var out bytes.Buffer
+	if code := run([]string{"project-show"}, &out, &out); code != exitOK || !strings.Contains(out.String(), id) {
+		t.Errorf("%s：%s 應辨識為 %s，結束碼 %d：\n%s", when, dir, id, code, out.String())
+	}
+	out.Reset()
+	if code := run([]string{"memory-read", "--ai", "none", "--account", "none"}, &out, &out); code != exitOK || !strings.Contains(out.String(), memo) {
+		t.Errorf("%s：在 %s 應讀得到專案的記憶，結束碼 %d：\n%s", when, dir, code, out.String())
+	}
+}
+
+// P2：專案搬走並在原處留下連結之後，不論一個、多個或整個上層目錄一起搬，每個專案在新位置、子目錄與連結路徑上都仍被認得，
+// 新匯入的索引屬於它，既有索引的專案限制不能移除。無關的未登記目錄仍是未登記，其他專案受不受限不影響它們。
+func TestMovedProjectsAreRecognisedLikeBefore(t *testing.T) {
+	none := []string{"--ai", "none", "--account", "none", "--project", "none"}
+	for name, c := range map[string]struct {
+		folders map[string]string // 專案與它原本的資料夾名稱
+		git     bool
+		move    func(home string) map[string]string // 回傳各專案的新位置
+	}{
+		"一個專案，資料夾改名": {map[string]string{"甲": "a"}, false, func(home string) map[string]string {
+			return map[string]string{"甲": filepath.Join(home, "moved", "a2")}
+		}},
+		"一個專案，資料夾名稱不變": {map[string]string{"甲": "甲"}, false, func(home string) map[string]string {
+			return map[string]string{"甲": filepath.Join(home, "moved", "甲")}
+		}},
+		"兩個專案": {map[string]string{"甲": "a", "丙": "c"}, false, func(home string) map[string]string {
+			return map[string]string{"甲": filepath.Join(home, "moved", "a2"), "丙": filepath.Join(home, "moved", "c2")}
+		}},
+		"上層目錄一起搬": {map[string]string{"甲": "a", "丙": "c"}, false, nil},
+		"使用 Git 的專案": {map[string]string{"甲": "a"}, true, func(home string) map[string]string {
+			return map[string]string{"甲": filepath.Join(home, "moved", "a2")}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := filepath.Dir(newMemory(t))
+			t.Chdir(home)
+			work := filepath.Join(home, "work")
+			ids, old := map[string]string{}, map[string]string{}
+			for project, folder := range c.folders {
+				old[project] = newProject(t, filepath.Join(work, folder), project)
+				if c.git {
+					newRepo(t, old[project], project, "")
+				}
+				ids[project] = idIn(t, munin(t, exitOK, "project-update", "--dir", old[project], "--name", project))
+				munin(t, exitOK, "memory-write", "--ai", "none", "--account", "none", "--project", ids[project], "--basis", "requested", "--kind", "preference",
+					"--scope", "project:"+ids[project], "--title", project+"的偏好", "--body", project+"專案限定的合成內容。")
+			}
+			idB := idIn(t, munin(t, exitOK, "project-update", "--dir", newProject(t, filepath.Join(home, "other", "b"), "乙"), "--name", "乙"))
+			free := filepath.Join(home, "free")
+			moved := map[string]string{}
+			if c.move == nil { // 整個上層目錄搬走，原處留下連結
+				if err := os.Rename(work, filepath.Join(home, "real-work")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join(home, "real-work"), work); err != nil {
+					t.Skip("無法建立連結")
+				}
+				for project, folder := range c.folders {
+					moved[project] = filepath.Join(home, "real-work", folder)
+				}
+			} else {
+				moved = c.move(home)
+				for project, to := range moved {
+					if err := os.MkdirAll(filepath.Dir(to), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Rename(old[project], to); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Symlink(to, old[project]); err != nil {
+						t.Skip("無法建立連結")
+					}
+				}
+			}
+			chats := filepath.Join(home, "chats")
+			n := 0
+			for project, to := range moved {
+				n++
+				if err := os.MkdirAll(filepath.Join(to, "sub"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				claudeChat(t, chats, n, filepath.Join(to, "sub"), said{"user", "2026-02-02", project + "搬移後的合成對話"})
+			}
+			if err := os.MkdirAll(free, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			munin(t, exitOK, append([]string{"memory-import-source", "--allow", "claude-sessions", "--path", chats, "--confirm"}, none...)...)
+			check := func(when string) {
+				t.Helper()
+				for project, to := range moved {
+					for _, dir := range []string{to, filepath.Join(to, "sub"), old[project]} {
+						movedCheck(t, name+"，"+when, dir, ids[project], project+"專案限定的合成內容。")
+					}
+				}
+				// 無關的未登記目錄仍是未登記：宣告不屬於任何專案時可以讀寫。
+				t.Chdir(free)
+				munin(t, exitOK, append([]string{"memory-read"}, none...)...)
+				t.Chdir(home)
+			}
+			check("搬移後")
+			// 匯入：索引屬於搬移後的專案，既有的專案限制不能移除。
+			munin(t, exitOK, append([]string{"memory-import"}, none...)...)
+			index, _ := filepath.Glob(filepath.Join(home, "agents-memory", "history", "*.md"))
+			if len(index) != 1 {
+				t.Fatalf("索引：%q", index)
+			}
+			n = 0
+			for project := range moved {
+				n++
+				wantContains(t, readFile(t, index[0]), `"scope":["project:`+ids[project]+`"]`)
+				_ = project
+			}
+			for i := range n {
+				item := chatItem("claude", conversation(i+1))
+				out := munin(t, exitUsage, append([]string{"memory-import-apply"}, append(none, "--item", item, "--scope", "global", "--confirm")...)...)
+				wantContains(t, out, "目前的來源仍屬於")
+			}
+			// 隔離無關的專案不影響搬移後的專案。
+			munin(t, exitOK, append([]string{"memory-access", "--limit", "project:" + idB + "=isolated"}, none...)...)
+			check("隔離無關的專案後")
+			// 搬移的專案本身已隔離時，無關的未登記目錄照常可用。
+			munin(t, exitOK, append([]string{"memory-access", "--limit", "project:" + idB + "=read-write", "--confirm"}, none...)...)
+			for _, id := range ids {
+				munin(t, exitOK, append([]string{"memory-access", "--limit", "project:" + id + "=isolated"}, none...)...)
+			}
+			t.Chdir(free)
+			munin(t, exitOK, append([]string{"memory-read"}, none...)...)
+			munin(t, exitOK, append(append([]string{"memory-write"}, none...), preference("無關目錄的偏好", "無關目錄寫入的合成內容。")...)...)
+			munin(t, exitOK, append([]string{"memory-import"}, none...)...)
+			t.Chdir(home)
+		})
+	}
+}
+
+// 甲、乙出自同一個 Git 範本，都沒有遠端。乙已隔離，它的複本 D 靠 Git 紀錄受限。
+// 甲搬到別處並留下連結（沒有指到 D）之後，甲仍有位置，不是「已搬移」，D 不能因此被認成甲而失去限制。
+func TestTemplateSiblingMovedWithLinkDoesNotClaimACopy(t *testing.T) {
+	home := filepath.Dir(newMemory(t))
+	t.Chdir(home)
+	template := newRepo(t, filepath.Join(home, "template"), "範本", "")
+	dirs := map[string]string{}
+	for _, name := range []string{"甲", "乙"} {
+		dirs[name] = filepath.Join(home, "work", name)
+		if err := os.CopyFS(dirs[name], os.DirFS(template)); err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(dirs[name], name+".txt"), name)
+		gitIn(t, dirs[name], "add", ".")
+		gitIn(t, dirs[name], "commit", "-qm", name)
+	}
+	munin(t, exitOK, "project-update", "--dir", dirs["甲"], "--name", "甲")
+	idB := idIn(t, munin(t, exitOK, "project-update", "--dir", dirs["乙"], "--name", "乙", "--new"))
+	munin(t, exitOK, "memory-access", "--limit", "project:"+idB+"=isolated")
+	copied := filepath.Join(home, "copy")
+	if err := os.CopyFS(copied, os.DirFS(dirs["乙"])); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(copied, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const topic = "乙的複本裡的合成主題"
+	claudeChat(t, filepath.Join(home, "chats"), 1, filepath.Join(copied, "sub"), said{"user", "2026-02-02", topic})
+	none := []string{"--ai", "none", "--account", "none", "--project", "none"}
+	munin(t, exitOK, append([]string{"memory-import-source", "--allow", "claude-sessions", "--path", filepath.Join(home, "chats"), "--confirm"}, none...)...)
+	munin(t, exitOK, append([]string{"settings", "--set", "history_import=full", "--confirm"}, none...)...)
+	refused := func(when string) {
+		t.Helper()
+		for _, dir := range []string{copied, filepath.Join(copied, "sub")} {
+			t.Chdir(dir)
+			for _, args := range [][]string{{"memory-read", "--ai", "none", "--account", "none"}, {"project-show"}} {
+				var out bytes.Buffer
+				if code := run(args, &out, &out); code == exitOK {
+					t.Errorf("%s，在 %s 執行 %v 應被拒絕：\n%s", when, dir[len(home):], args, out.String())
+				}
+			}
+		}
+		t.Chdir(home)
+		wantLacks(t, munin(t, exitOK, append([]string{"memory-import"}, none...)...), topic)
+	}
+	refused("甲搬移前")
+	if err := os.Rename(dirs["甲"], filepath.Join(home, "elsewhere")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(home, "elsewhere"), dirs["甲"]); err != nil {
+		t.Skip("無法建立連結")
+	}
+	refused("甲搬移並留下連結後")
+}

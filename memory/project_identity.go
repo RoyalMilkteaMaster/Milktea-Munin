@@ -59,12 +59,11 @@ type Project struct {
 	Overview   *Overview // 尚無概覽時為 nil
 	Candidates []string  // ID 為空時可能相符的既有專案與原因，須由使用者決定
 
-	next      string     // 不能就地決定歸屬時的下一步，見 Question
-	owners    [][]string // 與 Candidates 對應的適用範圍，供核對授權
-	unsettled bool       // 不看連結的登記時歸屬不明，只因連結的登記才確定是 ID。供匯入判斷來源的專案
-	also      []string   // 另外適用限制的專案：它們登記的路徑現在是連結，指到這個目錄或它在本專案內的上層
-	at        location   // 目前位置，尚未寫入設定
-	mapped    bool       // ID 來自本機對照
+	next   string     // 不能就地決定歸屬時的下一步，見 Question
+	owners [][]string // 與 Candidates 對應的適用範圍，供核對授權
+	also   []string   // 另外適用限制的專案：它們登記的路徑現在是連結，指到這個目錄或它在本專案內的上層
+	at     location   // 目前位置，尚未寫入設定
+	mapped bool       // ID 來自本機對照
 
 	settings AccessSettings // 只供決定怎麼說出位置
 	dataRoot string
@@ -292,8 +291,9 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 		}
 		return p
 	}
-	// 一、完全不看連結的登記時，這個位置是誰的：直接登記、Git 紀錄與其他證據。這一步與沒有任何連結時相同，
-	// 得到的專案與每一個可能的專案都原樣保留，之後只會再加上限制，不會因為有連結的登記而少一項或略過。
+	// 一、依證據，這個位置是誰的：實際的登記、Git 紀錄、名稱與遺失專案的候選。連結的登記在這一步不是邊界，
+	// 也不是這個位置先前的登記；它只表示那個專案位在連結的目標，因此有位置（見 hasLocalRoot）。
+	// 得到的專案與每一個可能的專案都原樣保留，之後只會再加上限制。
 	var p *Project
 	switch {
 	case s.root == "":
@@ -305,8 +305,9 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 	default: // 沒有直接登記的 Git 工作樹，依 Git 紀錄辨識
 		p = identifyAt(settings, locations, overviews, broken, dataRoot, s.root, s.at, "")
 	}
-	// 二、這是哪個專案。第一步沒有結果，或唯一可能的專案就是最近一層唯一的連結登記時，才以那個登記為準，
-	// 例如專案搬移後在原處留下連結。限制仍是兩步的聯集，這裡只決定顯示與寫入歸給誰。
+	// 二、這是哪個專案。第一步有專案或可能的專案時以它為準。完全沒有時才以最近一層的連結登記為準，
+	// 例如專案搬移後在原處留下連結；同一層有多個是歸屬不明。第一步只指出一個可能的專案、而它正是最近一層
+	// 唯一的連結登記時，認定為它（搬移後資料夾名稱沒有改變）。匯入與索引的範圍跟著這一步的結果。
 	sole := func(id string) bool {
 		return !slices.ContainsFunc(p.owners, func(owner []string) bool { return !slices.Equal(owner, []string{scopeProject + id}) })
 	}
@@ -316,7 +317,6 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 			at = s.at
 		}
 		if q := identifyAt(settings, locations, overviews, broken, dataRoot, s.near, at, s.nearest[0]); q.ID != "" {
-			q.unsettled = len(p.owners) > 0 // 沒有連結時這裡歸屬不明，匯入其中的對話仍照歸屬不明處理
 			p = q
 		}
 	} else if p.ID == "" && len(p.owners) == 0 && len(s.nearest) > 1 {
@@ -511,12 +511,12 @@ func (l location) matches(other location) bool {
 	return l.Git != "" && other.Git != "" && samePath(l.Git, other.Git) || samePath(l.Root, other.Root)
 }
 
-// hasLocalRoot 表示專案在這台電腦有實際的位置。登記的路徑現在是連結時不算：連結的登記只能加上限制，
-// 不能讓其他目錄少一個可能的專案，結果才與沒有那個連結時相同。
+// hasLocalRoot 表示專案在這台電腦有位置。登記的路徑是連結時，專案就位在連結的目標，同樣算有位置：
+// 它不是「不知道搬去哪裡」，因此不會成為其他目錄的候選，也不適用 hasMovedAway。只有路徑不存在或連結失效才是遺失。
 func hasLocalRoot(locations []location, id string) bool {
 	return slices.ContainsFunc(locations, func(l location) bool {
 		_, err := os.Stat(l.Root)
-		return l.Project == id && err == nil && linkFree(l.Root)
+		return l.Project == id && err == nil
 	})
 }
 
