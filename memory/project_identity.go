@@ -61,6 +61,7 @@ type Project struct {
 
 	next   string     // 不能就地決定歸屬時的下一步，見 Question
 	owners [][]string // 與 Candidates 對應的適用範圍，供核對授權
+	also   []string   // 另外適用限制的專案：它們登記的路徑現在是連結，指到這個目錄或它在本專案內的上層
 	at     location   // 目前位置，尚未寫入設定
 	mapped bool       // ID 來自本機對照
 }
@@ -134,6 +135,11 @@ func (a *Access) checkProject(op Operation, p *Project) error {
 	for _, owner := range p.owners {
 		if a.checkScope(op, owner) != nil {
 			return &Restricted{"這個位置歸屬不明，" + maybeRestricted + decideOwner}
+		}
+	}
+	for _, id := range p.also {
+		if err := a.checkScope(op, []string{scopeProject + id}); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -252,10 +258,31 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 		return nil, fmt.Errorf("%s 不是目錄", dir)
 	}
 
-	p := &Project{}
-	if p.Root, p.at, err = findRoot(dir, locations); err != nil {
+	root, at, linked, err := findRoot(dir, locations)
+	if err != nil {
 		return nil, err
 	}
+	p := identifyAt(locations, overviews, broken, dataRoot, root, at)
+	switch {
+	case len(linked.projects) == 0:
+	case p.ID != "":
+		// 實際所在的專案一定適用，連到這裡的登記不能取代它，兩者的限制都要符合。
+		p.also = slices.DeleteFunc(slices.Compact(slices.Sorted(slices.Values(linked.projects))), func(id string) bool { return id == p.ID })
+	case len(p.Candidates) > 0:
+		for _, id := range linked.projects {
+			p.Candidates = append(p.Candidates, "另一個專案登記的路徑現在是連到這裡的連結："+id)
+			p.owners = append(p.owners, []string{scopeProject + id})
+		}
+	default:
+		// 實際的位置不屬於任何已登記的專案：專案搬移後在原處留下連結，以那個登記為準。
+		p = identifyAt(locations, overviews, broken, dataRoot, linked.root, location{Root: linked.root})
+	}
+	return p, nil
+}
+
+// identifyAt 判斷根目錄為 root、位置為 at 的專案。
+func identifyAt(locations []location, overviews []Overview, broken []string, dataRoot, root string, at location) *Project {
+	p := &Project{Root: root, at: at}
 	p.Name = filepath.Base(p.at.Root)
 
 	previous := ""
@@ -267,7 +294,7 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 		previous = locations[i].Project
 		if o := overviewOf(overviews, previous); o == nil || p.agreesWith(o.Sources) {
 			p.ID, p.Overview, p.mapped = previous, o, true
-			return p, nil
+			return p
 		}
 	}
 
@@ -312,13 +339,13 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 	}
 	if len(matches) == 1 {
 		p.ID, p.Overview, p.Candidates, p.owners = matches[0], overviewOf(overviews, matches[0]), nil, nil
-		return p, nil
+		return p
 	}
 	for _, path := range broken {
 		p.Candidates = append(p.Candidates, "概覽無法讀取或註解無法解析，不能排除是同一專案："+path)
 		p.owners = append(p.owners, ownerOf(dataRoot, path))
 	}
-	return p, nil
+	return p
 }
 
 // FindProject 以識別取得概覽，並找出它在本機的位置。與 IdentifyProject 相同，不判斷存取授權。
@@ -445,30 +472,49 @@ func hasMovedAway(locations []location, id string) bool {
 	return known && !hasLocalRoot(locations, id)
 }
 
-// findRoot 往上找最近的 Git 工作樹或已登記的目錄，都沒有時以 dir 本身為專案。
-func findRoot(dir string, locations []location) (string, location, error) {
-	for at := dir; ; at = filepath.Dir(at) {
-		if hasGit(at) {
-			out, err := git(at, "rev-parse", "--git-common-dir")
+// linkedOwners 是登記的路徑現在是連結、而指到途中某一層的專案。root 是其中最近的一層。
+type linkedOwners struct {
+	projects []string
+	root     string
+}
+
+// findRoot 往上找目錄實際所在的專案：最近的 Git 工作樹，或登記的路徑就是它本身的目錄。都沒有時以 dir 本身為專案。
+// 登記的路徑現在是連結而指到途中某一層時，它不能讓實際所在的專案消失，因此只記在 linked，由 identifyIn 決定怎麼套用。
+func findRoot(dir string, locations []location) (root string, at location, linked linkedOwners, err error) {
+	for now := dir; ; now = filepath.Dir(now) {
+		registered := false
+		for _, l := range locations {
+			switch {
+			case !samePath(l.Root, now):
+			case strings.EqualFold(filepath.Clean(l.Root), now): // 不分大小寫的檔案系統上寫法可能不同
+				registered = true
+			default:
+				if linked.projects = append(linked.projects, l.Project); linked.root == "" {
+					linked.root = now
+				}
+			}
+		}
+		if hasGit(now) {
+			out, err := git(now, "rev-parse", "--git-common-dir")
 			if err != nil || len(out) != 1 {
-				return "", location{}, fmt.Errorf("無法讀取 %s 的 Git 資料，不能辨識專案：%v", at, err)
+				return "", location{}, linked, fmt.Errorf("無法讀取 %s 的 Git 資料，不能辨識專案：%v", now, err)
 			}
 			common := filepath.FromSlash(out[0])
 			if !filepath.IsAbs(common) {
-				common = filepath.Join(at, common)
+				common = filepath.Join(now, common)
 			}
 			common = realPath(common)
-			main := at
+			main := now
 			if filepath.Base(common) == ".git" {
 				main = filepath.Dir(common)
 			}
-			return at, location{Root: main, Git: common}, nil
+			return now, location{Root: main, Git: common}, linked, nil
 		}
-		if slices.ContainsFunc(locations, func(l location) bool { return samePath(l.Root, at) }) {
-			return at, location{Root: at}, nil
+		if registered {
+			return now, location{Root: now}, linked, nil
 		}
-		if at == filepath.Dir(at) {
-			return dir, location{Root: dir}, nil
+		if now == filepath.Dir(now) {
+			return dir, location{Root: dir}, linked, nil
 		}
 	}
 }

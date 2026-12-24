@@ -5,8 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -113,14 +111,14 @@ type indexTopics struct {
 	record      importRecord
 	sources     map[string]ImportSource // 依 authOf
 	accounts    map[string]string
-	projects    map[string]string // 工作目錄現在所屬的專案
+	projects    map[string]place // 工作目錄現在的狀態
 }
 
 func (t *indexTopics) load() {
 	if t.loaded {
 		return
 	}
-	t.loaded, t.sources, t.accounts, t.projects = true, map[string]ImportSource{}, map[string]string{}, map[string]string{}
+	t.loaded, t.sources, t.accounts, t.projects = true, map[string]ImportSource{}, map[string]string{}, map[string]place{}
 	record, err := loadImportRecord(t.runtimeRoot)
 	config, configErr := readConfig(t.runtimeRoot)
 	sources, sourcesErr := importSources(config)
@@ -184,21 +182,16 @@ func (t *indexTopics) allowed(id string, item importedItem, a *Access) bool {
 		if _, ok := t.accounts[b.Auth]; !ok {
 			t.accounts[b.Auth] = sourceAccount(t.runtimeRoot, src)
 		}
-		projects := []string{b.Project}
+		var at func(dir string) place
 		if a.limitsProjects() {
-			projects = b.projects(func(dir string) string {
+			at = func(dir string) place {
 				if _, ok := t.projects[dir]; !ok {
-					t.projects[dir] = foldTag(a.projectAt(dir))
+					t.projects[dir] = a.placeOf(dir)
 				}
 				return t.projects[dir]
-			})
-		}
-		for _, b.Project = range projects {
-			o.contexts = append(o.contexts, b.context(importFormats[src.Format].ai, t.accounts[b.Auth]))
-			if b.Project != "" && b.Project != None {
-				o.projects = append(o.projects, b.Project)
 			}
 		}
+		o.add(b.contexts(importFormats[src.Format].ai, t.accounts[b.Auth], at))
 	}
 	return a.chatLevel(item.Chat) >= ReadOnly && len(o.contexts) > 0 && o.allowed(a, Read) == nil
 }
@@ -213,16 +206,26 @@ func (a *Access) limitsProjects() bool {
 	return false
 }
 
-// projects 是紀錄中的專案，以及工作目錄現在所屬的另一個專案，兩者的限制都要符合。目錄已不存在就無法重新辨識，只採用紀錄。
-func (b topicBasis) projects(projectAt func(dir string) string) []string {
-	if !filepath.IsAbs(b.Dir) {
-		return []string{b.Project}
+// contexts 是這份副本的情境：紀錄中的專案，以及工作目錄現在的狀態，兩者的限制都要符合。
+// 目錄已不存在就無法重新辨識，只採用紀錄。at 為 nil 表示專案都沒有限制，不必辨識。
+func (b topicBasis) contexts(ai, account string, at func(dir string) place) []Context {
+	c := b.context(ai, account)
+	if at == nil || !filepath.IsAbs(b.Dir) {
+		return []Context{c}
 	}
-	now := projectAt(b.Dir)
-	if _, err := os.Stat(b.Dir); now == b.Project || now == "" && errors.Is(err, fs.ErrNotExist) {
-		return []string{b.Project}
+	if now := at(b.Dir); !now.missing && now != (place{project: b.Project}) {
+		return []Context{c, now.in(c)}
 	}
-	return []string{b.Project, now}
+	return []Context{c}
+}
+
+// add 加上情境與其中已登記的專案。
+func (o *origin) add(contexts []Context) {
+	for _, c := range contexts {
+		if o.contexts = append(o.contexts, c); c.Project != "" && c.Project != None {
+			o.projects = append(o.projects, c.Project)
+		}
+	}
 }
 
 func (b topicBasis) context(ai, account string) Context {

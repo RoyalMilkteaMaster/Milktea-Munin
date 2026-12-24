@@ -36,6 +36,7 @@ func SetChatScope(d ImportDecision) error {
 		return &NeedsConfirmation{"是否由你本人將這個對話的適用範圍改為 " + strings.Join(wanted.Scope, "、") + "？移除限制後，其他專案的對話也能查到它的索引。"}
 	}
 
+	s.recall(id)
 	for _, e := range indexesOf(s.entries)[id] { // 同一筆索引可能還包含其他對話
 		for _, other := range chatsOf(e.Entry) {
 			s.recall(other)

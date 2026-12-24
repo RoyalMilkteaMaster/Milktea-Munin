@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -201,6 +202,8 @@ func TestImportRechecksSourcesAfterWaiting(t *testing.T) {
 		"讀取原文":      {args: as("memory-history", item), reads: true},
 		"--hidden":  {args: as("memory-import", "--hidden"), reads: true},
 		"--where":   {args: as("memory-import", "--where", where[1]), reads: true},
+		"依來源篩選":     {args: as("memory-import", "--from", "claude-sessions")},
+		"依 AI 篩選":   {args: as("memory-import", "--only-ai", "claude")},
 	}
 
 	kept := func() map[string]string {
@@ -211,6 +214,12 @@ func TestImportRechecksSourcesAfterWaiting(t *testing.T) {
 		return files
 	}
 	restore := func() {
+		if _, err := os.Lstat(f.path("plain-former")); err == nil {
+			os.Remove(f.path("plain")) // 只可能是連結
+			if err := os.Rename(f.path("plain-former"), f.path("plain")); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if _, err := os.Lstat(former); err == nil {
 			os.Remove(f.a) // 只可能是連結
 			if err := os.Rename(former, f.a); err != nil {
@@ -280,20 +289,65 @@ func TestImportRechecksSourcesAfterWaiting(t *testing.T) {
 		wantContains(t, index, `"scope":["project:`+f.idA+`"]`)
 		write(t, indexes(), strings.Replace(index, `"scope":["project:`+f.idA+`"]`, `"scope":["global"]`, 1))
 	}
+	// 使用者把 Claude Code 與 Codex 的對話索引合併成一筆。只選取其中一個平台，或另一個平台的來源已撤回時，
+	// 改寫這筆索引仍要核對兩個對話，但不能因此擋下沒有任何改變的匯入。
+	codex, other := f.path("place", "codex"), chatItem("codex", conversation(3))
+	merged := func() {
+		if err := errors.Join(os.MkdirAll(f.path("plain"), 0o700), os.Remove(f.path("place", "chats", "synthetic", conversation(2)+".jsonl"))); err != nil {
+			t.Fatal(err)
+		}
+		codexChat(t, codex, 3, f.path("plain"), said{"user", "2026-02-02", "合成的另一個平台對話"})
+		munin(t, exitOK, as("memory-import-source", "--allow", "codex-sessions", "--path", codex, "--source-account", "codex/free", "--confirm")...)
+		munin(t, exitOK, as("memory-import")...)
+		var kept []string
+		for _, part := range strings.Split(readFile(t, indexes()), "## ")[1:] {
+			if strings.Contains(part, item) {
+				kept = append(kept, strings.Replace(part, `"sources":["`+item+`"]`, `"sources":["`+item+`","`+other+`"]`, 1))
+			} else if !strings.Contains(part, other) {
+				kept = append(kept, part)
+			}
+		}
+		index := "## " + strings.Join(kept, "## ")
+		wantContains(t, index, `"sources":["`+item+`","`+other+`"]`, `"scope":["project:`+f.idA+`"]`)
+		write(t, indexes(), strings.Replace(index, `"scope":["project:`+f.idA+`"]`, `"scope":["global"]`, 1))
+	}
+	selective := []string{"一般匯入", "Keeper", "依來源篩選", "依 AI 篩選"}
+	another := map[string]func(){ // 合併在同一筆索引的另一個平台的對話
+		"另一個平台的對話標為隔離的隨拋": func() {
+			write(t, f.path(".munin", "ephemeral-chats", fmt.Sprintf("%x.isolated", sha256.Sum256([]byte(conversation(3))))), "")
+		},
+		"另一個平台對話的目錄改為指向隔離專案的連結": func() {
+			if err := errors.Join(os.Rename(f.path("plain"), f.path("plain-former")), os.Symlink(f.b, f.path("plain"))); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
 	origins := []struct {
 		name  string
 		setup func()
 		calls []string // nil 是全部
+		more  map[string]func()
 	}{
-		{"新讀到", func() {}, nil},
-		{"新讀到，另有受限的專案", others, []string{"一般匯入", "Keeper", "保存對話", "--into", "--skip", "--exclude", "--scope", "讀取原文", "--hidden"}},
-		{"沿用完成紀錄", finished, []string{"一般匯入", "Keeper", "--exclude", "--scope", "讀取原文", "--hidden"}},
+		{"跨平台合併的索引", func() {
+			merged()
+			limits("project:"+f.idB, "isolated")()
+		}, selective, another},
+		{"跨平台合併的索引，另一個平台的來源已撤回", func() {
+			merged()
+			limits("project:"+f.idB, "isolated")()
+			sources(func(list []memory.ImportSource) []memory.ImportSource {
+				return slices.DeleteFunc(list, func(src memory.ImportSource) bool { return src.Format == "codex-sessions" })
+			})()
+		}, selective, another},
+		{"新讀到", func() {}, nil, nil},
+		{"新讀到，另有受限的專案", others, []string{"一般匯入", "Keeper", "保存對話", "--into", "--skip", "--exclude", "--scope", "讀取原文", "--hidden"}, nil},
+		{"沿用完成紀錄", finished, []string{"一般匯入", "Keeper", "--exclude", "--scope", "讀取原文", "--hidden"}, nil},
 		{"只憑匯入紀錄", func() {
 			finished()
 			if err := os.Remove(f.path("place", "chats", "synthetic", conversation(1)+".jsonl")); err != nil {
 				t.Fatal(err)
 			}
-		}, []string{"一般匯入", "Keeper", "--exclude", "--scope", "--hidden"}},
+		}, []string{"一般匯入", "Keeper", "--exclude", "--scope", "--hidden"}, nil},
 	}
 	cells, failed := 0, map[string]int{}
 	for _, origin := range origins {
@@ -318,12 +372,14 @@ func TestImportRechecksSourcesAfterWaiting(t *testing.T) {
 				} else if !c.reads && sameFiles(before, kept()) {
 					t.Fatalf("%s：%s 沒有寫入，不能用來檢查：\n%s", origin.name, name, out)
 				}
-				for _, change := range slices.Sorted(maps.Keys(changes)) {
+				every := maps.Clone(changes)
+				maps.Copy(every, origin.more)
+				for _, change := range slices.Sorted(maps.Keys(every)) {
 					if c.note && (strings.HasPrefix(change, "對話") || strings.HasPrefix(change, "目錄")) {
 						continue
 					}
 					cells++
-					code, out, ok := waited(c.args, lock, changes[change])
+					code, out, ok := waited(c.args, lock, every[change])
 					problem := ""
 					switch {
 					case !ok:
@@ -349,4 +405,164 @@ func TestImportRechecksSourcesAfterWaiting(t *testing.T) {
 		sum += n
 	}
 	t.Log(fmt.Sprintf("共 %d 格，%d 格不成立：%v", cells, sum, failed))
+}
+
+// 來源的工作目錄有四種影響授權的狀態：不存在、存在而不屬於任何專案、存在而屬於某個專案、存在但歸屬不明。
+// 「不存在」沿用先前紀錄的專案，「歸屬不明」套用最嚴的限制，兩者辨識出的專案都是空的，因此狀態本身也要比較。
+// 命令等待鎖的期間，在任兩種狀態之間改變都要停止，匯入紀錄與索引不變。
+func TestDirectoryStateChangesStopAfterWaiting(t *testing.T) {
+	f := newImport(t)
+	as := func(name string, args ...string) []string {
+		return append([]string{name, "--ai", "none", "--account", "none", "--project", "none"}, args...)
+	}
+	dir, chats := newProject(t, f.path("place", "w"), "丁"), f.path("src")
+	claudeChat(t, chats, 1, dir, said{"user", "2026-02-02", "合成的對話"})
+	allow(t, "claude-sessions", chats)
+	prefer(t, "history_import=full")
+	ref := itemRefs.FindStringSubmatch(munin(t, exitOK, as("memory-import")...))
+	if ref == nil {
+		t.Fatal("沒有列出對話")
+	}
+	item := chatItem("claude", conversation(1))
+	munin(t, exitOK, as("memory-import-apply", "--item", strings.Fields(ref[1])[0], "--skip")...)
+	munin(t, exitOK, as("memory-import")...) // 紀錄記載的是不屬於任何專案
+	owner := idIn(t, munin(t, exitOK, "project-update", "--dir", dir, "--name", "丁"))
+	named := idIn(t, munin(t, exitOK, "project-update", "--dir", newProject(t, f.path("other", "w"), "同名"), "--name", "w"))
+	claudeChat(t, chats, 2, f.a, said{"user", "2026-02-03", "還沒有匯入的對話"})
+
+	// 三份設定只差目錄的登記與同名專案的限制，其他位元組相同。
+	configPath := f.path(".munin", "config.json")
+	config := func(registered, isolated bool) string {
+		all := map[string]json.RawMessage{}
+		if err := json.Unmarshal([]byte(readFile(t, configPath)), &all); err != nil {
+			t.Fatal(err)
+		}
+		var locations []map[string]any
+		json.Unmarshal(all["project_locations"], &locations)
+		if !registered {
+			locations = slices.DeleteFunc(locations, func(l map[string]any) bool { return l["project"] == owner })
+		}
+		all["project_locations"] = json.RawMessage(jsonLine(locations))
+		if isolated {
+			all["access_limits"] = json.RawMessage(jsonLine(map[string]string{"project:" + named: "isolated"}))
+		}
+		return jsonLine(all)
+	}
+	registered, unregistered, isolated := config(true, false), config(false, false), config(false, true)
+	overview := func(id string) string { return filepath.Join(f.library, "project-overviews", id+".md") }
+	texts := map[string]string{owner: readFile(t, overview(owner)), named: readFile(t, overview(named))}
+	initial := snapshot(t, f.home)
+	type state struct {
+		name            string
+		exists          bool
+		settings        string
+		owned, sameName bool // 目錄登記的專案與同名專案的概覽在不在記憶庫
+	}
+	missing := state{"不存在", false, unregistered, false, false}
+	states := []state{
+		missing,
+		{"不屬於任何專案", true, unregistered, false, false},
+		{"屬於某個專案", true, registered, true, false},
+		{"歸屬不明", true, unregistered, false, true},
+	}
+	present := func(exists bool) {
+		_, err := os.Stat(dir)
+		if exists && err != nil {
+			err = os.Rename(dir+"-gone", dir)
+		} else if !exists && err == nil {
+			err = os.Rename(dir, dir+"-gone")
+		} else {
+			err = nil
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	library := func(s state) {
+		for id, in := range map[string]bool{owner: s.owned, named: s.sameName} {
+			if in {
+				write(t, overview(id), texts[id])
+			} else if err := os.Remove(overview(id)); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+		}
+	}
+	set := func(s state) {
+		present(true)
+		for name := range snapshot(t, f.home) {
+			if _, ok := initial[name]; !ok && !strings.HasSuffix(name, "/") {
+				os.Remove(f.path(filepath.FromSlash(name)))
+			}
+		}
+		for name, text := range initial {
+			if !strings.HasSuffix(name, "/") {
+				write(t, f.path(filepath.FromSlash(name)), text)
+			}
+		}
+		write(t, configPath, s.settings)
+		library(s)
+		present(s.exists)
+	}
+	// 目錄消失時只移走目錄，設定與記憶庫不變，才是由目錄的狀態發現的。
+	change := func(to state) func() {
+		return func() {
+			if to.exists {
+				write(t, configPath, to.settings)
+				library(to)
+			}
+			present(to.exists)
+		}
+	}
+	kept := func() map[string]string {
+		files := snapshot(t, f.home)
+		maps.DeleteFunc(files, func(name, _ string) bool {
+			return !strings.HasPrefix(name, "agents-memory/history/") && name != ".munin/import-record.json"
+		})
+		return files
+	}
+	waited := func(args []string, lock string, change func()) (code int, ok bool) {
+		wait, release := heldLock(t, f.path(".munin", lock))
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			code, _ = call(args...)
+		}()
+		if ok = wait(done); ok && change != nil {
+			change()
+		}
+		release()
+		<-done
+		return code, ok
+	}
+	type transition struct{ from, to state }
+	var transitions []transition
+	for _, from := range states {
+		for _, to := range states {
+			if from.name != to.name {
+				transitions = append(transitions, transition{from, to})
+			}
+		}
+	}
+	// Reviewer 的重現：目錄不存在時沿用紀錄而可以排除，重新出現後可能屬於隔離的同名專案。
+	transitions = append(transitions, transition{state{"不存在，同名的專案已隔離", false, isolated, false, true}, state{"歸屬不明，可能屬於隔離的專案", true, isolated, false, true}})
+	calls := map[string][]string{"--exclude": as("memory-import-apply", "--item", item, "--exclude"), "一般匯入": as("memory-import")}
+	cells, failed := 0, 0
+	for _, name := range slices.Sorted(maps.Keys(calls)) {
+		for _, lock := range []string{"library.lock", "config.json.lock"} {
+			for _, move := range transitions {
+				set(move.from)
+				before := kept()
+				if code, ok := waited(calls[name], lock, nil); !ok || code != exitOK || sameFiles(before, kept()) {
+					t.Fatalf("%s 在目錄%s而沒有改變時應完成並寫入，結束碼 %d，等待 %v", name, move.from.name, code, ok)
+				}
+				set(move.from)
+				cells++
+				if code, ok := waited(calls[name], lock, change(move.to)); !ok || code == exitOK || code == exitNeedsConfirm || !sameFiles(before, kept()) {
+					failed++
+					t.Errorf("%s，等待 %s 時目錄由「%s」變成「%s」：應停止而不寫入，結束碼 %d，等待 %v", name, lock, move.from.name, move.to.name, code, ok)
+				}
+			}
+		}
+	}
+	t.Logf("共 %d 格，%d 格不成立", cells, failed)
 }

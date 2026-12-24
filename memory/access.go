@@ -188,6 +188,9 @@ func openAccess(runtimeRoot string, config map[string]json.RawMessage, c Context
 	case !ephemeral && !known && strings.TrimSpace(c.Ephemeral) == "":
 		a.Gaps = append(a.Gaps, "環境未提供隨拋標識，無法確認是否為隨拋聊天，依一般對話處理")
 	}
+	if c.Project != "" && len(c.owners) > 0 {
+		a.Gaps = append(a.Gaps, "另一個專案登記的路徑現在是連到這個工作目錄的連結，已一併套用它的限制")
+	}
 	if c.unconnected() {
 		a.Gaps = append(a.Gaps, "這個 AI 帳號或啟動它的 AI 帳號尚未接入，不能讀寫共同記憶")
 	}
@@ -221,6 +224,9 @@ func (a *Access) projectOf(c Context) (id string, owners [][]string) {
 	a.here = p
 	if p.ID == "" && len(p.Candidates) > 0 {
 		return "", p.owners
+	}
+	if p.ID != "" && len(p.also) > 0 {
+		return p.ID, place{project: p.ID, also: strings.Join(p.also, "\n")}.in(c).owners
 	}
 	return cmp.Or(p.ID, c.Project), nil
 }
