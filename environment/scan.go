@@ -260,10 +260,13 @@ func powershell(script string) ([]byte, error) {
 	return bytes.TrimPrefix(out, []byte("\ufeff")), err
 }
 
+// windowsPowerShell 供測試替換，避免執行真實的 Windows。
+var windowsPowerShell = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+
 func powershellCommand(ctx context.Context, script string) (*exec.Cmd, error) {
 	name := "powershell.exe"
 	if _, err := exec.LookPath(name); err != nil {
-		name = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" // WSL 可設定不帶入 Windows 的 PATH
+		name = windowsPowerShell // WSL 可設定不帶入 Windows 的 PATH
 	}
 	path, err := exec.LookPath(name)
 	if err != nil {
@@ -676,8 +679,13 @@ var orcaSettings = []string{
 	"sourceControlViewMode", "ctrlTabOrderMode", "botsEnabled", "keepComputerAwakeWhileAgentsRun",
 }
 
-// KeeperTitle 是 Keeper 登記在排程平台的名稱開頭，後接設備識別。
-const KeeperTitle = "Munin Keeper "
+// Keeper 登記在排程平台的名稱是 KeeperTitle 後接設備識別，盤點與 Keeper 共用同一份規則。
+const (
+	KeeperTitle    = "Munin Keeper "
+	KeeperDeviceID = "d-[0-9a-f]{16}" // 正規表示式
+)
+
+var keeperWake = regexp.MustCompile("^" + KeeperTitle + KeeperDeviceID + "$")
 
 // OrcaCLI 回傳這個執行環境的 ORCA 指令，盤點與 Keeper 的排程共用。
 func OrcaCLI() string {
@@ -723,7 +731,7 @@ func (s *scanner) orca(env, folder string, run func(args ...string) ([]byte, err
 	if err == nil {
 		for _, a := range automations.Result.Automations {
 			// 一次性等待與外掛自行建立的項目不需重建，Keeper 的喚醒由建置時接回。
-			if a.Once == nil && a.CreatedBy == nil && !strings.HasPrefix(a.Name, KeeperTitle+"d-") {
+			if a.Once == nil && a.CreatedBy == nil && !keeperWake.MatchString(a.Name) {
 				items = append(items, Item{ID: a.Name, Kind: "orca", Value: strings.TrimSpace(a.Rrule + " " + a.AgentID)})
 			}
 		}

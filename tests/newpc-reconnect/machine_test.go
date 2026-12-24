@@ -13,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"milktea-munin/tests/hosttrap"
 )
 
 var buildDir string
@@ -22,18 +24,19 @@ func TestMain(m *testing.M) {
 		fmt.Println("略過：以 Linux 的替代程式模擬 WSL 與 Windows")
 		return
 	}
+	trap := hosttrap.Set()
 	dir, err := os.MkdirTemp("", "munin-newpc-")
 	if err != nil {
 		panic(err)
 	}
 	buildDir = dir
-	out, err := exec.Command("go", "build", "-buildvcs=false", "-o", filepath.Join(dir, "munin"), "../../cmd/munin").CombinedOutput()
+	out, err := exec.Command("go", "build", "-buildvcs=false", "-ldflags", trap.Flags(), "-o", filepath.Join(dir, "munin"), "../../cmd/munin").CombinedOutput()
 	if err != nil {
 		panic(string(out))
 	}
 	code := m.Run()
 	os.RemoveAll(dir)
-	os.Exit(code)
+	os.Exit(trap.Check(code))
 }
 
 // machine 是一台合成的 WSL 電腦，有自己的家目錄、Windows 家目錄、排程、ORCA 與已安裝軟體。

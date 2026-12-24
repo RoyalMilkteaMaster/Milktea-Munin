@@ -60,6 +60,9 @@ const decisions = `items:
   - {id: "cask:synthetic-mac", name: synthetic-mac, kind: app, purpose: 只在 Mac 使用, source: "cask:synthetic-mac", category: required, environments: [macos]}
 `
 
+// instructions 是清除舊電腦前必須由本人處理的提醒。
+const instructions = "ORCA 自動化與 Bot 的指示內容不會保存，清除這台電腦前請本人另行保存"
+
 const macOnly = "items:\n  - {id: \"cask:synthetic-mac\", name: synthetic-mac, purpose: 只在 Mac 使用, category: required}\n"
 
 // backUp 保存已確認的需求，回傳盤點時列出的內容。
@@ -70,6 +73,7 @@ func (m *machine) backUp() string {
 	out := m.munin(3, "requirement-backup", "--list", list)
 	saved := m.apply(0, "requirement-backup", decisions, "--list", list)
 	has(m.t, "備份", saved, "已保存本機基準")
+	has(m.t, "備份", group(saved, instructions), "orca-automation:每週整理")
 	return out
 }
 
@@ -92,6 +96,7 @@ func TestOldComputerToNewComputer(t *testing.T) {
 	has(t, "舊電腦盤點", listed, "orca-setting:theme", "orca-automation:每週整理")
 	// Keeper 的喚醒項目由接回 Keeper 重建，當成需求帶走會多出一份舊設備的排程。
 	lacks(t, "舊電腦盤點", listed, "Munin Keeper")
+	has(t, "舊電腦盤點", group(listed, instructions), "orca-automation:每週整理")
 	if log := old.log(); len(log) > 0 {
 		t.Errorf("備份不應改變舊電腦：%v", log)
 	}
@@ -121,7 +126,7 @@ func TestOldComputerToNewComputer(t *testing.T) {
 	has(t, "不相容", group(out, "不相容"), "cask:synthetic-mac｜只在 Mac 使用｜只適用 macos")
 	has(t, "人工", group(out, "需人工處理"), "orca-setting:theme（wsl）｜ORCA 外觀｜目前為 light，需求為 dark", "orca-setting:terminalFontSize（wsl）｜ORCA 終端機｜設定為 15",
 		"orca-automation:每週整理（wsl）｜固定工作｜在 ORCA 重新建立，需求為 FREQ=WEEKLY codex", "claude-mcp:docs（wsl）｜查文件｜從 npm:@synthetic/docs-mcp 重新設定")
-	has(t, "功能", group(out, "原先啟用的功能"), "[v] Memory", "[v] Keeper", "頻率 active，AI codex")
+	has(t, "功能", group(out, "原先啟用的功能"), "[v] Memory", "[v] Keeper", "頻率 active，AI codex", "喚醒方式依這台電腦決定", "scheduler: orca")
 
 	// 部分失敗：Windows 的安裝失敗，apt 需要授權，Codex 尚未登入，其餘完成。
 	confirmed := defaults(t, out)
@@ -159,7 +164,7 @@ func TestOldComputerToNewComputer(t *testing.T) {
 	pc.log()
 	out = pc.munin(3, "requirement-setup")
 	has(t, "重跑清單", out, "上次失敗", "Memory｜已接入，不重建", "Claude Code（"+pc.path(".claude")+"）", "Keeper｜排程已登記，不重複建立")
-	has(t, "ORCA 已恢復", group(out, "已符合，未重裝"), "orca-setting:theme（wsl）", "orca-setting:terminalFontSize（wsl）", "orca-automation:每週整理（wsl）")
+	has(t, "本人設定後核對相符", group(out, "已符合，未重裝"), "orca-setting:theme（wsl）", "orca-setting:terminalFontSize（wsl）", "orca-automation:每週整理（wsl）")
 	has(t, "重跑預設", defaults(t, out), "wsl: []", "winget:Synthetic.Editor", "restore: []")
 	out = pc.apply(0, "requirement-setup", defaults(t, out)+"done: {wsl: [\"claude-mcp:docs\"]}\n")
 	if got := pc.log(); !slices.Equal(got, []string{"winget Synthetic.Editor"}) {
@@ -254,9 +259,29 @@ func TestUnreadableOrcaPreferencesStayActionable(t *testing.T) {
 	pc.clone(old.push())
 	manual := group(pc.munin(0, append([]string{"requirement-setup"}, pc.at()...)...), "需人工處理")
 	has(t, "人工", manual, "orca-setting 無法盤點", "設定為 dark", "orca-automation 無法盤點", "需求為 FREQ=WEEKLY codex")
+	// 無法盤點不代表沒有，直接重建可能多出一份相同的自動化。
+	for line := range strings.Lines(manual) {
+		if strings.Contains(line, "無法盤點") {
+			has(t, "先核對", line, "不能確認是否已有相同設定。請先核對，確認缺少或不同時才處理：")
+		}
+	}
 
 	out := pc.apply(0, "requirement-setup", "done: {wsl: [\"orca-setting:theme\", \"orca-automation:每週整理\"]}", pc.at()...)
 	has(t, "本人已設定", group(out, "已符合，未重裝"), "orca-setting:theme（wsl）｜外觀｜本人回報已完成", "orca-automation:每週整理（wsl）｜固定工作｜本人回報已完成")
+}
+
+// 記憶庫搬到新位置後，狀態依本次選定的位置檢查，不回報已不存在的舊位置。
+func TestMovedLibraryIsInspectedAtItsNewLocation(t *testing.T) {
+	t.Parallel()
+	old, pc := oldComputer(t, true, false), newComputer(t)
+	old.backUp()
+	pc.clone(old.push())
+	pc.apply(0, "requirement-setup", "restore: [memory]\n", pc.at()...)
+	moved := pc.path("moved-memory")
+	pc.must(os.Rename(pc.library(), moved))
+	features := group(pc.munin(3, "requirement-setup", "--data-root", moved, "--confirm"), "原先啟用的功能")
+	has(t, "新位置", features, "Memory｜已接入，不重建")
+	lacks(t, "新位置", features, "同步狀態：無法確認", "可能已移動")
 }
 
 // 安裝途中被強制中止後重跑，沿用已確認的選擇，不留下第二份庫或排程。

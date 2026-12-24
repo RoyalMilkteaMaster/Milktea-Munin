@@ -149,7 +149,7 @@ func previousFeatures(home, dataRoot, runtimeRoot string) ([]feature, error) {
 		return nil, err
 	case enabled != nil && *enabled:
 		m.active, m.detail = true, "已接入，不重建"
-		report, err := memory.Inspect(home, runtimeRoot)
+		report, err := memory.InspectAt(home, runtimeRoot, dataRoot)
 		if err != nil {
 			return nil, err
 		}
@@ -188,7 +188,7 @@ func previousFeatures(home, dataRoot, runtimeRoot string) ([]feature, error) {
 			s.detail = "無法判斷原先是否啟用：" + err.Error()
 		} else if previous != nil {
 			s.settings, s.restore = *previous, true
-			s.detail = fmt.Sprintf("其他設備已啟用，建立這台電腦的排程。頻率 %s，AI %s", previous.Frequency, orNone(previous.Agent))
+			s.detail = fmt.Sprintf("其他設備已啟用，建立這台電腦的排程。頻率 %s，AI %s。喚醒方式依這台電腦決定，要由 ORCA 喚醒時在確認檔的 keeper 指明 scheduler: orca 與 workspace", previous.Frequency, orNone(previous.Agent))
 		}
 	}
 	return []feature{m, s}, nil

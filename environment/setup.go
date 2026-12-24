@@ -441,7 +441,7 @@ func (s *setup) judge(step *Step) {
 			if s.status(env, source) == Failed {
 				set(Manual, source+" 無法盤點，不能確認是否已安裝")
 				if target == "" {
-					step.Detail += "。" + manualHint(r, env, "")
+					step.Detail = source + " 無法盤點，不能確認是否已有相同設定。請先核對，確認缺少或不同時才處理：" + manualHint(r, env, "")
 				}
 				return
 			}

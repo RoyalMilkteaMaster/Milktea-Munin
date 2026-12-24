@@ -189,6 +189,9 @@ func Install(o Options) (*Report, error) {
 	return report, nil
 }
 
+// SystemSkills 是 Codex 在整台電腦共用的 Skills 位置，供測試替換。
+var SystemSkills = "/etc/codex/skills"
+
 // skillDepth 是 Codex 由各個 skills 目錄往下搜尋的層數。
 const skillDepth = 6
 
@@ -196,7 +199,7 @@ const skillDepth = 6
 // 範圍依 Codex CLI 0.179.0 實測：略過隱藏目錄，跟隨目錄連結，不讀取本身是連結的 SKILL.md。
 func (o Options) skills() map[string][]string {
 	found := map[string][]string{}
-	for _, root := range []string{filepath.Join(o.Folder, "skills"), filepath.Join(o.Home, ".agents", "skills"), "/etc/codex/skills"} {
+	for _, root := range []string{filepath.Join(o.Folder, "skills"), filepath.Join(o.Home, ".agents", "skills"), SystemSkills} {
 		seen := map[string]bool{} // 逐層搜尋，同一目錄經由連結重複出現時以最淺的為準
 		for depth, level := 0, []string{root}; depth <= skillDepth; depth++ {
 			var next []string

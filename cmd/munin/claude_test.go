@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,8 +14,10 @@ import (
 	"sync"
 	"testing"
 
+	"milktea-munin/ai-platforms/codex"
 	"milktea-munin/environment"
 	"milktea-munin/memory"
+	"milktea-munin/tests/hosttrap"
 )
 
 var claudeEntries = []string{"munin-make-a-requirement-backup", "munin-memory-init", "munin-newpc-requirement-setup", "munin-settings"}
@@ -33,7 +37,7 @@ var buildMunin = sync.OnceValues(func() (string, error) {
 	}
 	for version, overlay := range map[string]string{"v1.0.0": "", "v1.1.0": overlay} {
 		out := filepath.Join(dir, version)
-		if message, err := exec.Command("go", "build", "-buildvcs=false", "-overlay="+overlay, "-ldflags", "-X main.version="+version, "-o", out, ".").CombinedOutput(); err != nil {
+		if message, err := exec.Command("go", "build", "-buildvcs=false", "-overlay="+overlay, "-ldflags", "-X main.version="+version+" "+trap.Flags(), "-o", out, ".").CombinedOutput(); err != nil {
 			return "", &exec.Error{Name: string(message), Err: err}
 		}
 	}
@@ -67,12 +71,22 @@ func newerGuidance(dir string) (string, error) {
 	return path, os.WriteFile(path, data, 0o600)
 }
 
+var trap *hosttrap.Trap
+
 func TestMain(m *testing.M) {
+	trap = hosttrap.Set()
+	codex.SystemSkills = trap.SystemSkills
+	// 測試須以自己的替身取代這兩個接縫，否則會盤點或安裝到真實電腦。
+	scanEnvironment = func() environment.Inventory { trap.Record("ScanMachine"); return environment.Inventory{} }
+	runCommand = func(_ context.Context, env string, command []string, _ bool) error {
+		trap.Record("RunCommand " + env + " " + strings.Join(command, " "))
+		return errors.New("測試沒有替換安裝接縫")
+	}
 	code := m.Run()
 	if buildDir != "" {
 		os.RemoveAll(buildDir)
 	}
-	os.Exit(code)
+	os.Exit(trap.Check(code))
 }
 
 // claudeUser 是一位有預設 Claude Code 設定目錄的合成使用者。

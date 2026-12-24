@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"milktea-munin/tests/hosttrap"
 )
 
 const (
@@ -32,6 +34,7 @@ func TestMain(m *testing.M) {
 	if runtime.GOOS == "windows" {
 		exeName = "munin.exe"
 	}
+	trap := hosttrap.Set()
 	dir, err := os.MkdirTemp("", "munin-release-test-")
 	if err != nil {
 		panic(err)
@@ -44,7 +47,7 @@ func TestMain(m *testing.M) {
 		}
 		goEnv = append(goEnv, name+"="+strings.TrimSpace(string(value)))
 	}
-	if out, err := exec.Command("go", "build", "-buildvcs=false", "-o", muninPath, "../cmd/munin").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-buildvcs=false", "-ldflags", trap.Flags(), "-o", muninPath, "../cmd/munin").CombinedOutput(); err != nil {
 		panic(string(out))
 	}
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -55,7 +58,7 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	server.Close()
 	os.RemoveAll(dir)
-	os.Exit(code)
+	os.Exit(trap.Check(code))
 }
 
 // isolated 不繼承目前環境，避免 CLAUDE_CONFIG_DIR、CODEX_HOME 等變數指向真實帳號。

@@ -49,6 +49,7 @@ func TestScanMachine(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", account)
 	t.Setenv("CODEX_HOME", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("ORCA_CLI_COMMAND", "")
 
 	fakeTool(t, bin, "apt-mark", "showmanual", "ripgrep\nbase-files")
 	fakeTool(t, bin, "dpkg-query", "-W", "ripgrep\t14.1.0\toptional\tno\nbase-files\t13\trequired\tyes\nlibauto\t1\toptional\tno")
@@ -61,7 +62,7 @@ func TestScanMachine(t *testing.T) {
 	fakeTool(t, bin, "go", "version", "go version go1.27.5 linux/amd64")
 	fakeTool(t, bin, "git", "config", "init.defaultbranch main\npull.rebase true", "--version", "git version 2.50.1")
 	fakeTool(t, bin, "orca-ide",
-		"automations list", `{"id":"1","ok":true,"result":{"automations":[{"name":"每週整理","agentId":"codex","rrule":"FREQ=WEEKLY","prompt":"SECRET 指示","once":null},{"name":"Munin Keeper d-0123456789abcdef","agentId":"codex","rrule":"FREQ=HOURLY","once":null},{"name":"等待","agentId":"codex","once":{"by":1}}]}}`,
+		"automations list", `{"id":"1","ok":true,"result":{"automations":[{"name":"每週整理","agentId":"codex","rrule":"FREQ=WEEKLY","prompt":"SECRET 指示","once":null},{"name":"Munin Keeper d-0123456789abcdef","agentId":"codex","rrule":"FREQ=HOURLY","once":null},{"name":"Munin Keeper d-daily","agentId":"codex","rrule":"FREQ=DAILY","once":null},{"name":"Munin Keeper d-0123456789abcdef 備用","agentId":"codex","rrule":"FREQ=DAILY","once":null},{"name":"等待","agentId":"codex","once":{"by":1}}]}}`,
 		"bot list", `{"id":"1","ok":true,"result":{"bots":[{"name":"Keeper","agent":"codex","slack":"SECRET"}]}}`)
 	fakeTool(t, bin, "powershell.exe",
 		"USERPROFILE", windowsHome,
@@ -122,6 +123,10 @@ func TestScanMachine(t *testing.T) {
 		"windows command:git":                        {Kind: "git"},
 		"windows git-config:core.autocrlf":           {Kind: "git", Value: "true", Source: "git-config:core.autocrlf"},
 		"windows claude-desktop-mcp:files":           {Kind: "mcp", Source: "npm:files-mcp"},
+
+		// 名稱開頭相同但不是設備識別，是使用者自己的自動化
+		"wsl orca-automation:Munin Keeper d-daily":               {Kind: "orca", Value: "FREQ=DAILY codex", Source: "orca-automation:Munin Keeper d-daily"},
+		"wsl orca-automation:Munin Keeper d-0123456789abcdef 備用": {Kind: "orca", Value: "FREQ=DAILY codex", Source: "orca-automation:Munin Keeper d-0123456789abcdef 備用"},
 	} {
 		item, ok := got[key]
 		if !ok {
@@ -157,5 +162,28 @@ func TestScanMachine(t *testing.T) {
 	// 同一工具由套件管理器與 Windows 應用程式清單各回報一次時，只需確認一次。
 	if slices.ContainsFunc(distinct(inventory.Items), func(i Item) bool { return i.ID == "windows-app:Google Chrome" }) {
 		t.Error("重複列出 Google Chrome")
+	}
+}
+
+// ORCA 指令的尋找順序：本人指定、PATH 的 orca-ide、家目錄的安裝位置。PATH 的 orca 通常是螢幕閱讀器，不使用。
+func TestOrcaCLI(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("尋找順序只用於 Linux")
+	}
+	home, bin := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("PATH", bin)
+	t.Setenv("ORCA_CLI_COMMAND", "")
+	fakeTool(t, bin, "orca")
+	if got, want := OrcaCLI(), filepath.Join(home, ".orca", "cli", "bin", "orca"); got != want {
+		t.Errorf("PATH 沒有 orca-ide：%s，預期 %s", got, want)
+	}
+	fakeTool(t, bin, "orca-ide")
+	if got := OrcaCLI(); got != "orca-ide" {
+		t.Errorf("PATH 有 orca-ide：%s", got)
+	}
+	t.Setenv("ORCA_CLI_COMMAND", "/synthetic/orca")
+	if got := OrcaCLI(); got != "/synthetic/orca" {
+		t.Errorf("本人指定：%s", got)
 	}
 }

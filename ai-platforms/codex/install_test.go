@@ -97,6 +97,28 @@ var skillFiles = []struct {
 	{about: "多份文件", text: header("name: munin-settings\n" + about + "...\nname: other\n"), stricter: true},
 }
 
+// 整台電腦共用的 Skills 也會載入，測試以空白位置取代，結果不受主機已安裝的 Skills 影響。
+func TestSystemSkillsAreIncluded(t *testing.T) {
+	system := SystemSkills
+	defer func() { SystemSkills = system }()
+	home := t.TempDir()
+	o := Options{Home: home, Folder: filepath.Join(home, ".codex")}
+	if got := o.skills(); len(got) != 0 {
+		t.Errorf("主機的 Skills 影響了測試：%v", got)
+	}
+	SystemSkills = t.TempDir()
+	path := filepath.Join(SystemSkills, folder, "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(header("name: "+wanted+"\n"+about)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := o.skills()[wanted]; !slices.Equal(got, []string{path}) {
+		t.Errorf("得到 %v", got)
+	}
+}
+
 func TestSkillNamesMatchCodex(t *testing.T) {
 	for i, c := range skillFiles {
 		got := names(folder, c.text)

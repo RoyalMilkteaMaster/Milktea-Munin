@@ -139,6 +139,7 @@ func printBackupReport(w io.Writer, r *environment.Report) {
 			fmt.Fprintf(w, "%s：\n  - %s\n", title, strings.Join(lines, "\n  - "))
 		}
 	}
+	section("ORCA 自動化與 Bot 的指示內容不會保存，清除這台電腦前請本人另行保存", instructionsNotSaved(r))
 	section("可攜需求疑似含憑證，會隨私人資料同步，請移除", r.Suspicious)
 	section("版本有變，不影響需求", r.Updated)
 	var missing, gaps []string
@@ -161,6 +162,32 @@ func printBackupReport(w io.Writer, r *environment.Report) {
 	}
 	fmt.Fprintf(w, "未偵測到的來源：%s\n", listOrNone(absent))
 	fmt.Fprintln(w, "本次未安裝或移除任何工具，未啟用 Memory 或 Keeper。已安裝版本與路徑只留在本機。")
+}
+
+// instructionsNotSaved 列出這台電腦上要帶走或待決、但指示內容沒有備份的項目。
+func instructionsNotSaved(r *environment.Report) (ids []string) {
+	absent := map[string]bool{}
+	for _, item := range r.Missing {
+		absent[item.ID] = true
+	}
+	add := func(id string) {
+		if !absent[id] && (strings.HasPrefix(id, "orca-automation:") || strings.HasPrefix(id, "orca-bot:")) {
+			ids = append(ids, id)
+		}
+	}
+	for _, p := range r.Pending {
+		if p.Reason == environment.RemovedItem {
+			absent[p.Item.ID] = true
+		}
+		add(p.Item.ID)
+	}
+	for _, item := range r.Requirements {
+		if item.Category != environment.Ignored {
+			add(item.ID)
+		}
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
 }
 
 func printPending(w io.Writer, p environment.Pending) {
