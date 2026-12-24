@@ -202,7 +202,10 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (*SyncResult, error) {
 	if s.gone || slices.ContainsFunc(s.result.Held, func(h Held) bool { return h.gone }) {
 		s.note("有內容的來源已不在這台電腦，但先前確認過受到限制，因此仍不同步。這些來源列在本機狀態目錄的 " + limitsFile + "，標有 gone，可用來找出引用它們的條目。下一步：請使用者確認內容可以離開這台電腦後，直接開啟檔案，把來源改為可以同步的依據，再執行 munin memory-sync；不能離開時，移到 private/ 或標上所屬專案的範圍")
 		if s.policy != nil && s.policy.lost {
-			s.note(limitsFile + " 缺少部分來源的紀錄，無法得知它們原本的限制，因此視為受限。剩下的紀錄指出的條目本身也不同步，把它的來源改為可以同步的依據後恢復")
+			s.note(limitsFile + " 缺少部分來源的紀錄，無法得知它們原本的限制，因此視為受限")
+		}
+		if s.policy != nil && len(s.policy.guards) > 0 {
+			s.note("剩下的紀錄指出的條目或檔案本身也不同步，在 " + limitsFile + " 標為 guard，直到使用者確認。下一步：請使用者確認內容可以離開這台電腦後，在該條目的來源加上開始保護時還沒有的 user:<日期>，通常是今天，並移除找不到對象或受限的來源，再執行 munin memory-sync。只改寫文字、搬移、更換識別、清空來源或換一種寫法都不會解除")
 		}
 	}
 	var question *NeedsConfirmation
@@ -825,9 +828,22 @@ func (s *syncRun) plan() (*localPlan, error) {
 	for name, data := range p.put {
 		next[name] = data
 	}
-	for _, name := range splitMoves(next, kept, wanted) {
+	// 讀不到的檔案不知道裡面有什麼。連結的目標讀得到時，以它的內容得知條目在哪裡。
+	blind, reason := false, halfMoved
+	for name, file := range work {
+		if file.held == nil {
+			continue
+		}
+		data, err := readFile(filepath.Join(s.repo.root, filepath.FromSlash(name)))
+		if err != nil {
+			blind, reason = true, blindMoved
+		} else if classify(name).markdown() {
+			wanted[name] = data
+		}
+	}
+	for _, name := range splitMoves(next, kept, wanted, blind) {
 		delete(p.put, name)
-		p.hold(name, "", halfMoved)
+		p.hold(name, "", reason)
 	}
 	if deleted >= 3 && deleted*2 > eligible && !(s.Confirmed && s.Remote == "" && !s.CleanHistory) {
 		return nil, &NeedsConfirmation{fmt.Sprintf("記憶庫少了 %d 個已追蹤的檔案，超過一半，尚未提交或同步。若是誤刪或尚未掛載，請先復原。確定要刪除時，使用者確認後執行 munin memory-sync --confirm", deleted)}
@@ -1151,7 +1167,7 @@ func (s *syncRun) merge(theirs string) error {
 				sent[name] = data
 			}
 		}
-		for _, name := range splitMoves(sent, files[2], wanted) {
+		for _, name := range splitMoves(sent, files[2], wanted, false) {
 			if delete(next, name); trees[2][name].id != "" {
 				next[name] = trees[2][name]
 			}
@@ -1524,7 +1540,7 @@ func (s *syncRun) publishable(head, theirs string) (string, error) {
 			tree[name] = remote[name]
 		}
 	}
-	for _, name := range splitMoves(contents(tree), contents(remote), wanted) {
+	for _, name := range splitMoves(contents(tree), contents(remote), wanted, false) {
 		if delete(tree, name); remote[name].id != "" {
 			tree[name] = remote[name]
 		}

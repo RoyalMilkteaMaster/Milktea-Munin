@@ -957,3 +957,166 @@ func TestPropertyTimesFollowWhatHappened(t *testing.T) {
 		}
 	})
 }
+
+// ---- 讀不到的檔案：條目可能搬到那裡，移除不先送出 ----
+
+// hide 讓這台讀不到一個檔案，回傳恢復的方法。mode 是權限、失效的連結或特殊檔案，後兩種把內容移到記憶庫以外。
+func hide(t *testing.T, d device, name, mode string) (restore func()) {
+	t.Helper()
+	full := filepath.Join(d.library, filepath.FromSlash(name))
+	text, exists := d.text(name)
+	if mode == "權限" {
+		if !exists {
+			return func() {}
+		}
+		if err := os.Chmod(full, 0); err != nil {
+			t.Fatal(err)
+		}
+		return func() {
+			if err := os.Chmod(full, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	os.Remove(full)
+	switch outside := filepath.Join(t.TempDir(), "outside.md"); {
+	case mode == "記憶庫以外的連結" && exists: // 讀得到，但不會同步
+		write(t, outside, text)
+		linkTo(t, d, outside, name)
+	case mode == "特殊檔案":
+		pipe(t, d, name)
+	default:
+		linkTo(t, d, "nowhere.md", name)
+	}
+	return func() {
+		if err := os.Remove(full); err != nil {
+			t.Fatal(err)
+		}
+		if exists {
+			write(t, full, text)
+		}
+	}
+}
+
+var hideModes = []string{"權限", "失效的連結", "特殊檔案", "記憶庫以外的連結"}
+
+// 甲由 alpha 搬到 beta，其中一個或兩個檔案這台讀不到。另一台不會少掉甲，也不會有兩筆；恢復讀取後一次送出。
+func TestUnreadableFilesHoldTheMove(t *testing.T) {
+	first, second := entryText("m-0001", "decision", "甲題", "原文一", active), entryText("m-0002", "decision", "乙題", "原文二", active)
+	third := entryText("m-0003", "decision", "丙題", "原文三", active)
+	base := map[string]string{"topics/alpha.md": first + "\n" + second, "topics/beta.md": third}
+	mine := map[string]string{"topics/alpha.md": second, "topics/beta.md": third + "\n" + first}
+	for _, mode := range hideModes {
+		for which, hidden := range map[string][]string{"目的": {"topics/beta.md"}, "新的目的": {"topics/gamma.md"}, "來源": {"topics/alpha.md"}, "兩者": {"topics/alpha.md", "topics/beta.md"}} {
+			t.Run(mode+"/"+which, func(t *testing.T) {
+				to, mine := "topics/beta.md", mine
+				if which == "新的目的" {
+					to, mine = "topics/gamma.md", map[string]string{"topics/alpha.md": second, "topics/beta.md": third, "topics/gamma.md": first}
+				}
+				a, b, remote := twoDevices(t, func(a device) { put(t, a, base) })
+				b.use(t)
+				b.place(t, base, mine)
+				var restore []func()
+				for _, name := range hidden {
+					restore = append(restore, hide(t, b, name, mode))
+				}
+				for range 2 {
+					b.use(t)
+					out := syncNow(t, exitOK)
+					wantContains(t, out, hidden[0])
+					wantOnce(t, remote)
+					wantContains(t, gitText(remote, "show", "main:topics/alpha.md"), "m-0001")
+					a.use(t)
+					syncNow(t, exitOK)
+					if text := a.read(t, "topics/alpha.md"); strings.Count(text, "m-0001") != 1 {
+						t.Errorf("另一台的甲不是剛好一筆：\n%s\n%s", text, out)
+					}
+				}
+				for _, back := range restore {
+					back()
+				}
+				b.use(t)
+				for range 2 {
+					syncNow(t, exitOK)
+				}
+				wantOnce(t, remote)
+				wantContains(t, gitText(remote, "show", "main:"+to), "m-0001")
+				wantMissing(t, gitText(remote, "show", "main:topics/alpha.md"), "m-0001")
+				a.use(t)
+				syncNow(t, exitOK)
+				wantContains(t, a.read(t, to), "m-0001")
+			})
+		}
+	}
+}
+
+// 一台做一組合法的修改，其中幾個檔案這台讀不到。雙方都還有的條目不會從遠端消失，同一筆也不會出現兩次；恢復讀取後全部送出。
+func TestPropertyUnreadableFilesKeepEntries(t *testing.T) {
+	eachSeed(t, 8, func(t *testing.T, r *rand.Rand) {
+		base := genLibrary{entries: map[string]genEntry{
+			"m-0001": {"RULES.md", "rule", "甲題", "原文一"}, "m-0002": {"RULES.md", "rule", "乙題", "原文二"},
+			"m-0003": {"topics/a.md", "decision", "丙題", "原文三"}, "m-0004": {"topics/b.md", "decision", "丁題", "原文四"},
+		}, envs: []string{"linux", "windows"}, values: map[string]string{}, purpose: "合成", prefs: map[string]string{"notify_mode": "important"}, daily: []string{"- 起點"}}
+		mine := base.clone()
+		for i := range 2 + r.Intn(4) {
+			mine.change(r, "b", fmt.Sprintf("bb%02d", i))
+		}
+		if id := pick(r, "m-0001", "m-0003", "m-0004"); mine.entries[id].file != "" { // 一定有一筆搬移
+			e := mine.entries[id]
+			e.file = pick(r, "RULES.md", "topics/a.md", "topics/b.md")
+			mine.entries[id] = e
+		}
+		_, b, remote := twoDevices(t, func(a device) { put(t, a, base.files(t)) })
+		b.use(t)
+		b.place(t, base.files(t), mine.files(t))
+		var restore []func()
+		names := []string{"RULES.md", "topics/a.md", "topics/b.md"}
+		r.Shuffle(len(names), func(i, j int) { names[i], names[j] = names[j], names[i] })
+		for _, name := range names[:1+r.Intn(2)] {
+			restore = append(restore, hide(t, b, name, pick(r, hideModes...)))
+		}
+		for range 2 {
+			out := syncNow(t, exitOK)
+			wantOnce(t, remote)
+			wantKept(t, remote, base.files(t), mine.files(t))
+			if t.Failed() {
+				t.Fatalf("讀不到 %v：\n%s", names, out)
+			}
+		}
+		for _, back := range restore {
+			back()
+		}
+		for range 2 {
+			syncNow(t, exitOK)
+		}
+		wantOnce(t, remote)
+		all := ""
+		for _, name := range strings.Fields(gitText(remote, "ls-tree", "-r", "--name-only", "main")) {
+			all += gitText(remote, "show", "main:"+name)
+		}
+		for id, e := range mine.entries {
+			if !strings.HasPrefix(e.file, "private/") && !strings.Contains(all, `"id":"`+id+`"`) {
+				t.Errorf("恢復讀取後 %s 沒有送出", id)
+			}
+		}
+	})
+}
+
+// 只靠自動同步的使用者看不到同步的輸出，等待中的檔案由 notices 告知一次，數量增加時再告知，處理後不再列出。
+func TestWaitingFilesReachNotices(t *testing.T) {
+	const secret = "\n密碼 password=Synthetic-Pa55word-123\n"
+	_, b, _ := twoDevices(t, nil)
+	b.use(t)
+	syncNow(t, exitOK)
+	wantMissing(t, munin(t, exitOK, "notices"), "沒有納入同步")
+	put(t, b, map[string]string{"topics/a.md": "# 甲" + secret})
+	runMunin("memory-sync", "--event", "end")
+	wantContains(t, munin(t, exitOK, "notices"), "同步：1 個檔案沒有納入同步", "munin memory-sync")
+	wantMissing(t, munin(t, exitOK, "notices"), "沒有納入同步")
+	put(t, b, map[string]string{"topics/b.md": "# 乙" + secret})
+	runMunin("memory-sync", "--event", "end")
+	wantContains(t, munin(t, exitOK, "notices"), "同步：2 個檔案沒有納入同步")
+	put(t, b, map[string]string{"topics/a.md": "# 甲\n", "topics/b.md": "# 乙\n"})
+	runMunin("memory-sync", "--event", "end")
+	wantMissing(t, munin(t, exitOK, "notices"), "沒有納入同步")
+}

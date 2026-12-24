@@ -62,12 +62,16 @@ func mergeLibrary(base, ours, theirs map[string][]byte) (*merged, error) {
 	return result, result.mergeDocuments(documents, base, ours, theirs)
 }
 
-var halfMoved = held("有條目與未納入的檔案相同，需一併處理")
+var (
+	halfMoved  = held("有條目與未納入的檔案相同，需一併處理")
+	blindMoved = held("有檔案無法讀取，移除的條目可能是搬到那裡，需一併處理")
+)
 
 // splitMoves 找出只送出一部分就會讓同一筆條目出現在兩個檔案，或從全部檔案消失的變更，須與未納入的檔案一起保留原有的版本。
 // next 是將送出的內容，old 是原有的，wanted 是全部納入時的，不含使用者選擇不同步的檔案。原本就重複的識別不處理。
-func splitMoves(next, old, wanted map[string][]byte) (back []string) {
-	if maps.EqualFunc(next, wanted, same) {
+// blind 表示有檔案讀不到，消失的條目可能就是搬到那裡，因此每一筆移除都當成搬移的一半。
+func splitMoves(next, old, wanted map[string][]byte, blind bool) (back []string) {
+	if !blind && maps.EqualFunc(next, wanted, same) {
 		return nil
 	}
 	where := func(files map[string][]byte) map[string][]string {
@@ -96,7 +100,7 @@ func splitMoves(next, old, wanted map[string][]byte) (back []string) {
 			}
 		}
 		for id, names := range before {
-			if len(now[id]) == 0 && len(after[id]) > 0 {
+			if len(now[id]) == 0 && (blind || len(after[id]) > 0) {
 				split[id] = names
 			}
 		}

@@ -103,7 +103,6 @@ type syncPolicy struct {
 	goneProjects map[string]bool // 本機限定的概覽已經找不到的專案
 	lost         bool            // 限制的紀錄缺少一部分
 	guards       []limitRecord   // 見 guard
-	dangling     map[string]bool // 指向條目或檔案、現在卻找不到對象的來源，以雜湊表示
 }
 
 func newSyncPolicy(access *Access) *syncPolicy {
@@ -403,11 +402,11 @@ func (p *syncPolicy) restricted(name string, data []byte) *heldReason {
 		return &heldReason{text: err.Error(), restricted: true}
 	}
 	for _, c := range piecesOf(name, data) {
-		if slices.ContainsFunc(p.guards, func(r limitRecord) bool { return p.guarded(r, c) }) {
-			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true, gone: true}
-		}
 		if own := len(p.access.owners(Sync, c.Entry)) > 0; own || p.origins.of(c.Sources) == forbidden {
 			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true, gone: !own && p.present.of(c.Sources) != forbidden}
+		}
+		if slices.ContainsFunc(p.guards, func(r limitRecord) bool { return r.covers(c) }) {
+			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true, gone: true}
 		}
 	}
 	return nil

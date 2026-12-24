@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -21,16 +22,18 @@ const limitsFile = "sync-limits.json"
 
 // limitRecord 是一個受限的來源。限制以當下的授權重新計算，因此解除隔離就會放行。
 type limitRecord struct {
-	Place    string   `json:"place,omitempty"` // 在哪裡看到，見 anywhere
-	Path     string   `json:"path,omitempty"`
-	ID       string   `json:"id,omitempty"`
-	Cites    []string `json:"cites,omitempty"`    // 它引用的其他受限來源
-	Mentions []string `json:"mentions,omitempty"` // 它的文字提到的本機限定識別與檔案，或本機限定概覽的專案
-	Owners   []string `json:"owners,omitempty"`   // 受限的範圍，例如 project:<識別>
-	Local    bool     `json:"local,omitempty"`    // 本機限定
-	Project  string   `json:"project,omitempty"`  // 它是這個專案的本機限定概覽
-	Gone     bool     `json:"gone,omitempty"`     // 已經找不到
-	Seen     []string `json:"seen,omitempty"`     // guard 當時的來源，見 evidence
+	Place     string   `json:"place,omitempty"` // 在哪裡看到，見 anywhere
+	Path      string   `json:"path,omitempty"`
+	ID        string   `json:"id,omitempty"`
+	Cites     []string `json:"cites,omitempty"`     // 它引用的其他受限來源
+	Mentions  []string `json:"mentions,omitempty"`  // 它的文字提到的本機限定識別與檔案，或本機限定概覽的專案
+	Owners    []string `json:"owners,omitempty"`    // 受限的範圍，例如 project:<識別>
+	Local     bool     `json:"local,omitempty"`     // 本機限定
+	Project   string   `json:"project,omitempty"`   // 它是這個專案的本機限定概覽
+	Gone      bool     `json:"gone,omitempty"`      // 已經找不到
+	Text      string   `json:"text,omitempty"`      // guard：當時正文的雜湊
+	Vouched   []string `json:"vouched,omitempty"`   // guard：開始保護時已有的 user:<日期>
+	Confirmed bool     `json:"confirmed,omitempty"` // guard：使用者已經確認，不再保護
 }
 
 func readLimits(runtimeRoot string) (list []limitRecord, err error) {
@@ -60,56 +63,60 @@ func keepLimits(runtimeRoot string, before, now []limitRecord) error {
 }
 
 // anywhere 是歷史的位置，lost 是紀錄缺少的來源，不保存。其他位置是 gitState 的 place，或表示工作檔與 private/ 的空字串。
-// guard 保護仍看得到、自己的紀錄卻遺失的內容：其他紀錄指出它受限，原因卻不明，因此使用者改掉它的來源以前都受限。
+// guard 保護仍看得到、自己的紀錄卻遺失的內容：其他紀錄指出它受限，原因卻不明。它一直受限，直到使用者正面確認，見 vouched。
 const anywhere, lost, guard = "past", "lost", "guard"
 
-// evidence 是一段內容目前來源的雜湊，沒有來源時是文字的。
-func evidence(c piece) (list []string) {
+// covers 表示 guard 保護這一段。被指到的是檔案時，檔案中的每一段都算；被指到的是條目時，以識別或正文認得，因此只換其中一項仍是同一筆。
+func (r limitRecord) covers(c piece) bool {
+	if r.ID == "" && r.Text == "" {
+		return r.Path == plainSource(c.path)
+	}
+	return r.ID != "" && r.ID == plainSource(c.ID) || r.Text != "" && r.Text == guardText(c)
+}
+
+func guardText(c piece) string {
+	if c.text == "" {
+		return ""
+	}
+	return digest(c.text)
+}
+
+var userDated = regexp.MustCompile(`^user:(\d{4}-\d{2}-\d{2})$`)
+
+// userDates 是條目帶有的 user:<日期>，以判定用的同一種整理後寫法辨認。
+func userDates(c piece) (dates []string) {
 	for _, source := range c.Sources {
-		list = append(list, digest(plainSource(source)))
-	}
-	if len(list) == 0 {
-		list = []string{digest(cmp.Or(c.text, c.full))}
-	}
-	slices.Sort(list)
-	return slices.Compact(list)
-}
-
-// about 表示 guard 說的是這一段，不論它在哪個檔案或版本。沒有識別的以檔案為準。
-func (r limitRecord) about(c piece) bool {
-	return r.ID == plainSource(c.ID) && (r.ID != "" || r.Path == plainSource(c.path))
-}
-
-// guarded 表示 r 仍保護這一段。當時的來源全部都在，或留下的來源中有找不到對象的，就是尚未處理。只新增來源不算處理。
-func (p *syncPolicy) guarded(r limitRecord, c piece) bool {
-	if !r.about(c) {
-		return false
-	}
-	now := evidence(c)
-	left := slices.DeleteFunc(slices.Clone(r.Seen), func(source string) bool { return !slices.Contains(now, source) })
-	return len(left) == len(r.Seen) || slices.ContainsFunc(left, func(source string) bool { return p.dangling[source] })
-}
-
-// findDangling 找出現在內容的來源中，寫明條目或檔案卻找不到對象的。
-func (p *syncPolicy) findDangling(now []piece, visible map[[2]string]bool) {
-	p.dangling = map[string]bool{}
-	longest := 0
-	for key := range visible {
-		longest = max(longest, len(key[1]))
-	}
-	for _, c := range now {
-		for _, source := range c.Sources {
-			text, found := plainSource(source), false
-			for name := range phrases(source, longest) {
-				if found = visible[[2]string{anywhere, name}]; found {
-					break
-				}
-			}
-			if !found && (strings.Contains(text, "memory:") || strings.Contains(text, "file:")) {
-				p.dangling[digest(text)] = true
-			}
+		if m := userDated.FindStringSubmatch(sourceForms(source)[1]); m != nil {
+			dates = append(dates, m[1])
 		}
 	}
+	return dates
+}
+
+// vouched 是唯一能結束保護的條件，只看得到正面的確認，不看內容有沒有改變：
+// 每個來源都找得到對象而且不受限，並且帶有開始保護時還沒有的 user:<日期>，也就是使用者在那之後才表示的本人依據。
+// 找不到對象的來源不是確認，因此清空、改寫成等價的寫法或換成不存在的識別都不算。只記錄日期的預設來源不影響判斷。
+func (p *syncPolicy) vouched(c piece, before []string, visible map[[2]string]bool) bool {
+	fresh := false
+	for _, source := range c.Sources {
+		form := sourceForms(source)[1]
+		found := false
+		for name := range phrases(source, p.origins.longest) {
+			if found = visible[[2]string{anywhere, name}]; found {
+				break
+			}
+		}
+		switch m := userDated.FindStringSubmatch(form); {
+		case p.origins.of([]string{source}) != unlimited:
+			return false
+		case found:
+		case m != nil:
+			fresh = fresh || !slices.Contains(before, m[1])
+		case !dateSource.MatchString(form):
+			return false
+		}
+	}
+	return fresh
 }
 
 func (r limitRecord) origin(owners []string) origin {
@@ -122,10 +129,11 @@ func (r limitRecord) origin(owners []string) origin {
 // shortcut: 只要有受限的來源，每次同步都重讀工作目錄、每個 ref 與全部歷史，提交達數千個、ref 達數百個或放入大型檔案而變慢時改為保存結果，只讀新的部分。
 func (s *syncRun) trace() error {
 	p := s.policy
-	records, err := readLimits(s.RuntimeRoot)
+	saved, err := readLimits(s.RuntimeRoot)
 	if err != nil {
 		return err
 	}
+	records := saved
 	files, seen, err := s.everyFile()
 	if err != nil {
 		return err
@@ -175,23 +183,49 @@ func (s *syncRun) trace() error {
 	}
 
 	// 受限的版本所在的位置仍有同一筆時，以現在的為準。只剩其他位置的版本不算，因為受限的那一份是被刪除，不是改為可以同步。
-	var gone []origin
-	p.gonePrivate, p.goneProjects, p.guards = nil, map[string]bool{}, nil
-	if slices.ContainsFunc(records, func(r limitRecord) bool { return r.Place == guard }) {
-		p.findDangling(now, visible)
+	var work []piece
+	for _, c := range now {
+		if c.place == "" {
+			work = append(work, c)
+		}
 	}
+	base, records, list := seen, slices.Clone(records), []limitRecord(nil)
+settle: // 每次至少多確認一筆 guard，因此一定會停
+	seen = slices.Clone(base)
+	var gone []origin
+	p.gonePrivate, p.goneProjects, p.guards, p.lost = nil, map[string]bool{}, nil, false
 	guarded, handled := map[string]bool{}, map[string]bool{}
+	protect := func(r limitRecord) {
+		if !slices.ContainsFunc(p.guards, func(old limitRecord) bool { return old.ID == r.ID && old.Path == r.Path && old.Text == r.Text }) {
+			// 受限的名稱是它的識別與當時的檔案，加上受保護的內容現在所在的位置。檔案已經確認過時不再算。
+			p.guards, p.lost, guarded[cmp.Or(r.ID, r.Path)] = append(p.guards, r), true, true
+			if gone = append(gone, origin{place: guard, id: r.ID}); !handled[r.Path] {
+				gone = append(gone, origin{place: guard, path: r.Path})
+			}
+			for _, c := range now {
+				if r.covers(c) {
+					gone = append(gone, origin{place: guard, path: c.path, id: c.ID})
+				}
+			}
+		}
+	}
 	for _, r := range records {
-		if r.Place != guard {
-			continue
+		if r.Place == guard && r.Confirmed {
+			handled[r.ID], handled[r.Path] = true, true // 確認的是那一筆，以及它當時所在的檔案
+			p.guards = append(p.guards, r)              // 留著，否則剩下的紀錄會讓它再受保護一次
 		}
-		work := slices.DeleteFunc(slices.Clone(now), func(c piece) bool { return c.place != "" || !r.about(c) })
-		if len(work) > 0 && !slices.ContainsFunc(work, func(c piece) bool { return p.guarded(r, c) }) {
-			handled[cmp.Or(r.ID, r.Path)] = true
-			continue
+	}
+	for _, r := range records {
+		if r.Place == guard && !r.Confirmed {
+			protect(r)
 		}
-		p.guards, p.lost, guarded[r.Path], guarded[r.ID] = append(p.guards, r), true, true, true
-		gone = append(gone, r.origin(nil))
+	}
+	for _, r := range slices.Clone(p.guards) { // 換了識別、正文或檔案的同一筆，以新的樣子繼續保護
+		for _, c := range work {
+			if !r.Confirmed && c.ID != "" && r.covers(c) {
+				protect(limitRecord{Place: guard, Path: plainSource(c.path), ID: plainSource(c.ID), Text: guardText(c), Vouched: r.Vouched})
+			}
+		}
 	}
 	for _, r := range records {
 		switch {
@@ -220,22 +254,25 @@ func (s *syncRun) trace() error {
 		known[name], absent[name], p.lost = true, true, true
 		gone = append(gone, origin{place: lost, id: name})
 	}
-	protect := func(name string) { // 紀錄直接指出的對象現在仍看得到時，它本身也受限
+	point := func(name string) { // 紀錄直接指出的對象現在仍看得到時，它本身也受限
 		var here []piece
 		for _, c := range now {
 			if name == plainSource(c.ID) || name == plainSource(c.path) {
 				here = append(here, c)
 			}
 		}
-		if work := slices.DeleteFunc(slices.Clone(here), func(c piece) bool { return c.place != "" }); len(work) > 0 {
-			here = work
+		if at := slices.DeleteFunc(slices.Clone(here), func(c piece) bool { return c.place != "" }); len(at) > 0 {
+			here = at
 		}
+		var dates []string
 		for _, c := range here {
-			r := limitRecord{Place: guard, Path: plainSource(c.path), ID: plainSource(c.ID), Seen: evidence(c)}
-			if !slices.ContainsFunc(p.guards, func(old limitRecord) bool { return reflect.DeepEqual(old, r) }) {
-				p.guards = append(p.guards, r)
-				gone = append(gone, r.origin(nil))
+			if dates = append(dates, userDates(c)...); c.ID != "" {
+				protect(limitRecord{Place: guard, Path: plainSource(c.path), ID: plainSource(c.ID), Text: guardText(c), Vouched: userDates(c)})
 			}
+		}
+		if slices.ContainsFunc(here, func(c piece) bool { return name != plainSource(c.ID) }) { // 被指到的是檔案
+			slices.Sort(dates)
+			protect(limitRecord{Place: guard, Path: name, Vouched: slices.Compact(dates)})
 		}
 	}
 	for _, r := range records {
@@ -251,7 +288,7 @@ func (s *syncRun) trace() error {
 			default:
 				p.gonePrivate = append(p.gonePrivate, name)
 				missing(name)
-				protect(name)
+				point(name)
 			}
 		}
 	}
@@ -271,7 +308,7 @@ func (s *syncRun) trace() error {
 		for _, name := range r.Cites { // 只是仍為本機限定也算缺少，因為原本可能連位置都不能說出
 			if !had[name] && !absent[name] && !handled[name] && p.present.limits[name] != forbidden && !slices.Contains(p.private, name) {
 				missing(name)
-				protect(name)
+				point(name)
 			}
 		}
 	}
@@ -309,11 +346,31 @@ func (s *syncRun) trace() error {
 		}
 	}
 	p.origins = traceOrigins(append(slices.Clone(seen), gone...))
-	list := p.records(seen, gone)
+	list = p.records(seen, gone)
+	for i, r := range records {
+		if r.Place != guard || r.Confirmed {
+			continue
+		}
+		sure, unsure := 0, 0
+		for _, c := range work {
+			switch {
+			case !r.covers(c):
+			case p.vouched(c, r.Vouched, visible):
+				sure++
+			case c.ID != "" || r.ID != "": // 檔案中沒有識別的段落沒有來源可以確認，跟著條目
+				unsure++
+			}
+		}
+		if sure > 0 && unsure == 0 {
+			records[i].Confirmed = true
+			goto settle
+		}
+	}
+	p.guards = slices.DeleteFunc(p.guards, func(r limitRecord) bool { return r.Confirmed })
 	if !chosen && !slices.ContainsFunc(list, func(r limitRecord) bool { return len(r.Cites) > 0 }) {
 		return nil // 只是有不會同步的檔案，沒有內容引用它們
 	}
-	return keepLimits(s.RuntimeRoot, records, list)
+	return keepLimits(s.RuntimeRoot, saved, list)
 }
 
 func anyKey(tree gitTree, check func(string) bool) bool {
@@ -393,7 +450,7 @@ func (p *syncPolicy) records(seen, gone []origin) []limitRecord {
 		list = append(list, *r)
 	}
 	slices.SortFunc(list, func(a, b limitRecord) int {
-		return cmp.Or(cmp.Compare(a.Place, b.Place), cmp.Compare(a.Path, b.Path), cmp.Compare(a.ID, b.ID), slices.Compare(a.Seen, b.Seen))
+		return cmp.Or(cmp.Compare(a.Place, b.Place), cmp.Compare(a.Path, b.Path), cmp.Compare(a.ID, b.ID), cmp.Compare(a.Text, b.Text))
 	})
 	return list
 }

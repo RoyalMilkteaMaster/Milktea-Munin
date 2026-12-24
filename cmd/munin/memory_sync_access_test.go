@@ -398,7 +398,7 @@ func TestPropertyRestrictedOriginsNeverSync(t *testing.T) {
 		}
 		// 使用者把來源改成可以同步的依據後恢復。
 		for _, e := range left {
-			put(t, held, map[string]string{e.name: sourcedEntry(e.id, e.body, []string{"global"}, []string{"user:2026-01-05"})})
+			put(t, held, map[string]string{e.name: sourcedEntry(e.id, e.body, []string{"global"}, []string{"user:2026-01-06"})})
 		}
 		syncNow(t, exitOK, self...)
 		history = published(t, remote)
@@ -1618,4 +1618,278 @@ func TestUnappliedChangesExplainTheNextStep(t *testing.T) {
 	if needed, err := keeperJobs["git-sync"].Check(context.Background()); err != nil || needed {
 		t.Errorf("沒有可做的工作：%v %v", needed, err)
 	}
+}
+
+// ---- 保護：紀錄遺失後被指出的條目，只有正面的確認能解除 ----
+
+var syntheticUser = []string{"global"}
+
+func plainEntry(id, title, body string, sources []string) string {
+	if sources == nil {
+		sources = []string{}
+	}
+	meta, _ := json.Marshal(map[string]any{"id": id, "kind": "decision", "scope": syntheticUser, "sources": sources, "status": "active"})
+	return "## " + title + "\n<!-- munin " + string(meta) + " -->\n" + body + "\n"
+}
+
+// guardedLibrary 建立 A ← B ← C：A 受限，B 在 decisions/b.md，C 以 cite 引用 B。刪除 A 之後只留下 C 的紀錄，B 因此受到保護。
+// other 是接到同一個遠端的另一台設備。
+func guardedLibrary(t *testing.T, private bool, b, cite string) (held, other device, remote string) {
+	t.Helper()
+	remote = bareRemote(t)
+	onDay(t, "2026-01-05")
+	other = newDevice(t, "agents-memory")
+	connectRemote(t, remote)
+	held = newDevice(t, "agents-memory")
+	connectRemote(t, remote)
+	memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+	origin, text := "topics/origin.md", scopedEntry("m-0c00", "SYNTHETIC_ORIGIN")
+	if private {
+		origin, text = "private/origin.md", plainEntry("m-0c00", "起點", "SYNTHETIC_ORIGIN", []string{"user:2026-01-05"})
+	}
+	put(t, held, map[string]string{
+		origin:           text,
+		"topics/x.md":    plainEntry("m-0c50", "公開", "SYNTHETIC_PUBLIC", []string{"user:2026-01-05"}),
+		"decisions/b.md": b,
+		"decisions/c.md": plainEntry("m-0c02", "丙", "SYNTHETIC_C", []string{cite}),
+	})
+	syncNow(t, exitOK, "--project", "none")
+	remove(t, held, origin)
+	syncNow(t, exitOK, "--project", "none")
+	file := filepath.Join(held.home, ".munin", "sync-limits.json")
+	var records []map[string]any
+	if err := json.Unmarshal([]byte(readFile(t, file)), &records); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := json.Marshal(slices.DeleteFunc(records, func(one map[string]any) bool { return one["id"] != "m-0c02" || one["place"] != nil }))
+	write(t, file, string(data))
+	wantContains(t, syncNow(t, exitOK, "--project", "none"), "標為 guard", "user:<日期>")
+	wantContains(t, published(t, remote), "SYNTHETIC_PUBLIC")
+	wantMissing(t, published(t, remote), "SYNTHETIC_B", "SYNTHETIC_C")
+	return held, other, remote
+}
+
+// 已經受到保護之後，內容怎麼改都不解除，只有每個來源都能確認、並加上新的本人依據才解除。每一種都核對遠端與另一台設備取得的內容。
+func TestGuardsEndOnlyWhenConfirmed(t *testing.T) {
+	const mention = "SYNTHETIC_B 依據 m-0c00"
+	old := "user:2026-01-05"
+	for name, c := range map[string]struct {
+		private       bool
+		before, cite  string
+		after         map[string]string // 取代 decisions/b.md 的內容，空字串表示刪除
+		id, body      string            // 最後確認時的識別與正文
+		stillUnproved bool              // 丙引用的名稱再也找不到，不要求它恢復
+	}{
+		"等價的路徑": {false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"file:topics/origin.md"}), "memory:m-0c01",
+			map[string]string{"decisions/b.md": plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"file:topics/./origin.md"})}, "m-0c01", "SYNTHETIC_B", false},
+		"加上段落": {false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01",
+			map[string]string{"decisions/b.md": plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00#section"})}, "m-0c01", "SYNTHETIC_B", false},
+		"換成不存在的識別": {false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01",
+			map[string]string{"decisions/b.md": plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c99"})}, "m-0c01", "SYNTHETIC_B", false},
+		"清空來源": {false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01",
+			map[string]string{"decisions/b.md": plainEntry("m-0c01", "乙", "SYNTHETIC_B", nil)}, "m-0c01", "SYNTHETIC_B", false},
+		"紀錄指向檔案，只換識別": {false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "file:decisions/b.md",
+			map[string]string{"decisions/b.md": plainEntry("m-0c77", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"})}, "m-0c77", "SYNTHETIC_B", false},
+		"沒有來源，正文多一個逗號": {true, plainEntry("m-0c01", "乙", mention, nil), "memory:m-0c01",
+			map[string]string{"decisions/b.md": plainEntry("m-0c01", "乙", mention+"，", nil)}, "m-0c01", mention + "，", false},
+		"原本就有本人依據，正文多一個逗號": {true, plainEntry("m-0c01", "乙", mention, []string{old}), "memory:m-0c01",
+			map[string]string{"decisions/b.md": plainEntry("m-0c01", "乙", mention+"，", []string{old})}, "m-0c01", mention + "，", false},
+		"原有的本人依據換一種寫法": {false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{old, "memory:m-0c00"}), "memory:m-0c01",
+			map[string]string{"decisions/b.md": plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"USER:2026-01-05#again"})}, "m-0c01", "SYNTHETIC_B", false},
+		"引用加上 user 前綴": {false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01",
+			map[string]string{"decisions/b.md": plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"user:memory:m-0c00"})}, "m-0c01", "SYNTHETIC_B", false},
+		"加上新的本人依據，找不到的來源仍在": {false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01",
+			map[string]string{"decisions/b.md": plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00", "user:2026-01-07"})}, "m-0c01", "SYNTHETIC_B", false},
+		"只換識別": {false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01",
+			map[string]string{"decisions/b.md": plainEntry("m-0c77", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"})}, "m-0c77", "SYNTHETIC_B", true},
+		"紀錄指向檔案，換識別並改正文": {false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "file:decisions/b.md",
+			map[string]string{"decisions/b.md": plainEntry("m-0c77", "乙", "SYNTHETIC_B 改寫", []string{"memory:m-0c00"})}, "m-0c77", "SYNTHETIC_B 改寫", false},
+		"引用仍受限的條目": {false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01",
+			map[string]string{"decisions/b.md": plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c02", "user:2026-01-07"})}, "m-0c01", "SYNTHETIC_B", false},
+		"引用它的條目已刪除": {false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01",
+			map[string]string{"decisions/c.md": ""}, "m-0c01", "SYNTHETIC_B", true},
+		"換識別又搬到別的檔案": {false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01",
+			map[string]string{"decisions/b.md": "", "decisions/moved.md": plainEntry("m-0c77", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"})}, "m-0c77", "SYNTHETIC_B", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			held, other, remote := guardedLibrary(t, c.private, c.before, c.cite)
+			where := "decisions/b.md"
+			for file, text := range c.after {
+				if text == "" {
+					remove(t, held, file)
+				} else {
+					where = file
+					put(t, held, map[string]string{file: text})
+				}
+			}
+			for range 2 {
+				held.use(t)
+				wantContains(t, syncNow(t, exitOK, "--project", "none"), "標為 guard")
+				wantMissing(t, published(t, remote), "SYNTHETIC_B", "SYNTHETIC_C")
+				other.use(t)
+				syncNow(t, exitOK)
+				for _, file := range []string{"decisions/b.md", "decisions/c.md", where} {
+					if text, exists := other.text(file); exists {
+						t.Errorf("另一台取得了 %s：\n%s", file, text)
+					}
+				}
+			}
+			// 使用者確認：只留下能確認的來源，並加上開始保護時還沒有的日期。
+			held.use(t)
+			put(t, held, map[string]string{where: plainEntry(c.id, "乙", c.body, []string{"memory:m-0c50", "user:2026-01-07"})})
+			syncNow(t, exitOK, "--project", "none")
+			for range 2 { // 確認過的不會因為剩下的紀錄再受保護一次
+				wantMissing(t, syncNow(t, exitOK, "--project", "none"), "標為 guard")
+			}
+			wantContains(t, published(t, remote), "SYNTHETIC_B")
+			other.use(t)
+			syncNow(t, exitOK)
+			if text, _ := other.text(where); !strings.Contains(text, c.body) {
+				t.Errorf("確認後另一台沒有取得 %s", where)
+			}
+			if _, exists := other.text("decisions/c.md"); !exists && !c.stillUnproved {
+				t.Error("確認後引用它的條目沒有恢復")
+			}
+		})
+	}
+}
+
+type guardSource struct{ kind, form, date string } // kind：user（本人依據）、neutral（預設的日期）、ok（找得到且不受限）、bad（其餘）
+
+type guardEntry struct {
+	id, name, title, body string
+	sources               []guardSource
+	done                  bool // 判準已經認定確認過，之後不再要求
+}
+
+func (e guardEntry) text() string {
+	var sources []string
+	for _, s := range e.sources {
+		sources = append(sources, s.form)
+	}
+	return plainEntry(e.id, e.title, e.body, sources)
+}
+
+// confirmed 是測試自己依規則推算的判準：沒有無法確認的來源，而且有開始保護時還沒有的本人依據。
+func (e guardEntry) confirmed(before []string) bool {
+	fresh := false
+	for _, s := range e.sources {
+		if s.kind == "bad" {
+			return false
+		}
+		fresh = fresh || s.kind == "user" && !slices.Contains(before, s.date)
+	}
+	return fresh
+}
+
+// 對受保護的條目隨機施加改動，每次改動後同步。沒有正面確認的內容不得進入遠端；全部確認後必須恢復。
+func TestPropertyGuardsEndOnlyWhenConfirmed(t *testing.T) {
+	user := func(date string) guardSource { return guardSource{"user", "user:" + date, date} }
+	pool := []guardSource{
+		user("2026-01-04"), user("2026-01-05"), user("2026-01-06"), user("2026-02-01"),
+		{"neutral", "assistant:2026-01-05", ""}, {"neutral", "assistant:2026-01-09", ""},
+		{"ok", "memory:m-0c50", ""}, {"ok", "file:topics/x.md", ""},
+		{"bad", "memory:m-0c00", ""}, {"bad", "file:topics/origin.md", ""}, {"bad", "memory:m-0c98", ""}, {"bad", "note:synthetic", ""},
+		{"bad", "user:memory:m-0c00", ""}, {"bad", "user:2026-1-7", ""}, {"bad", "user:someday", ""}, {"bad", "assistant:someday", ""},
+	}
+	eachSeed(t, 6, func(t *testing.T, r *rand.Rand) {
+		first := guardEntry{id: "m-0c01", name: "decisions/b.md", title: "乙", body: "SYNTHETIC_G0"}
+		first.sources = []guardSource{pick(r, pool[8], pool[9])} // 引用受限的起點，否則一開始就沒有限制
+		for range r.Intn(4) {
+			first.sources = append(first.sources, pick(r, pool...))
+		}
+		var before []string
+		for _, s := range first.sources {
+			if s.kind == "user" {
+				before = append(before, s.date)
+			}
+		}
+		held, _, remote := guardedLibrary(t, false, strings.Replace(first.text(), "SYNTHETIC_G0", "SYNTHETIC_B", 1), pick(r, "memory:m-0c01", "file:decisions/b.md"))
+		entries, allowed, markers, serial := []*guardEntry{&first}, map[string]bool{}, []string{"SYNTHETIC_B"}, 0
+		first.body = "SYNTHETIC_B"
+		next := func() int { serial++; return serial }
+		check := func(step string) {
+			t.Helper()
+			for _, e := range entries {
+				if e.done = e.done || e.confirmed(before); e.done {
+					allowed[e.body] = true
+				}
+			}
+			out := syncNow(t, exitOK, "--project", "none")
+			all := published(t, remote)
+			for _, marker := range markers {
+				if !allowed[marker] && strings.Contains(all, marker+"\n") {
+					t.Fatalf("%s 之後，沒有確認的 %s 進入遠端\n%s", step, marker, out)
+				}
+			}
+		}
+		for range 3 + r.Intn(6) {
+			e := pick(r, entries...)
+			old, step := e.name, ""
+			switch at := r.Intn(max(1, len(e.sources))); r.Intn(13) {
+			case 0, 1: // 等價的寫法
+				if len(e.sources) > 0 {
+					s := &e.sources[at]
+					s.form = pick(r, strings.ToUpper(s.form), s.form+"#x", " "+s.form+" ", strings.Replace(s.form, "/", "/./", 1), strings.Replace(s.form, "/", `\`, 1), s.form+"/.")
+					step = "改寫 " + s.form
+				}
+			case 2, 3:
+				e.sources = append(e.sources, pick(r, pool...))
+				step = "加上 " + e.sources[len(e.sources)-1].form
+			case 4:
+				if len(e.sources) > 0 {
+					step = "移除 " + e.sources[at].form
+					e.sources = slices.Delete(e.sources, at, at+1)
+				}
+			case 5:
+				e.sources, step = nil, "清空來源"
+			case 6:
+				if len(e.sources) > 0 {
+					e.sources[at] = guardSource{"bad", fmt.Sprintf("memory:m-0e%02d", next()), ""}
+					step = "換成不存在的識別"
+				}
+			case 7:
+				e.id, step = fmt.Sprintf("m-0d%02d", next()), "換識別"
+			case 8:
+				e.name, step = fmt.Sprintf("decisions/moved%d.md", next()), "搬檔"
+			case 9:
+				e.body, step = fmt.Sprintf("SYNTHETIC_G%d", next()), "改正文"
+				markers = append(markers, e.body)
+			case 10:
+				e.title, step = fmt.Sprintf("標題 %d", next()), "改標題"
+			case 11:
+				if len(entries) < 3 {
+					copied := *e
+					copied.sources = slices.Clone(e.sources)
+					copied.id, copied.name = fmt.Sprintf("m-0d%02d", next()), fmt.Sprintf("decisions/copy%d.md", next())
+					entries, step = append(entries, &copied), "複製"
+					e, old = &copied, copied.name
+				}
+			case 12:
+				e.sources = slices.DeleteFunc(e.sources, func(s guardSource) bool { return s.kind == "bad" })
+				step = "移除無法確認的來源"
+			}
+			if step == "" {
+				continue
+			}
+			if old != e.name {
+				remove(t, held, old)
+			}
+			put(t, held, map[string]string{e.name: e.text()})
+			check(step + "：" + e.text())
+		}
+		// 最後每一筆都確認。
+		for _, e := range entries {
+			e.sources = append(slices.DeleteFunc(e.sources, func(s guardSource) bool { return s.kind == "bad" }), user("2026-03-01"))
+			put(t, held, map[string]string{e.name: e.text()})
+		}
+		check("全部確認")
+		syncNow(t, exitOK, "--project", "none")
+		all := published(t, remote)
+		for _, e := range entries {
+			if !strings.Contains(all, e.body+"\n") {
+				t.Errorf("確認後 %s（%s）沒有恢復：\n%s", e.name, e.body, e.text())
+			}
+		}
+	})
 }
