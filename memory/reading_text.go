@@ -51,7 +51,7 @@ func EstimateTokens(text string) int {
 	return total
 }
 
-// titlesShown 是沒有供應正文時最多列出的標題數。
+// titlesShown 是沒有供應正文時最多列出的標題數。初載的常駐內容不受此限，見 choose。
 const titlesShown = 5
 
 // String 是送入對話的完整文字，額度以它計算。
@@ -102,8 +102,8 @@ func (r *ReadResult) notes() string {
 	var notes []string
 	if n := r.left; n > 0 {
 		var titles []string
-		for _, f := range r.first[:min(titlesShown, len(r.first))] {
-			titles = append(titles, cmp.Or(f.Title, f.Path))
+		for _, f := range r.first {
+			titles = append(titles, f.name())
 		}
 		list := strings.Join(titles, "、")
 		if r.stage == Background && r.first[0].Kind == "rule" { // 規則排在最前
@@ -138,7 +138,7 @@ func (r *ReadResult) describe(f Found) string {
 	if level := levelNamesZH[f.Level]; level != "" {
 		b.WriteString("[" + level + "] ")
 	}
-	b.WriteString(cmp.Or(f.Title, f.Path) + "\n")
+	b.WriteString(f.name() + "\n")
 	if f.Body != "" {
 		b.WriteString(f.Body + "\n")
 	}

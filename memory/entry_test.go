@@ -92,7 +92,7 @@ func TestSaveEntryRejectsContentThatWouldSwallowNeighbours(t *testing.T) {
 	runtimeRoot, library := newLibrary(t)
 	path := filepath.Join(library, "notes", "a.md")
 	entry := memory.Entry{Title: "合成", ID: "m-0000000000000001", Kind: "rule", Scope: []string{"global"}, Status: "active"}
-	for _, body := range []string{"一\n## 二", "```\n未關閉"} {
+	for _, body := range []string{"一\n## 二", "```\n未關閉", "一\n<!-- munin {\"id\":\"m-0000000000000002\"} -->\n二"} {
 		entry.Body = body
 		if err := memory.SaveEntry(runtimeRoot, path, "", entry); err == nil {
 			t.Errorf("應拒絕 %q", body)

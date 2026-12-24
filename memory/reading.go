@@ -181,7 +181,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 			switch {
 			case section.broken:
 				if !masked && relevant(name, place.Scope) {
-					problem(name, "條目註解無法解析，內容未提供")
+					problem(name, "條目註解無法解析，或不在二級標題的下一行，內容未提供")
 				}
 				continue
 			case section.entry != nil:
@@ -356,6 +356,18 @@ func (r *ReadResult) choose(found []Found, q ReadRequest, terms []string, budget
 		found = found[:min(1, len(found))] // 同一版本就是同一份內容
 	}
 
+	// 常駐內容沒有載入時一律列出標題，不受筆數限制，否則 AI 不知道有這筆可以補讀。
+	standing := func(f Found) bool { return q.Stage == Background && !f.contextual() }
+	listing := func(list ...Found) (total int) { // 列出標題的估算，標題之間以「、」分開，因此可以相加
+		for _, f := range list {
+			if standing(f) {
+				total += EstimateTokens("、" + f.name())
+			}
+		}
+		return total
+	}
+	unlisted := listing(found...) // 前幾筆以外仍要列出的標題，隨載入減少
+
 	// 項目以換行結尾，估算值可以逐筆相加，不必每次重算全文。
 	used := 0
 	kinds := map[string]bool{}
@@ -365,8 +377,12 @@ func (r *ReadResult) choose(found []Found, q ReadRequest, terms []string, budget
 		trial := *r
 		trial.left = len(skipped) + len(rest)
 		trial.first = slices.Concat(skipped[:min(titlesShown, len(skipped))], rest[:min(titlesShown, len(rest))])
+		trial.first = trial.first[:min(titlesShown, len(trial.first))]
 		trial.Items = append(r.Items, f)
 		frame := EstimateTokens(trial.header() + trial.notes())
+		if f.Kind != "rule" { // 標題再多也不擠掉規則，其他內容須讓出標題的位置
+			frame += unlisted - listing(f) - listing(trial.first...)
+		}
 		cost := func(f Found) int { return EstimateTokens("\n" + r.describe(f)) }
 		fits := func(f Found) bool { return used+frame+cost(f) <= budget }
 
@@ -383,6 +399,7 @@ func (r *ReadResult) choose(found []Found, q ReadRequest, terms []string, budget
 			trial.Items[len(trial.Items)-1] = f
 			*r = trial
 			used += cost(f)
+			unlisted -= listing(f)
 			if f.Level != "red" {
 				kinds[f.Kind] = true
 			}
@@ -399,7 +416,12 @@ func (r *ReadResult) choose(found []Found, q ReadRequest, terms []string, budget
 		r.cramped = len(skipped) > 0 && q.Offset < utf8.RuneCountInString(skipped[0].Body)
 		skipped = nil
 	}
-	r.Omitted, r.left, r.first = skipped, len(skipped), skipped[:min(titlesShown, len(skipped))]
+	r.Omitted, r.left, r.first = skipped, len(skipped), nil
+	for i, f := range skipped {
+		if i < titlesShown || standing(f) {
+			r.first = append(r.first, f)
+		}
+	}
 }
 
 const (
@@ -448,6 +470,9 @@ func match(scope []string, c Context, domains []string) int {
 func ownerScope(scope []string) []string {
 	return slices.DeleteFunc(slices.Clone(scope), func(tag string) bool { return match([]string{tag}, Context{}, nil) != matchHidden })
 }
+
+// name 是列出這筆時使用的文字。
+func (f Found) name() string { return cmp.Or(f.Title, f.Path) }
 
 func foldTag(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 

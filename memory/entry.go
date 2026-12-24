@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -23,6 +24,9 @@ const (
 	commentEnd   = " -->"
 	blank        = " \t\r\n"
 )
+
+// entryComment 是條目註解的開頭，包含寫法不標準的。平台指引的 <!-- munin:begin --> 不算。
+var entryComment = regexp.MustCompile(`(?i)<!--\s*munin[\s{]`)
 
 // Entry 是一筆有穩定識別的記憶條目，格式見 docs/memory-format.md。
 // Body 一律使用 LF 換行。
@@ -61,12 +65,16 @@ func (e Entry) Version() string {
 }
 
 // Document 是一個記憶檔案。沒有改到的部分逐位元組保留。
-type Document struct{ sections []section }
+type Document struct {
+	sections []section
+	stray    bool // 已經過位置不對的 munin 註解，只在解析時使用
+}
 
 type section struct {
 	raw    string
 	entry  *Entry     // nil 表示使用者手寫內容
-	broken bool       // 有 munin 註解但無法解析，視同手寫內容保留
+	broken bool       // 有 munin 註解但無法解析或位置不對，視同手寫內容保留，不提供內容
+	scope  []string   // 條目的範圍，broken 時仍保留，只供填入 owners
 	hidden bool       // 第一個 PEM 起始標記之後的全部原文，只為了保留檔案而留著，不解析也不輸出
 	owners [][]string // hidden 用，標記所在與之後各筆的範圍，nil 表示由位置決定。只供核對能否告知檔案位置
 }
@@ -85,11 +93,7 @@ func ParseDocument(data []byte) *Document {
 		if at += len(s.raw); at < end {
 			continue
 		}
-		var scope []string
-		if s.entry != nil {
-			scope = s.entry.Scope
-		}
-		hidden.owners = append(hidden.owners, scope)
+		hidden.owners = append(hidden.owners, s.scope)
 	}
 	doc := parseSections(text[:end])
 	last := len(doc.sections) - 1
@@ -129,9 +133,19 @@ func (d *Document) add(raw string) {
 	}
 	s := section{raw: raw}
 	lines := strings.SplitAfter(raw, "\n")
+	placed := 0
 	if comment := commentAfter(lines, 0); isHeading(lines[0]) && strings.HasPrefix(comment, commentStart) {
-		s.entry = parseEntry(raw, lines[0], comment)
+		placed = 1
+		if s.entry = parseEntry(raw, lines[0], comment); s.entry != nil {
+			s.scope = s.entry.Scope
+		}
 		s.broken = s.entry == nil
+	}
+	// 位置不對的註解看不出範圍屬於哪一段，之後沒有自己註解的內容也可能屬於它，都不能當成全域的手寫內容。
+	stray := len(entryComment.FindAllStringIndex(raw, placed+1)) > placed
+	d.stray = d.stray || stray
+	if stray || d.stray && placed == 0 {
+		s.entry, s.broken = nil, true
 	}
 	d.sections = append(d.sections, s)
 }
@@ -300,7 +314,7 @@ func (e Entry) markdown() (string, error) {
 	}
 	check := ParseDocument([]byte(text + "\n## 後續內容\n")).sections
 	if len(check) != 2 || check[0].entry == nil || check[0].entry.Title != e.Title || check[0].entry.Body != body {
-		return "", errors.New("條目的標題或正文會破壞檔案結構：標題須為單行，正文不得含二級標題或未關閉的程式碼區塊")
+		return "", errors.New("條目的標題或正文會破壞檔案結構：標題須為單行，正文不得含二級標題、munin 註解或未關閉的程式碼區塊")
 	}
 	return text, nil
 }

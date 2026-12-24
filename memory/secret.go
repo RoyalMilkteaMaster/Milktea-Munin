@@ -260,6 +260,9 @@ func fixedAdvice(found string) string {
 	return fmt.Sprintf("%s。若只是說明文字，請改寫，在「%s」與後面的字詞之間加上其他字詞，例如「%s」%s", remove, prefix, example, short)
 }
 
+// anyLabel 比 labelled 快得多。labelled 的每一項都以標示詞開頭，沒有標示詞就不會相符。
+var anyLabel = regexp.MustCompile(`(?i)` + secretLabel)
+
 // labelled 是由標示詞認出、一律拒絕的情況，第一個群組是標示詞。固定格式見 eachFixed。
 var labelled = []struct {
 	*regexp.Regexp
@@ -301,6 +304,9 @@ func explicitSecret(text, next string) *SecretError {
 	})
 	if fixed != nil {
 		return fixed
+	}
+	if !anyLabel.MatchString(text) {
+		return nil
 	}
 	for _, e := range labelled {
 		if m := e.FindStringSubmatch(text); m != nil {
@@ -480,6 +486,8 @@ func quoteWord(word string) string { return "「" + strings.Trim(word, "_0123456
 func normalizeWidth(text string) string {
 	return strings.Map(func(c rune) rune {
 		switch {
+		case c > ' ' && c < 0x7f, c >= 0x4e00 && c <= 0x9fff: // 英數字與漢字最多，不必逐一查表
+			return c
 		case c >= '！' && c <= '～':
 			return c - '！' + '!'
 		case strings.ContainsRune("﹕︰∶꞉", c):
