@@ -1956,10 +1956,11 @@ type recovery struct {
 type recoveryItem struct {
 	Path string        `json:"path"`
 	Text string        `json:"text"`
-	Rest string        `json:"rest,omitempty"`
+	Rest string        `json:"rest"`
 	At   int           `json:"at"`
 	From string        `json:"from,omitempty"`
 	Cuts []recoveryCut `json:"cuts,omitempty"`
+	Sum  string        `json:"sum"`
 }
 
 type recoveryCut struct {
@@ -1967,18 +1968,29 @@ type recoveryCut struct {
 	Text string `json:"text"`
 }
 
-// signed 重新計算摘要，用來驗證紀錄自洽時的結構檢查。
+// signed 重新計算各項與整次的摘要，用來驗證紀錄自洽時的結構檢查。
 func (r recovery) signed(t *testing.T) string {
 	t.Helper()
-	r.Sum = ""
-	data, err := json.Marshal(r)
-	if err != nil {
-		t.Fatal(err)
+	encode := func() string {
+		data, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
 	}
-	r.Sum = fmt.Sprintf("%x", sha256.Sum256(data))[:16]
-	data, _ = json.Marshal(r)
-	return string(data)
+	r.Sum, r.Items = "", slices.Clone(r.Items)
+	for i := range r.Items {
+		r.Items[i].Sum = ""
+	}
+	all := encode()
+	for i := range r.Items {
+		r.Items[i].Sum = shortSum(fmt.Sprintf("%s\n%d", all, i))
+	}
+	r.Sum = shortSum(encode())
+	return encode()
 }
+
+func shortSum(text string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(text)))[:16] }
 
 // 復原內容損壞時拒絕整次復原：不當機、不寫入任何檔案、不消耗紀錄。修好後仍可完整復原，無關的一筆不受影響。
 func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
@@ -2057,7 +2069,35 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 		"切除位置在另一行": func(r *recovery) { r.Items[line].Cuts[0].At += len("### 介面\n") },
 	}
 	// 即使重新計算過摘要，只要重建結果與紀錄矛盾也要發現。
+	stale := func(r *recovery) *recoveryItem { // 改成只移出失效的標記，沒有正文
+		i := &r.Items[line]
+		i.Cuts, i.Text = i.Cuts[1:], regexp.MustCompile(`,"progress_marks":\["\w+"\]`).ReplaceAllString(strings.Replace(i.Text, "- 已完成\n", "", 1), "")
+		return i
+	}
 	structural := map[string]func(r *recovery){
+		"失效的標記格式不符": func(r *recovery) {
+			i := stale(r)
+			i.Cuts[0].Text = regexp.MustCompile(`"\w{16}"`).ReplaceAllString(i.Cuts[0].Text, `"不是摘要"`)
+		},
+		"失效的標記有兩份": func(r *recovery) { i := stale(r); i.Cuts = append(i.Cuts, i.Cuts[0]) },
+		"標記與片段各多一份": func(r *recovery) {
+			i := &r.Items[line]
+			i.Text = regexp.MustCompile(`\[("\w{16}")\]`).ReplaceAllString(i.Text, "[$1,$1]")
+			i.Cuts = append(i.Cuts, i.Cuts[1])
+		},
+		"片段是其他欄位": func(r *recovery) {
+			c := &r.Items[line].Cuts[1]
+			c.Text = `,"custom":[` + strings.Trim(c.Text, ",") + `]`
+		},
+		"片段多一個標記": func(r *recovery) {
+			c := &r.Items[line].Cuts[1]
+			c.At, c.Text = 40, `,"progress_marks":[`+strings.Trim(c.Text, ",")+`,"0000000000000001"]`
+		},
+		"改為切除前面的換行": func(r *recovery) { // 放回的結果相同，但再移出一次會得到不同的紀錄
+			c := &r.Items[line].Cuts[0]
+			c.At, c.Text = c.At-1, "\n"+strings.TrimSuffix(c.Text, "\n")
+		},
+		"路徑寫法不整齊":   func(r *recovery) { r.Items[whole].Path = "daily/../" + r.Items[whole].Path },
 		"切除位置為零":    func(r *recovery) { r.Items[line].Cuts[0].At = 0 },
 		"切除位置為負":    func(r *recovery) { r.Items[line].Cuts[0].At = -1 },
 		"切除位置越界":    func(r *recovery) { r.Items[line].Cuts[0].At = 9999 },
@@ -2068,6 +2108,10 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 		"片段少一個":     func(r *recovery) { r.Items[line].Cuts = r.Items[line].Cuts[:1] },
 		"只有標記的片段":   func(r *recovery) { r.Items[line].Cuts = r.Items[line].Cuts[1:] },
 		"片段重複":      func(r *recovery) { c := r.Items[line].Cuts; r.Items[line].Cuts = append(c, c[0]) },
+		"標記片段重複":    func(r *recovery) { c := r.Items[line].Cuts; r.Items[line].Cuts = append(c, c[1]) },
+		"標記片段多逗號":   func(r *recovery) { r.Items[line].Cuts[1].Text += ",," },
+		"標記片段沒有逗號":  func(r *recovery) { c := &r.Items[line].Cuts[1]; c.Text = strings.Trim(c.Text, ",") },
+		"標記與那一行相接":  func(r *recovery) { c := r.Items[line].Cuts; c[1].At = c[0].At - len(c[1].Text) },
 		"片段順序相反":    func(r *recovery) { slices.Reverse(r.Items[line].Cuts) },
 		"片段重疊":      func(r *recovery) { r.Items[line].Cuts[1].At = r.Items[line].Cuts[0].At + 1 },
 		"片段文字不同":    func(r *recovery) { r.Items[line].Cuts[0].Text = "- 已取消\n" },
@@ -2083,7 +2127,17 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 		"整筆位置為零":    func(r *recovery) { r.Items[whole].At = 0 },
 		"整筆位置差一":    func(r *recovery) { r.Items[whole].At-- },
 		"整筆位置為負":    func(r *recovery) { r.Items[whole].At = -1 },
-		"整筆位置越界":    func(r *recovery) { r.Items[whole].At = 9999 },
+		"片段的整筆位置":   func(r *recovery) { r.Items[line].At = 1 },
+		"沒有剩餘的驗證值":  func(r *recovery) { r.Items[line].Rest = "" },
+		"整筆沒有驗證值":   func(r *recovery) { r.Items[whole].Rest = "" },
+		"同一項有兩份":    func(r *recovery) { r.Items = append(r.Items, r.Items[line]) },
+		"位置在記憶庫以外":  func(r *recovery) { r.Items[whole].Path = "../" + r.Items[whole].Path },
+		"不是記憶檔案":    func(r *recovery) { r.Items[whole].Path += "x" },
+		"排除其他來源":    func(r *recovery) { r.Excluded = append(r.Excluded, imported[4]) },
+		"片段多出等級": func(r *recovery) {
+			r.Items[line].Text = strings.Replace(r.Items[line].Text, `"status"`, `"level":"red","status"`, 1)
+		},
+		"整筆位置越界": func(r *recovery) { r.Items[whole].At = 9999 },
 		"內容與片段不同": func(r *recovery) {
 			r.Items[line].Text = strings.Replace(r.Items[line].Text, "- 已完成", "- 已取消", 1)
 		},
@@ -2094,14 +2148,16 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 			r := clone()
 			edit(&r)
 			refused(t, with(r.signed(t)), target[1])
-			if slices.Contains([]string{"切除位置越界", "切除位置差一", "整筆位置為零", "整筆位置差一", "整筆位置越界"}, name) {
+			if slices.Contains([]string{"切除位置越界", "切除位置差一", "整筆位置為零", "整筆位置差一", "整筆位置越界", "改為切除前面的換行"}, name) {
 				return
 			}
 			// 原處又有改動時用不到上面這些位置，其他矛盾仍須發現。
-			after := readFile(t, daily)
+			after, front := readFile(t, daily), readFile(t, yesterday)
 			write(t, daily, strings.Replace(after, "- 使用者的記錄", "- 使用者的新記錄", 1))
+			write(t, yesterday, "期間的手寫內容\n"+front)
 			refused(t, with(r.signed(t)), target[1])
 			write(t, daily, after)
+			write(t, yesterday, front)
 		})
 	}
 	for name, edit := range edits {
@@ -2129,7 +2185,7 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 		})
 	}
 	for name, content := range map[string]string{
-		"整個檔案截斷": good[:len(good)/2], "不是 JSON": "損壞", "空檔案": "", "不是清單": string(batches[2]),
+		"整個檔案截斷": good[:len(good)/2], "不是 JSON": "損壞", "空檔案": "", "不是清單": string(batches[2]), "整個檔案為 null": "null",
 		"一次為 null": with("null"), "一次為數字": with("1"), "一次為空物件": with("{}"),
 		"項目為 null": with(regexp.MustCompile(`"items":\[.*\],"sum"`).ReplaceAllLiteralString(string(batches[2]), `"items":null,"sum"`)),
 		"位置型別錯誤":   with(regexp.MustCompile(`"cuts":\[\{"at":\d+`).ReplaceAllLiteralString(string(batches[2]), `"cuts":[{"at":"1"`)),
@@ -2152,7 +2208,12 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 				t.Errorf("應拒絕復原，結束碼 %d：%s", code, out.String())
 			}
 			wantSame(t, before, snapshot(t, f.home))
-			if json.Valid([]byte(content)) && content != string(batches[2]) { // 列出時也原樣保留，並說明在哪裡
+			if content == "null" { // 不能當成沒有內容，之後的遺忘會覆寫它
+				left := dailies(t, f)[0]
+				lifecycle(t, exitFailed, "memory-forget", []string{"--id", left.ID, "--seen", left.Version()})
+				munin(t, exitFailed, "memory-restore")
+				wantSame(t, before, snapshot(t, f.home))
+			} else if json.Valid([]byte(content)) && content != string(batches[2]) { // 列出時也原樣保留，並說明在哪裡
 				wantContains(t, munin(t, exitOK, "memory-restore"), "復原紀錄已損壞", "forgotten.json", "可自行刪除")
 				wantSame(t, before, snapshot(t, f.home))
 			}
@@ -2450,6 +2511,16 @@ func TestProposalsWithAnotherOwnerAreNotSettled(t *testing.T) {
 	}
 	lifecycle(t, exitOK, "memory-forget", overviewOf(t, f, f.idA))
 	wantContains(t, readFile(t, daily), mine)
+
+	// 更正後變成多行的進度，兩邊都不再視為 Munin 寫入的，因此內容相同就結案。
+	f = newImport(t)
+	progress(t, f, "已完成")
+	e = only(t, dailies(t, f))
+	revise(t, exitNeedsConfirm, e, "0", "--body", "- 已完成\n### 小標題\n- 已完成")
+	revise(t, exitOK, e, e.Version(), "--body", "- 已完成\n### 小標題\n- 已完成")
+	if left := stored(t, f.library, "pending"); len(left) != 0 {
+		t.Errorf("內容相同的候選應已結案：%+v", left)
+	}
 }
 
 // 移出進度後還有使用者另外指定的來源或欄位時，不整筆移出，標題與註解留著。

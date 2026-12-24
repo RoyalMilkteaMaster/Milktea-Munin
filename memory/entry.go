@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -43,6 +44,7 @@ type Entry struct {
 	Progress   []string `json:"progress_marks,omitempty"` // project-update 寫入的進度行，見 progressMark
 
 	extra map[string]json.RawMessage // 不認得的欄位，改寫時保留
+	twice string                     // 註解中出現不只一次的欄位，見 parseEntry
 	raw   string
 
 	past    bool   // 位於歷史目錄，由 judge 判定
@@ -102,14 +104,47 @@ func (d *Document) add(raw string) {
 	d.sections = append(d.sections, s)
 }
 
+// entryFields 是註解的已知欄位，取自 Entry 的定義。
+var entryFields = func() (names []string) {
+	for _, f := range reflect.VisibleFields(reflect.TypeFor[Entry]()) {
+		if name, _, _ := strings.Cut(f.Tag.Get("json"), ","); name != "" && name != "-" {
+			names = append(names, name)
+		}
+	}
+	return names
+}()
+
+// fieldName 是欄位的正式名稱：已知欄位不分大小寫，其他名稱不變。解析、保留、合併、切除與輸出都以此辨識。
+func fieldName(name string) string {
+	for _, known := range entryFields {
+		if strings.EqualFold(name, known) {
+			return known
+		}
+	}
+	return name
+}
+
+// parseEntry 解析註解。同一欄位出現不只一次時，讀取以最後一個為準，但改寫會遺失其他的值，由 markdown 拒絕。
 func parseEntry(raw, heading, comment string) *Entry {
 	content, closed := strings.CutSuffix(comment[len(commentStart):], commentEnd)
-	e := &Entry{raw: raw, Title: strings.TrimSpace(heading[2:])}
-	if !closed || json.Unmarshal([]byte(content), e) != nil || e.ID == "" || json.Unmarshal([]byte(content), &e.extra) != nil {
+	if !closed || !json.Valid([]byte(content)) {
 		return nil
 	}
-	for _, key := range []string{"id", "kind", "scope", "sources", "status", "level", "reason", "time", "exceptions", "replaces", "progress_marks"} {
-		delete(e.extra, key)
+	e := &Entry{raw: raw, Title: strings.TrimSpace(heading[2:]), extra: map[string]json.RawMessage{}}
+	known, seen := map[string]json.RawMessage{}, map[string]bool{}
+	for _, field := range jsonItems(content, 0) {
+		if seen[field.name] {
+			e.twice = field.name
+		}
+		seen[field.name] = true
+		if value := json.RawMessage(content[field.value:field.end]); slices.Contains(entryFields, field.name) {
+			known[field.name] = value
+		} else {
+			e.extra[field.name] = value
+		}
+	}
+	if data, err := json.Marshal(known); err != nil || json.Unmarshal(data, e) != nil || e.ID == "" {
+		return nil
 	}
 	_, body, _ := strings.Cut(raw, comment)
 	e.Body = trimBody(textLines(body))
@@ -255,7 +290,7 @@ func (d *Document) Put(e Entry) error {
 	// 以最後的檔案文字重新解析，這一筆須與預期相同，其他部分不受影響。
 	check := ParseDocument(d.Bytes()).sections
 	if !slices.EqualFunc(check, d.sections, func(a, b section) bool { return a.raw == b.raw }) || check[at].entry == nil ||
-		check[at].entry.Title != e.Title || check[at].entry.Body != trimBody(strings.Split(e.Body, "\n")) || !slices.Equal(check[at].entry.Progress, e.ownProgress()) {
+		check[at].entry.Title != e.Title || check[at].entry.Body != trimBody(strings.Split(e.Body, "\n")) || check[at].entry.meta() != e.meta() {
 		return InvalidInput("寫入後的內容會與預期不同，未變更")
 	}
 	return nil
@@ -280,26 +315,19 @@ func (d *Document) Remove(id string) {
 // markdown 產生條目文字，並確認重新讀取後仍是同一筆且不影響後面的內容。
 // 所有條目寫入都經過這裡，因此在此拒絕明確的憑證，寫入功能不需各自檢查。待確認的情況由各命令詢問。
 func (e Entry) markdown() (string, error) {
-	e.Progress = e.ownProgress() // 不論由哪個命令改寫正文，歸屬都在此同步
-	if e.Scope == nil {
-		e.Scope = []string{}
+	if e.twice != "" {
+		return "", InvalidInput("條目 " + e.ID + " 的註解有不只一個 " + e.twice + " 欄位（已知欄位不分大小寫），改寫會遺失其中的值。請使用者開啟檔案，只保留要使用的一個")
 	}
-	if e.Sources == nil {
-		e.Sources = []string{}
-	}
-	meta, err := json.Marshal(e)
-	if err != nil {
-		return "", err
-	}
+	meta := e.meta()
 	if len(e.extra) > 0 {
 		extra, err := json.Marshal(e.extra)
 		if err != nil {
 			return "", err
 		}
-		meta = append(append(meta[:len(meta)-1], ','), extra[1:]...)
+		meta = meta[:len(meta)-1] + "," + string(extra[1:])
 	}
 	body := trimBody(strings.Split(e.Body, "\n"))
-	text := "## " + e.Title + "\n" + commentStart + string(meta) + commentEnd
+	text := "## " + e.Title + "\n" + commentStart + meta + commentEnd
 	if body != "" {
 		text += "\n" + body
 	}
@@ -314,6 +342,19 @@ func (e Entry) markdown() (string, error) {
 		return "", errors.New("條目的標題或正文會破壞檔案結構：標題須為單行，正文不得含二級標題或未關閉的程式碼區塊，行尾不得有單獨的 CR")
 	}
 	return text, nil
+}
+
+// meta 是註解中的已知欄位。不論由哪個命令改寫正文，歸屬都在此同步。
+func (e Entry) meta() string {
+	e.Progress = e.ownProgress()
+	if e.Scope == nil {
+		e.Scope = []string{}
+	}
+	if e.Sources == nil {
+		e.Sources = []string{}
+	}
+	data, _ := json.Marshal(e) // 只含文字，不會失敗
+	return string(data)
 }
 
 // progressMark 標示條目 id 中由 project-update 寫入的一行。以條目識別加鹽，不同條目的相同內容無法直接比對。
@@ -363,8 +404,14 @@ func sameOwner(a, b Entry) bool { return slices.Equal(a.progressLines(), b.progr
 
 // bare 表示正文以外沒有 project-update 不會寫入的欄位。以命令更正過的會多出日期來源。
 func (e Entry) bare() bool {
-	return len(e.Scope) == 1 && slices.Equal(e.Scope, e.Sources) && len(e.extra) == 0 &&
+	return len(e.Scope) == 1 && slices.Equal(e.Scope, e.Sources) && len(e.extra) == 0 && e.twice == "" &&
 		e.Level+e.Reason+e.Time+e.Replaces == "" && len(e.Exceptions) == 0
+}
+
+// automatic 表示這一筆仍是自動的摘要：每一行都由 project-update 寫入，也沒有它不會寫入的欄位。
+// 以命令更正過、另有其他內容，或有標記失效的，都是使用者的摘要。
+func (e Entry) automatic() bool {
+	return e.bare() && len(e.Progress) == len(strings.Split(e.Body, "\n"))
 }
 
 // SaveEntry 在記憶庫鎖內將一筆條目寫入檔案，檔案不存在時建立。path 須在已接入的記憶庫內。

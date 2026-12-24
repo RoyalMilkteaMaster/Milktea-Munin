@@ -2,6 +2,7 @@ package memory
 
 import (
 	"encoding/json"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -135,30 +136,33 @@ func markCut(raw, mark string) (c cut, ok bool) {
 	return c, false
 }
 
-// progressIn 是條目原文註解中的所有標記，包含已失效的。
-func progressIn(raw string) []string {
-	var fields struct {
-		Progress []string `json:"progress_marks"`
-	}
-	comment := commentAfter(strings.SplitAfter(raw, "\n"), 0)
-	_ = json.Unmarshal([]byte(strings.TrimSuffix(strings.TrimPrefix(comment, commentStart), commentEnd)), &fields)
-	return fields.Progress
-}
+// oneComma 是 cutItem 切除的文字：一項，與它之前或之後的一個逗號。
+var oneComma = regexp.MustCompile(`(?s)^(?:\s*,\s*(\S.*\S)|(\S.*\S)\s*,\s*)$`)
 
-// cutMarks 是切除片段中的標記。片段恰為欄位陣列的一項，或整個 progress_marks 欄位，以解碼後的值為準。
-func cutMarks(text string) (marks []string, ok bool) {
-	item := strings.Trim(text, ","+blank)
-	if json.Unmarshal([]byte("["+item+"]"), &marks) == nil && len(marks) == 1 {
-		return marks, true
+// cutMark 是切除片段中的標記，以解碼後的值為準。片段恰為陣列中的一個標記，或只有一個標記的 progress_marks 欄位。
+func cutMark(text string) (mark string, ok bool) {
+	m := oneComma.FindStringSubmatch(text)
+	if m == nil {
+		return "", false
 	}
-	var field map[string][]string
-	err := json.Unmarshal([]byte("{"+item+"}"), &field)
-	return field["progress_marks"], err == nil && len(field) == 1 && len(field["progress_marks"]) > 0
+	list := "[" + m[1] + m[2] + "]"
+	if object := "{" + m[1] + m[2] + "}"; json.Valid([]byte(object)) {
+		fields := jsonItems(object, 0)
+		if len(fields) != 1 || fields[0].name != "progress_marks" {
+			return "", false
+		}
+		list = object[fields[0].value:fields[0].end]
+	}
+	var marks []string
+	if json.Unmarshal([]byte(list), &marks) != nil || len(marks) != 1 {
+		return "", false
+	}
+	return marks[0], true
 }
 
 // jsonItem 是 JSON 物件或陣列中的一項在原文中的位置。
 type jsonItem struct {
-	name              string // 物件的欄位名稱
+	name              string // 物件的欄位名稱，已知欄位為正式名稱
 	start, value, end int
 }
 
@@ -173,6 +177,7 @@ func jsonItems(raw string, at int) (items []jsonItem) {
 			var name json.Token
 			name, _ = d.Token()
 			item.name, _ = name.(string)
+			item.name = fieldName(item.name)
 		}
 		var value json.RawMessage
 		if err = d.Decode(&value); err == nil {

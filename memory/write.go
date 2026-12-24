@@ -395,11 +395,11 @@ func (w *writer) byID(id string) (*StoredEntry, error) {
 }
 
 // find 在可同步或本機限定的可讀有效條目裡，找第一筆相符的其他條目。path 是 next 的位置。
-// project-update 自己的每日進度與使用者的摘要各自獨立，不互為現值。
+// 自動的每日摘要與使用者的摘要各自獨立，不互為現值。
 func (w *writer) find(next Entry, path string, private bool, match func(existing, next StoredEntry) bool) *StoredEntry {
 	at := StoredEntry{next, path}
 	for i, e := range w.entries {
-		if len(e.Progress)+len(next.Progress) == 0 && !e.deep() && e.Kind == next.Kind && e.ID != next.ID && w.isPrivate(e.Path) == private &&
+		if !e.automatic() && !next.automatic() && !e.deep() && e.Kind == next.Kind && e.ID != next.ID && w.isPrivate(e.Path) == private &&
 			e.day() == at.day() && match(e, at) &&
 			w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
 			return &w.entries[i]
@@ -553,13 +553,10 @@ func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResul
 		if err := w.checkWrite(path, next, target); err != nil {
 			return nil, err
 		}
-		mine := next
-		if target.Title != next.Title {
-			mine.Progress = nil // 標題不再是 project-update 寫的，不適用 find 的豁免
-		}
-		if !sameText(target.Title, next.Title) || len(target.Progress) > 0 && len(mine.Progress) == 0 {
+		// 含有進度的一筆可能因為原本是自動的而與同名摘要並存，更正後就是使用者的。封存與恢復不改變內容。
+		if !sameText(target.Title, next.Title) || len(target.Progress) > 0 && target.Status == next.Status {
 			for _, private := range []bool{false, true} {
-				if other := w.find(mine, path, private, sameTopic); other != nil {
+				if other := w.find(next, path, private, sameTopic); other != nil {
 					return nil, InvalidInput(fmt.Sprintf("標題與另一筆有效內容同主題：%s（%s）。請更正那一筆，或使用不同標題", other.ID, other.Path))
 				}
 			}
@@ -580,7 +577,7 @@ func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResul
 		return nil
 	}
 	settled := func(e StoredEntry) bool {
-		return e.Status == "pending" && e.ID != next.ID && sameContent(e.Entry, next) && sameOwner(e.Entry, next) && sameTopic(e, StoredEntry{next, e.Path}) &&
+		return e.Status == "pending" && e.twice == "" && e.ID != next.ID && sameContent(e.Entry, next) && sameOwner(e.Entry, next) && sameTopic(e, StoredEntry{next, e.Path}) &&
 			(e.Replaces == "" || e.Replaces == next.ID) && len(missingSources(next.Sources, e.Sources)) == 0 && sameExtra(e.Entry, next)
 	}
 	for _, e := range w.entries { // 候選的日期可能由使用者指定，移除候選前先併入

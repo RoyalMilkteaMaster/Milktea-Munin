@@ -10,7 +10,9 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -35,7 +37,7 @@ type forgotten struct {
 	Items    []setAside `json:"items"`              // 第一筆是遺忘的條目，其餘是一併停用的候選、索引與進度
 	Excluded []string   `json:"excluded,omitempty"` // 因這次遺忘才排除的來源項目，復原時解除
 	Beside   []string   `json:"beside,omitempty"`   // 遺忘當時就已並存的同主題條目，復原時不算衝突
-	Sum      string     `json:"sum"`                // 以上內容的摘要，不符表示紀錄已損壞
+	Sum      string     `json:"sum"`                // 以上內容的摘要，見 signed
 
 	raw     json.RawMessage // 讀取時的原文，發現與另一批重複時用來原樣保留
 	damaged json.RawMessage // 損壞的紀錄，原樣保留。ID 盡可能讀出，其他欄位為零值
@@ -46,10 +48,12 @@ type setAside struct {
 	Text string `json:"text"` // 移出的內容，自成一筆條目。不能放回原處時直接加入檔案
 
 	// 以下用來逐位元組放回。Rest 是移出後剩下部分的摘要，剩下的部分又有改動時不使用。
-	Rest string `json:"rest,omitempty"`
+	Rest string `json:"rest"`
 	At   int    `json:"at"`             // 整筆移出時，在檔案中的位置
 	From string `json:"from,omitempty"` // 只移出部分時，原本所在的條目
 	Cuts []cut  `json:"cuts,omitempty"` // 只移出部分時，由條目原文切除的各段
+
+	Sum string `json:"sum"` // 這一項在這次遺忘中的摘要，見 signed
 }
 
 // same 表示與 x 是同一次移出的內容，例如中斷後重做。
@@ -60,31 +64,34 @@ func (s setAside) same(x setAside) bool {
 	return s.Path == x.Path && x.From == "" && s.Text == x.Text
 }
 
-// sound 檢查不需原檔就能判定的結構：位置、片段與移出的內容互相一致。
+var hashForm = regexp.MustCompile(`^[0-9a-f]{16}$`) // shortHash 的結果
+
+// sound 檢查不需原檔就能判定的結構，原處有沒有改動都適用：位置、片段與移出的內容互相一致。
 func (s setAside) sound() bool {
 	doc := ParseDocument([]byte(s.Text))
-	if len(doc.sections) != 1 || doc.sections[0].entry == nil || s.At < 0 {
+	if len(doc.sections) != 1 || doc.sections[0].entry == nil || !hashForm.MatchString(s.Rest) || s.At < 0 ||
+		!filepath.IsLocal(s.Path) || filepath.Clean(s.Path) != s.Path || !strings.EqualFold(filepath.Ext(s.Path), ".md") {
 		return false
 	}
 	if s.From == "" {
 		return s.Cuts == nil
 	}
-	line, rest := doc.sections[0].entry.Body, s.Cuts
-	if line != "" { // 先切除恰好一行，再切除標記
-		if len(s.Cuts) < 2 || !slices.Contains([]string{line + "\n", line + "\r\n", "\n" + line, "\r\n" + line}, s.Cuts[0].Text) {
-			return false
-		}
-		rest = s.Cuts[1:]
+	// 只移出部分時，先切除恰好一行，再切除它的標記。分不出是哪一行時只切除標記，見 split。
+	e := *doc.sections[0].entry
+	if s.At != 0 || len(s.Cuts) != 1+len(e.Progress) || e.Level+e.Reason+e.Time != "" || len(e.Exceptions)+len(e.extra) > 0 {
+		return false
 	}
-	var all []string
-	for _, c := range rest {
-		marks, ok := cutMarks(c.Text)
-		if !ok || c.At <= len(commentStart) || line != "" && c.At >= s.Cuts[0].At {
-			return false
-		}
-		all = append(all, marks...)
+	field := s.Cuts[len(s.Cuts)-1]
+	mark, ok := cutMark(field.Text)
+	if !ok || !hashForm.MatchString(mark) || field.At < len("##\n"+commentStart+"{") {
+		return false
 	}
-	return s.At == 0 && len(all) > 0 && (line == "" || slices.Contains(all, progressMark(s.From, line)))
+	if e.Body == "" {
+		return true
+	}
+	line := s.Cuts[0]
+	return mark == progressMark(s.From, e.Body) && field.At+len(field.Text)+len("}"+commentEnd) <= line.At &&
+		slices.Contains([]string{e.Body + "\n", e.Body + "\r\n", "\n" + e.Body, "\r\n" + e.Body}, line.Text)
 }
 
 var errDamaged = errors.New("復原紀錄已損壞，無法確認放回後的內容，未變更任何資料。" + DamagedHelp)
@@ -115,11 +122,10 @@ func (s setAside) join(rest string) (*Document, error) {
 		return doc, nil
 	}
 	if len(doc.sections) == 1 && doc.sections[0].entry != nil && doc.sections[0].entry.ID == s.From {
-		whole := StoredEntry{*doc.sections[0].entry, s.Path}
-		for _, mark := range missingSources(progressIn(rest), progressIn(text)) {
-			if p, ok := whole.split(mark); ok && p.left != nil && p.left.raw == rest && p.Body == s.entry().Body && slices.Equal(p.cuts, s.Cuts) {
-				return doc, nil
-			}
+		mark, _ := cutMark(s.Cuts[len(s.Cuts)-1].Text)
+		p, ok := StoredEntry{*doc.sections[0].entry, s.Path}.split(mark)
+		if _, left := markCut(rest, mark); ok && !left && p.left != nil && p.left.raw == rest && p.Body == s.entry().Body && slices.Equal(p.cuts, s.Cuts) {
+			return doc, nil
 		}
 	}
 	return nil, errDamaged
@@ -155,21 +161,45 @@ func (s setAside) entry() StoredEntry {
 	return StoredEntry{judge(markdown{name, name}, e), s.Path}
 }
 
-func (f forgotten) sum() string {
-	f.Sum = ""
-	data, _ := json.Marshal(f) // 只含文字、數字與時間，不會失敗
-	return shortHash(string(data))
+// signed 填入摘要。每一項的摘要包含整次的內容與自己的順序，因此整次的摘要即使相符，
+// 仍能發現內容被改寫，以及缺少、多出、對調或屬於另一次遺忘的項目。
+func (f forgotten) signed() forgotten {
+	encode := func() string {
+		data, _ := json.Marshal(f) // 只含文字、數字與時間，不會失敗
+		return string(data)
+	}
+	f.Sum, f.Items = "", slices.Clone(f.Items)
+	for i := range f.Items {
+		f.Items[i].Sum = ""
+	}
+	all := encode()
+	for i := range f.Items {
+		f.Items[i].Sum = shortHash(all, strconv.Itoa(i))
+	}
+	f.Sum = shortHash(encode())
+	return f
+}
+
+// sound 檢查不需記憶庫就能判定的結構，不符的紀錄視為損壞。
+func (f forgotten) sound() bool {
+	if len(f.Items) == 0 || slices.ContainsFunc(f.Items, func(s setAside) bool { return !s.sound() }) {
+		return false
+	}
+	ids := map[string]bool{}
+	for _, e := range f.entries() {
+		ids[e.ID] = true
+	}
+	return f.ID == f.Items[0].entry().ID && len(ids) == len(f.Items) && len(missing(itemsOf(f.entries()), f.Excluded)) == 0
 }
 
 // readForgotten 讀取一次遺忘，不完整或與摘要不符時只保留原樣。
 func readForgotten(data json.RawMessage) (f forgotten) {
 	err := json.Unmarshal(data, &f)
-	again, _ := json.Marshal(f)
+	again, _ := json.Marshal(f.signed())
 	var plain bytes.Buffer
 	_ = json.Compact(&plain, data)
-	// 重新編碼後相同，才沒有重複、缺漏或不認得的欄位。
-	if err == nil && bytes.Equal(again, plain.Bytes()) && f.Sum == f.sum() && len(f.Items) > 0 &&
-		!slices.ContainsFunc(f.Items, func(s setAside) bool { return !s.sound() }) && f.ID == f.Items[0].entry().ID {
+	// 重新編碼後逐位元組相同，才沒有重複、缺漏、改名、型別不同或不認得的欄位，各項摘要也都相符。
+	if err == nil && bytes.Equal(again, plain.Bytes()) && f.sound() {
 		f.raw = data
 		return f
 	}
@@ -180,8 +210,7 @@ func readForgotten(data json.RawMessage) (f forgotten) {
 
 // check 在遺忘變更任何資料以前，確認紀錄能通過讀取時的驗證，並由移出後的 docs 重建出原本的檔案 before。
 func (f forgotten) check(docs map[string]*Document, before map[string]string) error {
-	f.Sum = f.sum()
-	data, err := json.Marshal(f)
+	data, err := json.Marshal(f.signed())
 	if err != nil {
 		return err
 	}
@@ -232,7 +261,9 @@ func loadForgotten(runtimeRoot string, now time.Time) (list []forgotten, changed
 	}
 	var batches []json.RawMessage
 	if err == nil {
-		err = json.Unmarshal(data, &batches)
+		if err = json.Unmarshal(data, &batches); err == nil && batches == nil {
+			err = errors.New("內容是 null，不是清單")
+		}
 	}
 	if err != nil { // 不能當成沒有內容，改寫會失去其他復原資料
 		return nil, false, fmt.Errorf("復原內容無法讀取，未變更：%w。%s", err, DamagedHelp)
@@ -271,8 +302,7 @@ func saveForgotten(runtimeRoot string, list []forgotten) error {
 		if batches[i] = f.damaged; f.damaged != nil {
 			continue
 		}
-		f.Sum = f.sum()
-		data, err := json.Marshal(f)
+		data, err := json.Marshal(f.signed())
 		if err != nil {
 			return err
 		}
@@ -464,7 +494,6 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 // setAside 將 p 移出 doc，並記下逐位元組放回所需的位置。
 func (p piece) setAside(text string, doc *Document) (setAside, error) {
 	s := setAside{Path: p.Path, Text: text, Cuts: p.cuts}
-	before := string(doc.Bytes())
 	for _, section := range doc.sections {
 		if section.entry != nil && section.entry.ID == p.ID {
 			break
@@ -476,11 +505,9 @@ func (p piece) setAside(text string, doc *Document) (setAside, error) {
 	}
 	rest := string(doc.Bytes())
 	if p.left != nil {
-		s.At, s.From, before, rest = 0, p.ID, p.whole.raw, p.left.raw
+		s.At, s.From, rest = 0, p.ID, p.left.raw
 	}
-	if joined, err := s.join(rest); err == nil && string(joined.Bytes()) == before {
-		s.Rest = shortHash(rest)
-	}
+	s.Rest = shortHash(rest) // 能不能據以放回，由 check 確認
 	return s, nil
 }
 

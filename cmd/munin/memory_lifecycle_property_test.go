@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -404,6 +405,9 @@ func (s lifeSection) marks() (found []string) {
 	return found
 }
 
+// lifeName 是註解中的已知欄位。
+var lifeName = regexp.MustCompile(`"(?:id|kind|scope|sources|status|level|reason|time|exceptions|replaces|progress_marks)"\s*:`)
+
 func parseSections(path, text string) (entries []lifeSection, hand string) {
 	text = strings.TrimPrefix(text, "\ufeff")
 	starts := lifeHeading.FindAllStringIndex(text, -1)
@@ -427,6 +431,12 @@ func parseSections(path, text string) (entries []lifeSection, hand string) {
 			}
 			if m := lifeComment.FindStringSubmatch(line); m != nil {
 				if json.Unmarshal([]byte(m[1]), &s.fields) == nil {
+					for name, value := range s.fields {
+						if lower := strings.ToLower(name); lower != name && lifeName.MatchString(`"`+lower+`":`) { // 已知欄位不分大小寫
+							delete(s.fields, name)
+							s.fields[lower] = value
+						}
+					}
 					s.comment, s.body, s.id = m[1], rest, s.text("id")
 				}
 			}
@@ -531,36 +541,38 @@ func (e *lifeEntry) rewritten(texts []string) (lines []lifeLine) {
 	return number(lines)
 }
 
-// hasOwn 表示還有可確定由 Munin 寫入的行。sure 為否時，手動修改使目前的規則可能有不同的結果。
-func (e *lifeEntry) hasOwn() (own, sure bool) {
-	sure = len(e.lost) == 0
-	for _, l := range e.lines {
-		own, sure = own || l.own, sure && !l.unsure
+// automatic 表示 e 仍是自動的摘要：每一行都由 Munin 寫入，也沒有它不會寫入的來源或欄位。
+// sure 為否時，手動修改使目前的規則可能有不同的結果。
+func (e *lifeEntry) automatic() (automatic, sure bool) {
+	if e.fields || slices.ContainsFunc(e.lines, func(l lifeLine) bool { return !l.own && !l.unsure }) {
+		return false, true
 	}
-	return own, sure
+	return true, len(e.lost) == 0 && !slices.ContainsFunc(e.lines, func(l lifeLine) bool { return l.unsure })
 }
 
-// clashes 表示更正使 e 由 Munin 的摘要變成使用者的，而同一天已有使用者的同名摘要，須另取標題。
-func (w *life) clashes(e *lifeEntry, title string, lines []lifeLine) (clash, sure bool) {
-	was, sure := e.hasOwn()
-	is, _ := (&lifeEntry{lines: lines}).hasOwn()
-	sure = sure || title == e.title && len(e.lost) == 0 && !was && !slices.ContainsFunc(e.lines, func(l lifeLine) bool { return l.unsure })
+// clashes 表示更正 e 以後，同一天有兩份使用者的同名摘要，須另取標題。更正過的都是使用者的。
+// 標題沒有改變，原本也不含 Munin 的行時，兩份早就並存，仍可以更正。
+func (w *life) clashes(e *lifeEntry, title string) (clash, sure bool) {
+	own := slices.ContainsFunc(e.lines, func(l lifeLine) bool { return l.own })
+	doubt := len(e.lost) > 0 || slices.ContainsFunc(e.lines, func(l lifeLine) bool { return l.unsure })
+	sure = true
 	for _, x := range w.entries {
 		if x == e || !usable(x) || x.title != title || filepath.Base(x.path) != filepath.Base(e.path) {
 			continue
 		}
-		own, known := x.hasOwn()
-		if title == e.title && was && !is && !own {
-			clash = true
+		automatic, known := x.automatic()
+		if !known || title == e.title && !own && doubt {
+			sure = false
+		} else if !automatic && (title != e.title || own) {
+			return true, true
 		}
-		sure = sure && known
 	}
-	return clash, sure
+	return false, sure
 }
 
 // amend 執行一次更正或採用。應拒絕時確認沒有變更並回傳否。
-func (w *life) amend(e *lifeEntry, title string, lines []lifeLine, args ...string) bool {
-	clash, sure := w.clashes(e, title, lines)
+func (w *life) amend(e *lifeEntry, title string, args ...string) bool {
+	clash, sure := w.clashes(e, title)
 	code, out := w.run(args...)
 	if code != exitOK && code != exitUsage || sure && clash != (code == exitUsage) {
 		w.fail("既有行為", "munin %q 結束碼 %d，應拒絕 %v（確定 %v）\n%s", args, code, clash, sure, out)
@@ -1121,7 +1133,7 @@ func (w *life) correct(a, b, c int) bool {
 		args = append(args, "--body", strings.Join(texts, "\n"))
 		w.did("%s 為 %q", e.name(), texts)
 	}
-	if !w.amend(e, title, e.rewritten(texts), args...) {
+	if !w.amend(e, title, args...) {
 		return true
 	}
 	w.settle(nil, map[string]func(e *lifeEntry, s lifeSection){e.id: func(e *lifeEntry, s lifeSection) {
@@ -1208,7 +1220,7 @@ func (w *life) decide(a, b, _ int) bool {
 		return true
 	}
 	after := from.rewritten(from.texts())
-	if !w.amend(target, p.title, after, args...) {
+	if !w.amend(target, p.title, args...) {
 		return true
 	}
 	w.settle(append(w.twins(target, p), p.id), map[string]func(e *lifeEntry, s lifeSection){target.id: func(e *lifeEntry, s lifeSection) {
@@ -1257,10 +1269,10 @@ func (w *life) hand(a, b, c int) bool {
 	}
 	w.serial++
 	mine := lifeLine{text: fmt.Sprintf("- 手寫%d", w.serial)}
-	kind := b % 18
+	kind := b % 19
 	what := []string{"結尾加一行", "結尾加兩個小標題與相同的行", "開頭加一行", "刪除 Munin 的行", "縮排 Munin 的行", "移動 Munin 的行",
 		"註解加空白", "註解換欄位順序並加自訂欄位", "換行格式", "檔案開頭手寫", "改寫 Munin 的行", "複製 Munin 的行到另一筆", "格式化註解並加自訂欄位",
-		"檔案開頭加 BOM", "檔案結尾去掉換行", "標題後加空行", "混合換行", "Munin 的行尾加空白"}[kind]
+		"檔案開頭加 BOM", "檔案結尾去掉換行", "標題後加空行", "混合換行", "Munin 的行尾加空白", "註解欄名改大小寫"}[kind]
 	w.did("%s：%s", e.name(), what)
 	lose := func() { e.lost[e.lines[own].text] = true }
 	switch kind {
@@ -1301,6 +1313,8 @@ func (w *life) hand(a, b, c int) bool {
 		comment = shuffled(s)
 	case 12:
 		comment = spaced(shuffled(s))
+	case 18:
+		comment = lifeName.ReplaceAllStringFunc(comment, strings.ToUpper)
 	case 8:
 		file = strings.ReplaceAll(file, "\r\n", "\n")
 		if newline == "\n" {
@@ -1329,12 +1343,12 @@ func (w *life) hand(a, b, c int) bool {
 		doubt(other)
 	}
 	e.fields = e.fields || kind == 7 || kind == 12
-	if kind < 8 || kind == 10 || kind == 12 || kind == 17 {
+	if kind < 8 || kind == 10 || kind == 12 || kind >= 17 {
 		if len(lines) == 0 {
 			lines = []lifeLine{{}}
 		}
 		e.lines = number(lines)
-		if doubt(e); kind == 6 || kind == 7 || kind == 12 { // 只改註解，正文逐位元組不變
+		if doubt(e); kind == 6 || kind == 7 || kind == 12 || kind == 18 { // 只改註解，正文逐位元組不變
 			file = strings.Replace(file, s.comment, comment, 1)
 		} else {
 			tail := e.raw[len(strings.TrimRight(e.raw, "\r\n")):]
@@ -1549,6 +1563,9 @@ func (w *life) stopUsing(e *lifeEntry, c int) bool {
 			b.entries = append(b.entries, x.clone())
 		}
 	}
+	slices.SortStableFunc(b.entries[1:], func(x, y *lifeEntry) int { // 依檔案中的順序，對象清除後由下一筆代表這一批
+		return cmp.Or(cmp.Compare(x.path, y.path), cmp.Compare(strings.Index(b.before[x.path], x.raw), strings.Index(b.before[y.path], y.raw)))
+	})
 	out := w.must(exitOK, "memory-forget", "--id", e.id, "--seen", e.version())
 	w.apply(e, r)
 	for i, c := range b.cuts {

@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"cmp"
 	"encoding/json"
 	"maps"
 	"slices"
@@ -113,6 +114,7 @@ func Decide(d Decision) (*WriteResult, error) {
 			return nil, InvalidInput("待確認內容與現值有名稱相同但值不同的自訂欄位，未變更。請使用者先修改檔案，只保留要採用的值")
 		}
 	}
+	next.twice = cmp.Or(current.twice, proposal.twice) // 候選中另一個值也會遺失，由保存前的檢查拒絕
 	path := w.destination(next, current, d.Now)
 	if err := w.checkWrite(path, next, proposal); err != nil { // 本機限定的候選不能寫入可同步的現值
 		return nil, err
