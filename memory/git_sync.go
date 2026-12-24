@@ -137,6 +137,10 @@ type syncRun struct {
 	unsent   bool                   // 本機有遠端沒有的提交
 	local    bool                   // 已設為純本機
 	retried  bool                   // 剛才無法連線，這次沒有再試
+	address  string                 // 這次使用的遠端位址，連線以前為空字串
+	parsed   map[string][]piece     // 見 pieces
+	past     []piece                // 見 pastPieces
+	pastRefs string
 }
 
 const remoteMeaning = "接入同一遠端的設備會取得全部已同步內容與歷史，已送出的內容無法收回。"
@@ -394,12 +398,22 @@ func lockShared(dataRoot string) (unlock func(), err error) {
 	return unlock, err
 }
 
+// execute 須持有 sync.lock。
 func (s *syncRun) execute(state SyncState) error {
+	renewed := s.renew()
+	var stopped *syncStopped
+	var restricted *Restricted
+	if errors.As(renewed, &stopped) || errors.As(renewed, &restricted) {
+		return renewed
+	}
 	if !HasRepository(s.dataRoot) {
 		if _, err := s.repo.run(nil, "-c", "init.defaultBranch=main", "init", "-q"); err != nil {
 			return err
 		}
 		s.result.Notes = append(s.result.Notes, "已在記憶庫建立本機 Git")
+	}
+	if renewed != nil { // 讀不到內容等錯誤。本機 Git 已建立，之後的寫入才會繼續提醒
+		return renewed
 	}
 	for _, name := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"} {
 		if _, err := os.Stat(filepath.Join(s.repo.dir, name)); err == nil {
@@ -449,7 +463,6 @@ func (s *syncRun) execute(state SyncState) error {
 	}
 	err = s.exchange(remote, branch)
 	var question *NeedsConfirmation
-	var stopped *syncStopped
 	if err != nil && !errors.As(err, &question) && !errors.As(err, &stopped) {
 		s.result.Failure, err = &SyncFailure{failureKind(err), err}, nil
 	}
@@ -461,22 +474,28 @@ type syncStopped struct{ reason string }
 
 func (e *syncStopped) Error() string { return e.reason }
 
-// lock 取得記憶庫的寫入鎖，並以當下的設定重新核對授權、內容選擇、保存方式與執行者。
+// lock 取得記憶庫的寫入鎖。
 func (s *syncRun) lock() (unlock func(), err error) {
-	if unlock, err = lockLibrary(s.RuntimeRoot); err != nil {
+	return s.hold(func() (func(), error) { return lockLibrary(s.RuntimeRoot) })
+}
+
+// hold 取得一個鎖，並確認等待之後這次同步仍然要做。同步的每一個鎖都由這裡取得，sync.lock 例外，由 execute 開頭的 renew 確認。
+func (s *syncRun) hold(take func() (func(), error)) (unlock func(), err error) {
+	if unlock, err = take(); err != nil {
 		return nil, err
 	}
-	if err = s.reload(); err == nil {
-		err = s.stillWanted()
-	}
-	if err != nil {
+	if err = s.renew(); err != nil {
 		unlock()
 		return nil, err
 	}
 	return unlock, nil
 }
 
-func (s *syncRun) stillWanted() error {
+// renew 以當下的狀態重新核對授權、內容選擇、來源的限制、執行者、保存方式、同步時機與遠端位址。
+func (s *syncRun) renew() error {
+	if err := s.reload(); err != nil {
+		return err
+	}
 	mine, err := claimExecutor(s.repo.dir, s.Device, false)
 	switch {
 	case err != nil:
@@ -488,6 +507,18 @@ func (s *syncRun) stillWanted() error {
 	case s.policy.timing == "manual" && s.Event != SyncManual:
 		return &syncStopped{"已設為只在使用者要求時同步"}
 	}
+	return s.sameRemote()
+}
+
+// sameRemote 確認遠端仍是這次開始連線時的位址。還沒有連線時不核對。
+func (s *syncRun) sameRemote() error {
+	address := s.address
+	if address == "" {
+		return nil
+	}
+	if _, err := s.confirmedRemote(); err != nil || s.address != address {
+		return cmp.Or(err, errors.New("遠端在同步期間已改變，請重新執行"))
+	}
 	return nil
 }
 
@@ -496,7 +527,142 @@ func (s *syncRun) reload() error {
 	if err == nil {
 		s.policy, err = openSyncPolicy(s.RuntimeRoot, s.dataRoot, access)
 	}
+	if err == nil {
+		s.policy.origins, err = s.trace()
+	}
 	return err
+}
+
+// trace 以這台看得到的全部內容計算來源的限制：工作檔、private/、各分支目前的版本與本機 Git 的全部歷史。
+// 歷史中的條目現在仍看得到時，以現在的範圍為準，但當時所在的檔案仍視為含有它。
+// shortcut: 有授權限制或本機限定的內容時，每次同步都重讀全部歷史，提交達數千個而變慢時改為保存結果，只讀新的提交。
+func (s *syncRun) trace() (origins, error) {
+	p := s.policy
+	if len(p.access.settings.Limits)+len(p.privateFiles) == 0 {
+		return origins{}, nil
+	}
+	var seen []origin
+	current := map[string]bool{} // 現在看得到的條目識別
+	add := func(list []piece) {
+		for _, c := range list {
+			seen = append(seen, origin{c.path, c.ID, c.Sources, p.own(c)})
+			current[plainSource(c.ID)] = true
+		}
+	}
+	for name, data := range p.privateData {
+		add(piecesOf(name, data))
+	}
+	for name, target := range p.links {
+		seen = append(seen, origin{path: name, sources: []string{target}})
+	}
+	work, _, err := readWork(s.repo.root, nil)
+	if err != nil {
+		return origins{}, err
+	}
+	for name, file := range work {
+		if list := piecesOf(name, file.data); p.fromPrivate(name, file.data) {
+			seen = append(seen, origin{path: name, own: localOnly})
+			for _, c := range list {
+				seen = append(seen, origin{id: c.ID, own: localOnly})
+			}
+		} else {
+			add(list)
+		}
+	}
+	if !HasRepository(s.dataRoot) {
+		return traceOrigins(seen), nil
+	}
+	refs, err := s.repo.line("for-each-ref", "--format=%(objectname)", "refs/remotes/", receivedRef)
+	if err != nil {
+		return origins{}, err
+	}
+	read := map[string]bool{}
+	for _, tip := range append(strings.Fields(refs), s.repo.commit("HEAD")) {
+		tree, err := s.repo.tree(tip)
+		if err == nil {
+			err = s.repo.load(tree)
+		}
+		if err != nil {
+			return origins{}, err
+		}
+		for name, file := range tree {
+			if key := name + "\x00" + file.id; !read[key] {
+				read[key] = true
+				add(s.pieces(name, file))
+			}
+		}
+	}
+	past, err := s.pastPieces()
+	if err != nil {
+		return origins{}, err
+	}
+	for _, c := range past {
+		if id := plainSource(c.ID); id != "" && current[id] {
+			seen = append(seen, origin{path: c.path, sources: []string{id}})
+		} else {
+			seen = append(seen, origin{c.path, c.ID, c.Sources, p.own(c)})
+		}
+	}
+	return traceOrigins(seen), nil
+}
+
+// pastPieces 是本機 Git 全部歷史中的每一段，相同檔案中沒有改過的段落只列一次。分支沒有移動時沿用上次的結果。
+// 為了不重複解析，每個版本先依標題切開再解析，程式碼區塊中的標題也會切開，只會多列。
+func (s *syncRun) pastPieces() ([]piece, error) {
+	refs, err := s.repo.line("for-each-ref", "--format=%(objectname)")
+	if err != nil {
+		return nil, err
+	}
+	if refs += " " + s.repo.commit("HEAD"); refs == s.pastRefs {
+		return s.past, nil
+	}
+	files, err := s.repo.introduced([]string{"--all"}, "")
+	if err != nil {
+		return nil, err
+	}
+	files = slices.DeleteFunc(files, func(f introducedFile) bool { return !f.regular() || !classify(f.path).syncable() })
+	all := gitTree{}
+	for _, file := range files {
+		all[file.id] = file.gitFile
+	}
+	if err := s.repo.load(all); err != nil {
+		return nil, err
+	}
+	s.past, s.pastRefs = nil, refs
+	known := map[[2]string]bool{}
+	for _, file := range files {
+		parts := []string{string(s.repo.contents[file.id])}
+		if classify(file.path).markdown() {
+			parts = strings.Split(parts[0], "\n## ")
+		}
+		for i, part := range parts {
+			if i > 0 {
+				part = "## " + part
+			}
+			if key := [2]string{file.path, strings.TrimRight(part, blank)}; !known[key] {
+				known[key] = true
+				s.past = append(s.past, piecesOf(file.path, []byte(part))...)
+			}
+		}
+	}
+	return s.past, nil
+}
+
+// pieces 是一個已載入版本的各段，內容不會改變，因此只解析一次。
+func (s *syncRun) pieces(name string, file gitFile) []piece {
+	if !file.regular() || !classify(name).syncable() {
+		return nil
+	}
+	key := name + "\x00" + file.id
+	list, ok := s.parsed[key]
+	if !ok {
+		list = piecesOf(name, s.repo.contents[file.id])
+		if s.parsed == nil {
+			s.parsed = map[string][]piece{}
+		}
+		s.parsed[key] = list
+	}
+	return list
 }
 
 // remoteKey 記下使用者確認過的遠端位址。使用者自行加入或改過的遠端可能不是私人的。
@@ -519,7 +685,7 @@ func (s *syncRun) confirmedRemote() (string, error) {
 	if confirmed, _ := s.repo.line("config", remoteKey); confirmed != digest(target) {
 		return "", &NeedsConfirmation{"記憶庫已有遠端 " + shownAddress(target) + "，但尚未確認它是你本人的私人儲存庫，沒有連線或推送。" + remoteMeaning + confirmAddress(target)}
 	}
-	s.repo.remote = remotes[0]
+	s.repo.remote, s.address = remotes[0], target
 	return remotes[0], nil
 }
 
@@ -702,7 +868,6 @@ func (s *syncRun) plan() (*localPlan, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.policy.learn(s.repo.texts(p.tree), s.repo.texts(seen), texts(work))
 	if len(p.waiting) > 0 {
 		a, err := s.arrive(seen, p.tree)
 		if err != nil {
@@ -909,8 +1074,8 @@ func (s *syncRun) exchange(remote, branch string) (err error) {
 		}
 		if s.unsent { // 整理後可能與遠端相同，沒有東西要送
 			// 等鎖期間使用者可能改了遠端，只推送到確認過的位址。
-			if name, err := s.confirmedRemote(); err != nil || name != remote {
-				return cmp.Or(err, errors.New("遠端在同步期間已改變，請重新執行"))
+			if err := s.sameRemote(); err != nil {
+				return err
 			}
 			if _, err = s.repo.run(nil, "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", remote, head+":refs/heads/"+target); overtaken(err) {
 				s.result.Fetched = false // 遠端又有新的提交
@@ -1143,7 +1308,6 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.policy.learn(s.repo.texts(from), s.repo.texts(to), texts(work))
 	a := &arrival{work, map[string]*fileEdit{}, map[string]*heldReason{}}
 	base, ours, theirs := map[string][]byte{}, map[string][]byte{}, map[string][]byte{}
 	for name := range all {
@@ -1263,7 +1427,7 @@ func (s *syncRun) apply(from, to gitTree) (left map[string]gitFile, err error) {
 			again, err = s.write(slices.Sorted(maps.Keys(a.files)), a, from, to)
 		}
 		if err != nil {
-			return nil, fmt.Errorf("無法寫入記憶庫，遠端的變更尚未套用，重新同步即可續做：%w", err)
+			return nil, err
 		}
 		if again {
 			if err := s.reload(); err != nil {
@@ -1315,14 +1479,11 @@ func (e *fileEdit) content() []byte {
 
 // applySettings 寫入一般偏好。授權與偏好以 config.json 的鎖協調，等待期間授權可能收緊，因此取得鎖以後才判定。
 func (s *syncRun) applySettings(from, to gitTree) error {
-	unlock, err := Lock(filepath.Join(s.RuntimeRoot, configFile+".lock"))
+	unlock, err := s.hold(func() (func(), error) { return Lock(filepath.Join(s.RuntimeRoot, configFile+".lock")) })
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	if err := s.reload(); err != nil {
-		return err
-	}
 	a, err := s.arrive(from, to)
 	if err != nil || a.files[settingsFile] == nil {
 		return err
@@ -1357,7 +1518,7 @@ func (s *syncRun) write(names []string, a *arrival, from, to gitTree) (changed b
 		return true, nil
 	}
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("無法寫入記憶庫，遠端的變更尚未套用，重新同步即可續做：%w", err)
 	}
 	for _, name := range names {
 		if a.files[name].remove {
@@ -1492,24 +1653,9 @@ func (s *syncRun) unsafe(head, theirs string) (found []string, err error) {
 			all[version.id] = version
 		}
 	}
-	tree, err := s.repo.tree(head)
-	if err != nil {
+	if err := s.repo.load(all); err != nil {
 		return nil, err
 	}
-	if err := s.repo.load(all, tree); err != nil {
-		return nil, err
-	}
-	work, _, err := readWork(s.repo.root, nil)
-	if err != nil {
-		return nil, err
-	}
-	seen := []map[string][]byte{s.repo.texts(tree), texts(work)}
-	for _, file := range files {
-		for _, version := range append(file.before, file.gitFile) {
-			seen = append(seen, s.repo.texts(gitTree{file.path: version}))
-		}
-	}
-	s.policy.learn(seen...)
 	for _, file := range files {
 		reason := s.judge(file)
 		if reason == nil {

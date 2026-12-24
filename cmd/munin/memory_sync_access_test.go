@@ -4,9 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	"math/rand"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -56,32 +61,86 @@ func sourcedEntry(id, body string, scope, sources []string) string {
 	return "## 標題 " + body + "\n<!-- munin " + string(meta) + " -->\n" + body + "\n"
 }
 
-// sentEntry 是一筆只在自己檔案中的條目。blocked 表示範圍或任一來源屬於被隔離的對象。
-type sentEntry struct {
-	name, body, text string
-	blocked          bool
+// citeForms 是來源引用另一筆條目的各種寫法，id 與 name 是它的識別與檔案。
+var citeForms = []func(id, name string) string{
+	func(id, name string) string { return "memory:" + id },
+	func(id, name string) string { return "Memory：" + strings.ToUpper(id) + "#一" },
+	func(id, name string) string { return "file:" + name },
+	func(id, name string) string { return `file:.\` + strings.ReplaceAll(name, "/", `\`) },
+	func(id, name string) string { return "file:" + strings.Replace(name, "/", "/./", 1) + "#第一節" },
+	func(id, name string) string { return "file:topics/../" + strings.Replace(name, "/", "//", 1) },
+	func(id, name string) string { return "file:" + strings.Replace(name, "/", "/other/../", 1) + "/" },
+	func(id, name string) string { return "user:file:../agents-memory/" + strings.ToUpper(name) + "/." },
 }
 
-func sentEntries(r *rand.Rand, prefix string, limits map[limited]string) (list []sentEntry) {
-	for i := range 14 {
-		body := fmt.Sprintf("SYNTHETIC-%s-%02d-END", prefix, i)
-		scope, sources, blocked := []string{pick(r, "global", "domain:synthetic")}, []string{"user:2026-01-05"}, false
-		for range 1 + r.Intn(2) {
+// sentEntry 是一筆只在自己檔案中的條目。
+type sentEntry struct {
+	id, name, body, text string
+	isolated             bool  // 範圍或來源直接寫出被隔離的對象
+	private, gone        bool  // 只在這台的 private/，或只在較早的提交
+	cites                []int // 引用的條目
+	hidden, blocked      bool  // 一路引用到被隔離的內容；或再加上本機限定的內容
+}
+
+func sentEntries(r *rand.Rand, prefix string, limits map[limited]string) []sentEntry {
+	const count = 18
+	list := make([]sentEntry, count)
+	for i := range list {
+		e := &list[i]
+		e.id, e.body = fmt.Sprintf("m-%s%02d", prefix, i), fmt.Sprintf("SYNTHETIC-%s-%02d-END", prefix, i)
+		e.private, e.gone = i == 4 || i == 5, i == 6 || i == 7
+		e.name = fmt.Sprintf("%s/%s%02d.md", pick(r, "decisions", "topics"), prefix, i)
+		if e.private {
+			e.name = "private/" + e.name
+		}
+		switch {
+		case i >= 13: // 至少四層
+			e.cites = []int{i - 1}
+		case i == 12:
+			e.cites = []int{r.Intn(8)}
+		case !e.gone && r.Intn(3) == 0: // 任意方向，包含引用自己與循環
+			e.cites = []int{r.Intn(count), r.Intn(count)}[:1+r.Intn(2)]
+		}
+	}
+	for i := range list {
+		e := &list[i]
+		scope, sources := []string{pick(r, "global", "domain:synthetic")}, []string{"user:2026-01-05"}
+		for range r.Intn(3) {
+			if i >= 12 && r.Intn(4) > 0 { // 讓鏈的限制多半來自起點
+				continue
+			}
 			target := pick(r, limitable...)
-			id := pick(r, target.id, target.id, target.near)
-			blocked = blocked || id == target.id && limits[target] == "isolated" // 判準獨立於實作：直接看用了哪個對象
+			id := pick(r, target.id, target.near, target.near)
+			e.isolated = e.isolated || id == target.id && limits[target] == "isolated" // 判準獨立於實作：直接看用了哪個對象
 			if r.Intn(3) == 0 {
 				scope = slices.Insert(scope, r.Intn(len(scope)+1), pick(r, scopeForms...)(target.kind, id))
 			} else {
 				sources = slices.Insert(sources, r.Intn(len(sources)+1), pick(r, sourceForms...)(target.kind, id))
 			}
 		}
-		if i > 0 && r.Intn(3) == 0 { // 來源是另一筆條目，它被擋下時這筆也一樣，可以一路引用下去
-			cited := r.Intn(i)
-			sources = append(sources, pick(r, fmt.Sprintf("memory:m-%s%02d", prefix, cited), fmt.Sprintf("Memory：M-%s%02d#一", strings.ToUpper(prefix), cited), "file:"+list[cited].name, `file:.\\`+strings.ReplaceAll(list[cited].name, "/", `\`)))
-			blocked = blocked || list[cited].blocked
+		for _, cited := range e.cites {
+			sources = append(sources, pick(r, citeForms...)(list[cited].id, list[cited].name))
 		}
-		list = append(list, sentEntry{fmt.Sprintf("%s/%s%02d.md", pick(r, "decisions", "topics"), prefix, i), body, sourcedEntry(fmt.Sprintf("m-%s%02d", prefix, i), body, scope, sources), blocked})
+		if r.Intn(4) == 0 { // 從來不存在的來源沒有已知的限制
+			sources = append(sources, pick(r, citeForms...)("m-never", "topics/never.md"))
+		}
+		e.text = sourcedEntry(e.id, e.body, scope, sources)
+	}
+	for i := range list {
+		reached := map[int]bool{}
+		var walk func(int)
+		walk = func(at int) {
+			if reached[at] {
+				return
+			}
+			reached[at] = true
+			list[i].hidden = list[i].hidden || list[at].isolated
+			list[i].blocked = list[i].blocked || list[at].isolated || list[at].private
+			for _, next := range list[at].cites {
+				walk(next)
+			}
+		}
+		walk(i)
 	}
 	return list
 }
@@ -89,7 +148,7 @@ func sentEntries(r *rand.Rand, prefix string, limits map[limited]string) (list [
 func TestPropertyRestrictedOriginsNeverSync(t *testing.T) {
 	eachSeed(t, 25, func(t *testing.T, r *rand.Rand) {
 		limits := map[limited]string{}
-		for _, i := range r.Perm(len(limitable))[:1+r.Intn(3)] {
+		for _, i := range r.Perm(len(limitable))[:r.Intn(4)] { // 沒有任何設限時，本機限定的來源仍然有效
 			limits[limitable[i]] = pick(r, "isolated", "isolated", "read-only")
 		}
 		limit := func() {
@@ -99,28 +158,50 @@ func TestPropertyRestrictedOriginsNeverSync(t *testing.T) {
 		}
 		// 情境本身不屬於任何對象，只看內容。
 		self := []string{"--project", "none", "--ai", "claude", "--account", "claude/self", "--environment", "linux"}
+		place := func(d device, list []sentEntry, chosen func(e sentEntry) bool) {
+			for _, e := range list {
+				if chosen(e) {
+					put(t, d, map[string]string{e.name: e.text})
+				}
+			}
+		}
+		private := func(e sentEntry) bool { return e.private }
+		gone := func(e sentEntry) bool { return e.gone }
+		rest := func(e sentEntry) bool { return !e.private && !e.gone }
+		// 先送出再刪除，之後只有較早的提交看得到。
+		forget := func(d device, list []sentEntry) {
+			place(d, list, gone)
+			syncNow(t, exitOK, self...)
+			for _, e := range list {
+				if e.gone {
+					remove(t, d, e.name)
+				}
+			}
+			syncNow(t, exitOK, self...)
+		}
 		remote := bareRemote(t)
 		onDay(t, "2026-01-05")
 		free, held := newDevice(t, "agents-memory"), newDevice(t, "agents-memory")
 		connectRemote(t, remote)
+		mine, sent := sentEntries(r, "aa", limits), sentEntries(r, "bb", limits)
+		forget(held, mine) // 這時還沒有設限
 		limit()
+		place(held, sent, private)
 		reads := newDevice(t, "agents-memory")
 		connectRemote(t, remote)
 		limit()
+		place(reads, sent, private)
 
 		// 送出：受限的設備不把內容放進 Git，也不推送。
 		held.use(t)
-		mine := sentEntries(r, "aa", limits)
-		for _, e := range mine {
-			put(t, held, map[string]string{e.name: e.text})
-		}
+		place(held, mine, func(e sentEntry) bool { return !e.gone })
 		out := syncNow(t, exitOK, self...)
 		history, local := published(t, remote), held.git(t, "log", "-p", "--all")
-		for _, e := range mine {
-			if strings.Contains(history, e.body) == e.blocked || strings.Contains(local, e.body) == e.blocked {
-				t.Errorf("送出：應擋下 %v\n%s", e.blocked, e.text)
+		for i, e := range mine {
+			if !e.gone && (strings.Contains(history, e.body) == e.blocked || strings.Contains(local, e.body) == e.blocked) {
+				t.Errorf("送出 %d：應擋下 %v，引用 %v\n%s", i, e.blocked, e.cites, e.text)
 			}
-			if e.blocked && strings.Contains(out, e.name) {
+			if e.hidden && strings.Contains(out, e.name) {
 				t.Errorf("不應列出檔名 %s", e.name)
 			}
 		}
@@ -128,10 +209,8 @@ func TestPropertyRestrictedOriginsNeverSync(t *testing.T) {
 		// 接收：沒有設限的設備送出後，受限的設備以完整同步與讀取取得。
 		free.use(t)
 		connectRemote(t, remote)
-		sent := sentEntries(r, "bb", limits)
-		for _, e := range sent {
-			put(t, free, map[string]string{e.name: e.text})
-		}
+		forget(free, sent)
+		place(free, sent, rest)
 		wantContains(t, syncNow(t, exitOK, self...), "遠端：已同步")
 		for _, d := range []device{held, reads} {
 			d.use(t)
@@ -139,10 +218,13 @@ func TestPropertyRestrictedOriginsNeverSync(t *testing.T) {
 			if d == reads {
 				command = "memory-read"
 			}
-			munin(t, exitOK, append([]string{command}, self...)...)
-			for _, e := range sent {
-				if _, exists := d.text(e.name); exists == e.blocked {
-					t.Errorf("%s：應擋下 %v\n%s", command, e.blocked, e.text)
+			out := munin(t, exitOK, append([]string{command}, self...)...)
+			for i, e := range sent {
+				if _, exists := d.text(e.name); rest(e) && exists == e.blocked {
+					t.Errorf("%s %d：應擋下 %v，引用 %v\n%s", command, i, e.blocked, e.cites, e.text)
+				}
+				if e.hidden && strings.Contains(out, e.name) {
+					t.Errorf("%s：不應列出檔名 %s", command, e.name)
 				}
 			}
 		}
@@ -202,6 +284,117 @@ func TestCommittedDerivativesAreNotPushed(t *testing.T) {
 	wantContains(t, out, "授權受限的內容")
 	wantMissing(t, out, "derived.md", "broken.md")
 	wantMissing(t, published(t, remote), "SYNTHETIC_DERIVED")
+}
+
+// 限制沿著來源傳到底的固定情境。每個情境都有兩層：derived 引用起點，further 引用 derived 的檔案。
+func TestLimitsFollowEverySource(t *testing.T) {
+	derived := func(source string) map[string]string {
+		return map[string]string{
+			"decisions/derived.md": sourcedEntry("m-0c01", "SYNTHETIC_DERIVED", []string{"global"}, []string{source}),
+			"decisions/further.md": sourcedEntry("m-0c02", "SYNTHETIC_FURTHER", []string{"global"}, []string{"file:decisions/derived.md"}),
+		}
+	}
+	isolate := func(t *testing.T) { memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated") }
+	open := func(id string) string {
+		return sourcedEntry(id, "SYNTHETIC_ORIGIN", []string{"global"}, []string{"user:2026-01-05"})
+	}
+	const origin = "topics/origin.md"
+	for name, c := range map[string]struct {
+		source string
+		before map[string]string // 設限以前兩台都有
+		place  func(t *testing.T, d device)
+	}{
+		"本機限定且隔離": {"memory:m-0c00", nil, func(t *testing.T, d device) {
+			isolate(t)
+			put(t, d, map[string]string{"private/" + origin: scopedEntry("m-0c00", "SYNTHETIC_ORIGIN")})
+		}},
+		"只是本機限定": {"file:private/" + origin, nil, func(t *testing.T, d device) {
+			put(t, d, map[string]string{"private/" + origin: open("m-0c00")})
+		}},
+		"改為本機限定": {"file:" + origin, map[string]string{origin: open("m-0c00")}, func(t *testing.T, d device) {
+			remove(t, d, origin)
+			put(t, d, map[string]string{"private/other.md": open("m-0c00")})
+		}},
+		"經過連結": {"file:alias/origin.md", nil, func(t *testing.T, d device) {
+			isolate(t)
+			put(t, d, map[string]string{origin: scopedEntry("m-0c00", "SYNTHETIC_ORIGIN")})
+			if err := os.Symlink("topics", filepath.Join(d.library, "alias")); err != nil {
+				t.Skip("無法建立符號連結：", err)
+			}
+		}},
+		"與本機限定的檔案相同": {"file:topics/copy.md", nil, func(t *testing.T, d device) {
+			put(t, d, map[string]string{"private/note.txt": "# 標題\nSYNTHETIC_NOTE\n", "topics/else.md": "# 一般\n"})
+			if err := os.Link(filepath.Join(d.library, "private", "note.txt"), filepath.Join(d.library, "topics", "copy.md")); err != nil {
+				t.Skip("無法建立硬連結：", err)
+			}
+		}},
+		"搬到其他檔案": {"file:" + origin, map[string]string{origin: scopedEntry("m-0c00", "SYNTHETIC_ORIGIN")}, func(t *testing.T, d device) {
+			remove(t, d, origin)
+			put(t, d, map[string]string{"topics/moved.md": scopedEntry("m-0c00", "SYNTHETIC_ORIGIN")})
+			syncNow(t, exitOK)
+			isolate(t)
+		}},
+		"只在較早的提交": {"memory:m-0c00", map[string]string{origin: scopedEntry("m-0c00", "SYNTHETIC_ORIGIN")}, func(t *testing.T, d device) {
+			remove(t, d, origin)
+			syncNow(t, exitOK)
+			isolate(t)
+		}},
+	} {
+		for _, path := range []string{"送出", "已提交", "memory-sync", "memory-read"} {
+			t.Run(name+"/"+path, func(t *testing.T) {
+				a, b, remote := twoDevices(t, func(a device) { put(t, a, c.before) })
+				b.use(t)
+				c.place(t, b)
+				if path == "送出" || path == "已提交" {
+					put(t, b, derived(c.source))
+					want := exitOK
+					if path == "已提交" {
+						b.git(t, "add", "decisions/further.md")
+						b.git(t, "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-qm", "synthetic")
+						want = exitNeedsConfirm
+					}
+					syncNow(t, want, "--project", "none")
+					wantMissing(t, published(t, remote), "SYNTHETIC_DERIVED", "SYNTHETIC_FURTHER")
+					return
+				}
+				a.use(t)
+				put(t, a, derived(c.source))
+				syncNow(t, exitOK)
+				wantContains(t, published(t, remote), "SYNTHETIC_FURTHER")
+				b.use(t)
+				munin(t, exitOK, path, "--project", "none")
+				wantMissing(t, fmt.Sprint(b.work(t)), "SYNTHETIC_DERIVED", "SYNTHETIC_FURTHER")
+				wantMissing(t, munin(t, exitOK, "memory-search", "--project", "none", "SYNTHETIC_FURTHER"), "m-0c02")
+			})
+		}
+	}
+}
+
+// 正文提到本機限定的識別時也是衍生內容，以它為來源的條目同樣不送出。
+func TestMentionsOfPrivateEntriesAreFollowed(t *testing.T) {
+	d := newDevice(t, "agents-memory")
+	put(t, d, map[string]string{
+		"private/origin.md": sourcedEntry("m-0c00", "SYNTHETIC_ORIGIN", []string{"global"}, []string{"user:2026-01-05"}),
+		"topics/mention.md": sourcedEntry("m-0c01", "依據 m-0c00", []string{"global"}, []string{"user:2026-01-05"}),
+		"topics/further.md": sourcedEntry("m-0c02", "SYNTHETIC_FURTHER", []string{"global"}, []string{"memory:m-0c01"}),
+	})
+	wantContains(t, syncNow(t, exitOK), "topics/further.md，來源衍生自本機限定的內容")
+	wantMissing(t, d.git(t, "ls-files"), "mention.md", "further.md")
+}
+
+// 其他設備把起點改到隔離的專案時，同時送來的衍生內容也不寫入，即使這台的起點仍是舊的範圍。
+func TestIncomingScopeChangeLimitsItsDerivatives(t *testing.T) {
+	const origin = "topics/origin.md"
+	a, b, _ := twoDevices(t, func(a device) {
+		put(t, a, map[string]string{origin: sourcedEntry("m-0c00", "SYNTHETIC_ORIGIN", []string{"global"}, []string{"user:2026-01-05"})})
+	})
+	a.use(t)
+	put(t, a, map[string]string{origin: scopedEntry("m-0c00", "SYNTHETIC_ORIGIN"), "topics/derived.md": sourcedEntry("m-0c01", "SYNTHETIC_DERIVED", []string{"global"}, []string{"memory:m-0c00"})})
+	syncNow(t, exitOK)
+	b.use(t)
+	memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+	wantContains(t, syncNow(t, exitOK, "--project", "none"), "2 個檔案受授權限制")
+	wantMissing(t, fmt.Sprint(b.work(t)), "SYNTHETIC_DERIVED")
 }
 
 // whileWaiting 持有鎖並啟動命令，確認它已在等待後執行 change 再釋放，回傳命令的結果。
@@ -306,6 +499,205 @@ func TestWaitingSyncFollowsTheLatestChoice(t *testing.T) {
 	}
 }
 
+// waitPoints 是同步等待鎖的每一個位置。fetched 表示等待前已取得遠端的內容，由 Git 的 hook 停在該處。
+// 推送前另有一次等待，它與提交使用同一個 lock，因此由 TestEverySyncLockIsRechecked 確認。
+var waitPoints = map[string]struct {
+	lock    func(d device) string
+	fetched bool
+}{
+	"開始":      {func(d device) string { return filepath.Join(d.home, ".munin", "sync.lock") }, false},
+	"提交前":     {func(d device) string { return filepath.Join(d.home, ".munin", "library.lock") }, false},
+	"共用的鎖":    {func(d device) string { return filepath.Join(d.library, ".git", "munin-library.lock") }, false},
+	"合併前":     {func(d device) string { return filepath.Join(d.home, ".munin", "library.lock") }, true},
+	"合併前共用的鎖": {func(d device) string { return filepath.Join(d.library, ".git", "munin-library.lock") }, true},
+	"寫入設定前":   {func(d device) string { return filepath.Join(d.home, ".munin", "config.json.lock") }, true},
+}
+
+// 每一個等鎖的位置 × 等待期間的每一種變更 × 完整同步與讀取：變更後不該做的沒有寫入，分支與遠端都沒有移動。
+func TestEveryWaitFollowsTheLatestState(t *testing.T) {
+	const own, open, hidden = "SYNTHETIC_OWN", "SYNTHETIC_OPEN", "SYNTHETIC_HIDDEN"
+	changes := map[string]func(t *testing.T, d device, other string){
+		"改為純本機": func(t *testing.T, d device, _ string) {
+			d.editConfig(t, "preferences", map[string]string{"sync_storage": "local"})
+		},
+		"改為手動": func(t *testing.T, d device, _ string) {
+			d.editConfig(t, "preferences", map[string]string{"sync_timing": "manual"})
+		},
+		"更換執行者": func(t *testing.T, d device, _ string) {
+			write(t, filepath.Join(d.library, ".git", "munin-executor"), "d-0000000000000001\n")
+		},
+		"更換遠端": func(t *testing.T, d device, other string) { d.git(t, "config", "remote.origin.url", other) },
+		"隔離專案": func(t *testing.T, d device, _ string) {
+			d.editConfig(t, "access_limits", map[string]string{"project:" + isolatedProject: "isolated"})
+		},
+		"隔離帳號": func(t *testing.T, d device, _ string) {
+			d.editConfig(t, "access_limits", map[string]string{"account:claude/self": "isolated"})
+		},
+	}
+	for point, at := range waitPoints {
+		for _, command := range []string{"memory-sync", "memory-read"} {
+			if point == "開始" && command == "memory-read" {
+				continue // 讀取不等待 sync.lock，由進行中的同步處理
+			}
+			if command == "memory-read" {
+				at.fetched = true // 讀取只取得內容，第一次等待就在取得之後
+			}
+			for change, apply := range changes {
+				t.Run(point+"/"+command+"/"+change, func(t *testing.T) {
+					a, b, remote := twoDevices(t, nil)
+					a.use(t)
+					put(t, a, map[string]string{
+						"settings.json": `{"project_preferences":{"` + isolatedProject + `":{"write_density":"full"}}}`,
+						"topics/a.md":   sourcedEntry("m-0e01", open, []string{"global"}, []string{"user:2026-01-05"}),
+						"topics/x.md":   scopedEntry("m-0e02", hidden),
+						"topics/y.md":   sourcedEntry("m-0e03", hidden, []string{"global"}, []string{"file:topics/x.md"}),
+					})
+					syncNow(t, exitOK)
+					b.use(t)
+					if !at.fetched { // 有取得內容之前的等待時，這台也有未提交的內容
+						put(t, b, map[string]string{"topics/own.md": sourcedEntry("m-0e04", own, []string{"global"}, []string{"user:2026-01-05"})})
+					}
+					other := bareRemote(t)
+					head, sent := b.git(t, "rev-parse", "HEAD"), gitIn(t, remote, "for-each-ref")
+					ready, resume := filepath.Join(t.TempDir(), "ready"), filepath.Join(t.TempDir(), "resume")
+					waiting := func() bool { return true }
+					var unlock func()
+					var err error
+					if at.fetched {
+						hook := filepath.Join(b.library, ".git", "hooks", "reference-transaction")
+						write(t, hook, "#!/bin/sh\n[ \"$1\" = committed ] && grep -q refs/remotes/ || exit 0\ntouch '"+ready+"'\nwhile [ ! -e '"+resume+"' ]; do sleep 0.02; done\n")
+						if err := os.Chmod(hook, 0o700); err != nil {
+							t.Fatal(err)
+						}
+						waiting = func() bool {
+							if _, err := os.Stat(ready); err != nil {
+								return false
+							}
+							if unlock == nil {
+								unlock, err = memory.TryLock(at.lock(b))
+								write(t, resume, "")
+							}
+							return true
+						}
+					} else {
+						unlock, err = memory.TryLock(at.lock(b))
+					}
+					var out string
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						_, out = runMunin(command, "--project", "none", "--ai", "claude", "--account", "claude/self")
+					}()
+					for deadline := time.Now().Add(8 * time.Second); !waiting(); time.Sleep(10 * time.Millisecond) {
+						if time.Now().After(deadline) {
+							t.Fatal("沒有取得遠端的內容")
+						}
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					for ; !strings.Contains(allStacks(), "memory.Lock("); time.Sleep(5 * time.Millisecond) {
+						select {
+						case <-done:
+							t.Fatalf("沒有等待鎖：%s", out)
+						default:
+						}
+					}
+					apply(t, b, other)
+					unlock()
+					<-done
+
+					if refs := gitIn(t, other, "for-each-ref"); refs != "" {
+						t.Errorf("送到沒有確認的遠端：%s", refs)
+					}
+					moved, pushed := b.git(t, "rev-parse", "HEAD") != head, gitIn(t, remote, "for-each-ref") != sent
+					text := fmt.Sprint(b.work(t))
+					switch goesOn := change == "隔離專案" || change == "改為手動" && command == "memory-sync"; {
+					case goesOn:
+						if strings.Contains(text, open) != true || strings.Contains(text, hidden) != (change == "改為手動") || strings.Contains(text, isolatedProject) != (change == "改為手動") {
+							t.Errorf("應只套用仍然允許的內容：%s\n%s", text, out)
+						}
+					case change == "更換遠端" && !at.fetched: // 保存到本機 Git 不需要遠端
+						if pushed || strings.Contains(text, open) || strings.Contains(b.git(t, "log", "-p"), open) {
+							t.Errorf("更換遠端後仍然連線：%s", out)
+						}
+					case moved || pushed || strings.Contains(text, open) || strings.Contains(text, hidden):
+						t.Errorf("變更後仍然繼續，分支移動 %v，推送 %v：%s", moved, pushed, out)
+					}
+				})
+			}
+		}
+	}
+}
+
+// 之後新增的等鎖點也要經過 hold，否則這裡失敗。例外須寫明理由。
+func TestEverySyncLockIsRechecked(t *testing.T) {
+	locks := map[string]bool{"Lock": true, "TryLock": true, "lock": true, "lockLibrary": true, "lockShared": true, "openWriter": true, "UpdateConfig": true}
+	allowed := map[string]string{
+		"SyncLibrary":  "sync.lock，由 execute 開頭的 renew 確認",
+		"updateCopies": "不等待，只記錄副本，不變更記憶庫",
+		"lockShared":   "lockLibrary 的一部分",
+	}
+	seen := map[string]int{}
+	for _, pattern := range []string{"../../memory/git_*.go", "../../memory/sync_*.go", "memory_sync.go"} {
+		names, _ := filepath.Glob(pattern)
+		for _, name := range names {
+			if strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			file, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, decl := range file.Decls {
+				function, ok := decl.(*ast.FuncDecl)
+				if !ok {
+					continue
+				}
+				if function.Name.Name == "execute" {
+					first, _ := function.Body.List[0].(*ast.AssignStmt)
+					if first == nil || called(first.Rhs[0]) != "s.renew" {
+						t.Error("execute 須先呼叫 renew")
+					}
+				}
+				var walk func(node ast.Node) bool
+				walk = func(node ast.Node) bool {
+					switch used := node.(type) {
+					case *ast.CallExpr:
+						if called(used) == "s.hold" {
+							seen["hold"]++
+							return false
+						}
+					case *ast.SelectorExpr:
+						if x, ok := used.X.(*ast.Ident); ok && x.Name == "s" && used.Sel.Name == "lock" {
+							return false // 它本身經過 hold
+						}
+					case *ast.Ident:
+						if locks[used.Name] && used.Obj == nil {
+							seen[function.Name.Name]++
+							if allowed[function.Name.Name] == "" {
+								t.Errorf("%s 的 %s 取得鎖後沒有經過 hold", name, function.Name.Name)
+							}
+						}
+					}
+					return true
+				}
+				ast.Inspect(function.Body, walk)
+			}
+		}
+	}
+	if seen["hold"] != 2 || seen["SyncLibrary"] == 0 {
+		t.Errorf("檢查沒有找到預期的等鎖點：%v", seen)
+	}
+}
+
+func called(node ast.Expr) string {
+	if call, ok := node.(*ast.CallExpr); ok {
+		return types.ExprString(call.Fun)
+	}
+	return ""
+}
+
 // 取得內容之後、推送以前遠端位址改變時，不推送到沒有確認過的位址。
 func TestChangedAddressIsNotPushedTo(t *testing.T) {
 	a, b, _ := twoDevices(t, nil)
@@ -324,6 +716,43 @@ func TestChangedAddressIsNotPushedTo(t *testing.T) {
 	if refs := gitIn(t, other, "for-each-ref"); refs != "" {
 		t.Errorf("推送到沒有確認的遠端：%s", refs)
 	}
+}
+
+// 整理歷史的期間遠端位址改變，也不推送到沒有確認過的位址。
+func TestAddressChangedWhileCleaningIsNotPushedTo(t *testing.T) {
+	a, _, _ := twoDevices(t, nil)
+	other := bareRemote(t)
+	a.use(t)
+	put(t, a, map[string]string{"decisions/x.md": scopedEntry("m-0f01", "SYNTHETIC"), "topics/a.md": "# 一般\n"})
+	ownGit(t, a)
+	memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+	hook := filepath.Join(a.library, ".git", "hooks", "reference-transaction")
+	write(t, hook, "#!/bin/sh\nif [ \"$1\" = committed ] && grep -q refs/munin/before-clean; then git config remote.origin.url '"+other+"'; fi\n")
+	if err := os.Chmod(hook, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wantContains(t, syncNow(t, exitNeedsConfirm, "--clean-history", "--confirm", "--project", "none"), "尚未確認")
+	if refs := gitIn(t, other, "for-each-ref"); refs != "" {
+		t.Errorf("推送到沒有確認的遠端：%s", refs)
+	}
+}
+
+// 第一次同步等待時改為純本機，不建立本機 Git。
+func TestFirstSyncStopsBeforeCreatingTheRepository(t *testing.T) {
+	d := newDevice(t, "agents-memory")
+	started := func() bool { return strings.Contains(allStacks(), "memory.Lock(") }
+	_, out := whileWaiting(t, filepath.Join(d.home, ".munin", "sync.lock"), started, func() {
+		d.editConfig(t, "preferences", map[string]string{"sync_storage": "local"})
+	}, "memory-sync")
+	wantContains(t, out, "純本機")
+	if memory.HasRepository(d.library) {
+		t.Errorf("仍然建立了本機 Git：%s", out)
+	}
+}
+
+func allStacks() string {
+	stack := make([]byte, 1<<20)
+	return string(stack[:runtime.Stack(stack, true)])
 }
 
 // 寫入後的同步使用命令已解析的情境，其他參數的值不會被當成情境。

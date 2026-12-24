@@ -187,17 +187,6 @@ func (r *repository) load(trees ...gitTree) error {
 	return nil
 }
 
-// texts 是 tree 中已載入的一般檔案。
-func (r *repository) texts(tree gitTree) map[string][]byte {
-	files := map[string][]byte{}
-	for name, file := range tree {
-		if file.regular() {
-			files[name] = r.contents[file.id]
-		}
-	}
-	return files
-}
-
 // content 是 path 的內容，不存在時為 nil。呼叫前須先 load。
 func (r *repository) content(tree gitTree, path string) []byte {
 	file, ok := tree[path]

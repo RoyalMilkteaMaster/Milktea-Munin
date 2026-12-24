@@ -14,7 +14,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 
 	"go.yaml.in/yaml/v3"
@@ -94,11 +93,13 @@ type syncPolicy struct {
 	privateInfo     []fs.FileInfo   // 檔案本身，供辨識硬連結
 	privateProjects map[string]bool // 概覽為本機限定的專案
 
-	isolated map[string]*regexp.Regexp // 授權受限的條目識別與檔案，供辨識以它們為來源的條目
+	privateData map[string][]byte // 記憶檔案的內容
+	links       map[string]string // 經連結到達的記憶檔案與實際位置
+	origins     origins           // 受限的來源，由 syncRun.trace 計算
 }
 
 func newSyncPolicy(access *Access) *syncPolicy {
-	return &syncPolicy{access: access, privateIDs: map[string]bool{}, privateFiles: map[string]bool{}, privateText: map[string]bool{}, privateProjects: map[string]bool{}, isolated: map[string]*regexp.Regexp{}}
+	return &syncPolicy{access: access, privateIDs: map[string]bool{}, privateFiles: map[string]bool{}, privateText: map[string]bool{}, privateProjects: map[string]bool{}, privateData: map[string][]byte{}, links: map[string]string{}}
 }
 
 // syncSettings 只取得設定，尚未讀取本機限定的內容。
@@ -202,6 +203,9 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 		}
 	}
 	for _, f := range files {
+		if f.name != f.real {
+			p.links[f.name] = f.real
+		}
 		if !namedPrivate(f.name) && !namedPrivate(f.real) {
 			continue
 		}
@@ -212,6 +216,7 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 		if !utf8.Valid(data) {
 			return fail(f.name, errors.New("不是 UTF-8 文字"))
 		}
+		p.privateData[f.name] = data
 		doc := parseSections(string(data)) // 起始標記之後的內容也是本機限定，只用來擋下，不輸出
 		if strayComments(doc, string(data)) != nil {
 			return fail(f.name, errors.New("條目註解無法解析"))
@@ -346,127 +351,65 @@ func (p *syncPolicy) change(name string, data []byte, before ...[]byte) *heldRea
 	return nil
 }
 
-// restricted 逐筆核對授權，來源屬於某個對象時與範圍標有它相同。設定與需求檔以其中出現的專案識別核對。
-func (p *syncPolicy) restricted(name string, data []byte) *heldReason {
-	class := classify(name)
-	if !class.syncable() {
-		return nil
-	}
-	scopes := [][]string{nil}
-	if !class.markdown() {
-		text := string(data)
+// piece 是檔案中的一段。text 是正文，full 是解碼後的全部文字。
+type piece struct {
+	Entry
+	path, text, full string
+}
+
+// piecesOf 列出一個檔案的每一段，起始標記之後的也在內。無法解析的註解、設定與需求檔以其中出現的專案識別為範圍。
+func piecesOf(name string, data []byte) (list []piece) {
+	text := string(data)
+	switch class := classify(name); {
+	case class.markdown(), namedPrivate(name):
+		doc := parseSections(text) // 起始標記之後的範圍也決定能不能說出檔名
+		for _, s := range doc.sections {
+			e := sectionOf(name, s)
+			full, _ := e.allText()
+			list = append(list, piece{e, name, sectionText(s), name + "\n" + s.raw + "\n" + full})
+		}
+		if stray := strayComments(doc, text); stray != nil {
+			list = append(list, piece{Entry: Entry{Scope: mentionedProjects(strings.Join(stray, "\n"))}, path: name})
+		}
+	case class.syncable():
 		if file, err := decodePortable(data); err == nil { // 識別可能以跳脫字元寫成
 			text += "\n" + strings.Join(valueLines("", file), "\n")
 		}
-		scopes = append(scopes, mentionedProjects(text))
-	} else {
-		doc := parseSections(string(data)) // 起始標記之後的範圍也決定能不能說出檔名
-		for _, s := range doc.sections {
-			if reason := p.restrictedEntry(name, sectionOf(name, s)); reason != nil {
-				return reason
-			}
-		}
-		scopes = append(scopes, mentionedProjects(strings.Join(strayComments(doc, string(data)), "\n")))
+		list = append(list, piece{Entry{Scope: mentionedProjects(text)}, name, "", name + "\n" + text})
 	}
-	return p.restrictedScope(name, scopes...)
+	return list
 }
 
-func (p *syncPolicy) restrictedEntry(name string, e Entry) *heldReason {
-	scopes := [][]string{e.Scope}
-	for _, source := range e.Sources {
-		for _, ref := range p.isolated {
-			if ref.MatchString(plainReference(source)) {
-				return &heldReason{text: "來源是授權受限的內容", restricted: true}
-			}
-		}
-		scopes = append(scopes, sourceOwners(source))
+// own 是一段內容自己的限制，尚未加上來源的。
+func (p *syncPolicy) own(c piece) limit {
+	switch {
+	case p.access.ownLimit(Sync, c.Entry) == forbidden:
+		return forbidden
+	case namedPrivate(c.path), p.privateText[c.text], p.fromPrivateProject(c.Entry), p.mentionsPrivate(c.full):
+		return localOnly
 	}
-	return p.restrictedScope(name, scopes...)
+	return unlimited
 }
 
-// learn 記下授權受限的條目與檔案，包含以它們為來源的條目。須在判定以前以看得到的全部版本呼叫，因為來源可能在另一個檔案。
-func (p *syncPolicy) learn(versions ...map[string][]byte) {
-	if len(p.access.settings.Limits) == 0 {
-		return
+// restricted 核對授權，任何一段或它的來源受限就算。
+func (p *syncPolicy) restricted(name string, data []byte) *heldReason {
+	if !classify(name).syncable() {
+		return nil
 	}
-	add := func(ref string) {
-		if ref = plainReference(strings.TrimSpace(ref)); ref != "" && p.isolated[ref] == nil {
-			p.isolated[ref] = regexp.MustCompile(`(^|[^a-z0-9_-])` + regexp.QuoteMeta(ref) + `($|[^a-z0-9_-])`)
-		}
+	if err := p.access.Check(Sync, Resource{Path: filepath.FromSlash(name)}); err != nil {
+		return &heldReason{text: err.Error(), restricted: true}
 	}
-	type part struct {
-		name string
-		Entry
-	}
-	var rest []part
-	for _, files := range versions {
-		for name, data := range files {
-			if p.restricted(name, data) != nil {
-				add(name)
-			}
-			if classify(name).markdown() {
-				for _, s := range parseSections(string(data)).sections {
-					rest = append(rest, part{name, sectionOf(name, s)})
-				}
-			}
-		}
-	}
-	for before := -1; before != len(rest); {
-		before = len(rest)
-		rest = slices.DeleteFunc(rest, func(e part) bool {
-			found := p.restrictedEntry(e.name, e.Entry) != nil
-			if found {
-				add(e.name)
-				add(e.ID)
-			}
-			return found
-		})
-	}
-}
-
-func (p *syncPolicy) restrictedScope(name string, scopes ...[]string) *heldReason {
-	for _, scope := range scopes {
-		if err := p.access.Check(Sync, Resource{Path: filepath.FromSlash(name), Scope: scope}); err != nil {
-			return &heldReason{text: err.Error(), restricted: true}
+	for _, c := range piecesOf(name, data) {
+		if max(p.access.ownLimit(Sync, c.Entry), p.origins.of(c.Sources)) == forbidden {
+			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true}
 		}
 	}
 	return nil
 }
 
-// mentionedProjects 是文字中出現的專案識別，寫成範圍標籤。
-func mentionedProjects(text string) (tags []string) {
-	for _, id := range projectMention.FindAllString(strings.ToLower(text), -1) {
-		tags = append(tags, scopeProject+id)
-	}
-	return tags
-}
-
-// sourceOwners 列出一個來源可能屬於的對象，寫成範圍標籤，供 Access.Check 以相同的規則核對。
-// 識別本身可以含 /，無法得知到哪裡為止，因此每個可能的結尾都列入，寧可多擋。
-func sourceOwners(source string) (tags []string) {
-	for _, text := range []string{foldTag(source), foldTag(normalizeWidth(source))} {
-		tags = append(tags, mentionedProjects(text)...)
-		if platform, _ := splitTag(text); platform != "" { // 對話的來源也會以平台為類型，例如 codex:<對話識別>
-			tags = append(tags, "ai:"+platform)
-		}
-		for _, at := range ownerMention.FindAllStringSubmatchIndex(text, -1) {
-			kind, id := text[at[2]:at[3]], text[at[1]:]
-			tags = append(tags, kind+":"+id)
-			for i, c := range id {
-				if !unicode.IsLetter(c) && !unicode.IsDigit(c) && !strings.ContainsRune("-_.@", c) {
-					tags = append(tags, kind+":"+id[:i])
-				}
-			}
-		}
-	}
-	return tags
-}
-
 var (
-	projectMention = regexp.MustCompile(`p-[0-9a-f]{16}`)
-	ownerMention   = regexp.MustCompile(`\b(` + strings.Join(limitKinds, "|") + `)\s*:\s*`)
-	muninComments  = regexp.MustCompile(`(?is)<!--\s*munin\s.*?(-->|$)`)
-	conflictMarks  = regexp.MustCompile(`(?m)^(<<<<<<<|>>>>>>>)( |$)`)
+	muninComments = regexp.MustCompile(`(?is)<!--\s*munin\s.*?(-->|$)`)
+	conflictMarks = regexp.MustCompile(`(?m)^(<<<<<<<|>>>>>>>)( |$)`)
 )
 
 // strayComments 在註解數與條目數不同時回傳全部 munin 註解。損壞或不在條目位置的註解會被當成手寫內容，看不出授權範圍。
@@ -488,15 +431,41 @@ func sectionOf(name string, s section) Entry {
 
 // unsafeText 沿用記憶寫入的憑證與本機路徑規則，另辨識對本機限定內容的引用。
 func (p *syncPolicy) unsafeText(text string) *heldReason {
-	switch plain := plainReference(text); {
+	switch {
 	case explicitSecret(text, "") != nil:
 		return held("疑似含憑證")
 	case HasMachinePath(text, p.local...):
 		return held("含這台電腦或使用者目錄的路徑")
-	case slices.ContainsFunc(p.private, func(ref string) bool { return strings.Contains(plain, ref) }):
+	case p.mentionsPrivate(text):
 		return held("引用本機限定的內容")
 	}
 	return nil
+}
+
+func (p *syncPolicy) mentionsPrivate(text string) bool {
+	plain := plainReference(text)
+	return slices.ContainsFunc(p.private, func(ref string) bool { return strings.Contains(plain, ref) })
+}
+
+// fromPrivateProject 表示內容來自概覽為本機限定的專案。
+func (p *syncPolicy) fromPrivateProject(e Entry) bool {
+	return e.Kind == "daily" && p.privateProjects[projectOf(e)] || slices.ContainsFunc(e.Sources, func(source string) bool {
+		id, ok := strings.CutPrefix(foldTag(source), scopeProject)
+		return ok && p.privateProjects[id]
+	})
+}
+
+// allText 是條目解碼後的全部文字，註解中的文字可能以跳脫字元寫成。ok 為 false 表示有欄位無法解析。
+func (e Entry) allText() (text string, ok bool) {
+	lines := []string{e.plain(), e.ID, e.Replaces}
+	for key, raw := range e.extra {
+		var value any
+		if json.Unmarshal(raw, &value) != nil {
+			return "", false
+		}
+		lines = append(lines, valueLines(key, value)...)
+	}
+	return strings.Join(lines, "\n"), true
 }
 
 func (p *syncPolicy) document(name, text string) *heldReason {
@@ -519,26 +488,21 @@ func (p *syncPolicy) document(name, text string) *heldReason {
 			continue
 		case e.unresolved() != "":
 			return held("條目的種類、等級或狀態無法辨識")
-		case slices.ContainsFunc(e.Sources, func(source string) bool {
-			id, ok := strings.CutPrefix(foldTag(source), scopeProject)
-			return ok && p.privateProjects[id]
-		}), e.Kind == "daily" && p.privateProjects[projectOf(e)]:
+		case p.fromPrivateProject(e):
 			return held("衍生自本機限定的專案概覽")
 		}
-		// 註解中的文字可能以跳脫字元寫成，解碼後再檢查一次。
-		lines := []string{e.plain(), e.ID, e.Replaces, strings.Join(e.Sources, "\n"), strings.Join(e.Scope, "\n")}
-		for key, raw := range e.extra {
-			var value any
-			if json.Unmarshal(raw, &value) != nil {
-				return held("條目註解無法解析，不能核對授權範圍")
-			}
-			if marked, isBool := value.(bool); key == keyFiltered && !(isBool && marked) {
-				return held("歷史內容的篩選標示無效")
-			}
-			lines = append(lines, valueLines(key, value)...)
+		all, ok := e.allText()
+		if !ok {
+			return held("條目註解無法解析，不能核對授權範圍")
 		}
-		if reason := p.unsafeText(strings.Join(lines, "\n")); reason != nil {
+		if raw := e.extra[keyFiltered]; raw != nil && strings.TrimSpace(string(raw)) != "true" {
+			return held("歷史內容的篩選標示無效")
+		}
+		if reason := p.unsafeText(all); reason != nil {
 			return reason
+		}
+		if p.origins.of(e.Sources) != unlimited {
+			return held("來源衍生自本機限定的內容")
 		}
 	}
 	return nil
@@ -749,14 +713,6 @@ func valueLines(key string, value any) (lines []string) {
 type workFile struct {
 	data []byte
 	held *heldReason // 無法讀取或不是一般檔案
-}
-
-func texts(work map[string]workFile) map[string][]byte {
-	files := map[string][]byte{}
-	for name, file := range work {
-		files[name] = file.data
-	}
-	return files
 }
 
 // readWork 讀取記憶庫目前的內容。tracked 中讀不到的檔案不會被當成已刪除。others 是不認得的檔案數。
