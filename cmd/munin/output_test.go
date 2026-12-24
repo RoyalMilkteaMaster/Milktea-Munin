@@ -19,6 +19,7 @@ import (
 
 // 記憶與專案命令的所有輸出種類都不含明確的憑證。家目錄、檔名、識別與各欄位都放入憑證，
 // 因此任何直接印出的路徑、識別或內容都會被發現。新增命令沒有列入時測試失敗。
+// 專案放在家目錄以外，因為路徑含憑證的專案會被擋下。
 func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 	const (
 		result  = "一般結果"
@@ -29,7 +30,8 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 		flags   = "參數錯誤"
 	)
 	sources := t.TempDir() // 位置含憑證的來源會被擋下
-	for _, secret := range []string{"ghp_abcdefghijklmnop", "password=synthetic-value"} {
+	clean := t.TempDir()
+	for i, secret := range []string{"ghp_abcdefghijklmnop", "password=synthetic-value"} {
 		value := strings.TrimPrefix(secret, "password=")
 		t.Run(secret, func(t *testing.T) {
 			home := filepath.Join(t.TempDir(), secret)
@@ -41,18 +43,20 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 			memoryInit(t, exitOK)
 			onDay(t, "2026-01-05")
 			f := readFixture{home: home, library: filepath.Join(home, "agents-memory")}
+			projects := filepath.Join(clean, fmt.Sprint(i))
 			munin(t, exitOK, "memory-policy", "--density", "balanced")
 
-			// 概覽本身沒有憑證，只有位置有。另有一份概覽的檔名與內容都有。
-			f.a = newProject(t, filepath.Join(home, "甲"), "甲")
+			// 概覽本身沒有憑證，只有它的位置有。另有一份概覽的檔名與內容都有。
+			f.a = newProject(t, filepath.Join(projects, "甲"), "甲")
 			f.idA = idIn(t, munin(t, exitOK, "project-update", "--dir", f.a, "--name", "登入密碼", "--summary", "甲簡介"))
-			f.b = newProject(t, filepath.Join(home, "乙"), "乙")
+			f.b = newProject(t, filepath.Join(projects, "乙"), "乙")
 			f.idB = idIn(t, munin(t, exitOK, "project-update", "--dir", f.b, "--summary", "乙簡介"))
 			overview := filepath.Join(f.library, "project-overviews", f.idB+".md")
 			data, _ := os.ReadFile(overview)
 			write(t, overview, strings.NewReplacer("乙簡介", "簡介 "+secret, `"sources":[`, `"sources":["project:`+f.idB+`/docs/`+secret+`.md",`).Replace(string(data)))
 			write(t, filepath.Join(f.library, "project-overviews", secret+".md"), "## 壞\n<!-- munin {\"id\": -->\n")
-			c := newProject(t, filepath.Join(home, "丙", "登入密碼"), "丙") // 與甲同名，歸屬須詢問
+			c := newProject(t, filepath.Join(projects, "丙", "登入密碼"), "丙") // 與甲同名，歸屬須詢問
+			refused := newProject(t, filepath.Join(home, "丁"), "丁")
 
 			// 每個欄位各有一筆含憑證，另有檔名、損壞的檔案與被拒的連結。
 			const base = `{"id":"m-%016x","kind":"lesson","scope":["global"],"sources":["user:one"],"status":"active","level":"red","reason":"原因","time":"2026-01-05","exceptions":["例外"]}`
@@ -103,16 +107,29 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 			}
 
 			check(result, exitOK, "已連接既有記憶庫："+hidden, "memory-init")
-			check(next, exitNeedsConfirm, "需要確認|使用者決定後執行", "memory-init", "--data-root", filepath.Join(home, "另一處"))
+			check(next, exitNeedsConfirm, "需要確認|使用者決定後執行", "memory-init", "--data-root", filepath.Join(projects, "另一處"))
 			check(failure, exitUsage, hidden, "memory-init", "--data-root", "~/"+secret)
 			check(flags, exitUsage, badWants, "memory-init", bad)
 
 			check(result, exitOK, "目前授權", "memory-access")
-			munin(t, exitOK, "memory-access", "--limit", "account:"+secret+"=read-only", "--ephemeral-dir", filepath.Join(home, "隨拋"))
+			check(failure, exitUsage, "未變更授權|任何參數都不能放行", "memory-access", "--limit", "account:"+secret+"=read-only")
+			check(where, exitUsage, "未變更授權|任何參數都不能放行", "memory-access", "--ephemeral-dir", filepath.Join(home, "隨拋"))
+			// 命令不接受含憑證的對象，設定中仍可能有手動加入的。
+			if err := memory.UpdateConfig(filepath.Join(home, ".munin"), func(config map[string]json.RawMessage) (err error) {
+				if config["access_limits"], err = json.Marshal(map[string]string{"account:" + secret: "read-only"}); err == nil {
+					config["ephemeral_dirs"], err = json.Marshal([]string{filepath.Join(home, "隨拋")})
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
 			check(where, exitOK, hidden+"|隨拋工作目錄："+hidden, "memory-access", "--list")
+			check(result, exitOK, "已更新這台電腦的授權設定", "memory-access", "--limit", "account:"+secret+"=read-only") // 既有的項目不妨礙調整
 			check(failure, exitFailed, "未變更授權", "memory-access", "--limit", secret+"=read-only")
 			check(flags, exitUsage, "未顯示", "memory-access", "--limit", "account:x="+secret)
 			munin(t, exitOK, "memory-access", "--limit", "account:"+secret+"=read-write", "--confirm")
+			munin(t, exitOK, "memory-access", "--remove-ephemeral-dir", filepath.Join(home, "隨拋"), "--confirm") // 既有的項目可以移除
+			wantContains(t, munin(t, exitOK, "memory-access", "--list"), "隨拋工作目錄：無")
 
 			for name, more := range map[string][]string{"memory-read": nil, "memory-check": {"樣本"}, "memory-search": {"--deep", "--budget", "9000", "樣本"}} {
 				check(result, exitOK, "未提供", append([]string{name}, more...)...)
@@ -144,14 +161,16 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 			check(failure, exitUsage, "未顯示", "memory-policy", "--strategy", secret)
 			check(flags, exitUsage, "未顯示", "memory-policy", bad)
 
-			check(result, exitOK, "專案：登入密碼（"+f.idA+"）|位置："+hidden+"|概覽："+hidden+"|甲簡介", "project-show", "--dir", f.a)
+			check(result, exitOK, "專案：登入密碼（"+f.idA+"）|概覽："+hidden+"|甲簡介", "project-show", "--dir", f.a)
+			check(where, exitUsage, "專案目錄的路徑|任何參數都不能放行", "project-show", "--dir", refused)
 			check(result, exitOK, "未提供|版本：", "project-show", "--project", f.idB)
 			check(next, exitNeedsConfirm, "登入密碼（"+f.idA+"）|概覽無法讀取或註解無法解析，不能排除是同一專案："+hidden+"|加上 --project", "project-show", "--dir", c)
 			check(id, exitUsage, hidden, "project-show", "--project", secret)
-			check(failure, exitFailed, "失敗", "project-show", "--dir", filepath.Join(home, "不存在"))
+			check(failure, exitFailed, "失敗", "project-show", "--dir", filepath.Join(projects, "不存在"))
 			check(flags, exitUsage, badWants, "project-show", bad)
 
-			check(result, exitOK, "無變化|位置："+hidden, "project-update", "--dir", f.a)
+			check(result, exitOK, "無變化|概覽："+hidden, "project-update", "--dir", f.a)
+			check(where, exitUsage, "專案目錄的路徑|任何參數都不能放行", "project-update", "--dir", refused)
 			check(result, exitNeedsConfirm, "概覽尚未變更|未提供", "project-update", "--dir", f.b, "--progress", "新")
 			check(next, exitNeedsConfirm, "登入密碼（"+f.idA+"）|概覽無法讀取或註解無法解析", "project-update", "--dir", c)
 			check(id, exitUsage, "輸入不符", "project-update", "--dir", c, "--project", secret)
@@ -209,7 +228,7 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 			} {
 				check(failure, exitFailed, hidden, args...)
 			}
-			check(failure, exitFailed, hidden, "memory-init", "--data-root", filepath.Join(home, "甲", "CONTEXT.md"), "--confirm")
+			check(failure, exitFailed, hidden, "memory-init", "--data-root", os.TempDir(), "--confirm") // 包含本機狀態目錄，訊息引用它的路徑
 
 			for name := range commands {
 				if !maskSecrets(name) {
@@ -315,7 +334,7 @@ func TestNothingAfterThePEMMarkerIsShownOrSaved(t *testing.T) {
 	}
 }
 
-// B12：各種寫法的私鑰區塊，經由共同出口與專案命令都只看得到標記以前的內容。
+// B12：各種寫法的私鑰區塊，經由共同出口只看得到標記以前的內容，出現在專案路徑時不登記也不顯示。
 func TestMaskingCoversTheWholePEMBlock(t *testing.T) {
 	const (
 		begin = "-----BEGIN " + "PRIVATE KEY-----"
@@ -353,12 +372,13 @@ func TestMaskingCoversTheWholePEMBlock(t *testing.T) {
 			if os.MkdirAll(dir, 0o700) != nil {
 				t.Skip("檔案系統不接受這個名稱")
 			}
-			id := idIn(t, munin(t, exitOK, "project-update", "--dir", dir, "--name", "樣本"))
-			for _, args := range [][]string{{"project-update", "--dir", dir}, {"project-show", "--dir", dir}, {"project-show", "--project", id}} {
-				out := munin(t, exitOK, args...)
+			before := snapshot(t, home)
+			for _, args := range [][]string{{"project-update", "--dir", dir, "--name", "樣本"}, {"project-show", "--dir", dir}} {
+				out := munin(t, exitUsage, args...)
 				wantLacks(t, out, append(secret, "概覽：", "狀態")...)
-				wantContains(t, out, "專案：樣本（"+id+"）\n位置：", memory.Hidden)
+				wantContains(t, out, "專案目錄的路徑", "任何參數都不能放行")
 			}
+			wantSame(t, before, snapshot(t, home))
 		})
 	}
 }

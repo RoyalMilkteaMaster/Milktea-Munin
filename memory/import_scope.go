@@ -88,8 +88,12 @@ func SetChatScope(d ImportDecision) error {
 	if err := updateImportRecord(d.RuntimeRoot, func(record importRecord) { record[id] = known }); err != nil {
 		return err
 	}
+	if len(entries) == 0 {
+		return nil
+	}
+	var changes []fileChange
 	for _, e := range entries {
-		if _, err := w.edit(e.Path, func(doc *Document) error {
+		changes = append(changes, w.change(e.Path, func(doc *Document) error {
 			for _, current := range doc.Entries() {
 				if current.ID == e.ID {
 					current.Scope = wanted.Scope
@@ -97,9 +101,8 @@ func SetChatScope(d ImportDecision) error {
 				}
 			}
 			return ErrVersionChanged
-		}, ""); err != nil {
-			return err
-		}
+		}))
 	}
-	return nil
+	_, err = w.apply("", changes...)
+	return err
 }

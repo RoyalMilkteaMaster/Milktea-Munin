@@ -44,8 +44,11 @@ type Entry struct {
 	extra map[string]json.RawMessage // 不認得的欄位，改寫時保留
 	raw   string
 
-	past    bool   // 位於歷史目錄，由 judge 判定
-	unclear string // judge 無法辨識的欄位
+	past     bool   // 位於歷史目錄，由 judge 判定
+	unclear  string // judge 無法辨識的欄位
+	afterPEM bool   // 代表一個檔案中起始標記之後的內容，只有位置與範圍，見 maskedIn
+	fresh    bool   // 專案識別剛產生的概覽，記憶庫不可能已有另一份，見 guardOverviews
+	shared   string // 有多筆條目使用這個識別時，各筆的位置，由 load 填入
 }
 
 // Version 回傳讀取當時的版本，之後修改欄位不影響結果。不是由檔案讀出的條目為空字串。
@@ -62,14 +65,46 @@ type Document struct{ sections []section }
 
 type section struct {
 	raw    string
-	entry  *Entry // nil 表示使用者手寫內容
-	broken bool   // 有 munin 註解但無法解析，視同手寫內容保留
+	entry  *Entry     // nil 表示使用者手寫內容
+	broken bool       // 有 munin 註解但無法解析，視同手寫內容保留
+	hidden bool       // 第一個 PEM 起始標記之後的全部原文，只為了保留檔案而留著，不解析也不輸出
+	owners [][]string // hidden 用，標記所在與之後各筆的範圍，nil 表示由位置決定。只供核對能否告知檔案位置
 }
 
 // ParseDocument 將檔案切成手寫內容與條目，不會失敗。
+// 檔案含 PEM 的起始標記時只解析到標記為止，之後的比對、去重與輸出都拿不到後面的內容，結果也就與它無關。
+// 標記在標題或註解時還不能確定是哪一種內容，整段都算在標記之後。
 func ParseDocument(data []byte) *Document {
-	doc := &Document{}
 	text := string(data)
+	end := findPEM(text)
+	if end < 0 {
+		return parseSections(text)
+	}
+	hidden, at := section{raw: text[end:], hidden: true}, 0
+	for _, s := range parseSections(text).sections {
+		if at += len(s.raw); at < end {
+			continue
+		}
+		var scope []string
+		if s.entry != nil {
+			scope = s.entry.Scope
+		}
+		hidden.owners = append(hidden.owners, scope)
+	}
+	doc := parseSections(text[:end])
+	last := len(doc.sections) - 1
+	raw := doc.sections[last].raw
+	lines := strings.SplitAfter(raw, "\n")
+	if comment := commentAfter(lines, 0); isHeading(lines[0]) && (hasPEM(lines[0]) || strings.HasPrefix(comment, commentStart) && hasPEM(comment)) {
+		hidden.raw = raw + hidden.raw
+		doc.sections = doc.sections[:last]
+	}
+	doc.sections = append(doc.sections, hidden)
+	return doc
+}
+
+func parseSections(text string) *Document {
+	doc := &Document{}
 	bom := ""
 	if strings.HasPrefix(text, "\ufeff") {
 		bom, text = text[:3], text[3:]
@@ -148,7 +183,26 @@ func nextFence(open, line string) string {
 
 func toLF(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
 
-// Entries 依檔案順序回傳所有條目的副本。
+// masked 是起始標記之後的內容，檔案沒有標記時為 nil。
+func (d *Document) masked() *section {
+	if i := slices.IndexFunc(d.sections, func(s section) bool { return s.hidden }); i >= 0 {
+		return &d.sections[i]
+	}
+	return nil
+}
+
+// protected 是含起始標記的段落到檔案結尾的原文，沒有標記時為空字串。
+func (d *Document) protected() string {
+	var out strings.Builder
+	for _, s := range d.sections {
+		if s.hidden || out.Len() > 0 || hasPEM(s.raw) {
+			out.WriteString(s.raw)
+		}
+	}
+	return out.String()
+}
+
+// Entries 依檔案順序回傳所有條目的副本，不含起始標記之後的內容。
 func (d *Document) Entries() []Entry {
 	var entries []Entry
 	for _, s := range d.sections {
@@ -189,7 +243,7 @@ func (d *Document) Put(e Entry) error {
 	}
 	whole := string(d.Bytes())
 	newline := "\n"
-	if strings.Contains(whole, "\r\n") {
+	if slices.ContainsFunc(d.sections, func(s section) bool { return !s.hidden && strings.Contains(s.raw, "\r\n") }) {
 		newline = "\r\n"
 	}
 	text = strings.ReplaceAll(text, "\n", newline)
@@ -205,7 +259,9 @@ func (d *Document) Put(e Entry) error {
 		}
 		d.sections[len(d.sections)-1].raw += gap
 	}
-	d.sections = append(d.sections, ParseDocument([]byte(text + newline)).sections[0])
+	added := ParseDocument([]byte(text + newline)).sections[0]
+	added.entry.fresh = e.fresh
+	d.sections = append(d.sections, added)
 	return nil
 }
 
@@ -271,20 +327,26 @@ func lockLibrary(runtimeRoot string) (unlock func(), err error) {
 }
 
 func saveEntry(dataRoot, path, seen string, e Entry) error {
-	write, err := prepareEntry(dataRoot, path, seen, e)
+	change, err := entryChange(dataRoot, path, seen, e)
 	if err != nil {
 		return err
 	}
-	return write()
+	edits, err := prepareEdits(dataRoot, change)
+	if err != nil {
+		return err
+	}
+	return writeFiles(edits, nil)
 }
 
-// prepareEntry 執行 saveEntry 的全部檢查，通過才回傳寫入動作。
-// 需要寫入多個檔案時先逐一檢查，失敗才不會只寫入一部分。
-func prepareEntry(dataRoot, path, seen string, e Entry) (write func() error, err error) {
-	if err := checkPlace(dataRoot, path, e); err != nil {
-		return nil, err
-	}
-	return prepareEdit(dataRoot, path, func(doc *Document) error {
+// fileChange 是對一個檔案的改寫，path 是完整路徑，檔案可以尚未建立。
+type fileChange struct {
+	path string
+	edit func(*Document) error
+}
+
+// entryChange 是 saveEntry 的改寫。位置與條目不符時為錯誤，版本在讀取檔案後核對。
+func entryChange(dataRoot, path, seen string, e Entry) (fileChange, error) {
+	return fileChange{path, func(doc *Document) error {
 		current := ""
 		for _, existing := range doc.Entries() {
 			if existing.ID == e.ID {
@@ -295,43 +357,140 @@ func prepareEntry(dataRoot, path, seen string, e Entry) (write func() error, err
 			return ErrVersionChanged
 		}
 		return doc.Put(e)
-	})
+	}}, checkPlace(dataRoot, path, e)
 }
 
-// editDocument 重新讀取並改寫一個檔案，須持有記憶庫鎖。內容相同時不寫入。
-func editDocument(dataRoot, path string, edit func(*Document) error) error {
-	write, err := prepareEdit(dataRoot, path, edit)
-	if err != nil {
-		return err
-	}
-	return write()
+// fileEdit 是一個檔案已通過全部檢查、尚未寫入的改寫。
+type fileEdit struct {
+	path, real string // real 是解開連結後的位置，寫入這裡才會保留使用者設定的符號連結
+	before     []byte
+	after      *Document
+	exists     bool
+	remove     bool // 改寫後沒有內容，不留下空檔
 }
 
-// prepareEdit 執行 editDocument 寫入以前的步驟，通過才回傳寫入動作。
-func prepareEdit(dataRoot, path string, edit func(*Document) error) (write func() error, err error) {
-	if err := checkPrivatePath(dataRoot, path); err != nil {
-		return nil, err
-	}
-	data, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
-	}
-	doc, err := parseText(path, data)
-	if err != nil {
-		return nil, err
-	}
-	if err := edit(doc); err != nil {
-		return nil, err
-	}
-	return func() error {
-		if string(doc.Bytes()) == string(data) {
-			return nil
+// prepareEdits 讀取並改寫檔案，執行寫入以前的全部檢查，不變更任何檔案，須持有記憶庫鎖。所有記憶檔案的寫入都經過這裡與 writeFiles。
+// 一項操作的全部改寫須一次傳入。不同名稱指向同一個檔案時依序合成一次，後者才不會蓋過前者。
+func prepareEdits(dataRoot string, changes ...fileChange) ([]*fileEdit, error) {
+	var edits []*fileEdit
+	for _, c := range changes {
+		if err := checkPrivatePath(dataRoot, c.path); err != nil {
+			return nil, err
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		real := realPath(c.path)
+		i := slices.IndexFunc(edits, func(e *fileEdit) bool { return e.real == real })
+		if i < 0 {
+			data, err := os.ReadFile(c.path)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return nil, err
+			}
+			doc, invalid := parseText(c.path, data)
+			if invalid != nil {
+				return nil, invalid
+			}
+			i, edits = len(edits), append(edits, &fileEdit{path: c.path, real: real, before: data, after: doc, exists: err == nil})
+		}
+		if err := c.edit(edits[i].after); err != nil {
+			return nil, err
+		}
+	}
+	for _, e := range edits {
+		// 讀取不提供起始標記之後的內容，因此條目不能寫到那裡，標記也不能移除、取代或搬移，否則後面的內容會變成可以讀取。
+		if ParseDocument(e.before).protected() != ParseDocument(e.after.Bytes()).protected() {
+			return nil, maskedError(e.path)
+		}
+		file, err := fileAt(dataRoot, e.path)
+		if err != nil {
+			return nil, err
+		}
+		if err := guardOverviews(dataRoot, e.path, file, ParseDocument(e.before), e.after); err != nil {
+			return nil, err
+		}
+		// 根文件與使用者的連結所指向的檔案保留空檔。
+		e.remove = e.exists && len(e.after.Bytes()) == 0 && filepath.Dir(e.path) != filepath.Clean(dataRoot) && !file.linked(dataRoot)
+	}
+	return edits, nil
+}
+
+// ErrNotRestored 表示寫入到一半失敗，而且沒有完全還原。
+var ErrNotRestored = errors.New("已改寫的檔案未能全部還原，請使用者檢查")
+
+// writeFiles 寫入 prepareEdits 的結果。每個檔案都先在原目錄寫好暫存檔，確認能改寫才變更第一個檔案。
+// 任何一步失敗時還原檔案、內容與目錄，但不還原權限、硬連結與 ready 的結果。ready 在確認之後、變更之前執行，可以為 nil。
+func writeFiles(edits []*fileEdit, ready func() error) (err error) {
+	// 複製後才略過沒有變化的檔案，呼叫端還要用原來的清單回報結果。
+	edits = slices.DeleteFunc(slices.Clone(edits), func(e *fileEdit) bool { return string(e.after.Bytes()) == string(e.before) })
+	var undo []func() error
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, step := range slices.Backward(undo) {
+			if failed := step(); failed != nil {
+				err = errors.Join(err, ErrNotRestored, failed)
+			}
+		}
+	}()
+	temps := make([]string, len(edits))
+	for i, e := range edits {
+		dir, from := filepath.Dir(e.path), len(undo)
+		for at := dir; ; at = filepath.Dir(at) {
+			if _, err := os.Lstat(at); !errors.Is(err, fs.ErrNotExist) {
+				break
+			}
+			undo = slices.Insert(undo, from, func() error { // 上層在前，還原時才會由內而外移除
+				if err := os.Remove(at); !errors.Is(err, fs.ErrNotExist) {
+					return err
+				}
+				return nil // 還沒建立
+			})
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
-		return WriteFileAtomic(realPath(path), doc.Bytes()) // 保留使用者設定的符號連結
-	}, nil
+		if temps[i], err = writeTemp(e.real, e.after.Bytes()); err != nil {
+			return err
+		}
+		defer os.Remove(temps[i])
+	}
+	if ready != nil {
+		if err := ready(); err != nil {
+			return err
+		}
+	}
+	for i, e := range edits {
+		if e.remove {
+			err = os.Remove(e.real)
+		} else {
+			err = os.Rename(temps[i], e.real)
+		}
+		if err != nil {
+			return err
+		}
+		undo = append(undo, func() error {
+			if !e.exists {
+				return os.Remove(e.real)
+			}
+			return WriteFileAtomic(e.real, e.before)
+		})
+	}
+	return nil
+}
+
+// maskedIn 代表檔案中起始標記之後的內容。內容不能讀取，因此只有位置。
+func maskedIn(path string) StoredEntry { return StoredEntry{Entry{afterPEM: true}, path} }
+
+// maskedError 表示寫入會用到或影響起始標記之後的內容。
+func maskedError(path string) error {
+	return fmt.Errorf("檔案內有 PEM 的起始標記，讀取不提供標記之後的內容，未變更。%s：%s", maskedAdvice, path)
+}
+
+// checkMasked 拒絕含起始標記的檔案。讀不到的檔案由之後的步驟回報。
+func checkMasked(path string) error {
+	if data, err := os.ReadFile(path); err == nil && hasPEM(string(data)) {
+		return maskedError(path)
+	}
+	return nil
 }
 
 // checkPrivatePath 要求 private/ 下的檔案從 private/ 起每一層都不是連結。

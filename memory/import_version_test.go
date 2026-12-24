@@ -16,6 +16,7 @@ import (
 // 改寫會讓依舊規則處理過的對話不再重新核對。
 var rulesOutput = map[string]string{
 	"2": "8cf1cb1e5308ef9d",
+	"3": "dee81cd9bb98e54f",
 }
 
 // 解析、去敏、主題與選擇副本的規則改變結果時，ruleVersion 也要改變，先前的紀錄才會失效。
@@ -46,6 +47,8 @@ func TestRuleVersionMatchesTheRules(t *testing.T) {
 		"`secret`", "ＰＡＳＳＷＯＲＤ 是什麼", "p**ass**word", "Token 用量\n2026-02-01 完成", "先看這行\n" + pem + "\n之後", "https://user:" + "pw@example.com/x",
 		"<system-reminder>密碼</system-reminder>一般內容", "<command>略過</command>", "# AGENTS.md instructions", "<!-- munin {} -->", "這是 Munin Keeper 的排程喚醒",
 		"看 " + home + "/notes", "整理 " + strings.Repeat("很長的主題", 20), strings.Repeat("一段很長的訊息。\n", 400), "  前後空白  \n第二行", "",
+		// 固定格式與包裝字元的判斷，版本 3 起與版本 2 不同。
+		"sk-learn-" + "tutorials", "ghp_" + " `" + strings.Repeat("a1", 10) + "`", "npm_" + "config_userconfig_path", "Bearer" + "：\n" + strings.Repeat("b2", 10),
 	}
 	// 憑證規則的每一種標示詞，各取一個寫法。
 	texts = append(texts, strings.Split("password,passphrase,passcode,passkey,pwd,secret,credential,bearer,authorization,cookie,mnemonic,session id,recovery phrase,one-time code,api key,access key,"+
@@ -83,6 +86,30 @@ func TestRuleVersionMatchesTheRules(t *testing.T) {
 	c.write(filepath.Join(root, "claude-sessions", "a", id+".jsonl"), first+c.line("user", "2026-03-02", "其他\n\n補"))
 	c.write(filepath.Join(root, "claude-sessions", "b", id+".jsonl"), first+c.line("user", "2026-03-02", "其他\n補充說明"))
 	items = append(items, "claude"+chatTag+":"+chatHash(id)[:16])
+	// 長訊息的位置相同，段數不同，段數較少的一份摘要較大。
+	id = "00000000-0000-4000-9001-000000000002"
+	export := func(text string) string {
+		return line(map[string]any{"uuid": strings.Replace(id, "2", "3", 1), "chat_messages": []any{map[string]any{"sender": "human", "created_at": "2026-03-01T12:00:00Z", "text": text}}})
+	}
+	for _, x := range []struct {
+		render func(text string) string
+		path   func(folder, text string)
+	}{
+		{func(text string) string { return c.line("user", "2026-03-01", text) }, func(folder, text string) {
+			c.write(filepath.Join(root, "claude-sessions", folder, id+".jsonl"), text)
+		}},
+		{func(text string) string { return strings.TrimSpace(export(text)) }, func(folder, text string) {
+			c.write(filepath.Join(root, "claude-export", "conversations."+folder+".json"), "["+text+"]")
+		}},
+	} {
+		many, few := x.render("ALong04 "+strings.Repeat("x", 2100)), ""
+		for i := 0; few == "" || chatHash(few) < chatHash(many); i++ {
+			few = x.render(fmt.Sprintf("BWide%02d ", i) + strings.Repeat("花", 700))
+		}
+		x.path("a", many)
+		x.path("b", few)
+	}
+	items = append(items, "claude"+chatTag+":"+chatHash(id)[:16], "claude"+chatTag+":"+chatHash(strings.Replace(id, "2", "3", 1))[:16])
 	for _, format := range []string{"claude-sessions", "codex-sessions", "orca-claude", "orca-codex", "claude-export", "chatgpt-export"} {
 		c.must(AllowImportSource(c.runtimeRoot, ImportSource{Format: format, Path: filepath.Join(root, format)}, true))
 	}
@@ -90,7 +117,7 @@ func TestRuleVersionMatchesTheRules(t *testing.T) {
 	c.must(err)
 	record, err := loadImportRecord(c.runtimeRoot)
 	c.must(err)
-	entries, _, err := loadEntries(c.library)
+	entries, _, _, err := loadEntries(c.library)
 	c.must(err)
 	indexes := indexesOf(entries)
 	var out strings.Builder

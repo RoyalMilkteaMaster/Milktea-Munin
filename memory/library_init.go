@@ -18,11 +18,11 @@ import (
 // privateRule 讓本機限定記憶不進私人 Git。
 const privateRule = "/private/"
 
-// InitOptions 指定初始化的位置。路徑必須是絕對路徑。
+// InitOptions 指定初始化的位置。除了 DataRoot，路徑必須是絕對路徑。
 type InitOptions struct {
 	Home        string
 	RuntimeRoot string
-	DataRoot    string // 使用者指定的位置，空字串表示沿用已接入的位置或預設位置
+	DataRoot    string // 使用者指定的位置，保留收到的原值供檢查。空字串表示沿用已接入的位置或預設位置
 	Confirmed   bool   // 使用者已確認 DataRoot 屬於本人並要使用該位置
 }
 
@@ -76,6 +76,11 @@ func Inspect(home, runtimeRoot string) (*InitReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	return InspectAt(home, runtimeRoot, root)
+}
+
+// InspectAt 同 Inspect，但檢查指定的位置，供尚未改寫本機設定前使用。
+func InspectAt(home, runtimeRoot, root string) (*InitReport, error) {
 	report := &InitReport{DataRoot: root, Sync: "尚未接入記憶庫"}
 	checkPlatforms(home, runtimeRoot, report)
 	if root == "" {
@@ -94,6 +99,11 @@ func Inspect(home, runtimeRoot string) (*InitReport, error) {
 // chooseDataRoot 決定使用哪個位置，exists 表示該處已有資料。
 // 只有本機設定的紀錄或使用者確認能證明歸屬，檔名與內容都不行。
 func chooseDataRoot(o InitOptions) (root string, exists bool, err error) {
+	if o.DataRoot != "" {
+		if o.DataRoot, err = EnteredPath("", o.DataRoot, "它在指定的記憶庫位置中，請改用其他位置"); err != nil {
+			return "", false, err
+		}
+	}
 	connected, err := ConnectedDataRoot(o.RuntimeRoot)
 	if err != nil {
 		return "", false, err

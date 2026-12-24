@@ -82,8 +82,16 @@ func loadImportRecord(runtimeRoot string) (importRecord, error) {
 	return record, nil
 }
 
-// writeState 寫入這台電腦的匯入狀態，測試以它模擬寫入中斷。
-var writeState = WriteFileAtomic
+// stateFault 由測試設定，模擬寫入中斷，平時是 nil。
+var stateFault func(path string, data []byte) error
+
+// writeState 寫入這台電腦的匯入狀態，不含記憶條目。
+func writeState(path string, data []byte) error {
+	if stateFault != nil {
+		return stateFault(path, data)
+	}
+	return WriteFileAtomic(path, data)
+}
 
 // updateImportRecord 改寫紀錄，須持有記憶庫鎖。
 func updateImportRecord(runtimeRoot string, change func(importRecord)) error {

@@ -66,8 +66,8 @@ func allTriples(rng *rand.Rand) string {
 	return walk("", map[string]bool{})
 }
 
-// token 是只出現在合成資料一處的字，長度固定、不含數字與引號，去敏只能由前後文判斷。
-var token = regexp.MustCompile(`Zq[a-z]{6}`)
+// tokenPattern 是只出現在合成資料一處的字，長度固定、不含數字與引號，去敏只能由前後文判斷。
+var tokenPattern = regexp.MustCompile(`Zq[a-z]{6}`)
 
 type world struct {
 	*rand.Rand
@@ -366,7 +366,7 @@ func (s *scene) some() int { return s.IntN(len(s.now.messages)) }
 // value 是新的字，或沿用某一則訊息的字，讓標題與名稱引用之後可能被遮蔽的內容。
 func (s *scene) value() string {
 	if s.chance() {
-		return token.FindString(s.now.messages[s.some()].text)
+		return tokenPattern.FindString(s.now.messages[s.some()].text)
 	}
 	return s.token()
 }
@@ -382,8 +382,8 @@ func (s *scene) firstAsk() int {
 	return slices.IndexFunc(s.now.messages, func(m spoken) bool { return m.ask })
 }
 
-// changes 的每一項回傳是否確實改變了內容。
-var changes = map[string]func(*scene) bool{
+// sourceChanges 的每一項回傳是否確實改變了內容。
+var sourceChanges = map[string]func(*scene) bool{
 	"追加訊息": func(s *scene) bool { s.now.messages = append(s.now.messages, s.say(false)); return true },
 	"插入訊息": func(s *scene) bool {
 		s.now.messages = slices.Insert(s.now.messages, s.some(), s.say(false))
@@ -405,7 +405,7 @@ var changes = map[string]func(*scene) bool{
 	},
 	"等長替換": func(s *scene) bool {
 		m := &s.now.messages[s.some()]
-		m.text = token.ReplaceAllString(m.text, s.token())
+		m.text = tokenPattern.ReplaceAllString(m.text, s.token())
 		return true
 	},
 	"新增標題": func(s *scene) bool {
@@ -494,10 +494,10 @@ var changes = map[string]func(*scene) bool{
 			s.now.id = "對話." + s.token()
 		}
 		for i := range s.now.messages {
-			s.now.messages[i].text = token.ReplaceAllString(s.now.messages[i].text, s.token())
+			s.now.messages[i].text = tokenPattern.ReplaceAllString(s.now.messages[i].text, s.token())
 		}
 		for i := range s.now.titles {
-			s.now.titles[i] = token.ReplaceAllString(s.now.titles[i], s.token())
+			s.now.titles[i] = tokenPattern.ReplaceAllString(s.now.titles[i], s.token())
 		}
 		s.now.folder, s.now.file, s.copied, s.earlier, s.human, s.known, s.open, s.states = "x", "", nil, nil, "", false, false, ""
 		return true
@@ -557,7 +557,7 @@ func (s *scene) reach(state byte) {
 	case state == 'U':
 		for i := range c.messages {
 			if c.messages[i].ask || c.messages[i].mark {
-				c.messages[i] = spoken{user: c.messages[i].user, text: "普通 " + token.FindString(c.messages[i].text)}
+				c.messages[i] = spoken{user: c.messages[i].user, text: "普通 " + tokenPattern.FindString(c.messages[i].text)}
 			}
 		}
 	case state == 'P' && now == 'U':
@@ -592,8 +592,8 @@ func (s *scene) use(home string) {
 	os.Setenv("USERPROFILE", home)
 }
 
-// restore 讓目錄回到先前的內容。
-func restore(t *testing.T, root string, files map[string]string) {
+// rebuild 讓目錄回到先前的內容，包含空資料夾。
+func rebuild(t *testing.T, root string, files map[string]string) {
 	t.Helper()
 	if err := os.RemoveAll(root); err != nil {
 		t.Fatal(err)
@@ -678,7 +678,7 @@ func (s *scene) newly() result {
 	}
 	s.use(s.fresh)
 	defer s.use(s.home)
-	restore(s.T, s.fresh, s.pristine)
+	rebuild(s.T, s.fresh, s.pristine)
 	if seen != "" {
 		write(s.T, filepath.Join(s.fresh, ".munin", "import-record.json"), jsonLine(map[string]any{s.itemID(): map[string]string{"seen": seen}}))
 	}
@@ -709,7 +709,15 @@ func (s *scene) result(library, out string) result {
 	slices.Sort(lines)
 	r.places = strings.Join(lines, "\n")
 	r.shown = s.shownTitle()
-	r.history = munin(s.T, exitOK, "memory-history", s.itemID())
+	for args := []string{"memory-history", s.itemID()}; args != nil; { // 長訊息分成幾次讀完
+		page := munin(s.T, exitOK, args...)
+		r.history += page
+		_, next, _ := strings.Cut(page, "\n續讀：munin ")
+		args = strings.Fields(next)
+		if next == "" {
+			args = nil
+		}
+	}
 	return r
 }
 
@@ -761,7 +769,7 @@ func (s *scene) check(update string) (out string, changed bool) {
 		write(s.T, record, jsonLine(items))
 		perform()
 		forced = comparable(snapshot(s.T, s.home))
-		restore(s.T, s.home, before)
+		rebuild(s.T, s.home, before)
 	}
 	out, decisions := perform()
 	after := snapshot(s.T, s.home)
@@ -855,11 +863,11 @@ func (c talk) expect(f chatFormat, masked bool, copies []talk) (want expected) {
 		want.state = 'F'
 	}
 	if !masked {
-		want.topic = token.FindString(lastOf(c.titles))
+		want.topic = tokenPattern.FindString(lastOf(c.titles))
 	}
 	before := true
 	for i, m := range c.messages {
-		name := token.FindString(m.text)
+		name := tokenPattern.FindString(m.text)
 		if all || hidden[i] {
 			want.hidden, before = append(want.hidden, name), false
 			continue
@@ -967,7 +975,7 @@ func (s *scene) verify(update string, readable []talk) {
 	texts["紀錄的主題"] = record[s.itemID()].Topic
 	if s.failure == "" {
 		got := s.result(filepath.Join(s.home, "agents-memory"), out)
-		if want.topic != token.FindString(record[s.itemID()].Topic) || !strings.Contains(e.Body, want.period) || !slices.Equal(want.shown, token.FindAllString(got.history, -1)) {
+		if want.topic != tokenPattern.FindString(record[s.itemID()].Topic) || !strings.Contains(e.Body, want.period) || !slices.Equal(want.shown, tokenPattern.FindAllString(got.history, -1)) {
 			s.broken("P2", "主題 %q、索引與原文須與這個結果相同：%+v\n%s\n%s", texts["紀錄的主題"], want, e.Body, got.history)
 		}
 		if s.human == "" && !strings.HasSuffix(e.Title, " "+want.day) {
@@ -1001,7 +1009,7 @@ func (s *scene) verify(update string, readable []talk) {
 	if want.state == 'U' { // 沒有任何遮蔽時，指定的來源列出它自己的那一份
 		if single = allow(""); chosen < len(s.copies()) {
 			c := s.copies()[chosen]
-			single = allow(token.FindString(lastOf(c.titles)), token.FindAllString(fmt.Sprint(c.messages), -1)...)
+			single = allow(tokenPattern.FindString(lastOf(c.titles)), tokenPattern.FindAllString(fmt.Sprint(c.messages), -1)...)
 		}
 	}
 	for _, name := range want.hidden {
@@ -1012,7 +1020,7 @@ func (s *scene) verify(update string, readable []talk) {
 		if where == "指定來源的輸出" {
 			allowed = single
 		}
-		for _, name := range token.FindAllString(text, -1) {
+		for _, name := range tokenPattern.FindAllString(text, -1) {
 			if s.human != "" && strings.Contains(s.human, name) && where == "深入搜尋" && s.open {
 				continue
 			}
@@ -1022,7 +1030,7 @@ func (s *scene) verify(update string, readable []talk) {
 		}
 	}
 	for name, content := range snapshot(s.T, filepath.Join(s.home, "agents-memory")) {
-		for _, found := range token.FindAllString(name+content, -1) {
+		for _, found := range tokenPattern.FindAllString(name+content, -1) {
 			if s.seen["人工 "+found] == 0 {
 				s.broken("P1", "記憶庫的 %s 含有取自對話的 %s", name, found)
 			}
@@ -1034,7 +1042,7 @@ func (s *scene) verify(update string, readable []talk) {
 		s.broken("人工標題", "應保留 %q，實際為 %q（%s）", s.human, e.Title, path)
 	case s.human != "" && s.open && title != s.human:
 		s.broken("人工標題", "沒有未提供的內容時應顯示 %q，實際為 %q", s.human, title)
-	case (s.human == "" || !s.open) && token.FindString(title) != want.topic:
+	case (s.human == "" || !s.open) && tokenPattern.FindString(title) != want.topic:
 		s.broken("P2", "主題應引用 %q，實際為 %q", want.topic, title)
 	}
 	s.topic = want.topic
@@ -1066,11 +1074,11 @@ func (s *scene) note() {
 		s.seen["識別 "+s.now.id] = s.seen["對話"]
 	}
 	for _, c := range s.copies() {
-		for _, name := range token.FindAllString(fmt.Sprint(c.titles, c.messages, c.folder, c.file), -1) {
+		for _, name := range tokenPattern.FindAllString(fmt.Sprint(c.titles, c.messages, c.folder, c.file), -1) {
 			s.seen[name] = s.seen["對話"]
 		}
 	}
-	for _, name := range token.FindAllString(s.human, -1) {
+	for _, name := range tokenPattern.FindAllString(s.human, -1) {
 		s.seen[name] = s.seen["對話"]
 	}
 }
@@ -1097,11 +1105,11 @@ func (s *scene) run(updates []string) {
 	s.Helper()
 	// 每次選目前適用、次數最少的操作，次數相同時隨機。
 	draw := func() string {
-		order := slices.Sorted(maps.Keys(changes))
+		order := slices.Sorted(maps.Keys(sourceChanges))
 		s.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
 		slices.SortStableFunc(order, func(a, b string) int { return s.applied[a] - s.applied[b] })
 		for _, name := range order {
-			if changes[name](s) {
+			if sourceChanges[name](s) {
 				return name
 			}
 		}
@@ -1215,7 +1223,7 @@ func TestImportedHistoryDependsOnlyOnTheCurrentSources(t *testing.T) {
 					t.Errorf("序列與其他路徑不同：\n%s\n%s", strings.Join(steps, "\n"), strings.Join(same, "\n"))
 				}
 				same = steps
-				for name := range changes {
+				for name := range sourceChanges {
 					if s.applied[name] < 2 && !(!f.titles && strings.Contains(name, "標題") && name != "人工標題") && name != "改變資料夾" && name != "改變檔名" {
 						t.Errorf("「%s」只執行 %d 次", name, s.applied[name])
 					}
@@ -1232,7 +1240,7 @@ func TestImportedHistoryDependsOnlyOnTheCurrentSources(t *testing.T) {
 	if t.Failed() {
 		return
 	}
-	for name := range changes {
+	for name := range sourceChanges {
 		if ran == 3*len(chatFormats()) && total[name] < 2*len(chatFormats()) { // 以 -run 只選部分格式時不檢查
 			t.Errorf("「%s」只執行 %d 次", name, total[name])
 		}
@@ -1301,7 +1309,7 @@ func TestImportedNotesDependOnlyOnTheCurrentFile(t *testing.T) {
 			some := func() int { return w.IntN(len(p.parts)) }
 			value := func() string { // 名稱與說明引用內容中的字
 				if w.chance() {
-					return token.FindString(p.parts[some()].text)
+					return tokenPattern.FindString(p.parts[some()].text)
 				}
 				return w.token()
 			}
@@ -1312,7 +1320,7 @@ func TestImportedNotesDependOnlyOnTheCurrentFile(t *testing.T) {
 				"刪除": func() bool { i := some(); p.parts = slices.Delete(p.parts, i, i+1); return true },
 				"等長替換": func() bool {
 					part := &p.parts[some()]
-					part.text = token.ReplaceAllString(part.text, w.token())
+					part.text = tokenPattern.ReplaceAllString(part.text, w.token())
 					return true
 				},
 				"新增標示詞": func() bool { p.parts = slices.Insert(p.parts, some(), say(true)); return true },
@@ -1438,7 +1446,7 @@ func TestImportedNotesDependOnlyOnTheCurrentFile(t *testing.T) {
 					clear(done)
 				}
 
-				restore(t, fresh, pristine)
+				rebuild(t, fresh, pristine)
 				if key, err := os.ReadFile(filepath.Join(home, ".munin", "import-key")); err == nil {
 					write(t, filepath.Join(fresh, ".munin", "import-key"), string(key)) // 代號才能比較
 				}
@@ -1451,7 +1459,7 @@ func TestImportedNotesDependOnlyOnTheCurrentFile(t *testing.T) {
 					// 第一次遮蔽時才產生金鑰，兩邊的代號不同，因此先處理一次再比較。
 					_, _ = key, munin(t, exitOK, "memory-import")
 					if key, err := os.ReadFile(filepath.Join(home, ".munin", "import-key")); err == nil {
-						restore(t, fresh, pristine)
+						rebuild(t, fresh, pristine)
 						write(t, filepath.Join(fresh, ".munin", "import-key"), string(key))
 						use(fresh)
 						allow(t, f.name, place)
@@ -1468,7 +1476,7 @@ func TestImportedNotesDependOnlyOnTheCurrentFile(t *testing.T) {
 				if forced, _ := read(); !maps.Equal(forced, want) {
 					broken("P4", "強制重算的結果不同：\n目前 %v\n重新讀取 %v", forced, want)
 				}
-				restore(t, home, before)
+				rebuild(t, home, before)
 				for ref := range want {
 					if id, version, _ := strings.Cut(ref, "@"); done[id] == version {
 						delete(want, ref)
@@ -1510,19 +1518,19 @@ func TestImportedNotesDependOnlyOnTheCurrentFile(t *testing.T) {
 				}
 				allowed := map[string]bool{}
 				for i, part := range p.parts {
-					allowed[token.FindString(part.text)] = !hidden[i]
+					allowed[tokenPattern.FindString(part.text)] = !hidden[i]
 				}
 				if got == 'U' {
-					allowed[token.FindString(p.about)], allowed[token.FindString(p.file)] = true, true // frontmatter 的名稱
+					allowed[tokenPattern.FindString(p.about)], allowed[tokenPattern.FindString(p.file)] = true, true // frontmatter 的名稱
 				}
-				for _, name := range token.FindAllString(out+listed, -1) {
+				for _, name := range tokenPattern.FindAllString(out+listed, -1) {
 					if !allowed[name] {
 						broken("P1", "含有不提供的 %s：\n%s\n%s", name, out, listed)
 					}
 				}
 				if len(done) == 0 { // 對照組：看得到的內容照常列出
 					for i, part := range p.parts {
-						if name := token.FindString(part.text); !hidden[i] && !strings.Contains(out, name) {
+						if name := tokenPattern.FindString(part.text); !hidden[i] && !strings.Contains(out, name) {
 							broken("P2", "沒有列出 %s：\n%s", name, out)
 						}
 					}

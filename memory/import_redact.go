@@ -26,7 +26,6 @@ type redactor struct {
 // pemMarker 供略過不讀的部分使用，例如工具輸出。
 var (
 	pemMarker = []byte("-----BEGIN")
-	pemStart  = regexp.MustCompile(`(?i)` + pemBlock)
 	itemStart = regexp.MustCompile(`^(\s*)(?:[-*+]|\d+[.)])\s`)
 )
 

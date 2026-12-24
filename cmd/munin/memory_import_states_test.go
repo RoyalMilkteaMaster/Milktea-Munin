@@ -155,16 +155,16 @@ func (v stateCopy) text(dir string) string {
 	return text
 }
 
-// outcome 是依文件的規則，由讀得到的副本推算的結果，不使用程式的判斷。
-type outcome struct {
+// stateOutcome 是依文件的規則，由讀得到的副本推算的結果，不使用程式的判斷。
+type stateOutcome struct {
 	state         string
 	topic         string
 	shown, hidden []string
 }
 
-func outcomeOf(copies []stateCopy) (o outcome) {
+func outcomeOf(copies []stateCopy) (o stateOutcome) {
 	if len(copies) == 0 {
-		return outcome{state: "?"}
+		return stateOutcome{state: "?"}
 	}
 	latest, masked, whole := copies[0], false, false
 	for _, v := range copies {
@@ -321,7 +321,7 @@ func (s *stateRun) run() {
 		s.must(os.MkdirAll(filepath.Join(src.Path, "x"), 0o700))
 		s.must(memory.AllowImportSource(s.runtime(), src, true))
 	}
-	was := outcome{state: "?"}
+	was := stateOutcome{state: "?"}
 	if imported {
 		was = outcomeOf(put(prior))
 		_, err := memory.Import(memory.ImportRequest{RuntimeRoot: s.runtime(), Here: environment.Current(), Context: s.context(s.idA)})

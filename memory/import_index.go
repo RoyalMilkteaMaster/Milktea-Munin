@@ -246,7 +246,7 @@ func (s *importScan) revise(e Entry, items map[string]importedItem) (next Entry,
 	return next, true
 }
 
-// unreadIndexes 列出 history/ 中有條目讀不出來的檔案：註解無法解析，或標題連「## 」一起刪除，註解因此併入前一段。
+// unreadIndexes 列出 history/ 中有條目讀不出來的檔案：註解無法解析、標題連「## 」一起刪除（註解因此併入前一段），或在 PEM 起始標記之後。
 func unreadIndexes(dataRoot string) (names []string) {
 	files, _, _ := markdownFiles(dataRoot)
 	for _, f := range files {
@@ -403,7 +403,7 @@ func (s *importScan) writeIndexes(w *writer, p *indexPlan, unwritten map[string]
 				unwritten[id] = true
 			}
 		}
-		_, err := w.edit(path, func(doc *Document) error {
+		_, err := w.apply("", w.change(path, func(doc *Document) error {
 			for _, e := range doc.Entries() {
 				chats := p.edits[path][e.ID]
 				if chats == nil {
@@ -424,7 +424,7 @@ func (s *importScan) writeIndexes(w *writer, p *indexPlan, unwritten map[string]
 				}
 			}
 			return nil
-		}, "")
+		}))
 		if err != nil {
 			for _, entry := range slices.Sorted(maps.Keys(p.edits[path])) {
 				lost(err, entry, p.edits[path][entry])

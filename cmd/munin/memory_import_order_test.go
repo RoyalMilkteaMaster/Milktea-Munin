@@ -18,6 +18,9 @@ import (
 // 同一個來源內的副本，任意改變檔名、路徑、列舉順序或互換內容之後，預檢、直接執行、強制重算與全新設備的結果都相同。
 // 預期的結果由 model 依文件推算，只有一種。
 
+// evenLong 的兩份最後一則都是長訊息，位元組數與位置相同，只有保存時分成的段數不同。
+const evenLong = "長訊息的段數不同"
+
 // variants 是另一份副本與原本的差異。
 var variants = []struct {
 	name   string
@@ -33,13 +36,17 @@ var variants = []struct {
 	}},
 	{"內容不同", func(s *scene, c *talk) {
 		m := &c.messages[s.IntN(len(c.messages))]
-		m.text = token.ReplaceAllString(m.text, s.token())
+		m.text = tokenPattern.ReplaceAllString(m.text, s.token())
 	}},
 	{"長度不同", func(s *scene, c *talk) { m := &c.messages[s.IntN(len(c.messages))]; m.text = "改寫後 " + m.text }},
 	{"最後一則較長", func(s *scene, c *talk) {
 		if m := &c.messages[len(c.messages)-1]; !m.ask {
 			m.text = "已寫完 " + s.token() + "\n補充說明"
 		}
+	}},
+	{evenLong, func(_ *scene, c *talk) {
+		m := &c.messages[len(c.messages)-1]
+		m.text = strings.ReplaceAll(m.text, " "+strings.Repeat("x", 2100), " "+strings.Repeat("花", 700))
 	}},
 	{"標題不同", func(s *scene, c *talk) { c.titles = []string{"改名 " + s.token()} }},
 	{"標題提到標示詞", func(s *scene, c *talk) { c.titles = []string{sensitive + s.token()} }},
@@ -107,8 +114,8 @@ func (s *scene) agrees(out string, copies []talk) result {
 	if err := json.Unmarshal([]byte(readFile(s.T, filepath.Join(s.home, ".munin", "import-record.json"))), &record); err != nil {
 		s.Fatal(err)
 	}
-	topic := token.FindString(record[s.itemID()].Topic)
-	if topic != want.topic || token.FindString(got.shown) != want.topic || !slices.Equal(token.FindAllString(got.history, -1), want.shown) || len(got.entries) != 1 || !strings.Contains(got.entries[0], want.period) {
+	topic := tokenPattern.FindString(record[s.itemID()].Topic)
+	if topic != want.topic || tokenPattern.FindString(got.shown) != want.topic || !slices.Equal(tokenPattern.FindAllString(got.history, -1), want.shown) || len(got.entries) != 1 || !strings.Contains(got.entries[0], want.period) {
 		s.broken("P1、P2", "依文件應為 %+v，實際的主題是 %q\n%+v", want, topic, got)
 	}
 	got.offered, got.places = "", "" // 前者在處理後改變，後者含檔案的位置
@@ -128,6 +135,9 @@ func TestCopiesInAnyOrderGiveTheSameResult(t *testing.T) {
 					}
 					if f.titles && s.chance() {
 						s.now.titles = []string{"討論 " + s.token()}
+					}
+					if v.name == evenLong {
+						s.now.messages[len(s.now.messages)-1].text += " " + strings.Repeat("x", 2100)
 					}
 					copies := []talk{s.now}
 					kinds := []string{v.name}
@@ -358,4 +368,30 @@ func TestTitlesBelongToEachIndex(t *testing.T) {
 		})
 	}
 	t.Logf("seed %d，各項操作的次數：%v，操作序列的摘要 %s", seed, total, shortHash(played...))
+}
+
+// B14：長訊息分段保存，段數不是採用的條件。則數、遮蔽與最後的位置都相同時，採用內容摘要較大的一份。
+func TestSegmentCountDoesNotChooseTheCopy(t *testing.T) {
+	for _, f := range chatFormats() {
+		t.Run(f.name, func(t *testing.T) {
+			s := newScene(t, f, rand.New(rand.NewPCG(1, 1)), 1, "使用者", false)
+			long := func(text string) talk {
+				return talk{id: conversation(1), folder: "x", messages: []spoken{{user: true, text: text}}}
+			}
+			many := long("Zqaaaaaa " + strings.Repeat("x", 2100)) // 段數較多
+			few := many
+			for first := many.rank(f); slices.Compare(few.rank(f), first) <= 0; { // 段數較少的一份摘要較大
+				few = long(s.token() + " " + strings.Repeat("花", 700))
+			}
+			if last := len(few.rank(f)) - 1; !slices.Equal(few.rank(f)[:last], many.rank(f)[:last]) {
+				t.Fatalf("兩份只應有摘要不同：%v、%v", few.rank(f), many.rank(f))
+			}
+			for _, copies := range [][]talk{{many, few}, {few, many}} {
+				s.now = few
+				s.place([]string{".a", ".b"}, copies, false)
+				out, _ := s.check(s.path)
+				s.agrees(out, copies)
+			}
+		})
+	}
 }

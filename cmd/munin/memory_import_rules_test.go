@@ -2172,3 +2172,47 @@ func TestTheBuiltProgramImportsWhenWoken(t *testing.T) {
 	}
 	wantContains(t, built(exitOK, "memory-search", "--project", "none", "--deep", echo), "Claude Code 對話 2026-02-02："+echo)
 }
+
+// 記憶庫的檔案有私鑰標記時，匯入不讀出、不沿用也不改寫標記之後的內容，移除標記後照常完成。
+func TestImportNeverReusesMaskedContent(t *testing.T) {
+	const secret = "U1lOVEhFVElD"
+	c := newChats(t, false)
+	c.put("one", claudeLines("", said{"user", "2026-02-01", "先整理 " + echo}))
+	c.document(t, "note.md", "2026-02-01", "- 登入習慣\n")
+	hidden := func(id int, kind, extra string) string {
+		return "## 金鑰\n" + pemLine + "\n\n" + strings.Replace(item(id, "登入", kind, `"global"`, "active", extra, secret), "user:2026-01-05", c.item, 1)
+	}
+	index, preferences := c.indexFile(), filepath.Join(c.library, "PREFERENCES.md")
+	texts := map[string]string{index: hidden(0x41, "history", `,"index":2`), preferences: hidden(0x42, "preference", "")}
+	for path, text := range texts {
+		write(t, path, text)
+	}
+	kept := func(out string) string {
+		t.Helper()
+		wantLacks(t, out, secret, "m-0000000000000041", "m-0000000000000042", "--not-secret")
+		for path, text := range texts {
+			if got := readFile(t, path); got != text {
+				t.Fatalf("%s 的內容改變：\n%s", path, got)
+			}
+		}
+		return out
+	}
+	for range 2 { // 沒有寫入的索引下次再核對
+		wantContains(t, kept(munin(t, exitFailed, "memory-import")), "沒有寫入", "起始標記", "history/2026-02.md")
+	}
+	out, items := waiting(t, "--from", "document") // 不需更新索引時照常執行
+	wantContains(t, kept(out), "在 PEM 起始標記之後", "history/2026-02.md")
+	note := items[0]
+	wantContains(t, kept(apply(t, exitFailed, note, asPreference("global", "登入習慣", "先登入")...)), "起始標記", "未變更")
+	kept(munin(t, exitOK, "memory-import-apply", "--item", c.item, "--scope", "global", "--confirm")) // 只更新這台電腦的紀錄
+	wantLacks(t, c.search("登入"), secret)
+
+	for path := range texts {
+		write(t, path, "")
+	}
+	out, _ = waiting(t)
+	wantLacks(t, out, "沒有寫入", "起始標記")
+	wantContains(t, c.search(echo), echo)
+	apply(t, exitOK, note, asPreference("global", "登入習慣", "先登入")...)
+	wantContains(t, readFile(t, preferences), "先登入")
+}

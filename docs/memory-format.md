@@ -48,15 +48,15 @@
 
 供應給對話時一律經過 `memory.ReadMemory`，見 [memory-reading.md](memory-reading.md)。
 
-程式以 `memory.ParseDocument` 讀取、`memory.SaveEntry` 寫入條目。後者比對所見版本，不符時回傳 `ErrVersionChanged` 且不變更檔案。條目含[一律拒絕](memory-write.md#憑證規則)等級的憑證時回傳 `*memory.SecretError`，同樣不變更檔案。這項檢查在條目轉成文字時執行，任何寫入功能都會經過，不需另外呼叫。待確認等級不在此處理，由各命令詢問使用者。保存後讀不到或判定會改變的位置、無法判定的種類、等級或狀態，以及編碼錯誤的檔案同樣拒絕，見[判定](memory-reading.md#判定)。寫入在 Runtime Root 的 `library.lock` 跨程序鎖內進行。`private/` 本身及其下的路徑不可是連結，否則拒絕寫入。
+程式以 `memory.ParseDocument` 讀取、`memory.SaveEntry` 寫入條目。後者比對所見版本，不符時回傳 `ErrVersionChanged` 且不變更檔案。條目含[一律拒絕](memory-write.md#憑證規則)等級的憑證時回傳 `*memory.SecretError`，同樣不變更檔案。這項檢查在條目轉成文字時執行，任何寫入功能都會經過，不需另外呼叫。`ParseDocument` 不提供 PEM 起始標記之後的內容，也不能寫到標記之後或移除標記，見[記憶寫入](memory-write.md#pem-起始標記之後的內容)。待確認等級不在此處理，由各命令詢問使用者。保存後讀不到或判定會改變的位置、無法判定的種類、等級或狀態，以及編碼錯誤的檔案同樣拒絕，見[判定](memory-reading.md#判定)。檔案有多個名稱時，由任何名稱寫入的檢查都相同。寫入失敗時檔案內容與目錄都還原成寫入前的狀態，不還原的項目見[寫入失敗時的還原](memory-write.md#寫入失敗時的還原)。寫入在 Runtime Root 的 `library.lock` 跨程序鎖內進行。`private/` 本身及其下的路徑不可是連結，否則拒絕寫入。
 
 ## 專案識別與概覽
 
-專案識別為 `p-` 加 16 位隨機十六進位字元，與資料夾名稱、路徑無關。各模組以 `memory.IdentifyProject` 由目錄取得，它只辨識歸屬，不判斷授權。
+專案識別為 `p-` 加 16 位隨機的小寫十六進位字元，與資料夾名稱、路徑無關。各模組以 `memory.IdentifyProject` 由目錄取得，它只辨識歸屬，不判斷授權。路徑含[一律拒絕](memory-write.md#憑證規則)等級的憑證時回傳 `*memory.SecretError`。
 
 | 位置 | 內容 |
 |---|---|
-| `project-overviews/<專案識別>.md` | 一筆 `overview` 條目，正文只有簡介、狀態與進度各一行。使用者可移到 `private/project-overviews/` 改為本機限定，後續更新與每日摘要都留在 `private/`。讀取看得到的概覽若不是這兩處的條目（例如副檔名為 `.MD`、移到其他目錄或刪除註解），`project-update` 會停止並請使用者修正，不另建一份 |
+| `project-overviews/<專案識別>.md` | 一筆 `overview` 條目，正文只有簡介、狀態與進度各一行。使用者可移到 `private/project-overviews/` 改為本機限定，後續更新與每日摘要都留在 `private/`。讀取看得到的概覽若不是這兩處的條目（例如副檔名為 `.MD`、移到其他目錄或刪除註解），`project-update` 會停止並請使用者修正，不另建一份。可同步與本機限定的概覽同時存在時也會停止，由使用者決定保留哪一份 |
 | `daily/<日期>.md` | 進度有變化時才寫入，同日同專案合為一筆 `daily` 條目 |
 | `config.json` 的 `project_locations` | 本機路徑、Git 目錄與專案識別的對照，不進記憶庫 |
 

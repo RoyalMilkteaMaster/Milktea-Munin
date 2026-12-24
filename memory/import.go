@@ -228,7 +228,7 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 	if s.key, s.keyFresh, err = loadImportKey(r.RuntimeRoot); err != nil {
 		return nil, err
 	}
-	if s.entries, _, err = loadEntries(dataRoot); err != nil {
+	if s.entries, _, _, err = loadEntries(dataRoot); err != nil {
 		return nil, err
 	}
 	s.taken = importedFrom(s.entries)
@@ -544,7 +544,7 @@ func (s *importScan) copyStamp(src ImportSource, item *sourceItem, content strin
 
 // ruleVersion 是解析、去敏、主題與選擇副本的規則版本。改動其中任何一項的結果時必須同時更新，
 // 否則依舊規則處理過的對話不會重新核對，先前提供的內容會留下。TestRuleVersionMatchesTheRules 會檢查。
-const ruleVersion = "2"
+const ruleVersion = "3"
 
 // version 是來源的內容、規則與所有判斷依據的摘要，與副本的順序無關。
 // 內容可能含有容易猜中的值，因此以金鑰計算。
@@ -851,10 +851,16 @@ func rank(copies []chatCopy) {
 		}
 		return 0
 	}
+	end := func(i *sourceItem) int64 { // 長訊息分成幾段不是條件
+		if len(i.messages) == 0 {
+			return 0
+		}
+		return i.messages[len(i.messages)-1].end
+	}
 	slices.SortStableFunc(copies, func(b, a chatCopy) int { // 較大的在前
 		x, y := &a.item, &b.item
 		return cmp.Or(cmp.Compare(len(x.said), len(y.said)), cmp.Compare(sealed(x), sealed(y)), cmp.Compare(x.withheld(), y.withheld()),
-			cmp.Compare(x.end(), y.end()), cmp.Compare(len(x.messages), len(y.messages)), strings.Compare(x.stamp, y.stamp),
+			cmp.Compare(end(x), end(y)), strings.Compare(x.stamp, y.stamp),
 			strings.Compare(b.source.Format, a.source.Format), strings.Compare(a.source.ID(), b.source.ID()), strings.Compare(x.conversation, y.conversation))
 	})
 }

@@ -117,6 +117,9 @@ keeper: {frequency: balanced, agent: codex, scheduler: orca, workspace: syntheti
 - `done` 只用於盤點看不到、版本不明或只有同名工具的項目。盤點能看到的項目一律以當次結果為準。
 - `=1.2` 涵蓋 `1.2.x`。其他條件省略的部分視為 0，因此 `<=1.2` 不含 `1.2.9`。比對只看開頭的數字，不分辨預覽版。
 - 安裝後會重新盤點，仍不符合需求就列為失敗。
+- ORCA 偏好與自動化目前由本人在 ORCA 設定，Munin 不會自動恢復。原因是 ORCA 沒有設定偏好的指令，自動化又需要未備份的指示內容。這個做法是否足夠，**待使用者確認**。
+- 清單列出 ORCA 項目已核准的值，重跑時以盤點核對，相符即列為已符合。
+- 盤點失敗時，沒有自動安裝方式的項目仍列出核准的值。本人先核對，確認缺少或不同時才處理，完成後以 `done` 回報。
 - Claude Code、Codex 與 GitHub CLI 以官方指令查詢及執行登入（`--login <識別>`），憑證由官方工具保存。其他 AI 工具的登入狀態由本人確認。
 
 原先啟用的功能依下列紀錄判斷。這台電腦已停用的功能不接回：
@@ -125,6 +128,10 @@ keeper: {frequency: balanced, agent: codex, scheduler: orca, workspace: syntheti
 |---|---|
 | Memory | 本機的 `memory_enabled`，或 Data Root 有 `MEMORY.md` |
 | Keeper | 本機的 `keeper` 設定，或 Data Root 的 `keeper-devices/` 有任一設備的啟用紀錄，見 [Keeper](keeper.md)。`keeper.json` 只表示管理電腦，不作為依據 |
+
+- 接回 Memory 不等於接入 AI 帳號。建置報告會列出已接入與尚未接入的帳號，兩個平台的建置入口在使用者同意後接入目前的帳號，不必另外執行初始化。
+- 帳號、專案與隨拋聊天的限制只存在各台電腦，不會帶來，需要時以 `munin memory-access` 重新設定。
+- 排程依新電腦可用的方式建立。要改由 ORCA 喚醒時，在確認檔的 `keeper` 指明 `scheduler: orca` 與 `workspace`。
 
 ## 盤點來源
 
@@ -137,6 +144,7 @@ keeper: {frequency: balanced, agent: codex, scheduler: orca, workspace: syntheti
 | AI 設定 | Claude Code 與 Codex 的 MCP、Skills、外掛，Claude Desktop、Gemini、Antigravity 的 MCP |
 | ORCA | 可攜偏好、自動化的名稱與排程、Bot 名稱 |
 
-- MCP 只取名稱、套件名、指定的版本與網址主機，不讀環境變數與其他參數。ORCA 自動化的指示內容不複製。
+- MCP 只取名稱、套件名、指定的版本與網址主機，不讀環境變數與其他參數。ORCA 自動化與 Bot 的指示內容不複製，備份結果會列出這些項目，由本人在清除舊電腦前另行保存。Keeper 自己的喚醒項目由接回 Keeper 重建，不列入盤點。只有名稱完全符合 `Munin Keeper <設備識別>` 才視為喚醒項目。
+- Linux 與 WSL 的 ORCA 指令是 `orca-ide`，與 Keeper 使用相同的尋找順序，不執行 PATH 中的 `orca`。
 - 盤點失敗或找不到來源時，不會把該來源的項目判斷為已移除。
 - 未涵蓋：平台帳號端的連接器、瀏覽器擴充功能、專案內的 MCP、其他套件管理器，以及存在 ORCA 資料庫中的偏好。由本人清單補充。

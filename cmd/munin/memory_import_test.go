@@ -1211,7 +1211,7 @@ func TestHiddenPartsDoNotMergeDifferentContexts(t *testing.T) {
 				out, items := wantWaiting(t, 2)
 				at := func(n int) string { return fmt.Sprintf("n.md 第 %d 行", c.line+n*c.step) }
 				wantContains(t, out, at(0), at(1))
-				wantLacks(t, out, "v1", "v2")
+				wantLacks(t, out, "專案 v")
 				if name == "標題" {
 					wantContains(t, out, "所在的標題未顯示")
 				}
@@ -1223,7 +1223,7 @@ func TestHiddenPartsDoNotMergeDifferentContexts(t *testing.T) {
 				f.document(t, "n.md", "2026-01-02", build(versions...))
 				out, items = wantWaiting(t, 1)
 				wantContains(t, out, at(slices.Index(versions, 3)))
-				wantLacks(t, out, "v3")
+				wantLacks(t, out, "專案 v")
 				apply(t, exitOK, items[0], "--skip")
 				wantWaiting(t, 0)
 				for name, content := range snapshot(t, f.home) {

@@ -71,6 +71,7 @@ type message struct {
 	pos  int64 // 在來源中的位置，只會增加，用來只處理未提供過的部分
 	from int64 // 前一段之後的位置，pos 與它之間沒有其他內容
 	more bool  // 接續同一則訊息的前一段
+	end  int64 // 整則訊息的位置，不受分段影響，只用來比較副本
 	own  bool  // Munin 自己的輸出
 
 	at     int        // 供使用者尋找原處：對話檔的行號，或匯出檔中的第幾則
@@ -491,7 +492,7 @@ func (i *sourceItem) fragment(data []byte, kinds []string) {
 		return string(rune(c))
 	})
 	if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) || !slices.Contains(kinds, kind) ||
-		SecretWords(text) != "" || SecretWords(plainText(text)) != "" || pemStart.MatchString(normalizeWidth(text)) ||
+		SecretWords(text) != "" || SecretWords(plainText(text)) != "" || hasPEM(text) ||
 		strings.Count(strings.ToLower(text), "cwd") != len(dirs) {
 		i.broken = "檔尾有沒寫完的紀錄"
 		return
@@ -523,7 +524,7 @@ func (i *sourceItem) add(m message) {
 	shown := reminder.ReplaceAllStringFunc(raw, blankOut)
 	text := strings.Trim(shown, blank)
 	if text == "" || m.user && injected.MatchString(text) {
-		if pemStart.MatchString(normalizeWidth(raw)) {
+		if hasPEM(raw) {
 			i.sealAll()
 		}
 		return
@@ -549,7 +550,7 @@ func (i *sourceItem) add(m message) {
 	end := m.pos
 	for at, part := range parts {
 		// 一段文字在檔案中至少占一個位元組，因此這些位置仍在這則訊息之內。
-		m.text, m.pos, m.from, m.more = part, end-int64(len(parts)-1-at), i.end()+1, at > 0
+		m.text, m.pos, m.from, m.more, m.end = part, end-int64(len(parts)-1-at), i.end()+1, at > 0, end
 		i.messages = append(i.messages, m)
 	}
 }
@@ -873,10 +874,12 @@ func (r *sourceReader) exportFile(path string, open func(raw json.RawMessage, it
 			m := &item.messages[i]
 			if !m.time.IsZero() {
 				m.pos = m.time.UnixMilli()
+				m.end = m.pos
 			}
 			m.from = exportStart
 			if i > 0 {
 				m.from = item.messages[i-1].pos + 1
+				m.end = max(m.end, item.messages[i-1].end)
 			}
 			m.pos = max(m.pos, m.from)
 		}

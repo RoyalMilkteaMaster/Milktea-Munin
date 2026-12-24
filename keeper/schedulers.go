@@ -13,6 +13,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+
+	"milktea-munin/environment"
 )
 
 const (
@@ -90,22 +92,10 @@ type orca struct{}
 func (orca) Name() string { return orcaName }
 
 func (orca) run(args ...string) (string, error) {
-	program := os.Getenv("ORCA_CLI_COMMAND")
-	if program == "" {
-		program = "orca"
-		if runtime.GOOS == "linux" {
-			program = "orca-ide" // Linux 的 PATH 中，orca 通常是 GNOME 螢幕閱讀器
-			if home, err := os.UserHomeDir(); err == nil {
-				if _, err := exec.LookPath(program); err != nil {
-					program = filepath.Join(home, ".orca", "cli", "bin", "orca") // WSL 的安裝位置
-				}
-			}
-		}
-	}
-	return output("", program, append([]string{"automations"}, args...)...)
+	return output("", environment.OrcaCLI(), append([]string{"automations"}, args...)...)
 }
 
-func entryTitle(id string) string { return "Munin Keeper " + id }
+func entryTitle(id string) string { return environment.KeeperTitle + id }
 
 // find 回傳名稱相符的自動化識別。
 func (o orca) find(id string) ([]string, error) {

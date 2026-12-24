@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// 這裡以 writeState 模擬寫入在每個邊界中斷，因此使用套件內部的測試。其他匯入行為都由命令測試。
+// 這裡以 stateFault 模擬寫入在每個邊界中斷，因此使用套件內部的測試。其他匯入行為都由命令測試。
 
 const (
 	commitChat = "00000000-0000-4000-8000-000000000001"
@@ -137,14 +137,13 @@ func (c *commitCase) safe(when string) {
 
 // interrupt 讓第 n 次寫入本機狀態失敗或在寫入後中斷，n 由 1 開始。
 func (c *commitCase) interrupt(n int, crash bool) {
-	original := writeState
-	c.Cleanup(func() { writeState = original })
+	c.Cleanup(func() { stateFault = nil })
 	count := 0
-	writeState = func(path string, data []byte) error {
+	stateFault = func(path string, data []byte) error {
 		if count++; count == n && !crash {
 			return errors.New("合成的寫入失敗")
 		}
-		err := original(path, data)
+		err := WriteFileAtomic(path, data)
 		if count == n {
 			panic("合成的中斷")
 		}
@@ -153,7 +152,7 @@ func (c *commitCase) interrupt(n int, crash bool) {
 }
 
 func (c *commitCase) resume() {
-	writeState = WriteFileAtomic
+	stateFault = nil
 	c.must(os.Chmod(c.runtimeRoot, 0o700))
 }
 
@@ -195,7 +194,7 @@ func TestInterruptedUpdatesNeverRevealHiddenContent(t *testing.T) {
 		before  bool // 保護還沒寫入，已知限制是本機搜尋仍可能顯示舊主題
 	}{
 		"第一次寫入紀錄失敗": {func(c *commitCase) { c.interrupt(1, false) }, "先前的主題", true},
-		"紀錄實際上無法寫入": {func(c *commitCase) { // 不替換 writeState
+		"紀錄實際上無法寫入": {func(c *commitCase) { // 不使用 stateFault
 			c.must(os.Chmod(c.runtimeRoot, 0o500))
 			c.Cleanup(func() { os.Chmod(c.runtimeRoot, 0o700) })
 		}, "先前的主題", true},
