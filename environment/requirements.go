@@ -435,6 +435,14 @@ func (d *document) save() error {
 	return writeFile(d.path, out.Bytes())
 }
 
+// restore 還原 save 改寫的檔案。
+func (d *document) restore() error {
+	if d.raw == nil {
+		return os.Remove(d.path)
+	}
+	return memory.WriteFileAtomic(d.path, d.raw)
+}
+
 // writeFile 建立所需目錄後，以不中斷原檔的方式寫入。
 func writeFile(path string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

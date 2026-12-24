@@ -158,35 +158,10 @@ func Backup(o Options) (*Report, error) {
 	if err := os.MkdirAll(filepath.Dir(baselinePath), 0o700); err != nil {
 		return nil, err
 	}
-	record := func() error {
-		if err := memory.AttachDataRoot(runtimeRoot, dataRoot); err != nil {
-			return err
-		}
-		return saveSettings(runtimeRoot, saved, settings)
-	}
-	// 在設定的鎖內核對並寫入，途中不會改接記憶庫。已有私人資料時先記錄設定，被拒絕時還沒有改寫可攜需求。
-	if err := memory.HoldConfig(runtimeRoot, func() error {
-		_, missing := os.Stat(dataRoot)
-		if missing == nil {
-			if err := record(); err != nil {
-				return err
-			}
-		}
-		for _, d := range []*document{l.common, l.profile} {
-			if err := d.save(); err != nil {
-				return err
-			}
-			if d.changed {
-				report.Written = append(report.Written, d.path)
-			}
-		}
-		if missing == nil {
-			return nil
-		}
-		if _, err := os.Stat(dataRoot); err != nil {
-			return saveSettings(runtimeRoot, saved, settings)
-		}
-		return record()
+	// 在設定的鎖內核對並寫入，途中不會改接記憶庫。
+	if err := memory.HoldConfig(runtimeRoot, func() (err error) {
+		report.Written, err = saveLists(runtimeRoot, dataRoot, saved, settings, l)
+		return err
 	}); err != nil {
 		return nil, err
 	}
@@ -199,6 +174,91 @@ func Backup(o Options) (*Report, error) {
 	}
 	report.Saved = true
 	return report, nil
+}
+
+// saveLists 記錄記憶庫位置與清單選擇，並改寫有變更的可攜需求，回傳改寫的檔案。任何一步失敗時全部還原。
+// 已有私人資料時先記錄設定，被拒絕時還沒有改寫可攜需求。呼叫端以 HoldConfig 持有設定的鎖，期間才不會夾入其他變更。
+func saveLists(runtimeRoot, dataRoot string, saved, settings Settings, l lists) (written []string, err error) {
+	restore, err := keepSettings(runtimeRoot)
+	if err != nil {
+		return nil, err
+	}
+	documents := []*document{l.common, l.profile}
+	var undo []func() error
+	for _, d := range documents {
+		for at := filepath.Dir(d.path); ; at = filepath.Dir(at) {
+			if _, err := os.Lstat(at); !errors.Is(err, fs.ErrNotExist) {
+				break
+			}
+			undo = slices.Insert(undo, 0, func() error { os.Remove(at); return nil }) // 倒序執行時由內而外，只移除空目錄
+		}
+	}
+	defer func() {
+		if err == nil {
+			return
+		}
+		written = nil
+		for _, step := range slices.Backward(undo) {
+			if failed := step(); failed != nil && failed.Error() != err.Error() {
+				err = errors.Join(err, fmt.Errorf("未能還原，請使用者檢查：%w", failed))
+			}
+		}
+	}()
+	record := func(attach bool) error {
+		if attach {
+			if err := memory.AttachDataRoot(runtimeRoot, dataRoot); err != nil {
+				return err
+			}
+		}
+		undo = append(undo, restore)
+		return saveSettings(runtimeRoot, saved, settings)
+	}
+	_, missing := os.Stat(dataRoot)
+	if missing == nil {
+		if err := record(true); err != nil {
+			return nil, err
+		}
+	}
+	for _, d := range documents {
+		if err := d.save(); err != nil {
+			return nil, err
+		}
+		if d.changed {
+			written = append(written, d.path)
+			undo = append(undo, d.restore)
+		}
+	}
+	if missing != nil {
+		_, missing = os.Stat(dataRoot) // 沒有要寫入的清單時不會建立記憶庫，也不接入
+		if err := record(missing == nil); err != nil {
+			return nil, err
+		}
+	}
+	return written, nil
+}
+
+// keepSettings 記下目前的記憶庫位置與清單選擇，restore 只放回這兩項，原本沒有的鍵會移除。
+func keepSettings(runtimeRoot string) (restore func() error, err error) {
+	before := map[string]json.RawMessage{"data_root": nil, settingsKey: nil}
+	for key := range before {
+		var raw json.RawMessage
+		if err := memory.ReadConfigKey(runtimeRoot, key, &raw); err != nil {
+			return nil, err
+		}
+		before[key] = raw
+	}
+	return func() error {
+		return memory.UpdateConfig(runtimeRoot, func(config map[string]json.RawMessage) error {
+			for key, raw := range before {
+				if raw == nil {
+					delete(config, key)
+				} else {
+					config[key] = raw
+				}
+			}
+			return nil
+		})
+	}, nil
 }
 
 func saveSettings(runtimeRoot string, saved, settings Settings) error {

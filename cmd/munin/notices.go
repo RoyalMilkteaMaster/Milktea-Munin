@@ -118,11 +118,27 @@ func inspect(home, runtimeRoot string, access *memory.Access) (h health) {
 	}
 	k, err := newKeeper(runtimeRoot)
 	if err == nil {
-		h.keeper, err = k.Status()
+		h.keeper, err = k.Inspect() // 確認可以提供結果後才由 tidyKeeper 整理
 	}
 	h.keeperErr = err
 	h.update, h.updateErr = release.LoadState(runtimeRoot)
 	return h
+}
+
+// tidyKeeper 在結果確定可以提供以後，整理 Keeper 停用後留在記憶庫的啟用紀錄。中途停止的命令因此沒有變更。
+func tidyKeeper(runtimeRoot string, w io.Writer) {
+	k, err := newKeeper(runtimeRoot)
+	if err != nil {
+		return // 讀取狀態時已回報
+	}
+	status := new(keeper.Status)
+	if status.Settings, err = k.Settings(); err != nil {
+		return
+	}
+	k.Tidy(status)
+	for _, gap := range status.Gaps {
+		fmt.Fprintf(w, "缺口：%s\n", gap)
+	}
 }
 
 // pendingKey 是待確認記憶的通知鍵開頭。無法列出時，已告知的紀錄須保留，否則其他對話會重複告知。
@@ -256,48 +272,58 @@ func runNotices(args []string, stdout, stderr io.Writer) int {
 		return exitOK // 隔離的對話不取得任何 Munin 狀態，留給其他對話告知
 	}
 	h := inspect(home, runtimeRoot, access)
-	if err := access.CheckUnchanged(); err != nil {
-		fmt.Fprintln(stderr, "未列出需要告知的事項，下次會再列出：", err)
+	if err := tellOnce(runtimeRoot, access, h, stdout); err != nil {
+		problem := "未能記錄已告知的事項"
+		if restricted := (*memory.Restricted)(nil); errors.As(err, &restricted) {
+			problem = "未列出需要告知的事項"
+		}
+		fmt.Fprintf(stderr, "%s，下次會再列出： %v\n", problem, err)
 		return exitFailed
 	}
-	if err := tellOnce(filepath.Join(runtimeRoot, "notices.json"), noticeModeOf(access), h, stdout); err != nil {
-		fmt.Fprintln(stderr, "未能記錄已告知的事項，下次會再列出：", err)
-		return exitFailed
-	}
+	tidyKeeper(runtimeRoot, io.Discard) // 未能整理時由 settings 與 keeper-status 說明
 	return exitOK
 }
 
 // tellOnce 輸出尚未告知的事項，確實送出後才記為已告知。已解決的事項從紀錄移除，再次發生時重新告知。
-func tellOnce(path, mode string, h health, w io.Writer) error {
-	notices := h.notices()
+// 等待鎖的期間可能已改接記憶庫或收緊授權，因此在設定的鎖內核對後才輸出與記錄。
+func tellOnce(runtimeRoot string, access *memory.Access, h health, w io.Writer) error {
+	path, mode, notices := filepath.Join(runtimeRoot, "notices.json"), noticeModeOf(access), h.notices()
 	unlock, err := memory.Lock(path + ".lock")
 	if err != nil {
+		if changed := access.CheckUnchanged(); changed != nil {
+			return changed
+		}
 		return errors.Join(err, printNotices(w, mode, notices, nil, nil))
 	}
 	defer unlock()
-	told, next := map[string]int{}, map[string]int{}
-	data, err := os.ReadFile(path)
-	if err == nil {
-		err = json.Unmarshal(data, &told)
-	}
-	if err != nil {
-		told = nil // 紀錄可重建，損壞時重新告知一次
-	}
-	if err := printNotices(w, mode, notices, told, next); err != nil {
-		return err
-	}
-	for key, count := range told {
-		if h.pendingErr != nil && strings.HasPrefix(key, pendingKey) {
-			next[key] = count
+	return memory.HoldConfig(runtimeRoot, func() error {
+		if err := access.CheckUnchanged(); err != nil {
+			return err
 		}
-	}
-	if maps.Equal(told, next) {
-		return nil
-	}
-	if data, err = json.Marshal(next); err != nil {
-		return err
-	}
-	return memory.WriteFileAtomic(path, append(data, '\n'))
+		told, next := map[string]int{}, map[string]int{}
+		data, err := os.ReadFile(path)
+		if err == nil {
+			err = json.Unmarshal(data, &told)
+		}
+		if err != nil {
+			told = nil // 紀錄可重建，損壞時重新告知一次
+		}
+		if err := printNotices(w, mode, notices, told, next); err != nil {
+			return err
+		}
+		for key, count := range told {
+			if h.pendingErr != nil && strings.HasPrefix(key, pendingKey) {
+				next[key] = count
+			}
+		}
+		if maps.Equal(told, next) {
+			return nil
+		}
+		if data, err = json.Marshal(next); err != nil {
+			return err
+		}
+		return memory.WriteFileAtomic(path, append(data, '\n'))
+	})
 }
 
 // printNotices 合併輸出比 told 新的事項，next 不是 nil 時記下目前已告知的數量。回傳 nil 表示內容已送出。

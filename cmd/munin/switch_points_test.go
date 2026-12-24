@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -55,6 +56,10 @@ func reach(name string) {
 		}
 		if n == point.count {
 			next, _ := syscall.Getenv("POINT_NEXT")
+			left, _ := syscall.Getenv("POINT_LEFT")
+			if err := syscall.Link(config, left); err != nil {
+				panic(err)
+			}
 			if err := syscall.Rename(next, config); err != nil {
 				panic(err)
 			}
@@ -201,23 +206,33 @@ func newPointFixture(t *testing.T) pointFixture {
 	f.accept = strings.Fields(choice)
 	f.active = stored(t, filepath.Join(home, "記憶庫甲"), "active")[0]
 	f.configA = extra()
-	f.tightA = strings.Replace(f.configA, `"data_root"`, `"access_limits": {"ai:codex": "isolated"}, "data_root"`, 1)
+	f.tightA = strings.Replace(f.configA, `"data_root"`, `"access_limits": {"ai:claude": "isolated", "ai:codex": "isolated"}, "data_root"`, 1)
 
 	f.idB = library("記憶庫乙", onlyInB)
 	settings(t, exitOK, set("notify_mode=quiet")...)
 	munin(t, exitOK, "memory-access", "--limit", "project:"+f.idB+"=isolated", "--limit", "ai:codex=isolated", "--limit", "ai:claude=isolated")
 	f.configB = extra()
-	// Keeper 已停用，但乙庫還留有這台設備啟用時的紀錄，查詢狀態會移除它。
+	// Keeper 已停用，但兩個記憶庫都還留有這台設備啟用時的紀錄，查詢狀態會移除接入的那一份。
 	munin(t, exitOK, "keeper-status")
 	var device struct{ ID string }
 	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(home, ".munin", "device.json"))), &device); err != nil {
 		t.Fatal(err)
 	}
-	write(t, filepath.Join(home, "記憶庫乙", "keeper-devices", device.ID+".json"), `{"enabled":true,"frequency":"balanced"}`)
+	for _, name := range []string{"記憶庫甲", "記憶庫乙"} {
+		write(t, filepath.Join(home, name, "keeper-devices", device.ID+".json"), `{"enabled":true,"frequency":"balanced"}`)
+	}
 	os.Remove(filepath.Join(home, ".munin", "notices.json"))
 	os.RemoveAll(filepath.Join(home, ".munin", "ephemeral-chats"))
 	write(t, config, f.configA)
 	return f
+}
+
+// enabled 讓 keeper-run 在甲庫啟用 Keeper，其他命令在停用時才會整理記憶庫中的啟用紀錄。
+func (f pointFixture) enabled(args []string, config string) string {
+	if args[0] != "keeper-run" || config == f.configB {
+		return config
+	}
+	return strings.Replace(config, `"enabled": false`, `"enabled": true, "scheduler": "cron"`, 1)
 }
 
 // pointCommands 對照命令登記表，列出每個命令要注入的呼叫。空清單以外的命令都實際執行。
@@ -247,7 +262,9 @@ func pointCommands(f pointFixture) map[string][][]string {
 			chat, set("write_density=full"), append(set("write_density=full"), "--layer", "local"),
 			set("environment.mode=independent"), set("environment.mode=independent", "environment.profile=synthetic"), set("environment.profile=synthetic"),
 			set("keeper=on"), set("keeper.frequency=low"), append(set("keeper.manager=this"), "--confirm"), set("update.mode=manual"),
+			// 多項設定依套用的順序列出，見 stages。
 			set("write_density=full", "notify_mode=quiet"),
+			set("environment.mode=independent", "environment.profile=synthetic", "keeper.frequency=low", "update.mode=manual", "write_density=full", "notify_mode=quiet"),
 		},
 		"project-show": {{"--ai", "codex"}, {"--ai", "codex", "--project", f.idA}, {"--dir", filepath.Join(f.home, "原處", "記憶庫甲", "work")}},
 		"project-update": {
@@ -280,6 +297,7 @@ type pointResult struct {
 	out        string
 	a, b       map[string]string
 	config     string
+	left       string   // 切換當時的甲庫設定，沒有切換時為空字串
 	told       string   // 已告知的通知紀錄
 	points     []string // 依序經過的時點
 	notReached bool     // 執行期間沒有切換
@@ -317,11 +335,11 @@ func (h *pointHome) run(t *testing.T, args []string, start, next string, at int)
 			t.Error(err)
 		}
 	}
-	if args[0] == "keeper-run" && start == h.f.configA { // 其他命令在停用時才會整理記憶庫中的啟用紀錄
-		start = strings.Replace(start, `"enabled": false`, `"enabled": true, "scheduler": "cron"`, 1)
-	}
+	start, next = h.f.enabled(args, start), h.f.enabled(args, next)
 	config, swap, log := filepath.Join(h.home, ".munin", "config.json"), filepath.Join(h.home, "next"), filepath.Join(h.home, "log")
+	left := filepath.Join(h.home, "left")
 	os.Remove(log)
+	os.Remove(left)
 	if err := errors.Join(os.WriteFile(config, []byte(h.local(start)), 0o600), os.WriteFile(swap, []byte(h.local(next)), 0o600)); err != nil {
 		t.Error(err)
 	}
@@ -334,7 +352,7 @@ func (h *pointHome) run(t *testing.T, args []string, start, next string, at int)
 	if slices.Contains(args, "project") { // 專案層的偏好須在甲庫已登記的專案內設定
 		cmd.Dir = filepath.Join(h.home, "原處", "記憶庫甲", "work")
 	}
-	cmd.Env = []string{"HOME=" + h.home, "PATH=" + h.git, "TMPDIR=" + h.home, memory.EphemeralEnv + "=0", "POINT_CONFIG=" + config, "POINT_NEXT=" + swap, "POINT_LOG=" + log,
+	cmd.Env = []string{"HOME=" + h.home, "PATH=" + h.git, "TMPDIR=" + h.home, memory.EphemeralEnv + "=0", "POINT_CONFIG=" + config, "POINT_NEXT=" + swap, "POINT_LEFT=" + left, "POINT_LOG=" + log,
 		"POINT_A=" + filepath.Join(h.home, "記憶庫甲"), "POINT_B=" + filepath.Join(h.home, "記憶庫乙")}
 	if at > 0 {
 		cmd.Env = append(cmd.Env, "POINT_AT="+strconv.Itoa(at))
@@ -356,7 +374,7 @@ func (h *pointHome) run(t *testing.T, args []string, start, next string, at int)
 		}
 		return string(data)
 	}
-	r.config, r.told = read(config), read(filepath.Join(h.home, ".munin", "notices.json"))
+	r.config, r.left, r.told = read(config), read(left), read(filepath.Join(h.home, ".munin", "notices.json"))
 	r.points = strings.Split(strings.TrimSuffix(read(log), "\n"), "\n")
 	if r.points[0] == "" {
 		r.points = nil
@@ -383,59 +401,128 @@ func difference(want, got map[string]string) string {
 	return ""
 }
 
-// wrong 說明切換後的結果為何不成立，成立時為空字串。whole 是全程使用甲庫的結果，setB 是換上的設定。
-// 只有兩種成立的結果：與全程使用甲庫相同，或以非 0 停止且兩邊都沒有變更。乙庫與它的設定在兩種結果中都不變。
-// 第一次讀取設定以前就切換時，命令從一開始就接入乙庫，不經過這裡，結果須與全程使用乙庫相同。
-func (r pointResult) wrong(before, whole pointResult, setB string, hidden ...string) string {
+// wrong 說明切換後的結果為何不成立，成立時為空字串。whole 是全程使用甲庫的結果，next 是換上的設定。
+// 成立的結果只有以下幾種，每一種都逐位元組比較。乙庫與換上的設定在任何一種都不變。
+//   - 與全程使用甲庫相同。
+//   - 以非 0 停止，甲庫、切換當時的設定與通知紀錄都與執行前相同。
+//   - states 中的一種，見 stages。
+//
+// 第一次讀取設定以前就切換時，命令從一開始就使用換上的設定，不經過這裡，結果須與全程使用它相同。
+func (r pointResult) wrong(before, whole pointResult, states []pointResult, next string, hidden ...string) (problem string, partial bool) {
 	if d := difference(before.b, r.b); d != "" {
-		return "改變了乙庫：" + d
+		return "改變了乙庫：" + d, false
 	}
-	if r.config != setB {
-		return "改變了切換後的設定"
+	if r.config != next {
+		return "改變了切換後的設定", false
 	}
 	for _, text := range hidden {
 		if strings.Contains(r.out, text) {
-			return "輸出含有乙庫的 " + text
+			return "輸出含有乙庫的 " + text, false
 		}
 	}
 	sameA := difference(whole.a, r.a)
 	if r.code == whole.code && r.out == whole.out && sameA == "" && r.told == whole.told {
-		return ""
+		return "", false
+	}
+	for _, s := range states {
+		if r.code == s.code && r.out == s.out && r.left == s.left && r.told == s.told && difference(s.a, r.a) == "" {
+			return "", true
+		}
 	}
 	if r.code == 0 {
-		return "結束碼 0，但結果與全程使用甲庫不同" + sameA
+		return "結束碼 0，但結果與全程使用甲庫不同" + sameA, false
 	}
 	if d := difference(before.a, r.a); d != "" {
-		return fmt.Sprintf("以 %d 停止，但改變了甲庫：%s", r.code, d)
+		return fmt.Sprintf("以 %d 停止，但改變了甲庫：%s", r.code, d), false
+	}
+	if r.left != before.config {
+		return fmt.Sprintf("以 %d 停止，但已改變甲庫的設定", r.code), false
 	}
 	if r.told != before.told {
-		return "停止後仍留下通知紀錄"
+		return "停止後仍留下通知紀錄", false
 	}
-	return ""
+	return "", false
 }
 
-// partial 是一個命令包含多個先後完成的操作時，已知會停在兩個操作之間的兩種情況。各操作自己仍符合 wrong 的說明，乙庫與切換後的設定都不變。
-//   - 啟動訊息先後執行 memory-read 與 notices。背景已完整取自甲庫、只有通知停止時，結束碼仍為 0，Hook 才不會讓對話失去背景。通知沒有記為已告知，下次會再列出。
-//   - 一次以 settings 設定多項時，不經過鎖的改寫落在兩項之間。已套用的留在甲庫，其他項目不寫入，並以 1 結束說明未完成的項目。
-func (r pointResult) partial(args []string, before, whole pointResult, config string) bool {
-	if difference(before.b, r.b) != "" || r.config != config || r.told != before.told {
-		return false
-	}
+// temporary 是改寫記憶以前先寫好的暫存檔。
+var temporary = regexp.MustCompile(`\.md\.\d+$`)
+
+// stopReasons 是套用設定時因切換而停止的原因。
+var stopReasons = []string{
+	"受限：接入的記憶庫已改變，請重新執行",
+	"受限：接入的記憶庫或授權設定已改變，請重新執行",
+	"受限：本機設定在處理期間已被改寫，未變更，請重新執行",
+}
+
+// stages 列出由多個先後完成的操作組成的命令，停在兩個操作之間時的完整狀態，包含輸出、結束碼、甲庫、設定與通知紀錄。
+//   - 啟動訊息先後執行 memory-read 與 notices。背景已完整輸出，通知沒有送出、沒有記為已告知，也沒有其他變更。
+//     結束碼仍為 0，Hook 才不會讓對話失去背景，通知下次會再列出。
+//   - settings 一次設定多項時，第 1 到 j 項已套用，其餘沒有，並以 1 結束說明停在哪一項與原因。
+//     甲庫與設定須等於只設定前 j 項的結果，因此由實際執行取得，j 由 1 到總數減 1。都沒有套用時屬於 wrong 的停止。
+func (h *pointHome) stages(t *testing.T, args []string, before, whole pointResult) (states []pointResult) {
 	switch args[0] {
 	case "claude-session-start":
-		background, _, _ := strings.Cut(whole.out, "需要告知使用者：")
-		return r.code == exitOK && r.out == background && difference(before.a, r.a) == ""
+		background, _, found := strings.Cut(whole.out, "需要告知使用者：")
+		if !found {
+			t.Errorf("啟動訊息沒有通知：\n%s", whole.out)
+		}
+		return []pointResult{{code: exitOK, out: background, a: before.a, left: before.config, told: before.told}}
 	case "settings":
-		return r.code == exitFailed && strings.Contains(r.out, "write_density = full") && strings.Contains(r.out, "未完成：notify_mode")
+		first := slices.Index(args, "--set")
+		if first < 0 {
+			return nil
+		}
+		var steps [][]string // 同一個模組的設定一次套用
+		module := func(pair string) string {
+			key, _, _ := strings.Cut(pair, "=")
+			if name, _, ok := strings.Cut(key, "."); ok {
+				return name
+			}
+			return key
+		}
+		for _, pair := range args[first:] {
+			if n := len(steps); !strings.Contains(pair, "=") {
+				continue // --set、--layer 與 --confirm
+			} else if n > 0 && module(steps[n-1][0]) == module(pair) {
+				steps[n-1] = append(steps[n-1], pair)
+			} else {
+				steps = append(steps, []string{pair})
+			}
+		}
+		for j := 1; j < len(steps); j++ {
+			done := h.run(t, append(slices.Clone(args[:first]), set(slices.Concat(steps[:j]...)...)...), h.f.configA, h.f.configB, 0)
+			head, ok := strings.CutSuffix(done.out, "以上為套用後重新讀取的結果，未列出的設定沒有變更。\n")
+			if !ok || done.code != exitOK {
+				t.Errorf("只設定前 %d 項時沒有完成：\n%s", j, done.out)
+			}
+			var keys []string
+			for _, pair := range steps[j] {
+				key, _, _ := strings.Cut(pair, "=")
+				keys = append(keys, key)
+			}
+			rest := ""
+			if n := len(slices.Concat(steps[j+1:]...)); n > 0 {
+				rest = fmt.Sprintf("另有 %d 項尚未處理，沒有變更\n", n)
+			}
+			for _, reason := range stopReasons {
+				states = append(states, pointResult{code: exitFailed, a: done.a, left: done.config, told: done.told,
+					out: head + "未完成：" + strings.Join(keys, "、") + "\n原因：" + reason + "\n" + rest})
+			}
+		}
 	}
-	return false
+	return states
 }
 
+// knownWindows 是已確認的提交點問題，都在 memory/write.go，由 Ticket 04 處理，這裡只標明、不當成已解決。
+//   - 授權以後、寫入以前收緊授權，memory-write 與 memory-pending 的 --accept、--discard 仍會寫入並以 0 結束。結果與收緊前完成時相同，逐時點測試因此不能分辨，
+//     只計算收緊以後才開始寫入的次數並列在紀錄中。
+//   - add 以 FindProject 重新讀取設定。命令沿用同一份設定時不受影響，所以指定乙庫專案的 memory-write 在這裡同樣要求成立，
+//     直接呼叫 memory.Remember 的程式仍有這個窗口。
+const knownWindows = "已知項目，由 Ticket 04 在 memory/write.go 處理"
+
 // 每個命令在讀取設定、開啟記憶庫內的檔案或呼叫 git 的每一個時點都可能遇到改接記憶庫。
-// 逐一在第 k 個時點換成乙庫的設定，k 由 1 到命令實際經過的次數，結果都要符合 wrong 的說明。
-//
-// memory-write 指定只存在於乙庫的專案時，memory/write.go 的 add 仍會重新讀取設定（既有窗口，由 Ticket 04 處理）。
-// 命令沿用同一份設定後不再受影響，因此這裡同樣要求成立。直接呼叫 memory.Remember 的程式仍有這個窗口。
+// 逐一在第 k 個時點換成乙庫的設定，再逐一換成只收緊授權的設定，k 由 1 到命令實際經過的次數，結果都要符合 wrong 的說明。
+// 尚未解決的部分見 knownWindows。
 func TestSwitchAtEveryPoint(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("時點以 Unix 的系統呼叫記錄")
@@ -491,54 +578,73 @@ func TestSwitchAtEveryPoint(t *testing.T) {
 					}
 				}
 				config := filepath.Join(h.home, ".munin", "config.json")
+				before.config = h.local(f.enabled(args, f.configA))
+				tightA := h.local(f.enabled(args, f.tightA))
 				whole, other := h.run(t, args, f.configA, f.configB, 0), h.run(t, args, f.configB, f.configB, 0)
 				if d := difference(before.b, whole.b); d != "" || strings.Contains(whole.out, onlyInB) {
 					t.Errorf("munin %v 全程使用甲庫時碰到乙庫：%s\n%s", args, d, whole.out)
 				}
+				states := h.stages(t, args, before, whole)
 				var failures []string
-				partial := 0
+				partial, known := 0, 0
 				for k, point := range whole.points {
 					r := h.run(t, args, f.configA, f.configB, k+1)
 					hidden := []string{onlyInB, "記憶庫乙", f.idB}
 					if slices.Contains(args, f.idB) || slices.Contains(args, "project:"+f.idB) { // 說明會引用輸入
 						hidden = hidden[:2]
 					}
-					problem := r.wrong(before, whole, h.local(f.configB), hidden...)
+					problem, stage := r.wrong(before, whole, states, h.local(f.configB), hidden...)
 					if !slices.Contains(whole.points[:k], config) {
 						problem = ""
 						if d := difference(other.a, r.a) + difference(other.b, r.b); d != "" || r.code != other.code || r.out != other.out || r.config != other.config || r.told != other.told {
 							problem = "一開始就接入乙庫，結果卻與全程使用乙庫不同" + d
 						}
 					}
-					if problem != "" && r.partial(args, before, whole, h.local(f.configB)) {
-						problem, partial = "", partial+1
+					if problem == "" && stage {
+						partial++
 					}
 					if r.notReached {
 						problem = "沒有經過這個時點，兩次執行的順序不同"
 					}
 					if problem != "" {
 						failures = append(failures, fmt.Sprintf("  第 %d 個時點（%s）%s，結束碼 %d", k+1, strings.TrimPrefix(point, h.home+"/"), problem, r.code))
+						if len(failures) < 3 || len(failures)%25 == 0 {
+							t.Logf("第 %d 個時點的輸出：\n%s", k+1, r.out)
+						}
 					}
 				}
-				// 只收緊授權時，屬於對話的命令同樣要沿用取得授權時的一份，或停止且沒有變更。
+				// 只收緊授權時，同樣要沿用取得授權時的一份，或停止且沒有變更。
+				// 與對話無關的設定在鎖內依最新的一份合併，因此另可接受甲庫與輸出不變、設定等於全程收緊時的結果。
 				tight := h.run(t, args, f.tightA, f.tightA, 0)
 				for k, point := range whole.points {
-					if !slices.Contains(args, "codex") {
-						break
-					}
 					r := h.run(t, args, f.configA, f.tightA, k+1)
-					problem := r.wrong(before, whole, h.local(f.tightA))
-					if problem != "" && r.partial(args, before, whole, h.local(f.tightA)) {
-						problem, partial = "", partial+1
+					same := r.code == tight.code && r.out == tight.out && r.config == tight.config && r.told == tight.told && difference(tight.a, r.a) == ""
+					problem, stage := r.wrong(before, whole, states, tightA)
+					if problem != "" && !slices.Contains(args, "codex") && r.config == tight.config {
+						merged := r
+						merged.config = tightA
+						problem, stage = merged.wrong(before, whole, states, tightA)
 					}
 					if !slices.Contains(whole.points[:k], config) {
-						problem = ""
-						if r.code != tight.code || r.out != tight.out || r.config != tight.config || difference(tight.a, r.a) != "" {
+						if problem = ""; !same {
 							problem = "一開始就已收緊，結果卻不同"
 						}
 					}
+					if r.notReached {
+						problem = "沒有經過這個時點，兩次執行的順序不同"
+					}
+					if problem == "" && stage {
+						partial++
+					}
+					// 目標檔的暫存檔在切換以後才建立，表示收緊時還沒有寫入。
+					if (args[0] == "memory-write" || args[0] == "memory-pending") && r.code == exitOK && slices.ContainsFunc(r.points[k:], temporary.MatchString) {
+						known++
+					}
 					if problem != "" {
 						failures = append(failures, fmt.Sprintf("  收緊授權，第 %d 個時點（%s）%s，結束碼 %d", k+1, strings.TrimPrefix(point, h.home+"/"), problem, r.code))
+						if len(failures) < 3 || len(failures)%25 == 0 {
+							t.Logf("第 %d 個時點的輸出：\n%s", k+1, r.out)
+						}
 					}
 				}
 				lock.Lock()
@@ -546,7 +652,10 @@ func TestSwitchAtEveryPoint(t *testing.T) {
 				lock.Unlock()
 				t.Logf("munin %v：%d 個時點，全程使用甲庫的結束碼 %d", args, len(whole.points), whole.code)
 				if partial > 0 {
-					t.Logf("munin %v：其中 %d 次屬於 partial 說明的部分完成", args, partial)
+					t.Logf("munin %v：其中 %d 次屬於 stages 列出的部分完成", args, partial)
+				}
+				if known > 0 {
+					t.Logf("munin %v：有 %d 個時點在收緊授權後仍寫入。%s", args, known, knownWindows)
 				}
 				if len(failures) > 0 {
 					t.Errorf("munin %v 有 %d 個時點不成立：\n%s", args, len(failures), strings.Join(failures, "\n"))

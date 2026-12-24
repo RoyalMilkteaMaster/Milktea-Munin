@@ -152,6 +152,7 @@ func runSettings(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "未提供任何設定：", err)
 			return exitFailed
 		}
+		tidyKeeper(s.runtimeRoot, s.stdout)
 		out.flush()
 		return code
 	}
@@ -212,7 +213,7 @@ func (s *settingsCenter) questions(changes map[string]string) (list []string, er
 		if err != nil {
 			return nil, err
 		}
-		status, err := k.Status()
+		status, err := k.Inspect()
 		if err != nil {
 			return nil, err
 		}
@@ -486,7 +487,7 @@ func (s *settingsCenter) moduleSetting(key string) (string, error) {
 		return "", err
 	}
 	if key == "keeper.manager" {
-		status, err := k.Status()
+		status, err := k.Inspect()
 		if err != nil {
 			return "", err
 		}
