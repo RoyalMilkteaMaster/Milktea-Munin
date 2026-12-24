@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -11,6 +12,7 @@ import (
 	"go/types"
 	"math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -74,6 +76,9 @@ var citeForms = []func(id, name string) string{
 	func(id, name string) string { return "user:file:../agents-memory/" + strings.ToUpper(name) + "/." },
 }
 
+// unreadable 是檔名中的標記，這種檔案放好之後沒有讀取權限。
+const unreadable = "-locked"
+
 // sentEntry 是一筆只在自己檔案中的條目。
 type sentEntry struct {
 	id, name, body, text string
@@ -85,6 +90,45 @@ type sentEntry struct {
 	// 同一識別在另一個 ref 的版本，限制可能不同。
 	aside, asideText string
 	asideIsolated    bool
+}
+
+// lock 讓檔案無法讀取。
+func lock(t *testing.T, d device, name string) {
+	t.Helper()
+	full := filepath.Join(d.library, filepath.FromSlash(name))
+	if err := os.Chmod(full, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadFile(full); err == nil {
+		t.Skip("這個身分不受檔案權限限制")
+	}
+}
+
+// loseLimits 隨機刪除限制紀錄中的幾筆，回傳剩下的紀錄仍看得出引用或提到其他內容的條目。
+func loseLimits(t *testing.T, r *rand.Rand, d device) (proven map[string]bool) {
+	t.Helper()
+	name := filepath.Join(d.home, ".munin", "sync-limits.json")
+	data, err := os.ReadFile(name)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	var records, kept []map[string]any
+	if err := errors.Join(err, json.Unmarshal(data, &records)); err != nil {
+		t.Fatal(err)
+	}
+	proven = map[string]bool{}
+	for _, one := range records {
+		if r.Intn(4) == 0 {
+			continue
+		}
+		kept = append(kept, one)
+		if id, _ := one["id"].(string); one["place"] == nil && (one["cites"] != nil || one["mentions"] != nil) {
+			proven[id] = true
+		}
+	}
+	data, _ = json.Marshal(kept)
+	write(t, name, string(data))
+	return proven
 }
 
 // commitAside 把同一識別的其他版本放進不同種類與名稱的 ref，不改變目前的分支。回傳刪除它們的方法。
@@ -107,12 +151,18 @@ func commitAside(t *testing.T, r *rand.Rand, d device, list []sentEntry) (forget
 			func() { d.git(t, append(as, "tag", "-a", "-m", "synthetic", name)...) },
 			func() { d.git(t, "update-ref", "refs/"+name+"/x", "HEAD") },
 			func() { d.git(t, "update-ref", "refs/synthetic/"+name, "HEAD^{tree}") },
+			func() { d.git(t, "worktree", "add", "-q", "--detach", filepath.Join(t.TempDir(), name), "HEAD") },
 		)()
 		d.git(t, "checkout", "-q", branch)
 		d.git(t, "branch", "-qD", "aside")
 	}
 	added := strings.Fields(d.git(t, "for-each-ref", "--format=%(refname)"))
 	return func() {
+		for i, line := range strings.Split(d.git(t, "worktree", "list", "--porcelain"), "\n") {
+			if folder, ok := strings.CutPrefix(line, "worktree "); ok && i > 0 {
+				d.git(t, "worktree", "remove", "--force", folder)
+			}
+		}
 		for _, ref := range added {
 			if !slices.Contains(strings.Fields(before), ref) {
 				d.git(t, "update-ref", "-d", ref)
@@ -121,7 +171,8 @@ func commitAside(t *testing.T, r *rand.Rand, d device, list []sentEntry) (forget
 	}
 }
 
-func sentEntries(r *rand.Rand, prefix string, limits map[limited]string) []sentEntry {
+// sentEntries 的 bare 表示沒有 private/，只在這台的內容都是不會同步或讀不到的檔案。
+func sentEntries(r *rand.Rand, prefix string, limits map[limited]string, bare bool) []sentEntry {
 	const count = 18
 	list := make([]sentEntry, count)
 	for i := range list {
@@ -129,7 +180,11 @@ func sentEntries(r *rand.Rand, prefix string, limits map[limited]string) []sentE
 		e.id, e.body = fmt.Sprintf("m-%s%02d", prefix, i), fmt.Sprintf("SYNTHETIC-%s-%02d-END", prefix, i)
 		e.private, e.gone = i == 4 || i == 5, i == 6 || i == 7
 		e.name = fmt.Sprintf("%s/%s%02d.md", pick(r, "decisions", "topics"), prefix, i)
-		if e.private {
+		if e.private && (bare || r.Intn(3) == 0) {
+			e.name = strings.TrimSuffix(e.name, ".md") + pick(r, ".log", ".db", ".jsonl", unreadable+".txt", unreadable+".md", unreadable)
+			e.text = e.body + "\n"
+			continue
+		} else if e.private {
 			e.name = "private/" + e.name
 			if r.Intn(2) == 0 { // 不是 Markdown，沒有識別，只能以檔案引用
 				e.name = strings.TrimSuffix(e.name, ".md") + pick(r, ".txt", ".yaml", "")
@@ -174,7 +229,7 @@ func sentEntries(r *rand.Rand, prefix string, limits map[limited]string) []sentE
 		}
 		for _, cited := range e.cites {
 			to, forms := list[cited], citeForms
-			if to.text != "" && to.private && !strings.HasSuffix(to.name, ".md") {
+			if to.private && !strings.Contains(to.text, "munin") {
 				forms = citeForms[2:]
 			}
 			sources = append(sources, pick(r, forms...)(to.id, cmp.Or(to.aside, to.name)))
@@ -208,7 +263,12 @@ func sentEntries(r *rand.Rand, prefix string, limits map[limited]string) []sentE
 func TestPropertyRestrictedOriginsNeverSync(t *testing.T) {
 	eachSeed(t, 25, func(t *testing.T, r *rand.Rand) {
 		limits := map[limited]string{}
-		for _, i := range r.Perm(len(limitable))[:r.Intn(4)] { // 沒有任何設限時，本機限定的來源仍然有效
+		bare := r.Intn(4) == 0
+		for _, i := range r.Perm(len(limitable))[:r.Intn(4)] {
+			if bare {
+				break // 沒有任何授權設定與 private/
+			}
+			// 沒有任何設限時，本機限定的來源仍然有效
 			limits[limitable[i]] = pick(r, "isolated", "isolated", "read-only")
 		}
 		limit := func() {
@@ -220,8 +280,12 @@ func TestPropertyRestrictedOriginsNeverSync(t *testing.T) {
 		self := []string{"--project", "none", "--ai", "claude", "--account", "claude/self", "--environment", "linux"}
 		place := func(d device, list []sentEntry, chosen func(e sentEntry) bool) {
 			for _, e := range list {
-				if chosen(e) {
-					put(t, d, map[string]string{e.name: e.text})
+				if !chosen(e) {
+					continue
+				}
+				put(t, d, map[string]string{e.name: e.text})
+				if strings.Contains(e.name, unreadable) {
+					lock(t, d, e.name)
 				}
 			}
 		}
@@ -243,7 +307,7 @@ func TestPropertyRestrictedOriginsNeverSync(t *testing.T) {
 		onDay(t, "2026-01-05")
 		free, held := newDevice(t, "agents-memory"), newDevice(t, "agents-memory")
 		connectRemote(t, remote)
-		mine, sent := sentEntries(r, "aa", limits), sentEntries(r, "bb", limits)
+		mine, sent := sentEntries(r, "aa", limits, bare), sentEntries(r, "bb", limits, bare)
 		forget(held, mine) // 這時還沒有設限
 		limit()
 		place(held, sent, private)
@@ -304,10 +368,20 @@ func TestPropertyRestrictedOriginsNeverSync(t *testing.T) {
 		}
 		forgetMine()
 		forgetSent()
-		for _, command := range [][]string{{"memory-sync", "--event", "end"}, {"memory-read"}, {"memory-sync"}, {"memory-sync"}} {
+		unproven := map[string]bool{} // 剩下的紀錄看不出它引用了什麼
+		for i, command := range [][]string{{"memory-sync", "--event", "end"}, {"memory-read"}, {"memory-sync"}, {"memory-sync"}} {
+			if i > 0 {
+				proven := loseLimits(t, r, held)
+				for _, e := range left {
+					unproven[e.id] = unproven[e.id] || !proven[e.id]
+				}
+			}
 			out := munin(t, exitOK, append(command, self...)...)
 			history, local := published(t, remote), held.git(t, "log", "-p", "--all")
 			for _, e := range left {
+				if unproven[e.id] {
+					continue
+				}
 				if strings.Contains(local, e.body) || !strings.HasPrefix(e.id, "m-bb") && strings.Contains(history, e.body) {
 					t.Errorf("來源刪除後 %v 放行，引用 %v\n%s", command, e.cites, e.text)
 				}
@@ -383,6 +457,72 @@ func TestCommittedDerivativesAreNotPushed(t *testing.T) {
 	wantContains(t, out, "授權受限的內容")
 	wantMissing(t, out, "derived.md", "broken.md")
 	wantMissing(t, published(t, remote), "SYNTHETIC_DERIVED")
+}
+
+func pipe(t *testing.T, d device, name string) {
+	t.Helper()
+	full := filepath.Join(d.library, filepath.FromSlash(name))
+	if err := errors.Join(os.MkdirAll(filepath.Dir(full), 0o700), exec.Command("mkfifo", full).Run()); err != nil {
+		t.Skip("無法建立具名管道：", err)
+	}
+}
+
+func linkTo(t *testing.T, d device, target, name string) {
+	t.Helper()
+	full := filepath.Join(d.library, filepath.FromSlash(name))
+	if err := errors.Join(os.MkdirAll(filepath.Dir(full), 0o700), os.Symlink(target, full)); err != nil {
+		t.Skip("無法建立符號連結：", err)
+	}
+}
+
+// beside 建立第二個工作樹，把 topics/origin.md 移到 topics/other.md 並改成隔離的範圍，只留在 where 指出的位置。then 不是空的時，再提交一次刪除。
+func beside(t *testing.T, d device, where string, then ...string) {
+	t.Helper()
+	folder := filepath.Join(t.TempDir(), "beside")
+	d.git(t, "worktree", "add", "-q", "--detach", folder)
+	if err := os.Remove(filepath.Join(folder, "topics", "origin.md")); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(folder, "topics", "other.md"), scopedEntry("m-0c00", "SYNTHETIC_ORIGIN"))
+	gitIn(t, folder, "add", "-A", "topics")
+	if where == "index" {
+		return
+	}
+	gitIn(t, folder, "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-qm", "synthetic")
+	if where == "HEAD" {
+		gitIn(t, folder, "rm", "-q", "--cached", "topics/other.md")
+		return
+	}
+	if len(then) > 0 {
+		gitIn(t, folder, "rm", "-q", "topics/other.md")
+		gitIn(t, folder, "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-qm", "synthetic")
+	}
+	id := strings.TrimSpace(gitIn(t, folder, "rev-parse", "HEAD"))
+	gitIn(t, folder, "reset", "-q", "--hard", strings.TrimSpace(d.git(t, "rev-parse", "HEAD")))
+	if strings.HasPrefix(where, "refs/") {
+		gitIn(t, folder, "update-ref", where, id)
+	} else {
+		write(t, filepath.Join(strings.TrimSpace(gitIn(t, folder, "rev-parse", "--absolute-git-dir")), filepath.FromSlash(where)), id+"\n")
+	}
+}
+
+// 其他工作樹中每一處現在的內容都算，不只是分支。
+func TestEveryCurrentVersionCounts(t *testing.T) {
+	for _, where := range []string{"HEAD", "index", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "BISECT_HEAD", "AUTO_MERGE", "MERGE_AUTOSTASH", "rebase-merge/autostash", "rebase-apply/autostash", "refs/bisect/bad", "refs/worktree/x", "refs/rewritten/x"} {
+		t.Run(where, func(t *testing.T) {
+			d := newDevice(t, "agents-memory")
+			put(t, d, map[string]string{"topics/origin.md": sourcedEntry("m-0c00", "SYNTHETIC_ORIGIN", []string{"global"}, []string{"user:2026-01-05"})})
+			syncNow(t, exitOK)
+			beside(t, d, where)
+			memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+			put(t, d, map[string]string{
+				"decisions/derived.md": sourcedEntry("m-0c01", "SYNTHETIC_DERIVED", []string{"global"}, []string{"memory:m-0c00"}),
+				"decisions/further.md": sourcedEntry("m-0c02", "SYNTHETIC_FURTHER", []string{"global"}, []string{"file:topics/other.md"}),
+			})
+			wantContains(t, syncNow(t, exitOK, "--project", "none"), "2 個檔案受授權限制")
+			wantMissing(t, d.git(t, "log", "-p", "--all", "--", "decisions"), "SYNTHETIC")
+		})
+	}
 }
 
 // 限制沿著來源傳到底的固定情境。每個情境都有兩層：derived 引用起點，further 引用 derived 的檔案。
@@ -466,6 +606,88 @@ func TestLimitsFollowEverySource(t *testing.T) {
 		}},
 		"不會同步的檔案": {"file:topics/./run.log", nil, func(t *testing.T, d device) {
 			put(t, d, map[string]string{"topics/run.log": "SYNTHETIC_LOG\n"})
+		}},
+		"讀不到的檔案": {"file:topics/locked.txt", nil, func(t *testing.T, d device) {
+			put(t, d, map[string]string{"topics/locked.txt": "SYNTHETIC_LOCKED\n"})
+			lock(t, d, "topics/locked.txt")
+		}},
+		"讀不到的目錄": {"file:topics/locked/a.txt", nil, func(t *testing.T, d device) {
+			put(t, d, map[string]string{"topics/locked/a.txt": "SYNTHETIC_LOCKED\n"})
+			folder := filepath.Join(d.library, "topics", "locked")
+			if err := os.Chmod(folder, 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.Chmod(folder, 0o700) })
+			if _, err := os.ReadDir(folder); err == nil {
+				t.Skip("這個身分不受檔案權限限制")
+			}
+		}},
+		"具名管道": {"file:topics/events.pipe", nil, func(t *testing.T, d device) { pipe(t, d, "topics/events.pipe") }},
+		"連到具名管道": {"file:topics/alias", nil, func(t *testing.T, d device) {
+			pipe(t, d, "topics/events.pipe")
+			linkTo(t, d, "events.pipe", "topics/alias")
+		}},
+		"連到記憶庫以外": {"file:alias/a.txt", nil, func(t *testing.T, d device) { linkTo(t, d, t.TempDir(), "alias") }},
+		"失效的連結":   {"file:topics/alias", nil, func(t *testing.T, d device) { linkTo(t, d, "missing", "topics/alias") }},
+		"只在 Git 的日誌": {"file:topics/run.log", nil, func(t *testing.T, d device) {
+			put(t, d, map[string]string{"topics/run.log": "SYNTHETIC_LOG\n"})
+			d.git(t, "add", "topics/run.log")
+			d.git(t, "stash", "-q")
+		}},
+		"其他工作樹的 HEAD，引用識別": {"memory:m-0c00", map[string]string{origin: open("m-0c00")}, func(t *testing.T, d device) {
+			beside(t, d, "HEAD")
+			isolate(t)
+		}},
+		"其他工作樹的 HEAD，引用檔案": {"file:topics/other.md", map[string]string{origin: open("m-0c00")}, func(t *testing.T, d device) {
+			beside(t, d, "HEAD")
+			isolate(t)
+		}},
+		"其他工作樹的索引": {"memory:m-0c00", map[string]string{origin: open("m-0c00")}, func(t *testing.T, d device) {
+			beside(t, d, "index")
+			isolate(t)
+		}},
+		"其他工作樹進行中的合併": {"memory:m-0c00", map[string]string{origin: open("m-0c00")}, func(t *testing.T, d device) {
+			beside(t, d, "MERGE_HEAD")
+			isolate(t)
+		}},
+		"其他工作樹進行中的合併，較早的提交": {"memory:m-0c00", map[string]string{origin: open("m-0c08")}, func(t *testing.T, d device) {
+			beside(t, d, "MERGE_HEAD", "rm")
+			isolate(t)
+		}},
+		"只在索引的日誌": {"file:topics/run.log", nil, func(t *testing.T, d device) {
+			put(t, d, map[string]string{"topics/run.log": "SYNTHETIC_LOG\n"})
+			d.git(t, "add", "topics/run.log")
+			remove(t, d, "topics/run.log")
+		}},
+		"只在其他分支歷史的日誌": {"file:topics/run.log", nil, func(t *testing.T, d device) {
+			branch := strings.TrimSpace(d.git(t, "branch", "--show-current"))
+			as := []string{"-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-qm", "synthetic"}
+			d.git(t, "checkout", "-q", "-b", "other")
+			put(t, d, map[string]string{"topics/run.log": "SYNTHETIC_LOG\n"})
+			d.git(t, "add", "topics/run.log")
+			d.git(t, as...)
+			d.git(t, "rm", "-q", "topics/run.log")
+			d.git(t, as...)
+			d.git(t, "checkout", "-q", branch)
+		}},
+		"其他工作樹 rebase 暫存的修改": {"memory:m-0c00", map[string]string{origin: open("m-0c00")}, func(t *testing.T, d device) {
+			beside(t, d, "rebase-merge/autostash")
+			isolate(t)
+		}},
+		"其他工作樹的 bisect": {"memory:m-0c00", map[string]string{origin: open("m-0c00")}, func(t *testing.T, d device) {
+			beside(t, d, "refs/bisect/bad")
+			isolate(t)
+		}},
+		"較早的 stash": {"memory:m-0c00", map[string]string{origin: open("m-0c00")}, func(t *testing.T, d device) {
+			for _, text := range []string{scopedEntry("m-0c00", "SYNTHETIC_ORIGIN"), open("m-0c00") + "\nSYNTHETIC_LATER\n"} {
+				put(t, d, map[string]string{origin: text})
+				d.git(t, "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "stash", "-q")
+			}
+			isolate(t)
+		}},
+		"stash 中未追蹤的檔案": {"memory:m-0c00", map[string]string{origin: open("m-0c00")}, func(t *testing.T, d device) {
+			put(t, d, map[string]string{"topics/other.md": scopedEntry("m-0c00", "SYNTHETIC_ORIGIN")})
+			d.git(t, "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "stash", "-q", "-u")
 			isolate(t)
 		}},
 		"其他類型的檔案提到隔離專案": {"file:topics/note.txt", nil, func(t *testing.T, d device) {
@@ -508,7 +730,11 @@ func TestLimitsFollowEverySource(t *testing.T) {
 				wantContains(t, published(t, remote), "SYNTHETIC_FURTHER")
 				b.use(t)
 				munin(t, exitOK, path, "--project", "none")
-				wantMissing(t, fmt.Sprint(b.work(t)), "SYNTHETIC_DERIVED", "SYNTHETIC_FURTHER")
+				for name := range derived(c.source) { // 只讀這兩個檔案，記憶庫中可能有具名管道與讀不到的檔案
+					if text, exists := b.text(name); exists {
+						t.Errorf("寫入了 %s：%s", name, text)
+					}
+				}
 				wantMissing(t, munin(t, exitOK, "memory-search", "--project", "none", "SYNTHETIC_FURTHER"), "m-0c02")
 			})
 		}
@@ -643,6 +869,119 @@ func TestKnownLimitsEndWhenTheSourceIsAllowed(t *testing.T) {
 				syncNow(t, exitOK, "--project", "none")
 				wantContains(t, published(t, remote), "SYNTHETIC_DERIVED")
 			})
+		}
+	}
+}
+
+// 限制的紀錄少了幾筆，但剩下的仍看得出引用關係時，也不能當成沒有限制。
+func TestPartlyLostLimitsStillHold(t *testing.T) {
+	const origin = "topics/origin.md"
+	for name, c := range map[string]struct {
+		source, place, text string
+		lose                func(one map[string]any) bool
+		derived             bool // 只剩第二層看得出時為 false
+		mention             string
+	}{
+		"隔離的起點":          {"memory:m-0c00", origin, scopedEntry("m-0c00", "SYNTHETIC_ORIGIN"), func(one map[string]any) bool { return one["path"] == origin }, true, ""},
+		"本機限定的起點":        {"memory:m-0c00", "private/origin.md", sourcedEntry("m-0c00", "SYNTHETIC_ORIGIN", []string{"global"}, []string{"user:2026-01-05"}), func(one map[string]any) bool { return one["path"] == "private/origin.md" }, true, ""},
+		"本機限定的概覽":        {"project:" + isolatedProject, "private/overview.md", strings.Replace(scopedEntry("m-0c00", "SYNTHETIC_ORIGIN"), `"decision"`, `"overview"`, 1), func(one map[string]any) bool { return one["path"] == "private/overview.md" }, true, ""},
+		"本機限定的起點，只在正文提到": {"user:2026-01-05", "private/origin.md", sourcedEntry("m-0c00", "SYNTHETIC_ORIGIN", []string{"global"}, []string{"user:2026-01-05"}), func(one map[string]any) bool { return one["path"] == "private/origin.md" }, true, "依據 m-0c00"},
+		"只剩檔案的紀錄":        {"memory:m-0c00", origin, scopedEntry("m-0c00", "SYNTHETIC_ORIGIN"), func(one map[string]any) bool { return one["path"] == origin || one["id"] == "m-0c01" }, false, ""},
+		"只剩第二層的紀錄":       {"memory:m-0c00", origin, scopedEntry("m-0c00", "SYNTHETIC_ORIGIN"), func(one map[string]any) bool { return one["path"] != "decisions/further.md" }, false, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			remote := bareRemote(t)
+			onDay(t, "2026-01-05")
+			d := newDevice(t, "agents-memory")
+			put(t, d, map[string]string{"topics/base.md": "# 一般\n"})
+			connectRemote(t, remote)
+			if c.place == origin {
+				memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+			}
+			put(t, d, map[string]string{
+				c.place:                c.text,
+				"decisions/derived.md": sourcedEntry("m-0c01", "SYNTHETIC_DERIVED"+c.mention, []string{"global"}, []string{c.source}),
+				"decisions/further.md": sourcedEntry("m-0c02", "SYNTHETIC_FURTHER", []string{"global"}, []string{"file:decisions/derived.md"}),
+			})
+			syncNow(t, exitOK, "--project", "none")
+			remove(t, d, c.place)
+			var records []map[string]any
+			file := filepath.Join(d.home, ".munin", "sync-limits.json")
+			if err := json.Unmarshal([]byte(readFile(t, file)), &records); err != nil {
+				t.Fatal(err)
+			}
+			data, _ := json.Marshal(slices.DeleteFunc(records, c.lose))
+			write(t, file, string(data))
+			for range 3 {
+				out := syncNow(t, exitOK, "--project", "none")
+				wantContains(t, out, "先前確認過受到限制", "缺少部分來源的紀錄")
+				if c.place == origin { // 原本的限制不明，不能說出位置
+					wantMissing(t, out, "further.md", "m-0c0", isolatedProject)
+				}
+				wantMissing(t, published(t, remote), "SYNTHETIC_FURTHER")
+				if c.derived {
+					wantMissing(t, published(t, remote), "SYNTHETIC_DERIVED")
+				}
+			}
+			put(t, d, map[string]string{
+				"decisions/derived.md": sourcedEntry("m-0c01", "SYNTHETIC_DERIVED", []string{"global"}, []string{"user:2026-01-05"}),
+				"decisions/further.md": sourcedEntry("m-0c02", "SYNTHETIC_FURTHER", []string{"global"}, []string{"memory:m-0c01"}),
+			})
+			syncNow(t, exitOK, "--project", "none")
+			wantMissing(t, syncNow(t, exitOK, "--project", "none"), "先前確認過受到限制")
+			wantContains(t, published(t, remote), "SYNTHETIC_DERIVED", "SYNTHETIC_FURTHER")
+		})
+	}
+}
+
+// 記憶庫中任何位置的具名管道都不能讓同步與讀取等待，不論有沒有限制。
+func TestPipesDoNotBlock(t *testing.T) {
+	for _, name := range []string{"topics/events.pipe", "topics/events.md", "daily/2026-01-05.md", "private/events.pipe", "private/events.md", "alias.md", "MEMORY.md", "settings.json", "keeper.json", ".gitignore", "environment/common/requirements.yaml"} {
+		for _, isolated := range []bool{false, true} {
+			t.Run(fmt.Sprint(name, "/隔離 ", isolated), func(t *testing.T) {
+				_, b, _ := twoDevices(t, nil)
+				b.use(t)
+				if isolated {
+					memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+				}
+				target := name
+				if name == "alias.md" {
+					target = "topics/events.pipe"
+					linkTo(t, b, target, name)
+				}
+				os.Remove(filepath.Join(b.library, filepath.FromSlash(target)))
+				pipe(t, b, target)
+				for _, command := range []string{"memory-sync", "memory-read"} {
+					done := make(chan struct{})
+					go func() {
+						defer close(done)
+						runMunin(command)
+					}()
+					select {
+					case <-done:
+					case <-time.After(10 * time.Second):
+						t.Errorf("%s 等待具名管道", command)
+						if file, err := os.OpenFile(filepath.Join(b.library, filepath.FromSlash(target)), os.O_RDWR, 0); err == nil {
+							file.Close() // 讓等待的讀取結束
+						}
+						<-done
+						return
+					}
+				}
+			})
+		}
+	}
+}
+
+// 沒有任何限制時不留下紀錄，也沒有新的說明。只有不會同步的檔案而沒有內容引用時也一樣。
+func TestOrdinaryLibrariesKeepNoLimits(t *testing.T) {
+	d := newDevice(t, "agents-memory")
+	for _, extra := range []map[string]string{nil, {"topics/run.log": "SYNTHETIC_LOG\n"}} {
+		put(t, d, extra)
+		put(t, d, map[string]string{"topics/a.md": sourcedEntry("m-0c01", fmt.Sprint("SYNTHETIC_A", len(extra)), []string{"global"}, []string{"user:2026-01-05"})})
+		wantMissing(t, syncNow(t, exitOK), "未納入", "受到限制")
+		if _, err := os.Stat(filepath.Join(d.home, ".munin", "sync-limits.json")); !os.IsNotExist(err) {
+			t.Error("不應建立限制的紀錄")
 		}
 	}
 }

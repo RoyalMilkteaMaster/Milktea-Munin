@@ -184,7 +184,7 @@ func otherOverview(dataRoot, id, target string, exists bool) (string, error) {
 		if slices.Contains(blocked, file.name) {
 			continue // 連到不供讀取的位置
 		}
-		data, err := os.ReadFile(path)
+		data, err := readFile(path)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue // 失效的連結沒有內容
 		}
@@ -440,7 +440,7 @@ func dailyChange(dataRoot, path, id, title, progress string) (change fileChange,
 	if err != nil {
 		return change, err
 	}
-	data, err := os.ReadFile(path)
+	data, err := readFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return change, err
 	}

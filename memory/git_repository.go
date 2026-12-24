@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -22,9 +23,10 @@ type repository struct {
 	ctx       context.Context
 	root, dir string // 記憶庫的實際位置，以及它的 Git 目錄
 	env       []string
-	remote    string            // 使用者確認過的遠端，空字串時拒絕任何連線命令
-	deadline  time.Time         // 連線命令的期限，本機命令不受影響
-	contents  map[string][]byte // 讀過的 blob，內容由雜湊決定，不會改變
+	remote    string             // 使用者確認過的遠端，空字串時拒絕任何連線命令
+	deadline  time.Time          // 連線命令的期限，本機命令不受影響
+	contents  map[string][]byte  // 讀過的 blob，內容由雜湊決定，不會改變
+	trees     map[string]gitTree // 見 states
 }
 
 // gitTree 是提交中的檔案，以 / 分隔的路徑對應內容。
@@ -56,7 +58,7 @@ func openRepository(ctx context.Context, dataRoot string) *repository {
 // gitDir 回傳記憶庫自己的 Git 目錄。.git 是檔案時（工作樹）依其內容取得。
 func gitDir(root string) string {
 	dir := filepath.Join(root, ".git")
-	if data, err := os.ReadFile(dir); err == nil {
+	if data, err := readFile(dir); err == nil {
 		if target, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir: "); ok {
 			if dir = filepath.FromSlash(target); !filepath.IsAbs(dir) {
 				dir = filepath.Join(root, dir)
@@ -152,6 +154,153 @@ func (r *repository) tree(commit string) (gitTree, error) {
 		}
 	}
 	return tree, nil
+}
+
+// gitState 是某處現在的內容。commit 只在它是提交時有值。
+type gitState struct {
+	place, commit string
+	tree          gitTree
+}
+
+// inProgress 是每個工作樹各自的 HEAD 與進行中的操作，合併另外讀取 MERGE_HEAD，因為可能有多行。
+var inProgress = []string{"HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "BISECT_HEAD", "AUTO_MERGE", "MERGE_AUTOSTASH"}
+
+// states 列出 Git 中每一處現在的內容：全部 ref、每一筆 stash，以及每一個工作樹的 HEAD、索引與進行中的操作。
+// 其他只在操作紀錄中的提交，例如 ORIG_HEAD、FETCH_HEAD 與 reflog，是先前的內容，不列出。
+func (r *repository) states() (list []gitState, err error) {
+	common, err := r.line("rev-parse", "--git-common-dir")
+	if err != nil {
+		return nil, err
+	}
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(r.root, common)
+	}
+	linked, err := os.ReadDir(filepath.Join(common, "worktrees")) // git worktree list 也依據它
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	folders := map[string]string{"main/": common}
+	for _, folder := range linked {
+		folders["worktrees/"+folder.Name()+"/"] = filepath.Join(common, "worktrees", folder.Name())
+	}
+	own := realPath(r.dir)
+	for prefix, dir := range folders {
+		if realPath(dir) == own {
+			delete(folders, prefix)
+		}
+	}
+	folders[""] = r.dir // 排在最前面，相同的內容記在這個工作樹
+	for _, prefix := range slices.Sorted(maps.Keys(folders)) {
+		found, err := r.statesIn(folders[prefix], prefix)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue // 沒有清乾淨的工作樹，Git 也不列出
+		}
+		if err != nil {
+			return nil, err
+		}
+		list = append(list, found...)
+	}
+	return list, nil
+}
+
+func (r *repository) statesIn(dir, prefix string) (list []gitState, err error) {
+	if _, err := os.Lstat(filepath.Join(dir, "HEAD")); err != nil {
+		return nil, err
+	}
+	env := []string{"GIT_DIR=" + dir, "GIT_WORK_TREE=" + r.root} // 只讀取 Git 的紀錄，不看工作檔
+	type name struct{ place, object string }
+	var names []name
+	for _, one := range inProgress {
+		names = append(names, name{prefix + one, one})
+	}
+	for _, file := range []string{"MERGE_HEAD", "rebase-merge/autostash", "rebase-apply/autostash"} { // 一次合併多個分支，以及 rebase 暫存的修改
+		ids, err := readFile(filepath.Join(dir, filepath.FromSlash(file)))
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		for _, id := range strings.Fields(string(ids)) {
+			names = append(names, name{prefix + file, id}, name{prefix + file, id + "^2"})
+		}
+	}
+	args := []string{"for-each-ref", "--format=%(refname)"}
+	if prefix != "" { // 其他 ref 由各工作樹共用
+		args = append(args, "refs/bisect/", "refs/worktree/", "refs/rewritten/")
+	}
+	refs, err := r.runWith(env, nil, args...)
+	if err != nil {
+		return nil, err
+	}
+	for _, ref := range strings.Fields(string(refs)) {
+		names = append(names, name{ref, ref})
+		if ref != "refs/stash" {
+			continue
+		}
+		all, err := r.line("log", "-g", "--format=%H", ref) // ref 只指向最近的一筆
+		if err != nil {
+			return nil, err
+		}
+		for _, id := range strings.Fields(all) { // 另有索引與未追蹤的檔案
+			names = append(names, name{"stash " + id, id}, name{"stash " + id, id + "^2"}, name{"stash " + id, id + "^3"})
+		}
+	}
+	var wanted strings.Builder
+	for _, one := range names {
+		wanted.WriteString(one.object + "^{}\n")
+	}
+	out, err := r.runWith(env, []byte(wanted.String()), "cat-file", "--batch-check")
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) != len(names) {
+		return nil, &gitError{"cat-file", "無法判讀儲存庫目前的內容", errors.New(lines[0])}
+	}
+	for i, one := range names {
+		fields := strings.Fields(lines[i])
+		if len(fields) != 3 || !slices.Contains([]string{"commit", "tree", "blob"}, fields[1]) {
+			if strings.HasPrefix(one.object, "refs/") {
+				return nil, &gitError{"cat-file", "無法讀取儲存庫的內容", errors.New(lines[i])}
+			}
+			continue // 沒有進行中的操作
+		}
+		state := gitState{place: one.place, tree: gitTree{"": {"100644", fields[0]}}} // 直接指向內容的 ref 沒有位置
+		if fields[1] == "commit" {
+			state.commit = fields[0]
+		}
+		if fields[1] != "blob" {
+			if r.trees[fields[0]] == nil {
+				tree, err := r.tree(fields[0])
+				if err != nil {
+					return nil, err
+				}
+				if r.trees == nil {
+					r.trees = map[string]gitTree{}
+				}
+				r.trees[fields[0]] = tree
+			}
+			state.tree = r.trees[fields[0]]
+		}
+		list = append(list, state)
+	}
+
+	index, err := r.runWith(env, nil, "ls-files", "--stage", "-z")
+	if err != nil {
+		return nil, err
+	}
+	stages := map[string]gitTree{} // 衝突時同一個檔案有多個版本
+	for item := range strings.SplitSeq(string(index), "\x00") {
+		about, path, ok := strings.Cut(item, "\t")
+		if fields := strings.Fields(about); ok && len(fields) == 3 {
+			if stages[fields[2]] == nil {
+				stages[fields[2]] = gitTree{}
+			}
+			stages[fields[2]][path] = gitFile{fields[0], fields[1]}
+		}
+	}
+	for _, tree := range stages {
+		list = append(list, gitState{place: prefix + "index", tree: tree})
+	}
+	return list, nil
 }
 
 // load 一次讀入多個 blob，之後以 content 取用。

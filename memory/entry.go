@@ -394,7 +394,7 @@ func prepareEdits(dataRoot string, changes ...fileChange) ([]*fileEdit, error) {
 		real := realPath(c.path)
 		i := slices.IndexFunc(edits, func(e *fileEdit) bool { return e.real == real })
 		if i < 0 {
-			data, err := os.ReadFile(c.path)
+			data, err := readFile(c.path)
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return nil, err
 			}
@@ -501,7 +501,7 @@ func maskedError(path string) error {
 
 // checkMasked 拒絕含起始標記的檔案。讀不到的檔案由之後的步驟回報。
 func checkMasked(path string) error {
-	if data, err := os.ReadFile(path); err == nil && hasPEM(string(data)) {
+	if data, err := readFile(path); err == nil && hasPEM(string(data)) {
 		return maskedError(path)
 	}
 	return nil

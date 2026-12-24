@@ -267,7 +267,7 @@ func excludePrivate(root string, report *InitReport) error {
 		report.Added = append(report.Added, ".gitignore")
 		return nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := readFile(path)
 	if err != nil {
 		return err
 	}

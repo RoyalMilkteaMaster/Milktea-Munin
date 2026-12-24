@@ -369,7 +369,7 @@ func loadEntries(dataRoot string) (entries []StoredEntry, broken []string, maske
 		if slices.ContainsFunc(names[real], func(f markdown) bool { return f.name == real }) {
 			path = real
 		}
-		data, err := os.ReadFile(filepath.Join(dataRoot, filepath.FromSlash(path)))
+		data, err := readFile(filepath.Join(dataRoot, filepath.FromSlash(path)))
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -510,7 +510,7 @@ func sameContent(a, b Entry) bool {
 }
 
 func (w *writer) handwritten(path, title string) bool {
-	data, err := os.ReadFile(filepath.Join(w.dataRoot, path))
+	data, err := readFile(filepath.Join(w.dataRoot, path))
 	return err == nil && slices.ContainsFunc(ParseDocument(data).sections, func(s section) bool {
 		heading, _, _ := strings.Cut(strings.TrimPrefix(s.raw, "\ufeff"), "\n")
 		return s.entry == nil && !s.hidden && isHeading(heading) && sameText(heading[2:], title)

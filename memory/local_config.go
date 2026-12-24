@@ -17,9 +17,17 @@ const (
 	keyMemoryEnabled = "memory_enabled"
 )
 
+// readFile 不開啟具名管道、socket 與裝置檔，讀取它們可能無限等待。連結依實際位置判斷。
+func readFile(path string) ([]byte, error) {
+	if info, err := os.Stat(path); err == nil && info.Mode()&(fs.ModeNamedPipe|fs.ModeSocket|fs.ModeDevice) != 0 {
+		return nil, fmt.Errorf("%s 不是一般檔案，沒有開啟", path)
+	}
+	return os.ReadFile(path)
+}
+
 func readConfig(runtimeRoot string) (map[string]json.RawMessage, error) {
 	path := filepath.Join(runtimeRoot, configFile)
-	data, err := os.ReadFile(path)
+	data, err := readFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return map[string]json.RawMessage{}, nil
 	}

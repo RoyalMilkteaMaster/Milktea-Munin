@@ -25,6 +25,7 @@ type origin struct {
 	path, id string
 	place    string // 在哪裡看到，只用來記錄
 	sources  []string
+	mentions []string // 文字提到的本機限定內容，只用來記錄
 	owners   []string // 授權不允許的範圍，由 owners 取得
 	local    bool     // 只能留在這台電腦
 	project  string   // 它是這個專案的本機限定概覽
@@ -32,7 +33,7 @@ type origin struct {
 
 func (o origin) own() limit {
 	switch {
-	case len(o.owners) > 0:
+	case len(o.owners) > 0, o.place == lost && !o.local:
 		return forbidden
 	case o.local:
 		return localOnly

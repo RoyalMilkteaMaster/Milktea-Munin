@@ -101,6 +101,7 @@ type syncPolicy struct {
 	present      origins         // 同上，不含已經找不到的
 	gonePrivate  []string        // 已經找不到的本機限定識別與檔案
 	goneProjects map[string]bool // 本機限定的概覽已經找不到的專案
+	lost         bool            // 限制的紀錄缺少一部分
 }
 
 func newSyncPolicy(access *Access) *syncPolicy {
@@ -189,7 +190,7 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 			}
 			p.privateInfo = append(p.privateInfo, info)
 			// shortcut: 每次讀入 private/ 的全部檔案，放入大型檔案而變慢時改為先比對大小。
-			data, err := os.ReadFile(full)
+			data, err := readFile(full)
 			if err != nil {
 				return fail(folder.Name()+"/"+rel, err)
 			}
@@ -214,7 +215,7 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 		if !namedPrivate(f.name) && !namedPrivate(f.real) {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dataRoot, filepath.FromSlash(f.name)))
+		data, err := readFile(filepath.Join(dataRoot, filepath.FromSlash(f.name)))
 		if err != nil {
 			return fail(f.name, err)
 		}
@@ -761,7 +762,7 @@ func readWork(root string, tracked gitTree) (files map[string]workFile, others i
 			files[name] = workFile{held: link}
 			return nil
 		}
-		data, readErr := os.ReadFile(full)
+		data, readErr := readFile(full)
 		if files[name] = (workFile{data: data}); readErr != nil {
 			files[name] = workFile{held: unreadable}
 		}

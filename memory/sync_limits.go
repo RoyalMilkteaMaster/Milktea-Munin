@@ -20,18 +20,19 @@ const limitsFile = "sync-limits.json"
 
 // limitRecord 是一個受限的來源。限制以當下的授權重新計算，因此解除隔離就會放行。
 type limitRecord struct {
-	Place   string   `json:"place,omitempty"` // 在哪裡看到，見 anywhere
-	Path    string   `json:"path,omitempty"`
-	ID      string   `json:"id,omitempty"`
-	Cites   []string `json:"cites,omitempty"`   // 它引用的其他受限來源
-	Owners  []string `json:"owners,omitempty"`  // 受限的範圍，例如 project:<識別>
-	Local   bool     `json:"local,omitempty"`   // 本機限定
-	Project string   `json:"project,omitempty"` // 它是這個專案的本機限定概覽
-	Gone    bool     `json:"gone,omitempty"`    // 已經找不到
+	Place    string   `json:"place,omitempty"` // 在哪裡看到，見 anywhere
+	Path     string   `json:"path,omitempty"`
+	ID       string   `json:"id,omitempty"`
+	Cites    []string `json:"cites,omitempty"`    // 它引用的其他受限來源
+	Mentions []string `json:"mentions,omitempty"` // 它的文字提到的本機限定識別與檔案，或本機限定概覽的專案
+	Owners   []string `json:"owners,omitempty"`   // 受限的範圍，例如 project:<識別>
+	Local    bool     `json:"local,omitempty"`    // 本機限定
+	Project  string   `json:"project,omitempty"`  // 它是這個專案的本機限定概覽
+	Gone     bool     `json:"gone,omitempty"`     // 已經找不到
 }
 
 func readLimits(runtimeRoot string) (list []limitRecord, err error) {
-	data, err := os.ReadFile(filepath.Join(runtimeRoot, limitsFile))
+	data, err := readFile(filepath.Join(runtimeRoot, limitsFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -56,23 +57,43 @@ func keepLimits(runtimeRoot string, before, now []limitRecord) error {
 	return WriteFileAtomic(filepath.Join(runtimeRoot, limitsFile), append(data, '\n'))
 }
 
-// anywhere 是歷史的位置。其他位置是 ref 的名稱、HEAD，或表示工作檔與 private/ 的空字串。
-const anywhere = "past"
+// anywhere 是歷史的位置，lost 是紀錄缺少的來源，不保存。其他位置是 gitState 的 place，或表示工作檔與 private/ 的空字串。
+const anywhere, lost = "past", "lost"
 
-// trace 以這台看得到的全部內容計算來源的限制：工作目錄與 private/ 的每一個檔案、Git 列出的每一個 ref 與全部歷史，
+// trace 以這台看得到的全部內容計算來源的限制：工作目錄與 private/ 的每一個檔案、Git 中每一處現在的內容與全部歷史，
 // 再加上曾經確定、現在已經找不到的來源。歷史中的條目現在仍看得到時，以現在的範圍為準，但當時所在的檔案仍視為含有它。
 // 須持有 sync.lock，確定的限制在提交以前就已保存。
-// shortcut: 有授權限制、本機限定的內容或紀錄時，每次同步都重讀工作目錄與全部歷史，提交達數千個或放入大型檔案而變慢時改為保存結果，只讀新的部分。
+// shortcut: 只要有受限的來源，每次同步都重讀工作目錄、每個 ref 與全部歷史，提交達數千個、ref 達數百個或放入大型檔案而變慢時改為保存結果，只讀新的部分。
 func (s *syncRun) trace() error {
 	p := s.policy
 	records, err := readLimits(s.RuntimeRoot)
-	if err != nil || len(p.access.settings.Limits)+len(p.privateFiles)+len(records) == 0 {
-		return err
-	}
-	now, seen, err := s.everyFile()
 	if err != nil {
 		return err
 	}
+	files, seen, err := s.everyFile()
+	if err != nil {
+		return err
+	}
+	var states []gitState
+	var history []introducedFile
+	if HasRepository(s.dataRoot) {
+		if states, err = s.repo.states(); err != nil {
+			return err
+		}
+		if history, err = s.everyVersion(states); err != nil {
+			return err
+		}
+	}
+	// 沒有隔離的對象與本機限定的內容時，限制只來自位置與能不能讀取，不必解析內容。
+	chosen := len(p.access.settings.Limits)+len(p.privateFiles)+len(records) > 0
+	if never := func(name string) bool { return name != "" && classify(name) == classNever }; !chosen &&
+		!slices.ContainsFunc(seen, func(one origin) bool { return one.local }) &&
+		!slices.ContainsFunc(files, func(file *diskFile) bool { return never(file.name) }) &&
+		!slices.ContainsFunc(states, func(at gitState) bool { return anyKey(at.tree, never) }) &&
+		!slices.ContainsFunc(history, func(file introducedFile) bool { return never(file.path) }) {
+		return nil
+	}
+	now := s.current(files, &seen)
 	visible := map[[2]string]bool{} // 位置與其中現在看得到的識別、檔案
 	overviews := map[string]bool{}
 	mark := func(place string, one origin) {
@@ -87,16 +108,14 @@ func (s *syncRun) trace() error {
 	for _, one := range seen {
 		mark("", one)
 	}
-	var past []piece
-	if HasRepository(s.dataRoot) {
-		tips, err := s.everyRef(mark)
-		if err != nil {
-			return err
-		}
-		now = append(now, tips...)
-		if past, err = s.pastPieces(); err != nil {
-			return err
-		}
+	tips, err := s.stored(states, mark)
+	if err != nil {
+		return err
+	}
+	now = append(now, tips...)
+	past, err := s.pastPieces(history)
+	if err != nil {
+		return err
 	}
 
 	// 受限的版本所在的位置仍有同一筆時，以現在的為準。只剩其他位置的版本不算，因為受限的那一份是被刪除，不是改為可以同步。
@@ -104,7 +123,7 @@ func (s *syncRun) trace() error {
 	for _, r := range records {
 		switch {
 		case !visible[[2]string{r.Place, cmp.Or(r.ID, r.Path)}]:
-			gone = append(gone, origin{place: r.Place, path: r.Path, id: r.ID, sources: r.Cites, owners: p.access.limited(Sync, r.Owners), local: r.Local, project: r.Project})
+			gone = append(gone, origin{place: r.Place, path: r.Path, id: r.ID, sources: r.Cites, mentions: r.Mentions, owners: p.access.limited(Sync, r.Owners), local: r.Local, project: r.Project})
 		case r.ID != "":
 			seen = append(seen, origin{place: r.Place, path: r.Path, sources: []string{r.ID}})
 		}
@@ -116,6 +135,29 @@ func (s *syncRun) trace() error {
 		}
 		if one.project != "" && !overviews[one.project] {
 			p.goneProjects[one.project] = true
+		}
+	}
+	// 紀錄一定同時包含提到與引用的對象。缺少時是紀錄遺失了一部分，無法得知是否已改為可以同步，因此仍視為受限。
+	known, absent := map[string]bool{}, map[string]bool{}
+	for _, r := range records {
+		known[r.Path], known[r.ID], known[scopeProject+r.Project] = true, true, true
+	}
+	missing := func(name string, local bool) {
+		known[name], absent[name], p.lost = true, true, true
+		gone = append(gone, origin{place: lost, id: name, local: local})
+	}
+	private := map[string]bool{}
+	for _, r := range records {
+		for _, name := range r.Mentions {
+			id, project := strings.CutPrefix(name, scopeProject)
+			switch private[name] = true; {
+			case known[name], slices.Contains(p.private, name), project && (p.privateProjects[id] || overviews[id]):
+			case project:
+				p.goneProjects[id], p.lost = true, true
+			default:
+				p.gonePrivate = append(p.gonePrivate, name)
+				missing(name, true)
+			}
 		}
 	}
 
@@ -130,13 +172,56 @@ func (s *syncRun) trace() error {
 		}
 	}
 	p.present = traceOrigins(seen)
+	for _, r := range records {
+		for _, name := range r.Cites {
+			if !known[name] && p.present.limits[name] == unlimited {
+				missing(name, private[name] || namedPrivate(name))
+			}
+		}
+	}
+	for again := true; again; { // 沒有識別的紀錄只說明檔案含有哪些條目，條目的紀錄遺失時檔案也算
+		again = false
+		for _, r := range records {
+			if r.ID == "" && !absent[r.Path] && slices.ContainsFunc(r.Cites, func(name string) bool { return absent[name] }) {
+				missing(r.Path, namedPrivate(r.Path))
+				again = true
+			}
+		}
+	}
 	p.origins = traceOrigins(append(slices.Clone(seen), gone...))
-	return keepLimits(s.RuntimeRoot, records, p.records(seen, gone))
+	list := p.records(seen, gone)
+	if !chosen && !slices.ContainsFunc(list, func(r limitRecord) bool { return len(r.Cites) > 0 }) {
+		return nil // 只是有不會同步的檔案，沒有內容引用它們
+	}
+	return keepLimits(s.RuntimeRoot, records, list)
+}
+
+func anyKey(tree gitTree, check func(string) bool) bool {
+	for name := range tree {
+		if check(name) {
+			return true
+		}
+	}
+	return false
 }
 
 // origin 是一段內容作為來源時的樣子。
 func (p *syncPolicy) origin(c piece) origin {
 	one := origin{place: c.place, path: c.path, id: c.ID, sources: c.Sources, owners: p.access.owners(Sync, c.Entry), local: p.staysLocal(c)}
+	if one.local && !namedPrivate(c.path) {
+		for _, name := range slices.Concat(p.private, p.gonePrivate) {
+			if strings.Contains(c.full, name) {
+				one.mentions = append(one.mentions, name)
+			}
+		}
+		for _, projects := range []map[string]bool{p.privateProjects, p.goneProjects} {
+			for id := range projects {
+				if fromProject(c.Entry, map[string]bool{id: true}) {
+					one.mentions = append(one.mentions, scopeProject+id)
+				}
+			}
+		}
+	}
 	if id := projectOf(c.Entry); c.Kind == "overview" && namedPrivate(c.path) {
 		one.project = id
 	}
@@ -154,7 +239,7 @@ func (p *syncPolicy) records(seen, gone []origin) []limitRecord {
 	merged := map[[3]string]*limitRecord{}
 	keep := func(one origin, missing bool) {
 		key := [3]string{one.place, plainSource(one.path), plainSource(one.id)}
-		if len(one.names()) == 0 || max(one.own(), p.origins.of(one.sources)) == unlimited {
+		if one.place == lost || len(one.names()) == 0 || max(one.own(), p.origins.of(one.sources)) == unlimited {
 			return
 		}
 		r := merged[key]
@@ -169,6 +254,7 @@ func (p *syncPolicy) records(seen, gone []origin) []limitRecord {
 				}
 			}
 		}
+		r.Mentions = append(r.Mentions, one.mentions...)
 		r.Owners = append(r.Owners, one.owners...)
 		r.Local, r.Project = r.Local || one.local, cmp.Or(r.Project, one.project)
 	}
@@ -181,8 +267,9 @@ func (p *syncPolicy) records(seen, gone []origin) []limitRecord {
 	var list []limitRecord
 	for _, r := range merged {
 		slices.Sort(r.Cites)
+		slices.Sort(r.Mentions)
 		slices.Sort(r.Owners)
-		r.Cites, r.Owners = slices.Compact(r.Cites), slices.Compact(r.Owners)
+		r.Cites, r.Mentions, r.Owners = slices.Compact(r.Cites), slices.Compact(r.Mentions), slices.Compact(r.Owners)
 		list = append(list, *r)
 	}
 	slices.SortFunc(list, func(a, b limitRecord) int {
@@ -191,12 +278,12 @@ func (p *syncPolicy) records(seen, gone []origin) []limitRecord {
 	return list
 }
 
-// everyFile 列舉工作目錄與 private/ 的每一個檔案，不分副檔名。經連結到達的位置以實際位置為來源。
-func (s *syncRun) everyFile() (now []piece, seen []origin, err error) {
+// everyFile 列舉工作目錄與 private/ 的每一個檔案，不分副檔名。讀不到的在 seen 中，視為本機限定。經連結到達的位置以實際位置為來源。
+func (s *syncRun) everyFile() (files []*diskFile, seen []origin, err error) {
 	p := s.policy
 	var names []string
 	for name, data := range p.privateData {
-		now = append(now, piecesOf(name, data)...)
+		files = append(files, &diskFile{name: name, data: data})
 	}
 	for name := range p.privateFiles {
 		names = append(names, "private/"+name)
@@ -211,8 +298,11 @@ func (s *syncRun) everyFile() (now []piece, seen []origin, err error) {
 		name := filepath.ToSlash(rel)
 		switch {
 		case d != nil && d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0:
-			if target, err := filepath.Rel(s.repo.root, realPath(full)); err == nil && filepath.IsLocal(target) {
+			_, broken := os.Stat(full)
+			if target, err := filepath.Rel(s.repo.root, realPath(full)); err == nil && broken == nil && filepath.IsLocal(target) {
 				links[name] = filepath.ToSlash(target)
+			} else { // 記憶庫以外或讀不到的內容不會同步
+				seen = append(seen, origin{path: name, local: true})
 			}
 			return nil
 		case d != nil && d.IsDir() && (namedPrivate(name) || strings.EqualFold(name, ".git")):
@@ -230,12 +320,7 @@ func (s *syncRun) everyFile() (now []piece, seen []origin, err error) {
 			seen = append(seen, origin{path: name, local: true})
 			return nil
 		}
-		now = append(now, file.pieces...)
-		if p.fromPrivate(name, file.data) {
-			for _, c := range file.pieces {
-				seen = append(seen, origin{path: name, id: c.ID, local: true})
-			}
-		}
+		files = append(files, file)
 		return nil
 	})
 	for name, target := range links {
@@ -246,15 +331,32 @@ func (s *syncRun) everyFile() (now []piece, seen []origin, err error) {
 			}
 		}
 	}
-	return now, seen, err
+	return files, seen, err
+}
+
+// current 解析工作目錄與 private/ 的檔案，與 private/ 相同的複本加入 seen。
+func (s *syncRun) current(files []*diskFile, seen *[]origin) (now []piece) {
+	for _, file := range files {
+		if file.pieces == nil {
+			file.pieces = piecesOf(file.name, file.data)
+		}
+		now = append(now, file.pieces...)
+		if !namedPrivate(file.name) && s.policy.fromPrivate(file.name, file.data) {
+			for _, c := range file.pieces {
+				*seen = append(*seen, origin{path: file.name, id: c.ID, local: true})
+			}
+		}
+	}
+	return now
 }
 
 // diskFile 是讀過的檔案，大小與時間沒有改變就不重讀。
 type diskFile struct {
+	name   string
 	size   int64
 	time   time.Time
 	data   []byte
-	pieces []piece
+	pieces []piece // 由 current 解析
 }
 
 func (s *syncRun) readFile(name, full string, d fs.DirEntry) (*diskFile, error) {
@@ -265,51 +367,29 @@ func (s *syncRun) readFile(name, full string, d fs.DirEntry) (*diskFile, error) 
 	if old := s.disk[name]; old != nil && old.size == info.Size() && old.time.Equal(info.ModTime()) {
 		return old, nil
 	}
-	data, err := os.ReadFile(full)
+	data, err := readFile(full)
 	if err != nil {
 		return nil, err
 	}
 	if s.disk == nil {
 		s.disk = map[string]*diskFile{}
 	}
-	s.disk[name] = &diskFile{info.Size(), info.ModTime(), data, piecesOf(name, data)}
+	s.disk[name] = &diskFile{name: name, size: info.Size(), time: info.ModTime(), data: data}
 	return s.disk[name], nil
 }
 
-// everyRef 是 HEAD 與 Git 列出的每一個 ref 目前的全部檔案，不論名稱與種類。mark 記下每個位置有哪些內容，相同的檔案只列一次。
-func (s *syncRun) everyRef(mark func(place string, one origin)) (now []piece, err error) {
-	out, err := s.repo.line("for-each-ref", "--format=%(objecttype) %(objectname) %(refname)")
-	if err != nil {
-		return nil, err
-	}
+// stored 是 Git 中每一處現在的內容。mark 記下每個位置有哪些，相同的檔案只列一次。
+func (s *syncRun) stored(states []gitState, mark func(place string, one origin)) (now []piece, err error) {
 	read := map[string]bool{}
-	for _, ref := range append([]string{"commit " + s.repo.commit("HEAD") + " HEAD"}, strings.Split(out, "\n")...) {
-		kind, rest, _ := strings.Cut(ref, " ")
-		id, place, _ := strings.Cut(rest, " ")
+	for _, at := range states {
+		if err := s.repo.load(at.tree); err != nil {
+			return nil, err
+		}
+		place := at.place
 		if place == receivedRef { // 同步自己刪除它時，內容已在工作檔
 			place = ""
 		}
-		if kind == "tag" {
-			if id, err = s.repo.line("rev-parse", "--verify", id+"^{}"); err == nil {
-				kind, err = s.repo.line("cat-file", "-t", id)
-			}
-			if err != nil {
-				return nil, err
-			}
-		}
-		if id == "" {
-			continue
-		}
-		tree := gitTree{"": {"100644", id}} // 直接指向內容的 ref 沒有位置
-		if kind != "blob" {
-			if tree, err = s.repo.tree(id); err != nil {
-				return nil, err
-			}
-		}
-		if err := s.repo.load(tree); err != nil {
-			return nil, err
-		}
-		for name, file := range tree {
+		for name, file := range at.tree {
 			key := name + "\x00" + file.id
 			for _, c := range s.pieces(name, file) {
 				if place != "" {
@@ -325,21 +405,34 @@ func (s *syncRun) everyRef(mark func(place string, one origin)) (now []piece, er
 	return now, nil
 }
 
-// pastPieces 是本機 Git 全部歷史中的每一段，相同檔案中沒有改過的段落只列一次。分支沒有移動時沿用上次的結果。
-// 為了不重複解析，每個版本先依標題切開再解析，程式碼區塊中的標題也會切開，只會多列。
-func (s *syncRun) pastPieces() ([]piece, error) {
-	refs, err := s.repo.line("for-each-ref", "--format=%(objectname)")
+// everyVersion 是本機 Git 全部歷史中每個檔案的每個版本，內容尚未載入。提交沒有增減時沿用上次的結果。
+func (s *syncRun) everyVersion(states []gitState) ([]introducedFile, error) {
+	commits := []string{"--all"}
+	for _, at := range states {
+		if at.commit != "" {
+			commits = append(commits, at.commit)
+		}
+	}
+	slices.Sort(commits)
+	commits = slices.Compact(commits)
+	if slices.Equal(commits, s.versionsOf) {
+		return s.versions, nil
+	}
+	files, err := s.repo.introduced(commits, "")
 	if err != nil {
 		return nil, err
 	}
-	if refs += " " + s.repo.commit("HEAD"); refs == s.pastRefs {
+	s.versions = slices.DeleteFunc(files, func(f introducedFile) bool { return !f.regular() })
+	s.versionsOf, s.past = commits, nil
+	return s.versions, nil
+}
+
+// pastPieces 是每個版本中的每一段，相同檔案中沒有改過的段落只列一次。
+// 為了不重複解析，每個版本先依標題切開再解析，程式碼區塊中的標題也會切開，只會多列。
+func (s *syncRun) pastPieces(files []introducedFile) ([]piece, error) {
+	if s.past != nil {
 		return s.past, nil
 	}
-	files, err := s.repo.introduced([]string{"--all"}, "")
-	if err != nil {
-		return nil, err
-	}
-	files = slices.DeleteFunc(files, func(f introducedFile) bool { return !f.regular() })
 	all := gitTree{}
 	for _, file := range files {
 		all[file.id] = file.gitFile
@@ -347,7 +440,6 @@ func (s *syncRun) pastPieces() ([]piece, error) {
 	if err := s.repo.load(all); err != nil {
 		return nil, err
 	}
-	s.past, s.pastRefs = nil, refs
 	known := map[[2]string]bool{}
 	for _, file := range files {
 		parts := []string{string(s.repo.contents[file.id])}

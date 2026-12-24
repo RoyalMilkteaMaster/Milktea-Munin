@@ -116,7 +116,7 @@ const (
 
 // ReadSyncState 讀取最近一次同步的結果，從未同步時為零值。
 func ReadSyncState(runtimeRoot string) (s SyncState, err error) {
-	data, err := os.ReadFile(filepath.Join(runtimeRoot, syncStateFile))
+	data, err := readFile(filepath.Join(runtimeRoot, syncStateFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		return s, nil
 	}
@@ -129,21 +129,22 @@ func ReadSyncState(runtimeRoot string) (s SyncState, err error) {
 // syncRun 是一次同步的執行狀態。
 type syncRun struct {
 	SyncRequest
-	dataRoot string
-	repo     *repository
-	policy   *syncPolicy
-	result   *SyncResult
-	copies   int
-	withheld map[string]*heldReason // 沒有寫進這台電腦的變更
-	unsent   bool                   // 本機有遠端沒有的提交
-	local    bool                   // 已設為純本機
-	retried  bool                   // 剛才無法連線，這次沒有再試
-	address  string                 // 這次使用的遠端位址，連線以前為空字串
-	parsed   map[string][]piece     // 見 pieces
-	past     []piece                // 見 pastPieces
-	pastRefs string
-	disk     map[string]*diskFile
-	gone     bool // 尚未送出的歷史有內容引用已經找不到的來源
+	dataRoot   string
+	repo       *repository
+	policy     *syncPolicy
+	result     *SyncResult
+	copies     int
+	withheld   map[string]*heldReason // 沒有寫進這台電腦的變更
+	unsent     bool                   // 本機有遠端沒有的提交
+	local      bool                   // 已設為純本機
+	retried    bool                   // 剛才無法連線，這次沒有再試
+	address    string                 // 這次使用的遠端位址，連線以前為空字串
+	parsed     map[string][]piece     // 見 pieces
+	past       []piece                // 見 pastPieces
+	versions   []introducedFile       // 見 everyVersion
+	versionsOf []string
+	disk       map[string]*diskFile
+	gone       bool // 尚未送出的歷史有內容引用已經找不到的來源
 }
 
 const remoteMeaning = "接入同一遠端的設備會取得全部已同步內容與歷史，已送出的內容無法收回。"
@@ -199,6 +200,9 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (*SyncResult, error) {
 	}
 	if s.gone || slices.ContainsFunc(s.result.Held, func(h Held) bool { return h.gone }) {
 		s.note("有內容的來源已不在這台電腦，但先前確認過受到限制，因此仍不同步。這些來源列在本機狀態目錄的 " + limitsFile + "，標有 gone，可用來找出引用它們的條目。下一步：請使用者確認內容可以離開這台電腦後，直接開啟檔案，把來源改為可以同步的依據，再執行 munin memory-sync；不能離開時，移到 private/ 或標上所屬專案的範圍")
+		if s.policy != nil && s.policy.lost {
+			s.note(limitsFile + " 缺少部分來源的紀錄，無法得知它們原本的限制，因此視為受限")
+		}
 	}
 	var question *NeedsConfirmation
 	if errors.As(err, &question) {
@@ -384,7 +388,7 @@ func claimExecutor(dir, device string, takeOver bool) (mine bool, err error) {
 		_, err = file.WriteString(device + "\n")
 		return true, errors.Join(err, file.Close())
 	}
-	current, err := os.ReadFile(name)
+	current, err := readFile(name)
 	return err == nil && strings.TrimSpace(string(current)) == device, err
 }
 
@@ -1279,7 +1283,7 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 }
 
 func readOptional(full string) ([]byte, error) {
-	data, err := os.ReadFile(full)
+	data, err := readFile(full)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
