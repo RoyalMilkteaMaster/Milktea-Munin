@@ -53,7 +53,7 @@ func (w *writer) hold() (release func(), err error) {
 		err = &Restricted{"接入的記憶庫已改變，請重新執行"}
 	}
 	if err == nil {
-		w.entries, w.broken, err = loadEntries(w.dataRoot)
+		err = w.load()
 	}
 	if err != nil {
 		release()
@@ -70,29 +70,31 @@ func (w *writer) has(id string) bool {
 	return slices.ContainsFunc(w.entries, func(e StoredEntry) bool { return e.ID == id })
 }
 
-// visibleByID 是 byID，但錯誤訊息不含這個對話不能讀取的條目與檔案。
+// visibleByID 是 byID，但拒絕這個對話不能讀取的條目。
 func (w *writer) visibleByID(id string) (*StoredEntry, error) {
 	for _, e := range w.entries {
-		if e.ID == id && !w.canRead(e) {
+		if e.ID == id && !(w.canRead(e) && w.canHandle(e)) {
 			return nil, &Restricted{"內容所屬範圍的授權不允許這項操作"}
 		}
 	}
-	visible := *w
-	visible.broken = slices.DeleteFunc(slices.Clone(w.broken), func(path string) bool {
-		return !w.canRead(StoredEntry{locate(filepath.ToSlash(path)), path})
-	})
-	if len(visible.broken) < len(w.broken) {
-		visible.broken = append(visible.broken, "因授權限制不能顯示的檔案")
+	// 封存的內容也能恢復、遺忘與徹底刪除，因此封存位置的起始標記之後也可能有這一筆。
+	if files := w.maskedAnywhere(func(StoredEntry) bool { return !w.has(id) }); len(files) > 0 {
+		return nil, fmt.Errorf("找不到指定的識別，它可能在標記之後。%w", maskedError(w.known(files)))
 	}
-	return visible.byID(id)
+	return w.byID(id)
 }
 
-// named 是錯誤訊息中其他條目的名稱，不能讀取時不含識別與位置。
+// canHandle 在設有隔離對象時排除範圍無法辨識的內容，它可能是寫錯的隔離對象，與 SetChatScope 相同。
+func (w *writer) canHandle(e StoredEntry) bool {
+	return !w.access.settings.isolates() || !unrecognized(e.Scope) && !slices.ContainsFunc(e.Scope, w.access.settings.names)
+}
+
+// named 是訊息中其他條目的名稱，不能說出時不含識別與位置。
 func (w *writer) named(e StoredEntry) string {
-	if !w.canRead(e) {
+	if !w.access.offers(e) {
 		return "因授權限制不能顯示的一筆"
 	}
-	return e.ID + "（" + e.Path + "）"
+	return w.access.settings.id(e.ID) + "（" + w.access.settings.known(e.Path) + "）"
 }
 
 // inProject 在沒有指明專案時由工作目錄辨識，與讀取相同。
@@ -127,12 +129,14 @@ func (r LifecycleRequest) checkRed(e Entry) error {
 }
 
 // Archive 把有效條目移到 archive/，退出日常讀取，仍可主動查找。
-func Archive(r LifecycleRequest) (*WriteResult, error) {
+func Archive(r LifecycleRequest) (result *WriteResult, err error) {
+	defer conceal(r.RuntimeRoot, &err)
 	w, unlock, err := r.open()
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+	defer func() { w.show(result) }()
 	return w.archive(r)
 }
 
@@ -173,12 +177,14 @@ func (w *writer) archive(r LifecycleRequest) (*WriteResult, error) {
 }
 
 // Unarchive 讓封存的條目恢復使用，放回原本的位置。
-func Unarchive(r LifecycleRequest) (*WriteResult, error) {
+func Unarchive(r LifecycleRequest) (result *WriteResult, err error) {
+	defer conceal(r.RuntimeRoot, &err)
 	w, unlock, err := r.open()
 	if err != nil {
 		return nil, err
 	}
 	defer unlock()
+	defer func() { w.show(result) }()
 	e, err := w.target(r)
 	switch {
 	case err != nil:
@@ -211,13 +217,13 @@ func Unarchive(r LifecycleRequest) (*WriteResult, error) {
 // checkTopic 避免恢復的內容與之後保存的同主題內容同時有效。
 func (w *writer) checkTopic(next Entry, path string) error {
 	if other := w.find(next, path, w.isPrivate(path), sameTopic); other != nil {
-		return sameTopicError(*other)
+		return w.sameTopicError(*other)
 	}
 	return nil
 }
 
-func sameTopicError(other StoredEntry) error {
-	return InvalidInput("同主題已有使用中的內容，未變更：" + other.ID + "（" + other.Path + "）。請由使用者決定保留哪一筆，先封存或遺忘另一筆")
+func (w *writer) sameTopicError(other StoredEntry) error {
+	return InvalidInput("同主題已有使用中的內容，未變更：" + w.named(other) + "。請由使用者決定保留哪一筆，先封存或遺忘另一筆")
 }
 
 func toArchive(path string) string {

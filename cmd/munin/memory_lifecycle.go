@@ -138,7 +138,7 @@ func printDailies(w io.Writer, heading string, dailies []memory.StoredEntry) {
 	for _, e := range dailies {
 		fmt.Fprintf(w, "  - %s（%s，識別 %s）\n", shownTitle(e), visible(e.Path, false), visible(e.ID, false))
 		for line := range strings.SplitSeq(e.Body, "\n") {
-			if e.Withheld() != "" {
+			if e.Barred() != "" {
 				line = memory.Hidden
 			}
 			fmt.Fprintf(w, "      %s\n", visible(line, false))
@@ -174,7 +174,7 @@ func shownTitle(e memory.StoredEntry) string {
 	if e.Kind == "history" {
 		return "歷史索引，標題取自對話，未顯示"
 	}
-	if e.Withheld() != "" {
+	if e.Barred() != "" {
 		return memory.Hidden
 	}
 	return visible(e.Title, false)

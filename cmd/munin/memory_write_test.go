@@ -59,7 +59,7 @@ func only(t *testing.T, entries []memory.Entry) memory.Entry {
 func TestCorrectionKeepsIdentityAndReplacesTheValue(t *testing.T) {
 	library := newMemory(t)
 	out := remember(t, exitOK, preference("回覆語言", "使用繁體中文回覆。")...)
-	wantContains(t, out, "本機：已保存（PREFERENCES.md）", "遠端：未設定遠端，未跨設備同步", "已保存，可回覆使用者")
+	wantContains(t, out, "本機：已保存（PREFERENCES.md）", "遠端：未設定遠端，未跨設備同步", "通知：回覆使用者「已記在共同記憶庫」")
 	first := only(t, stored(t, library, "active"))
 	if first.Kind != "preference" || !slices.Equal(first.Scope, []string{"global"}) || !slices.Equal(first.Sources, []string{"user:2026-01-05"}) {
 		t.Errorf("條目欄位不符：%+v", first)
@@ -111,7 +111,7 @@ func TestBasisDecidesWhatIsSavedByDefault(t *testing.T) {
 	wantSame(t, before, snapshot(t, library))
 
 	out = remember(t, exitOK, append(fields, "--basis", "confirmed")...)
-	wantContains(t, out, "本機：已保存", "例行保存，不需另行通知")
+	wantContains(t, out, "本機：已保存", "通知：例行保存，不需告知使用者")
 	out = remember(t, exitOK, "--basis", "handoff", "--kind", "daily", "--scope", "domain:docs", "--title", "文件整理", "--body", "已完成目錄，下一步補範例。")
 	wantContains(t, out, filepath.Join("daily", "2026-01-05.md"))
 	entries := stored(t, library, "active")
@@ -929,7 +929,15 @@ func TestNoFlagReleasesExplicitCredentials(t *testing.T) {
 		now := only(t, stored(t, library, "active"))
 		reject(correct(old.Version(), "--title", "控制回覆 tokens")...)
 		reject(correct(now.Version(), "--title", "控制回覆 tokens")...)
-		// 訊息提供的做法可行：以新內容取代含憑證的欄位。
+		// 訊息提供的做法可行：以新內容取代含憑證的欄位。PEM 的範圍到檔案結尾，只能由使用者開啟檔案移除整段。
+		pem := strings.HasPrefix(secret, "-----BEGIN")
+		if pem {
+			before := snapshot(t, library)
+			wantContains(t, remember(t, exitFailed, correct(now.Version(), "--body", "新值甲")[1:]...), "移除整個 PEM 區塊")
+			wantSame(t, before, snapshot(t, library))
+			replaceBody(t, library, "PREFERENCES.md", secret, "原值甲")
+			now = only(t, stored(t, library, "active"))
+		}
 		remember(t, exitOK, correct(now.Version(), "--body", "新值甲")[1:]...)
 
 		// 候選被手動改成憑證。
@@ -942,6 +950,11 @@ func TestNoFlagReleasesExplicitCredentials(t *testing.T) {
 		wantContains(t, out, "未顯示", "任何參數都不能放行")
 		if strings.Contains(out, secret) {
 			t.Errorf("候選中的憑證出現在輸出：\n%s", out)
+		}
+		if pem {
+			munin(t, exitFailed, "memory-pending", "--id", p.ID, "--seen", p.Version(), "--discard")
+			replaceBody(t, library, "PREFERENCES.md", secret, "候選丙")
+			p = only(t, stored(t, library, "pending"))
 		}
 		munin(t, exitOK, "memory-pending", "--id", p.ID, "--seen", p.Version(), "--discard")
 	}

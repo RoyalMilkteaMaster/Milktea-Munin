@@ -51,7 +51,7 @@ func EstimateTokens(text string) int {
 	return total
 }
 
-// titlesShown 是沒有供應正文時最多列出的標題數。
+// titlesShown 是沒有供應正文時最多列出的標題數。初載的常駐內容不受此限，見 titles。
 const titlesShown = 5
 
 // String 是送入對話的完整文字，額度以它計算。
@@ -76,7 +76,7 @@ func (r *ReadResult) header() string {
 	for _, gap := range r.Gaps {
 		b.WriteString("- 缺口：" + gap + "\n")
 	}
-	if len(r.Items) == 0 && r.known == 0 && r.left == 0 {
+	if len(r.Items) == 0 && r.known == 0 && r.left == 0 && len(r.titles.shown) == 0 {
 		found, applies := "沒有找到", "沒有"
 		if len(r.Gaps) > 0 { // 缺口內可能就有適用的內容，不能說成沒有
 			found, applies = "除上列缺口外，沒有找到其他", "除上列缺口外，沒有其他"
@@ -84,6 +84,8 @@ func (r *ReadResult) header() string {
 		switch {
 		case r.cramped:
 			b.WriteString("額度不足，這次無法顯示內容。先處理列出的缺口，再以相同命令續讀。\n")
+		case r.titles.version != "" && r.stage == Lookup:
+			b.WriteString("沒有可續讀的標題：可能已讀完，或記憶、專案、平台等參數與先前不同。需要時重新執行 munin memory-read。\n")
 		case r.continued:
 			b.WriteString("沒有可續讀的內容：可能已讀完、已改變，或專案、平台等參數與先前不同。請以關鍵詞重新查找。\n")
 		case r.stage == Lookup:
@@ -102,14 +104,14 @@ func (r *ReadResult) notes() string {
 	var notes []string
 	if n := r.left; n > 0 {
 		var titles []string
-		for _, f := range r.first[:min(titlesShown, len(r.first))] {
-			titles = append(titles, cmp.Or(f.Title, f.Path))
+		for _, f := range r.first {
+			titles = append(titles, f.name())
 		}
 		list := strings.Join(titles, "、")
-		if r.stage == Background && r.first[0].Kind == "rule" { // 規則排在最前
-			notes = append(notes, plural(n, "未載入，其中含共同規則，高風險操作前先以 munin memory-search 補讀："+list))
-		} else if r.stage == Background {
-			notes = append(notes, plural(n, "未載入，需要時以 munin memory-search 查找："+list))
+		if r.stage == Background {
+			notes = append(notes, r.unloaded(list))
+		} else if len(r.Items) == 0 { // 沒有列出任何版本，無法用 --known 續讀
+			notes = append(notes, plural(n, "未顯示，額度放不下任何一筆。請改用較精確的關鍵詞，或以相同命令加上較大的 --budget 重讀："+list))
 		} else if r.stage == BeforeAction {
 			notes = append(notes, plural(n, "未顯示，操作前以相同命令加上 --known <版本> 續讀完："+list))
 		} else {
@@ -122,8 +124,15 @@ func (r *ReadResult) notes() string {
 	if r.partial > 0 {
 		notes = append(notes, plural(r.partial, "只符合部分關鍵詞，未顯示"))
 	}
-	if r.hidden > 0 {
-		notes = append(notes, plural(r.hidden, "在封存、待確認或歷史索引中相符，需要追溯時加上 --deep"))
+	if n := r.hidden + r.barred; n > 0 {
+		how := "相符"
+		if r.barred > 0 {
+			how = "相符或不能提供"
+		}
+		notes = append(notes, plural(n, "在封存、待確認或歷史索引中"+how+"，需要追溯時加上 --deep"))
+	}
+	if len(r.titles.shown) > 0 {
+		notes = append(notes, r.titles.String())
 	}
 	if len(notes) == 0 {
 		return ""
@@ -138,7 +147,7 @@ func (r *ReadResult) describe(f Found) string {
 	if level := levelNamesZH[f.Level]; level != "" {
 		b.WriteString("[" + level + "] ")
 	}
-	b.WriteString(cmp.Or(f.Title, f.Path) + "\n")
+	b.WriteString(f.name() + "\n")
 	if f.Body != "" {
 		b.WriteString(f.Body + "\n")
 	}
@@ -167,7 +176,7 @@ func (r *ReadResult) describe(f Found) string {
 	}
 
 	var scope, sources []string
-	for _, tag := range f.Scope {
+	for _, tag := range f.scope {
 		switch kind, id := splitTag(tag); {
 		case kind == "global":
 			scope = append(scope, "全域")
@@ -187,7 +196,7 @@ func (r *ReadResult) describe(f Found) string {
 	}
 	field := func(label, value string) { b.WriteString("；" + label + " " + cmp.Or(value, "未記錄")) }
 	b.WriteString("（範圍 " + cmp.Or(strings.Join(scope, "、"), "全域"))
-	if f.ID == "" {
+	if f.id == "" {
 		b.WriteString("；手寫，未標示來源")
 	} else {
 		field("來源", strings.Join(sources, "、"))
@@ -198,7 +207,7 @@ func (r *ReadResult) describe(f Found) string {
 	if f.superseded {
 		b.WriteString("；同主題以本機限定的內容優先")
 	}
-	if f.ID != "" && (f.Kind == "lesson" || f.Level != "") {
+	if f.id != "" && (f.Kind == "lesson" || f.Level != "") {
 		field("原因", f.Reason)
 		field("時間", f.Time)
 		field("例外", cmp.Or(strings.Join(f.Exceptions, "、"), "無"))
@@ -208,9 +217,9 @@ func (r *ReadResult) describe(f Found) string {
 	}
 	version := f.Version()
 	if r.stage == Lookup { // 寫入須附識別與完整版本
-		field("檔案", f.Path)
-		if f.ID != "" {
-			field("識別", f.ID)
+		field("檔案", f.place)
+		if f.id != "" {
+			field("識別", f.id)
 		}
 	} else {
 		version = version[:8]
@@ -270,7 +279,7 @@ func (f Found) excerpt(q ReadRequest, terms []string, fits func(Found) bool) (Fo
 
 // isDefaultIndex 表示索引仍是空白範本，沒有值得載入的內容。
 func (f Found) isDefaultIndex() bool {
-	if f.Kind != "index" || f.ID != "" {
+	if f.Kind != "index" || f.id != "" || f.barred != "" {
 		return false
 	}
 	data, _ := fs.ReadFile(templates.AgentsMemory, "agents-memory/MEMORY.md")

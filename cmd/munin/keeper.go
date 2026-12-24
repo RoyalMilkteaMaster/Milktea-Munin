@@ -165,6 +165,9 @@ func printKeeperStatus(w io.Writer, s *keeper.Status) {
 		if t.Decisions > 0 {
 			result += fmt.Sprintf("（%d 項）", t.Decisions)
 		}
+		if t.Unfinished > 0 {
+			result += fmt.Sprintf("（未完成安全核對 %d 項）", t.Unfinished)
+		}
 		if t.Error != "" {
 			result += "（" + t.Error + "）"
 		}

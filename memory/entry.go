@@ -6,11 +6,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode"
@@ -25,6 +25,119 @@ const (
 	commentEnd   = " -->"
 	blank        = " \t\r\n"
 )
+
+// 沒有解析成有效條目的文字，不能只憑位置當成全域的手寫內容，界線見 docs/memory-format.md。比對前一律先經過 foldComment。
+// 專案的正式識別是隨機產生的，出現就足以判斷，不需要任何結構。帳號、環境、AI 與領域沒有這種識別，
+// 一般 JSON 也有 scope、id 或以 project: 開頭的文字，因此須有條目的正式識別，或多個條目欄位一起出現。
+var (
+	// 尋找正式識別時，只有英數字與必要的冒號、橫線有意義，其他字元不論種類都略過，等於先刪除再比對。
+	skip   = between(`[^a-z0-9]`)
+	gap    = between(`[^\pL\pN]`)
+	inWord = between(`\\`)
+	start  = `(?:^|[^\pL\pN]|` + control + `)`
+	hex16  = `([0-9a-f](?:` + skip + `[0-9a-f]){15})`
+	dash   = `[\p{Pd}−]`
+	fields = spell(inWord, `(id)`, `(kind)`, `(scope)`, `(sources)`, `(status)`)
+
+	identity   = regexp.MustCompile(spell(skip, "project") + skip + `:` + skip + `p` + skip + dash + skip + hex16)
+	ownID      = regexp.MustCompile(`(?:^|[^a-z0-9]|` + control + `)m` + skip + dash + skip + hex16)
+	formalID   = regexp.MustCompile(`^m-[0-9a-f]{16}$`)
+	anyProject = regexp.MustCompile(`p` + skip + dash + skip + hex16)
+	// 識別的 16 位都是數字時可能是日期或編號。隨機識別也可能如此，因此只用於提示。
+	dated         = regexp.MustCompile(`(?:^|[^a-z0-9]|` + control + `)[mp]` + skip + dash + skip + `[0-9](?:` + skip + `[0-9]){15}`)
+	markedComment = regexp.MustCompile(`<` + between(`[^\pL\pN<]`) + `[!\-–—]` + between(`[^\pL\pN<]`) + spell(inWord, "munin") + gap + `(?:\{|["'“”„‟‘’]` + fields + `["'“”„‟‘’]` + gap + `:)`)
+	bareComment   = regexp.MustCompile(spell(inWord, "munin") + gap + `\{`)
+	ownKind       = regexp.MustCompile(start + spell(inWord, "kind") + gap + `:` + gap + spell(inWord, "profile", "preference", "rule", "decision", "lesson", "overview", "daily", "history") + `(?:$|[^\pL\pN])`)
+	entryField    = regexp.MustCompile(start + fields + gap + `:`)
+	// 冒號與逗號隔開 JSON 的不同字串，不能略過，否則 {"a":{"i":1}} 會當成 ai 的範圍。
+	anyScope   = regexp.MustCompile(`[\["'“”„‟‘’]` + gap + spell(between(`[^a-z0-9:,]`), "project", "account", "environment", "ai", "domain") + gap + `:`)
+	jsonEscape = regexp.MustCompile(`\\\\|(?:\\u[0-9a-f]{4})+|\\[/"]`)
+	notHex     = regexp.MustCompile(`[^0-9a-f]`)
+)
+
+// control 是 JSON 的短跳脫。它可能是控制字元，也可能是反斜線接著原本的字母，因此 foldComment 不解開。
+const control = `\\[bfnrt]`
+
+// between 是可以略過的內容：class 中的字元與短跳脫。
+func between(class string) string { return `(?:` + class + `|` + control + `)*` }
+
+// spell 比對任一個詞在 JSON 與文字中的所有寫法：每兩個字母之間可以有 ignored。
+// ignored 含反斜線時，每個短跳脫各自嘗試兩種解讀，等於逐一列出 2 的 n 次方種結果再比對。
+// 專案、範圍、欄位與種類的名稱都由此產生，不要另外直接寫出名稱。
+// 詞的前後可加括號成為一組，供呼叫端分辨是哪一個。
+func spell(ignored string, words ...string) string {
+	for i, word := range words {
+		words[i] = strings.Join(strings.Split(word, ""), ignored)
+	}
+	return `(?:` + strings.Join(words, "|") + `)`
+}
+
+const datedHint = "。若其中的 m- 或 p- 後面是日期或編號，連續的數字合計達 16 位會被當成識別，請移除 m 或 p 後面的橫線"
+
+// hasEntryComment 表示經過 foldComment 的文字含條目註解。寫壞的註解通常只壞一兩處，其餘部分仍足以辨識。
+func hasEntryComment(text string) bool {
+	if !strings.ContainsAny(text, ":{") {
+		return false
+	}
+	if markedComment.MatchString(text) {
+		return true
+	}
+	found := map[int]bool{}
+	for _, m := range entryField.FindAllStringSubmatch(text, -1) {
+		found[slices.IndexFunc(m[1:], func(name string) bool { return name != "" })] = true
+	}
+	scoped := anyScope.MatchString(text)
+	if (len(found) >= 2 || scoped) && ownID.MatchString(text) {
+		return true
+	}
+	return len(found) >= 3 && ownKind.MatchString(text) && (scoped || bareComment.MatchString(text))
+}
+
+// namesOthers 表示經過 foldComment 的文字含有 scope 以外的正式專案識別。
+func namesOthers(text string, scope []string) bool {
+	if !strings.Contains(text, ":") {
+		return false
+	}
+	return slices.ContainsFunc(identity.FindAllStringSubmatch(text, -1), func(m []string) bool {
+		return !slices.Contains(scope, "project:p-"+notHex.ReplaceAllString(m[1], ""))
+	})
+}
+
+// misread 表示文字含條目註解，或 scope 以外的正式專案識別，寫在條目內時整筆不提供。
+func misread(text string, scope []string) bool {
+	text = foldComment(text)
+	return hasEntryComment(text) || namesOthers(text, scope)
+}
+
+// foldComment 解開 JSON 的跳脫，沿用憑證檢查的正規化，再只留下看得見的字元：文字、數字、標點與符號。
+// 空白、換行與控制字元都移除，因此判斷與文字怎麼分段無關。
+func foldComment(text string) string {
+	clean := func(text string) string {
+		return strings.Map(func(c rune) rune {
+			switch {
+			case 'A' <= c && c <= 'Z': // 其他文字的大寫不轉換，例如 U+0130 會變成 i
+				return c + 'a' - 'A'
+			case ' ' < c && c <= '~':
+				return c
+			case !unicode.In(c, unicode.L, unicode.N, unicode.P, unicode.S), unicode.Is(unicode.Other_Default_Ignorable_Code_Point, c):
+				return -1
+			}
+			return c
+		}, normalizeWidth(text))
+	}
+	text = clean(text)
+	for range 8 { // shortcut: 寫在字串中的 JSON 會重複跳脫，解到八層為止，需要更多層時再提高
+		if !strings.Contains(text, `\`) {
+			break
+		}
+		text = clean(jsonEscape.ReplaceAllStringFunc(text, func(escaped string) string {
+			var plain string
+			json.Unmarshal([]byte(`"`+escaped+`"`), &plain) // 樣式只收合法的跳脫
+			return plain
+		}))
+	}
+	return text
+}
 
 // Entry 是一筆有穩定識別的記憶條目，格式見 docs/memory-format.md。
 // Body 一律使用 LF 換行。
@@ -51,8 +164,12 @@ type Entry struct {
 	raw   string
 	added bool // 註解有 project-update 不會寫入的欄位，值為空也算
 
-	past    bool   // 位於歷史目錄，由 judge 判定
-	unclear string // judge 無法辨識的欄位
+	past     bool    // 位於歷史目錄，由 judge 判定
+	unclear  string  // judge 無法辨識的欄位
+	afterPEM bool    // 代表一個檔案中起始標記之後的內容，只有位置與範圍，見 maskedIn
+	fresh    bool    // 專案識別剛產生的概覽，記憶庫不可能已有另一份，見 guardOverviews
+	verdict  *string // 顯示用的條目不能輸出的原因，見 AccessSettings.shown。原始條目為 nil
+	shared   string  // 有多筆條目使用這個識別時，各筆的位置，由 load 填入
 }
 
 // Version 回傳讀取當時的版本，之後修改欄位不影響結果。不是由檔案讀出的條目為空字串。
@@ -65,18 +182,65 @@ func (e Entry) Version() string {
 }
 
 // Document 是一個記憶檔案。沒有改到的部分逐位元組保留。
-type Document struct{ sections []section }
+type Document struct {
+	sections []section
+	stray    bool // 已經過位置不對的 munin 註解，只在解析時使用
+}
 
 type section struct {
 	raw    string
-	entry  *Entry // nil 表示使用者手寫內容
-	broken bool   // 有 munin 註解但無法解析，視同手寫內容保留
+	entry  *Entry     // nil 表示使用者手寫內容
+	broken fault      // 不提供內容的原因，視同手寫內容保留
+	dated  bool       // broken 時，內容有看似日期或編號的識別，只供提示
+	scope  []string   // 條目的範圍，broken 時仍保留，只供填入 owners
+	hidden bool       // 第一個 PEM 起始標記之後的全部原文，只為了保留檔案而留著，不解析也不輸出
+	owners [][]string // hidden 用，標記所在與之後各筆的範圍，nil 表示由位置決定。只供核對能否告知檔案位置
 }
 
+// fault 是條目註解造成內容不能提供的原因。
+type fault int
+
+const (
+	intact       fault = iota
+	unparsed           // 註解在二級標題的下一行，但無法解析
+	misplaced          // 註解在其他位置
+	extraComment       // 條目自己的註解正確，標題或正文另有一個
+	identified         // 沒有條目註解，但含有專案的正式識別，而且不是條目自己的範圍
+	afterStray         // 沒有自己的註解，前面有位置不對的註解
+	datedCount         // 不是原因，只在 faultCount 中計算 dated 的段數
+	faultKinds
+)
+
 // ParseDocument 將檔案切成手寫內容與條目，不會失敗。
+// 檔案含 PEM 的起始標記時只解析到標記為止，之後的比對、去重與輸出都拿不到後面的內容，結果也就與它無關。
+// 標記在標題或註解時還不能確定是哪一種內容，整段都算在標記之後。
 func ParseDocument(data []byte) *Document {
-	doc := &Document{}
 	text := string(data)
+	end := findPEM(text)
+	if end < 0 {
+		return parseSections(text)
+	}
+	hidden, at := section{raw: text[end:], hidden: true}, 0
+	for _, s := range parseSections(text).sections {
+		if at += len(s.raw); at < end {
+			continue
+		}
+		hidden.owners = append(hidden.owners, s.scope)
+	}
+	doc := parseSections(text[:end])
+	last := len(doc.sections) - 1
+	raw := doc.sections[last].raw
+	lines := strings.SplitAfter(raw, "\n")
+	if _, comment := commentAfter(lines); isHeading(lines[0]) && (hasPEM(lines[0]) || strings.HasPrefix(comment, commentStart) && hasPEM(comment)) {
+		hidden.raw = raw + hidden.raw
+		doc.sections = doc.sections[:last]
+	}
+	doc.sections = append(doc.sections, hidden)
+	return doc
+}
+
+func parseSections(text string) *Document {
+	doc := &Document{}
 	bom := ""
 	if strings.HasPrefix(text, "\ufeff") {
 		bom, text = text[:3], text[3:]
@@ -103,9 +267,31 @@ func (d *Document) add(raw string) {
 	}
 	s := section{raw: raw}
 	lines := strings.SplitAfter(raw, "\n")
-	if at, comment := commentAfter(lines); isHeading(lines[0]) && strings.HasPrefix(comment, commentStart) {
-		s.entry = parseEntry(raw, lines[0], at, comment)
-		s.broken = s.entry == nil
+	at, comment := commentAfter(lines)
+	rest := raw
+	if isHeading(lines[0]) && strings.HasPrefix(comment, commentStart) {
+		around := raw[:at] + raw[at+len(comment):]
+		if s.entry = parseEntry(raw, lines[0], at, comment); s.entry != nil {
+			s.scope, rest = s.entry.Scope, around
+		} else if hasEntryComment(foldComment(comment)) {
+			s.broken, rest = unparsed, around
+		}
+	}
+	// 位置不對的註解看不出範圍屬於哪一段，之後沒有自己註解的內容也可能屬於它，都不能當成全域的手寫內容。
+	rest = foldComment(rest)
+	switch stray := hasEntryComment(rest); {
+	case stray && s.entry != nil:
+		s.broken = extraComment
+	case stray:
+		s.broken = misplaced
+	case namesOthers(rest, s.scope):
+		s.broken = identified
+	case d.stray && s.entry == nil && s.broken == intact:
+		s.broken = afterStray
+	}
+	d.stray = d.stray || s.broken == extraComment || s.broken == misplaced || s.broken == identified
+	if s.broken != intact {
+		s.entry, s.dated = nil, s.broken != afterStray && dated.MatchString(rest)
 	}
 	d.sections = append(d.sections, s)
 }
@@ -134,6 +320,7 @@ func fieldName(name string) string {
 var progressFields = []string{"id", "kind", "scope", "sources", "status", "progress_sum"}
 
 // parseEntry 解析註解，at 是它在 raw 中的位置。同一欄位出現不只一次時，讀取以最後一個為準，但改寫會遺失其他的值，由 markdown 拒絕。
+// 寫了範圍卻沒有生效時不是有效的條目，因此其他欄位的每一次出現都要檢查。
 func parseEntry(raw, heading string, at int, comment string) *Entry {
 	content, closed := strings.CutSuffix(comment[len(commentStart):], commentEnd)
 	if !closed || !json.Valid([]byte(content)) {
@@ -141,7 +328,7 @@ func parseEntry(raw, heading string, at int, comment string) *Entry {
 	}
 	e := &Entry{raw: raw, Title: strings.TrimSpace(heading[2:]), extra: map[string]json.RawMessage{}}
 	e.heading, _ = splitEnd(heading)
-	known, seen := map[string]json.RawMessage{}, map[string]bool{}
+	known, seen, custom := map[string]json.RawMessage{}, map[string]bool{}, []string{}
 	for _, field := range jsonItems(content, 0) {
 		if seen[field.name] {
 			e.twice = append(e.twice, field.name)
@@ -152,9 +339,16 @@ func parseEntry(raw, heading string, at int, comment string) *Entry {
 			known[field.name] = value
 		} else {
 			e.extra[field.name] = value
+			custom = append(custom, foldComment(field.name+":"+string(value)))
 		}
 	}
-	if data, err := json.Marshal(known); err != nil || json.Unmarshal(data, e) != nil || e.ID == "" {
+	if data, err := json.Marshal(known); err != nil || json.Unmarshal(data, e) != nil || e.ID == "" || slices.Contains(e.twice, "scope") {
+		return nil
+	}
+	if len(e.Scope) == 0 && (slices.ContainsFunc(custom, anyScope.MatchString) || namesOthers(foldComment(content), nil)) {
+		return nil
+	}
+	if slices.ContainsFunc(custom, func(field string) bool { return namesOthers(field, e.Scope) }) {
 		return nil
 	}
 	e.Body = trimBody(textLines(raw[at+len(comment):]))
@@ -246,7 +440,26 @@ func ending(raw string) string {
 	return rest[at:]
 }
 
-// Entries 依檔案順序回傳所有條目的副本。
+// masked 是起始標記之後的內容，檔案沒有標記時為 nil。
+func (d *Document) masked() *section {
+	if i := slices.IndexFunc(d.sections, func(s section) bool { return s.hidden }); i >= 0 {
+		return &d.sections[i]
+	}
+	return nil
+}
+
+// protected 是含起始標記的段落到檔案結尾的原文，沒有標記時為空字串。
+func (d *Document) protected() string {
+	var out strings.Builder
+	for _, s := range d.sections {
+		if s.hidden || out.Len() > 0 || hasPEM(s.raw) {
+			out.WriteString(s.raw)
+		}
+	}
+	return out.String()
+}
+
+// Entries 依檔案順序回傳所有條目的副本，不含起始標記之後的內容。
 func (d *Document) Entries() []Entry {
 	var entries []Entry
 	for _, s := range d.sections {
@@ -257,9 +470,9 @@ func (d *Document) Entries() []Entry {
 	return entries
 }
 
-// Broken 表示檔案含有無法解析的 munin 註解。
+// Broken 表示檔案含有無法解析或位置不對的 munin 註解。
 func (d *Document) Broken() bool {
-	return slices.ContainsFunc(d.sections, func(s section) bool { return s.broken })
+	return slices.ContainsFunc(d.sections, func(s section) bool { return s.broken != intact })
 }
 
 func (d *Document) Bytes() []byte {
@@ -280,14 +493,18 @@ func (d *Document) Put(e Entry) error {
 	for i, s := range d.sections {
 		if s.entry != nil && s.entry.ID == e.ID {
 			if at >= 0 {
-				return fmt.Errorf("檔案內有多筆條目使用識別 %s，未變更", e.ID)
+				id := "識別 " + e.ID
+				if anyProject.MatchString(foldComment(e.ID)) { // 這裡沒有授權設定可以核對，看起來像專案識別就不說出來
+					id = "相同的識別"
+				}
+				return errors.New("檔案內有多筆條目使用" + id + "，未變更")
 			}
 			at = i
 		}
 	}
-	whole := string(d.Bytes())
+	whole, protected := string(d.Bytes()), d.protected()
 	newline := "\n"
-	if strings.Contains(whole, "\r\n") {
+	if slices.ContainsFunc(d.sections, func(s section) bool { return !s.hidden && strings.Contains(s.raw, "\r\n") }) {
 		newline = "\r\n"
 	}
 	text = strings.ReplaceAll(text, "\n", newline)
@@ -295,7 +512,7 @@ func (d *Document) Put(e Entry) error {
 		raw := d.sections[at].raw
 		d.sections[at] = ParseDocument([]byte(text + ending(raw))).sections[0]
 	} else {
-		gap, err := blankLine(whole, newline)
+		gap, err := paragraphGap(whole, newline)
 		if err != nil {
 			return err
 		}
@@ -305,17 +522,21 @@ func (d *Document) Put(e Entry) error {
 		at = len(d.sections)
 		d.sections = append(d.sections, ParseDocument([]byte(text + newline)).sections[0])
 	}
+	if ParseDocument(d.Bytes()).protected() != protected { // 改到起始標記的段落，或接在它之後而讀不到，由 prepareEdits 說明並拒絕
+		return nil
+	}
 	// 以最後的檔案文字重新解析，這一筆須與預期相同，其他部分不受影響。
 	check := ParseDocument(d.Bytes()).sections
 	if !slices.EqualFunc(check, d.sections, func(a, b section) bool { return a.raw == b.raw }) || check[at].entry == nil ||
 		check[at].entry.Title != e.Title || check[at].entry.Body != trimBody(strings.Split(e.Body, "\n")) || check[at].entry.meta() != e.meta() {
 		return InvalidInput("寫入後的內容會與預期不同，未變更")
 	}
+	d.sections[at].entry.fresh = e.fresh
 	return nil
 }
 
-// blankLine 是在 text 之後另起一段需要的換行。最後一行以單獨的 CR 結尾時，加上換行會改變那一行。
-func blankLine(text, newline string) (gap string, err error) {
+// paragraphGap 是在 text 之後另起一段需要的換行。最後一行以單獨的 CR 結尾時，加上換行會改變那一行。
+func paragraphGap(text, newline string) (gap string, err error) {
 	if strings.HasSuffix(text, "\r") {
 		return "", InvalidInput("檔案最後一行以單獨的 CR 結尾，加入內容會改變那一行，未變更。請先在檔案結尾加上換行")
 	}
@@ -333,8 +554,15 @@ func (d *Document) Remove(id string) {
 // markdown 產生條目文字，並確認重新讀取後仍是同一筆且不影響後面的內容。
 // 所有條目寫入都經過這裡，因此在此拒絕明確的憑證，寫入功能不需各自檢查。待確認的情況由各命令詢問。
 func (e Entry) markdown() (string, error) {
-	if len(e.twice) > 0 {
-		return "", InvalidInput(fmt.Sprintf("條目 %s 的註解有不只一個 %.40q 欄位（已知欄位不分大小寫），改寫會遺失其中的值。請使用者開啟檔案，只保留要使用的一個", e.ID, e.twice[0]))
+	if len(e.twice) > 0 { // 自訂欄名與不是正式識別的 id 都是檔案的內容，可能含隔離專案的識別，不放進訊息，見 conceal
+		name, field := "這筆條目", "有重複的自訂欄位"
+		if formalID.MatchString(e.ID) {
+			name = "條目 " + e.ID + " "
+		}
+		if at := slices.IndexFunc(e.twice, func(name string) bool { return slices.Contains(entryFields, name) }); at >= 0 {
+			field = "有不只一個 " + e.twice[at] + " 欄位（不分大小寫）"
+		}
+		return "", InvalidInput(name + "的註解" + field + "，改寫會遺失其中的值。請使用者開啟檔案，每個欄位只保留要使用的一個")
 	}
 	meta := e.meta()
 	if len(e.extra) > 0 {
@@ -361,7 +589,11 @@ func (e Entry) markdown() (string, error) {
 	}
 	check := ParseDocument([]byte(text + "\n## 後續內容\n")).sections
 	if len(check) != 2 || check[0].entry == nil || check[0].entry.Title != e.Title || check[0].entry.heading != heading || check[0].entry.Body != body {
-		return "", errors.New("條目的標題或正文會破壞檔案結構：標題須為單行，正文不得含二級標題或未關閉的程式碼區塊，行尾不得有單獨的 CR")
+		reason := "條目的標題或正文會破壞檔案結構：標題須為單行，正文不得含二級標題、munin 註解、適用範圍以外的專案識別（project:p- 開頭）或未關閉的程式碼區塊，行尾不得有單獨的 CR。只要記錄專案識別時，請省略 project:，只寫 p- 開頭的部分"
+		if dated.MatchString(foldComment(e.Title + "\n" + body)) {
+			reason += datedHint
+		}
+		return "", errors.New(reason)
 	}
 	return text, nil
 }
@@ -389,14 +621,15 @@ func (e Entry) automatic() bool {
 		e.Level+e.Reason+e.Time+e.Replaces == ""
 }
 
-// sum 綁定識別、專案、標題與正文。只有 prepareDaily 可以用它設定 Sum，由現有內容重算會把使用者的一筆變成 Munin 的。
+// sum 綁定識別、專案、標題與正文。只有 dailyChange 可以用它設定 Sum，由現有內容重算會把使用者的一筆變成 Munin 的。
 func (e Entry) sum() string {
 	return shortHash(slices.Concat([]string{e.ID}, e.Scope, []string{e.Title, e.Body})...)
 }
 
 // SaveEntry 在記憶庫鎖內將一筆條目寫入檔案，檔案不存在時建立。path 須在已接入的記憶庫內。
 // seen 是呼叫端讀到的版本，新增條目時為空字串，與現況不符時回傳 ErrVersionChanged。
-func SaveEntry(runtimeRoot, path, seen string, e Entry) error {
+func SaveEntry(runtimeRoot, path, seen string, e Entry) (err error) {
+	defer conceal(runtimeRoot, &err)
 	_, dataRoot, err := openLibrary(runtimeRoot)
 	if err != nil {
 		return err
@@ -416,20 +649,26 @@ func lockLibrary(runtimeRoot string) (unlock func(), err error) {
 }
 
 func saveEntry(dataRoot, path, seen string, e Entry) error {
-	write, err := prepareEntry(dataRoot, path, seen, e)
+	change, err := entryChange(dataRoot, path, seen, e)
 	if err != nil {
 		return err
 	}
-	return write()
+	edits, err := prepareEdits(dataRoot, change)
+	if err != nil {
+		return err
+	}
+	return writeFiles(edits, nil)
 }
 
-// prepareEntry 執行 saveEntry 的全部檢查，通過才回傳寫入動作。
-// 需要寫入多個檔案時先逐一檢查，失敗才不會只寫入一部分。
-func prepareEntry(dataRoot, path, seen string, e Entry) (write func() error, err error) {
-	if err := checkPlace(dataRoot, path, e); err != nil {
-		return nil, err
-	}
-	return prepareEdit(dataRoot, path, func(doc *Document) error {
+// fileChange 是對一個檔案的改寫，path 是完整路徑，檔案可以尚未建立。
+type fileChange struct {
+	path string
+	edit func(*Document) error
+}
+
+// entryChange 是 saveEntry 的改寫。位置與條目不符時為錯誤，版本在讀取檔案後核對。
+func entryChange(dataRoot, path, seen string, e Entry) (fileChange, error) {
+	return fileChange{path, func(doc *Document) error {
 		current := ""
 		for _, existing := range doc.Entries() {
 			if existing.ID == e.ID {
@@ -440,43 +679,156 @@ func prepareEntry(dataRoot, path, seen string, e Entry) (write func() error, err
 			return ErrVersionChanged
 		}
 		return doc.Put(e)
-	})
+	}}, checkPlace(dataRoot, path, e)
 }
 
-// editDocument 重新讀取並改寫一個檔案，須持有記憶庫鎖。內容相同時不寫入。
-func editDocument(dataRoot, path string, edit func(*Document) error) error {
-	write, err := prepareEdit(dataRoot, path, edit)
-	if err != nil {
-		return err
-	}
-	return write()
+// fileEdit 是一個檔案已通過全部檢查、尚未寫入的改寫。
+type fileEdit struct {
+	path, real string // real 是解開連結後的位置，寫入這裡才會保留使用者設定的符號連結
+	before     []byte
+	after      *Document
+	exists     bool
+	remove     bool // 改寫後沒有內容，不留下空檔
 }
 
-// prepareEdit 執行 editDocument 寫入以前的步驟，通過才回傳寫入動作。
-func prepareEdit(dataRoot, path string, edit func(*Document) error) (write func() error, err error) {
-	if err := checkPrivatePath(dataRoot, path); err != nil {
-		return nil, err
-	}
-	data, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
-	}
-	doc, err := parseText(path, data)
-	if err != nil {
-		return nil, err
-	}
-	if err := edit(doc); err != nil {
-		return nil, err
-	}
-	return func() error {
-		if string(doc.Bytes()) == string(data) {
-			return nil
+// prepareEdits 讀取並改寫檔案，執行寫入以前的全部檢查，不變更任何檔案，須持有記憶庫鎖。所有記憶檔案的寫入都經過這裡與 writeFiles。
+// 一項操作的全部改寫須一次傳入。不同名稱指向同一個檔案時依序合成一次，後者才不會蓋過前者。
+func prepareEdits(dataRoot string, changes ...fileChange) ([]*fileEdit, error) {
+	var edits []*fileEdit
+	for _, c := range changes {
+		if err := checkPrivatePath(dataRoot, c.path); err != nil {
+			return nil, err
 		}
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		real := realPath(c.path)
+		i := slices.IndexFunc(edits, func(e *fileEdit) bool { return e.real == real })
+		if i < 0 {
+			data, err := os.ReadFile(c.path)
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return nil, err
+			}
+			doc, invalid := parseText(c.path, data)
+			if invalid != nil {
+				return nil, invalid
+			}
+			i, edits = len(edits), append(edits, &fileEdit{path: c.path, real: real, before: data, after: doc, exists: err == nil})
+		}
+		if err := c.edit(edits[i].after); err != nil {
+			return nil, err
+		}
+	}
+	for _, e := range edits {
+		// 讀取不提供起始標記之後的內容，因此條目不能寫到那裡，標記也不能移除、取代或搬移，否則後面的內容會變成可以讀取。
+		if ParseDocument(e.before).protected() != ParseDocument(e.after.Bytes()).protected() {
+			return nil, maskedError(e.path)
+		}
+		file, err := fileAt(dataRoot, e.path)
+		if err != nil {
+			return nil, err
+		}
+		if err := guardOverviews(dataRoot, e.path, file, ParseDocument(e.before), e.after); err != nil {
+			return nil, err
+		}
+		// 根文件與使用者的連結所指向的檔案保留空檔。
+		e.remove = e.exists && len(e.after.Bytes()) == 0 && filepath.Dir(e.path) != filepath.Clean(dataRoot) && !file.linked(dataRoot)
+	}
+	return edits, nil
+}
+
+// ErrNotRestored 表示寫入到一半失敗，而且沒有完全還原。
+var ErrNotRestored = errors.New("已改寫的檔案未能全部還原，請使用者檢查")
+
+// writeFiles 寫入 prepareEdits 的結果。每個檔案都先在原目錄寫好暫存檔，確認能改寫才變更第一個檔案。
+// 任何一步失敗時還原檔案、內容與目錄，但不還原權限、硬連結與 ready 的結果。ready 在確認之後、變更之前執行，可以為 nil。
+func writeFiles(edits []*fileEdit, ready func() error) (err error) {
+	// 複製後才略過沒有變化的檔案，呼叫端還要用原來的清單回報結果。
+	edits = slices.DeleteFunc(slices.Clone(edits), func(e *fileEdit) bool { return string(e.after.Bytes()) == string(e.before) })
+	var undo []func() error
+	defer func() {
+		if err == nil {
+			return
+		}
+		for _, step := range slices.Backward(undo) {
+			if failed := step(); failed != nil {
+				err = errors.Join(err, ErrNotRestored, failed)
+			}
+		}
+	}()
+	temps := make([]string, len(edits))
+	for i, e := range edits {
+		dir, from := filepath.Dir(e.path), len(undo)
+		for at := dir; ; at = filepath.Dir(at) {
+			if _, err := os.Lstat(at); !errors.Is(err, fs.ErrNotExist) {
+				break
+			}
+			undo = slices.Insert(undo, from, func() error { // 上層在前，還原時才會由內而外移除
+				if err := os.Remove(at); !errors.Is(err, fs.ErrNotExist) {
+					return err
+				}
+				return nil // 還沒建立
+			})
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
-		return WriteFileAtomic(realPath(path), doc.Bytes()) // 保留使用者設定的符號連結
-	}, nil
+		if temps[i], err = writeTemp(e.real, e.after.Bytes()); err != nil {
+			return err
+		}
+		defer os.Remove(temps[i])
+	}
+	if ready != nil {
+		if err := ready(); err != nil {
+			return err
+		}
+	}
+	for i, e := range edits {
+		if err = BeforeWrite(e.real, e.remove); err == nil && e.remove {
+			err = os.Remove(e.real)
+		} else if err == nil {
+			err = os.Rename(temps[i], e.real)
+		}
+		if err != nil {
+			return err
+		}
+		undo = append(undo, func() error {
+			if !e.exists {
+				return removeFile(e.real)
+			}
+			return WriteFileAtomic(e.real, e.before)
+		})
+	}
+	return nil
+}
+
+// unwrite 還原 writeFiles 已完成的改寫，用於之後的步驟失敗時，仍須持有記憶庫鎖。
+func unwrite(edits []*fileEdit) error {
+	var back []*fileEdit
+	for _, e := range edits {
+		back = append(back, &fileEdit{path: e.path, real: e.real, before: e.after.Bytes(), after: ParseDocument(e.before), exists: !e.remove, remove: !e.exists})
+	}
+	if err := writeFiles(back, nil); err != nil {
+		return errors.Join(ErrNotRestored, err)
+	}
+	return nil
+}
+
+// maskedIn 代表檔案中起始標記之後的內容。內容不能讀取，因此只有位置。
+func maskedIn(path string) StoredEntry { return StoredEntry{Entry{afterPEM: true}, path} }
+
+// maskedError 表示寫入會用到或影響起始標記之後的內容。path 不是完整路徑時，已由呼叫端決定能說到哪一層。
+func maskedError(path string) error {
+	text := "檔案內有 PEM 的起始標記，讀取不提供標記之後的內容，未變更。" + maskedAdvice + "：" + path
+	if !filepath.IsAbs(path) {
+		return errors.New(text)
+	}
+	return &fileError{path, text}
+}
+
+// checkMasked 拒絕含起始標記的檔案。讀不到的檔案由之後的步驟回報。
+func checkMasked(path string) error {
+	if data, err := os.ReadFile(path); err == nil && hasPEM(string(data)) {
+		return maskedError(path)
+	}
+	return nil
 }
 
 // checkPrivatePath 要求 private/ 下的檔案從 private/ 起每一層都不是連結。
@@ -501,7 +853,7 @@ func checkPrivatePath(dataRoot, path string) error {
 			return err
 		}
 		if !info.IsDir() && !info.Mode().IsRegular() {
-			return fmt.Errorf("%s 是連結或特殊檔案，本機限定內容可能因此被同步，未寫入。private/ 內請使用真正的目錄與檔案", at)
+			return &fileError{at, at + " 是連結或特殊檔案，本機限定內容可能因此被同步，未寫入。private/ 內請使用真正的目錄與檔案"}
 		}
 	}
 	return nil

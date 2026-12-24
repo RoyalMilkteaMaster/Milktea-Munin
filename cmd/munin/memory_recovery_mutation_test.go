@@ -295,10 +295,10 @@ func mutants(root *jnode) (list []mutant) {
 type trial struct {
 	name  string
 	files map[string]string // 整個家目錄，不含復原紀錄
-	want  map[string]result
+	want  map[string]acted
 }
 
-type result struct {
+type acted struct {
 	code  int
 	out   string
 	files map[string]string
@@ -345,7 +345,7 @@ var whyDamaged = regexp.MustCompile(`(  - 代號 \d+-[0-9a-f]{16}（\d+ 位元�
 var rangeCode = regexp.MustCompile(`範圍代碼：(\w+)`)
 
 // act 執行一種操作，徹底刪除包含預覽與確認。輸出不含隨時間或內容計算的代碼。
-func act(t *testing.T, home, what, id string) result {
+func act(t *testing.T, home, what, id string) acted {
 	t.Helper()
 	code, out := 0, ""
 	switch what {
@@ -359,7 +359,7 @@ func act(t *testing.T, home, what, id string) result {
 			code, out = safely("memory-purge", "--id", id, "--confirm", m[1])
 		}
 	}
-	return result{code, whyDamaged.ReplaceAllString(rangeCode.ReplaceAllString(out, ""), "$1）"), snapshot(t, home)}
+	return acted{code, whyDamaged.ReplaceAllString(rangeCode.ReplaceAllString(out, ""), "$1）"), snapshot(t, home)}
 }
 
 func TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame(t *testing.T) {
@@ -495,7 +495,7 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 	}
 	doing := []string{"復原", "列出", "徹底刪除"}
 	at := snapshot(t, f.home) // 目前的檔案
-	try := func(s *trial, record, what string) (before map[string]string, got result) {
+	try := func(s *trial, record, what string) (before map[string]string, got acted) {
 		before = maps.Clone(s.files)
 		before[recordName] = record
 		put(t, f.home, at, before)
@@ -542,7 +542,7 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 	}
 	trials := []*trial{&still, &moved}
 	for _, s := range trials {
-		s.want = map[string]result{}
+		s.want = map[string]acted{}
 		for _, what := range doing {
 			if _, s.want[what] = try(s, record, what); s.want[what].code != exitOK {
 				t.Fatalf("%s時%s：%+v", s.name, what, s.want[what])
@@ -554,7 +554,7 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 		for _, what := range []string{"復原", "徹底刪除"} {
 			before := maps.Clone(s.files)
 			before[recordName] = record
-			if want := expected(before, record, id, what, s.want[what], func(string) bool { return true }); !maps.Equal(want, tidy(s.want[what].files)) {
+			if want := shouldLeave(before, record, id, what, s.want[what], func(string) bool { return true }); !maps.Equal(want, tidy(s.want[what].files)) {
 				t.Fatalf("%s時%s，測試的模型與實際不同：%s", s.name, what, firstDifference(want, tidy(s.want[what].files)))
 			}
 		}
@@ -632,7 +632,7 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 					if why != "" {
 						break
 					}
-					model := expected(before, text, id, what, want, func(raw string) bool { return reason(raw) == "" })
+					model := shouldLeave(before, text, id, what, want, func(raw string) bool { return reason(raw) == "" })
 					if why = firstDifference(model, tidy(got.files)); why != "" {
 						break
 					}
@@ -911,7 +911,7 @@ var storedChat = regexp.MustCompile(`^[a-z-]+-chat:[0-9a-f]{16}$`)
 
 // expected 依紀錄的原文，由操作前的家目錄 before 算出操作後整個家目錄應有的內容。
 // 徹底刪除時，記憶庫的部分與未變異時相同，只有紀錄由此算出。
-func expected(before map[string]string, record, id, what string, normal result, sound func(batch string) bool) map[string]string {
+func shouldLeave(before map[string]string, record, id, what string, normal acted, sound func(batch string) bool) map[string]string {
 	files := maps.Clone(before)
 	if what == "徹底刪除" {
 		files = maps.Clone(normal.files)

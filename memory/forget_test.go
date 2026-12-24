@@ -3,6 +3,7 @@ package memory
 import (
 	"encoding/json"
 	"math/rand/v2"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -12,31 +13,32 @@ import (
 func TestForgetRefusesWhatItCannotRebuild(t *testing.T) {
 	const text = "手寫\n\n## 甲\n<!-- munin {\"id\":\"m-1\",\"kind\":\"preference\",\"scope\":[\"global\"],\"sources\":[],\"status\":\"active\"} -->\n正文\n\n## 乙\n後面的內容\n"
 	for name, c := range map[string]struct {
-		change func(f *forgotten, docs map[string]*Document)
+		change func(f *forgotten, e *fileEdit)
 		ok     bool
 	}{
-		"相符":         {func(*forgotten, map[string]*Document) {}, true},
-		"移出後的檔案不同":   {func(_ *forgotten, docs map[string]*Document) { docs["a.md"] = ParseDocument([]byte("手寫\n")) }, false},
-		"位置不同":       {func(f *forgotten, _ map[string]*Document) { f.Items[0].At-- }, false},
-		"內容少一個換行":    {func(f *forgotten, _ map[string]*Document) { f.Items[0].Text = f.Items[0].Text[:len(f.Items[0].Text)-1] }, false},
-		"紀錄讀取時會視為損壞": {func(f *forgotten, _ map[string]*Document) { f.ID = "m-2" }, false},
+		"相符":         {func(*forgotten, *fileEdit) {}, true},
+		"移出後的檔案不同":   {func(_ *forgotten, e *fileEdit) { e.after = ParseDocument([]byte("手寫\n")) }, false},
+		"位置不同":       {func(f *forgotten, _ *fileEdit) { f.Items[0].At-- }, false},
+		"內容少一個換行":    {func(f *forgotten, _ *fileEdit) { f.Items[0].Text = f.Items[0].Text[:len(f.Items[0].Text)-1] }, false},
+		"紀錄讀取時會視為損壞": {func(f *forgotten, _ *fileEdit) { f.ID = "m-2" }, false},
 	} {
 		doc := ParseDocument([]byte(text))
 		item, err := takeOut(StoredEntry{doc.Entries()[0], "a.md"}, doc)
 		if err != nil {
 			t.Fatal(err)
 		}
-		f, docs := forgotten{ID: "m-1", At: time.Unix(0, 0).UTC(), Items: []setAside{item}}, map[string]*Document{"a.md": doc}
-		c.change(&f, docs)
-		if err := f.check(docs, map[string]string{"a.md": text}); (err == nil) != c.ok {
-			t.Errorf("%s：應通過 %v，實際 %v", name, c.ok, err)
+		root := t.TempDir()
+		f, edit := forgotten{ID: "m-1", At: time.Unix(0, 0).UTC(), Items: []setAside{item}}, &fileEdit{real: realPath(filepath.Join(root, "a.md")), before: []byte(text), after: doc}
+		c.change(&f, edit)
+		if ok := f.check(root, []*fileEdit{edit}); ok != c.ok {
+			t.Errorf("%s：應通過 %v，實際 %v", name, c.ok, ok)
 		}
 	}
 }
 
 // 手寫的空白、欄位順序、跳脫、換行與標題寫法都不影響：能移出的一筆，保存的紀錄讀取時都不會視為損壞，也放得回原處。
 func TestEveryRemovedEntryIsReadable(t *testing.T) {
-	munins, users := 0, 0
+	munins, users, root := 0, 0, t.TempDir()
 	for seed := range 2000 {
 		r := rand.New(rand.NewPCG(uint64(seed), 9))
 		pick := func(options ...string) string { return options[r.IntN(len(options))] }
@@ -66,7 +68,7 @@ func TestEveryRemovedEntryIsReadable(t *testing.T) {
 
 		doc := ParseDocument([]byte(before + raw + after))
 		name := pick("daily/2026-01-05.md", "private/daily/2026-01-05.md", "archive/daily/2026-01-05.md")
-		x := StoredEntry{judge(markdown{name, name}, doc.Entries()[0]), name}
+		x := StoredEntry{judge(markdown{name: name, real: name}, doc.Entries()[0]), name}
 		if _, err := x.markdown(); err != nil { // 遺忘以前就拒絕
 			continue
 		}
@@ -75,8 +77,8 @@ func TestEveryRemovedEntryIsReadable(t *testing.T) {
 			t.Fatalf("種子 %d：%v", seed, err)
 		}
 		f := forgotten{ID: x.ID, At: time.Unix(0, 0).UTC(), Items: []setAside{item}}
-		if err := f.check(map[string]*Document{name: doc}, map[string]string{name: before + raw + after}); err != nil {
-			t.Fatalf("種子 %d 不應拒絕：%v\n%q", seed, err, before+raw+after)
+		if !f.check(root, []*fileEdit{{real: realPath(filepath.Join(root, name)), before: []byte(before + raw + after), after: doc}}) {
+			t.Fatalf("種子 %d 不應拒絕\n%q", seed, before+raw+after)
 		}
 		if x.automatic() {
 			munins++

@@ -52,6 +52,7 @@ type purgeItem struct {
 // purgePlan 是一次盤點的結果與清除所需的內容。
 type purgePlan struct {
 	report  *PurgeReport
+	target  StoredEntry
 	list    []forgotten
 	expired bool // 紀錄檔中還有期滿的內容，已不在 list
 	found   map[int]bool
@@ -59,7 +60,7 @@ type purgePlan struct {
 	pieces  []StoredEntry
 	current []StoredEntry // pieces 中位於記憶庫的部分
 	stale   map[int]bool  // 留下來、但註解中有失效摘要的每日摘要，位置與 found 相同
-	changes []rewriting   // 記憶庫的全部改寫
+	edits   []*fileEdit   // 記憶庫的全部改寫
 	sources []string
 }
 
@@ -68,7 +69,8 @@ type purgePlan struct {
 //
 // 盤點可能較久，期間不阻擋使用者收緊授權。代碼相符後才持有授權設定的鎖，以當下的狀態完整再盤點一次，
 // 仍然相符才清除，並持有到清除完成。
-func Purge(r LifecycleRequest, code string) (*PurgeReport, error) {
+func Purge(r LifecycleRequest, code string) (_ *PurgeReport, err error) {
+	defer conceal(r.RuntimeRoot, &err)
 	w, unlock, err := r.openLibrary()
 	if err != nil {
 		return nil, err
@@ -95,25 +97,22 @@ func Purge(r LifecycleRequest, code string) (*PurgeReport, error) {
 	}
 
 	rest := p.without()
-	added, err := exclude(r.RuntimeRoot, p.sources, true)
+	_, include, err := exclude(r.RuntimeRoot, p.sources, true)
 	if err != nil {
 		return nil, err
 	}
-	undo, err := w.rewrite(p.changes)
-	if err != nil {
-		_, undone := exclude(r.RuntimeRoot, added, false)
-		return nil, errors.Join(err, undone)
+	if err := writeFiles(p.edits, nil); err != nil {
+		return nil, errors.Join(err, include())
 	}
 	if len(p.list) > 0 || p.expired { // 原本就沒有紀錄時不改寫，留著的金鑰可能屬於暫時移走的紀錄
 		err = saveForgotten(r.RuntimeRoot, rest)
 	}
 	if err != nil {
-		_, undone := exclude(r.RuntimeRoot, added, false)
-		return nil, errors.Join(err, undone, undo())
+		return nil, errors.Join(err, include(), unwrite(p.edits))
 	}
-	p.report.Done, p.report.Remote = true, w.remote(p.report.Target.Path, len(p.changes) > 0)
+	p.report.Done, p.report.Remote = true, w.remote(p.target.Path, len(p.edits) > 0)
 	w.reload()
-	p.report.Remaining = w.remaining(p.pieces, p.current)
+	p.report.Remaining, _ = w.remaining(p.pieces, p.current)
 	return p.report, nil
 }
 
@@ -129,7 +128,7 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 	e, missing := w.visibleByID(r.ID)
 	if missing == nil {
 		seeds = append(seeds, *e)
-	} else if invalid := InvalidInput(""); !errors.As(missing, &invalid) || w.has(r.ID) || latest(list, r.ID) < 0 {
+	} else if w.has(r.ID) || latest(list, r.ID) < 0 { // 只在隔離中時仍可清除，看不到的檔案列在 Remaining
 		return nil, missing
 	}
 	pool := slices.Clone(w.entries)
@@ -155,7 +154,7 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 	scope := purgeScope{ID: r.ID, Library: history.root, Runtime: realPath(r.RuntimeRoot), Access: w.access.settings, Level: w.access.Level}
 	denied := false
 	allow := func(i int) bool {
-		if w.checkWrite(pool[i].Path, pool[i].Entry, nil) == nil {
+		if w.checkWrite(pool[i].Path, pool[i].Entry, nil) == nil && w.canHandle(pool[i]) {
 			return true
 		}
 		if denied = denied || batch(i) != nil; batch(i) == nil {
@@ -178,15 +177,16 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 			}
 		}
 	}
-	report := &PurgeReport{Target: seeds[0], Library: scope.Library}
-	if err := w.checkWrite(report.Target.Path, report.Target.Entry, nil); err != nil {
+	report := &PurgeReport{Target: w.access.listed(seeds[0]), Library: scope.Library}
+	if err := w.checkWrite(seeds[0].Path, seeds[0].Entry, nil); err != nil {
 		return nil, err
 	}
 	if denied { // 不只清除其中一部分，也不沿用授權改變以前的確認
 		return nil, &Restricted{"隔離中的復原內容有部分不允許這項操作，未變更任何資料"}
 	}
 
-	p := &purgePlan{report: report, list: list, expired: expired, found: found, start: len(w.entries), stale: stale}
+	var changes []fileChange
+	p := &purgePlan{report: report, target: seeds[0], list: list, expired: expired, found: found, start: len(w.entries), stale: stale}
 	for i, x := range pool {
 		if !found[i] && !stale[i] {
 			continue
@@ -200,21 +200,23 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 			where = "隔離中的復原內容"
 			item.Batch, item.At = f.ID, f.At.String()
 		} else if stale[i] {
-			p.changes = append(p.changes, rewriting{x.Path, func(doc *Document) error { return dropSum(doc, x) }})
+			changes = append(changes, w.change(x.Path, func(doc *Document) error { return dropSum(doc, x) }))
 		} else {
-			p.current = append(p.current, x)
+			p.current, changes = append(p.current, x), append(changes, w.removal(&x))
 		}
 		if found[i] {
 			p.pieces = append(p.pieces, x)
 			if x.automatic() && x.ID != r.ID {
-				report.Dailies = append(report.Dailies, x)
+				report.Dailies = append(report.Dailies, w.access.listed(x))
 			}
 		}
 		scope.Clear = append(scope.Clear, item)
-		report.Clear = append(report.Clear, fmt.Sprintf("%s：%s，%s（識別 %s，版本 %.8s）", where, what, x.Path, x.ID, x.Version()))
+		report.Clear = append(report.Clear, fmt.Sprintf("%s：%s，%s（識別 %s，版本 %.8s）", where, what, w.access.settings.known(x.Path), w.access.settings.id(x.ID), x.Version()))
 	}
-	p.changes = append(p.changes, removals(p.current)...)
 	if err := w.unique(p.current); err != nil {
+		return nil, err
+	}
+	if p.edits, err = prepareEdits(w.dataRoot, changes...); err != nil { // 不能清除時，預覽就要說明
 		return nil, err
 	}
 	for _, f := range list {
@@ -231,17 +233,14 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 		if !found[i+p.start] && like.entry(e) {
 			scope.Others = append(scope.Others, e.ID+" "+e.Version()+" "+batch(i+p.start).At.String())
 			name := "有一筆因授權限制不能顯示"
-			if w.canRead(e) {
-				name = "識別 " + e.ID
+			if w.access.offers(e) {
+				name = "識別 " + w.access.settings.id(e.ID)
 			}
 			report.Keep = append(report.Keep, "隔離中的其他復原內容："+name+"，可能含相同資訊，期滿才移除")
 		}
 	}
-	report.Remaining = w.remaining(p.pieces, p.current)
-	for _, e := range slices.Concat(report.Readable, report.Entries) {
-		scope.Others = append(scope.Others, e.Path+" "+e.ID+" "+e.Version())
-	}
-	scope.Others = append(scope.Others, report.fileVersions...)
+	remaining, versions := w.remaining(p.pieces, p.current)
+	report.Remaining, scope.Others = remaining, append(scope.Others, versions...)
 	var copies, devices string
 	copies, scope.Commits = history.copies(p.pieces)
 	devices, scope.Devices = w.deviceCopies()

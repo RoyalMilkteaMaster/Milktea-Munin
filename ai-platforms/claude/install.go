@@ -35,10 +35,11 @@ const (
 	end        = "<!-- munin:end -->"
 	entryMark  = "<!-- munin:entry" // 用來辨認入口是否由 Munin 安裝
 	memoryInit = "munin-memory-init"
+	newPC      = "munin-newpc-requirement-setup"
 )
 
 // Entries 是公開的四個管理入口。
-var Entries = []string{memoryInit, "munin-make-a-requirement-backup", "munin-newpc-requirement-setup", "munin-settings"}
+var Entries = []string{memoryInit, "munin-make-a-requirement-backup", newPC, "munin-settings"}
 
 // Options 指定要安裝的內容，帳號由 CLAUDE_CONFIG_DIR 或預設設定目錄決定。
 type Options struct {
@@ -133,7 +134,7 @@ func Install(o Options) (*Report, error) {
 	}
 	for _, name := range Entries {
 		flow, body := filepath.Join(app, "skills", name, "SKILL.md"), entry
-		if name == memoryInit {
+		if name == memoryInit || name == newPC { // 兩者都可能啟用 Memory
 			body += connectStep
 		}
 		header, err := frontmatter(flow)

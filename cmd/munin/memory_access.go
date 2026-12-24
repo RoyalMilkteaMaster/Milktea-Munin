@@ -101,12 +101,19 @@ func runMemoryAccess(args []string, stdout, stderr io.Writer) int {
 		changes = append(changes, func(s *memory.AccessSettings) { s.Ephemeral = level })
 		return nil
 	})
+	var refused error
 	editDir := func(ephemeral bool) func(string) error {
 		return func(value string) error {
 			if value == "" || strings.HasPrefix(value, "~") {
 				return errors.New("請提供完整路徑")
 			}
-			dir, err := filepath.Abs(value)
+			dir, err := filepath.Abs(value) // 取消時不檢查，既有的目錄才移除得掉
+			if ephemeral {
+				if dir, err = memory.EnteredPath("", value, "它在隨拋工作目錄的路徑中，請改用不含憑證的目錄"); err != nil {
+					refused = err // 解析參數的錯誤會引用原值而整行不顯示，因此之後才說明
+					return nil
+				}
+			}
 			changes = append(changes, func(s *memory.AccessSettings) { s.SetEphemeralDir(dir, ephemeral) })
 			return err
 		}
@@ -116,8 +123,12 @@ func runMemoryAccess(args []string, stdout, stderr io.Writer) int {
 	if err := flags.Parse(args); err != nil {
 		return exitUsage
 	}
-	if flags.NArg() > 0 || (*confirm && len(changes) == 0) {
+	if flags.NArg() > 0 || (*confirm && len(changes) == 0 && refused == nil) {
 		fmt.Fprintln(stderr, "--confirm 只能與變更授權的參數一起使用，其他參數見 munin memory-access -h")
+		return exitUsage
+	}
+	if refused != nil {
+		fmt.Fprintln(stderr, "輸入不符，未變更授權：", refused)
 		return exitUsage
 	}
 
@@ -162,6 +173,11 @@ func changeAccess(runtimeRoot string, changes []func(*memory.AccessSettings), co
 	if errors.As(err, &question) {
 		fmt.Fprintf(stdout, "需要確認，尚未變更任何資料\n%s\n本人確認後以相同參數加上 --confirm 執行。\n", question.Question)
 		return exitNeedsConfirm
+	}
+	var secret *memory.SecretError
+	if errors.As(err, &secret) {
+		fmt.Fprintln(stderr, "輸入不符，未變更授權：", err)
+		return exitUsage
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, "未變更授權：", err)

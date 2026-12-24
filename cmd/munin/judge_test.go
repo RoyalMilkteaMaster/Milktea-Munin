@@ -275,6 +275,9 @@ func TestProjectCommandsJudgeEntriesLikeReading(t *testing.T) {
 	}
 	wantContains(t, munin(t, exitOK, "memory-read"), "新簡介")
 
+	// 測試固定了識別，原本的摘要因此算是使用者改過的，換成由 project-update 重新寫入的一筆。
+	os.Remove(filepath.Join(f.library, "daily", now().Format("2006-01-02")+".md"))
+	munin(t, exitOK, "project-update", "--dir", f.a, "--seen", seen(t, f.a), "--progress", "這一步")
 	daily := edit("daily/"+now().Format("2006-01-02")+".md", `"daily"`, `"Daily"`)
 	edit("daily/"+now().Format("2006-01-02")+".md", `"active"`, `"Active"`)
 	total := count(daily)
@@ -374,6 +377,7 @@ func TestProjectUpdateNeverDuplicatesAnOverviewReadingCanSee(t *testing.T) {
 		"手寫":       {"private/project-overviews/@.md", byHand, "甲簡介"},
 		"手寫且副檔名大寫": {"private/project-overviews/@.MD", byHand, "甲簡介"},
 		"註解損壞":     {"private/project-overviews/@.MD", func(text string) string { return strings.Replace(text, `"kind"`, `kind`, 1) }, "條目註解無法解析"},
+		"註解位置不對":   {"private/project-overviews/@.md", func(text string) string { return strings.Replace(text, "## ", "# ", 1) }, "條目註解不在二級標題的下一行"},
 		"編碼錯誤":     {"private/project-overviews/@.MD", func(text string) string { return text + "\xff\n" }, "無法讀取"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -417,6 +421,138 @@ func TestProjectUpdateNeverDuplicatesAnOverviewReadingCanSee(t *testing.T) {
 	munin(t, exitOK, "project-update", "--dir", f.a, "--summary", "新簡介")
 	data, _ = os.ReadFile(standard)
 	wantContains(t, string(data), "甲簡介", "新簡介")
+}
+
+// B21：可同步與本機限定的概覽同時存在時，不論更新會選用哪一份，都由使用者先決定，不寫入任何檔案。
+func TestProjectUpdateStopsWhenSyncedAndLocalOverviewsCoexist(t *testing.T) {
+	const synced, local = "project-overviews/@.md", "private/project-overviews/@.md"
+	for name, c := range map[string]struct {
+		current, other string // 相對於記憶庫，@ 是專案識別
+		byHand         bool   // 另一份是手寫內容
+	}{
+		"本機限定的副檔名大寫": {synced, "private/project-overviews/@.MD", false},
+		"本機限定在其他目錄":  {synced, "private/notes/x.md", false},
+		"本機限定的目錄大小寫": {synced, "Private/project-overviews/@.md", false},
+		"本機限定已封存":    {synced, "private/archive/x.md", false},
+		"本機限定是手寫內容":  {synced, local, true},
+		"選用的是本機限定":   {local, "project-overviews/@.MD", false},
+		"可同步的是手寫內容":  {local, synced, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReadFixture(t)
+			gone := newRepo(t, filepath.Join(f.home, "丁"), "丁", "https://git.example.invalid/team/d.git")
+			id := idIn(t, munin(t, exitOK, "project-update", "--dir", gone, "--summary", "丁簡介"))
+			clone := copyDir(t, gone, filepath.Join(f.home, "未登記")) // 由 Git 紀錄認出，本機沒有對照
+			at := func(name string) string {
+				return filepath.Join(f.library, filepath.FromSlash(strings.ReplaceAll(name, "@", id)))
+			}
+			data, err := os.ReadFile(at(synced))
+			if err != nil {
+				t.Fatal(err)
+			}
+			os.Remove(at(synced))
+			write(t, at(c.current), string(data))
+			if c.byHand {
+				write(t, at(c.other), "丁的手寫概覽\n")
+			} else {
+				write(t, at(c.other), string(data))
+			}
+			wantContains(t, munin(t, exitOK, "memory-search", "--deep", "--budget", "2000", "--project", id, "丁"), "本機限定")
+
+			version := seen(t, gone)
+			before := snapshot(t, f.home)
+			for _, args := range [][]string{{"--dir", gone}, {"--dir", clone}, {"--dir", f.a, "--project", id}} {
+				for _, more := range [][]string{nil, {"--seen", version}} {
+					out := munin(t, exitNeedsConfirm, append(append([]string{"project-update", "--progress", "只留本機"}, args...), more...)...)
+					wantContains(t, out, "尚未變更", "可同步與本機限定", "保留哪一份", at(c.current), at(c.other))
+				}
+			}
+			wantSame(t, before, snapshot(t, f.home))
+
+			os.Remove(at(c.other)) // 使用者決定後即可更新，進度留在保留的那一份所在的範圍
+			munin(t, exitOK, "project-update", "--dir", gone, "--seen", version, "--progress", "只留本機")
+			for name, content := range snapshot(t, f.library) {
+				if strings.Contains(content, "只留本機") && strings.HasPrefix(name, "private/") != (c.current == local) {
+					t.Errorf("進度出現在 %s", name)
+				}
+			}
+		})
+	}
+
+	// 保存範圍相同的舊副本不會讓進度換到另一個範圍，照常更新。
+	f := newReadFixture(t)
+	data, _ := os.ReadFile(filepath.Join(f.library, "project-overviews", f.idA+".md"))
+	write(t, filepath.Join(f.library, "archive", "x.md"), string(data))
+	munin(t, exitOK, "project-update", "--dir", f.a, "--seen", seen(t, f.a), "--progress", "下一步")
+
+	// 連到記憶庫以外或已失效的連結讀取看不到，不算另一份。經由連結才成為本機限定的仍算。
+	outside, link := filepath.Join(t.TempDir(), "x.md"), filepath.Join(f.library, "private", "x.md")
+	write(t, outside, string(data))
+	if os.MkdirAll(filepath.Dir(link), 0o700) != nil || os.Symlink(outside, link) != nil {
+		t.Skip("無法建立符號連結")
+	}
+	if err := os.Symlink("不存在.md", filepath.Join(f.library, "private", "y.md")); err != nil {
+		t.Fatal(err)
+	}
+	munin(t, exitOK, "project-update", "--dir", f.a, "--seen", seen(t, f.a), "--progress", "再下一步")
+	write(t, filepath.Join(f.library, "private", "x.txt"), string(data))
+	for link, target := range map[string]string{"archive/y.md": "../private/x.txt", "private/z.md": "../archive/x.md"} { // 名稱或實際位置在 private/ 都是本機限定
+		link := filepath.Join(f.library, filepath.FromSlash(link))
+		if err := os.Symlink(filepath.FromSlash(target), link); err != nil {
+			t.Fatal(err)
+		}
+		out := munin(t, exitNeedsConfirm, "project-update", "--dir", f.a, "--seen", seen(t, f.a), "--progress", "只留本機")
+		wantContains(t, out, "保留哪一份", link)
+		os.Remove(link)
+	}
+}
+
+// F10：有檔案或目錄讀不到，無法確認其他位置有沒有概覽時，說明原因與下一步。與判斷無關的檔案不影響更新。
+func TestProjectUpdateExplainsWhatItCannotConfirm(t *testing.T) {
+	for name, c := range map[string]struct {
+		unreadable string
+		missing    bool // 標準位置沒有概覽
+		code       int
+	}{
+		"沒有概覽":           {"decisions/a.md", true, exitFailed},
+		"沒有概覽，整個目錄讀不到":   {"decisions", true, exitFailed},
+		"可同步的概覽與本機限定的檔案": {"private/notes.md", false, exitFailed},
+		"可同步的概覽與整個本機限定":  {"private", false, exitFailed},
+		"可同步的概覽與可同步的檔案":  {"decisions/a.md", false, exitOK},
+		"標準目錄內的其他檔案":     {"private/project-overviews/other.md", false, exitFailed}, // F12
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReadFixture(t)
+			for _, file := range []string{"decisions/a.md", "private/notes.md", "private/project-overviews/other.md"} {
+				write(t, filepath.Join(f.library, filepath.FromSlash(file)), "樣本\n")
+			}
+			version := seen(t, f.a)
+			if c.missing {
+				os.Remove(filepath.Join(f.library, "project-overviews", f.idA+".md"))
+			}
+			path := filepath.Join(f.library, filepath.FromSlash(c.unreadable))
+			before := snapshot(t, f.home)
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			os.Chmod(path, 0)
+			defer os.Chmod(path, info.Mode())
+			if _, err := os.ReadFile(path); !os.IsPermission(err) {
+				t.Skip("這個環境無法模擬沒有讀取權限")
+			}
+			out := munin(t, c.code, "project-update", "--dir", f.a, "--seen", version, "--progress", "下一步")
+			if name == "標準目錄內的其他檔案" {
+				wantContains(t, munin(t, exitFailed, "project-show", "--dir", f.a), "無法確認", "讀取權限", path)
+			}
+			os.Chmod(path, info.Mode())
+			if c.code == exitOK {
+				return
+			}
+			wantContains(t, out, "無法確認", "概覽", "未變更任何資料", "讀取權限", path)
+			wantSame(t, before, snapshot(t, f.home))
+		})
+	}
 }
 
 // B19：概覽與每日摘要的檢查全部通過才寫入，失敗時對照、摘要與概覽都不變。

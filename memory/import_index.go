@@ -1,0 +1,531 @@
+package memory
+
+import (
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// chatView 是這次對一個對話的判斷，plan 再依當時的索引補上範圍。
+type chatView struct {
+	id     string
+	item   importedItem // 判斷後的紀錄
+	tags   []string     // 這次辨識到的專案
+	latest *chatCopy    // 完整讀取時最新的一份，其他情況為 nil
+}
+
+// spoken 是索引描述的訊息，不含 Munin 自己的輸出。
+func (v *chatView) spoken() []message {
+	if v == nil || v.latest == nil {
+		return nil
+	}
+	return slices.DeleteFunc(slices.Clone(v.latest.item.messages), func(m message) bool { return m.own })
+}
+
+// indexPlan 是紀錄與索引應有的內容。預檢與寫入使用同一個計算，才不會互相矛盾。
+type indexPlan struct {
+	items   map[string]importedItem
+	edits   map[string]map[string][]string // 檔案、條目識別與它描述的對話
+	created map[string][]Entry
+	indexed map[string]bool // 新增或更新索引的對話
+	barred  map[string]bool // 授權不允許改寫索引的對話
+
+	notices  []ScopeNotice
+	unsure   []string
+	retitled []string
+	withheld []string
+}
+
+// ScopeNotice 說明一筆既有索引加上了範圍限制。
+type ScopeNotice struct {
+	Entry, Item string
+	Scope       []string
+}
+
+// indexesOf 依對話列出既有的索引。同步可能讓同一個對話有多筆，須一併更新。
+func indexesOf(entries []StoredEntry) map[string][]StoredEntry {
+	indexes := map[string][]StoredEntry{}
+	for _, e := range entries {
+		if e.Kind == "history" {
+			for _, id := range chatsOf(e.Entry) {
+				indexes[id] = append(indexes[id], e)
+			}
+		}
+	}
+	return indexes
+}
+
+// plan 只計算，不寫入。範圍只會變窄：索引與紀錄中已有的限制，加上這次辨識到的專案。
+func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
+	p := &indexPlan{items: map[string]importedItem{}, edits: map[string]map[string][]string{}, created: map[string][]Entry{}, indexed: map[string]bool{}, barred: map[string]bool{}}
+	indexes := indexesOf(entries)
+	for id, v := range s.views {
+		item := v.item
+		tags := slices.Concat(item.Scope, v.tags)
+		for _, e := range indexes[id] {
+			if len(chatsOf(e.Entry)) == 1 { // 合併過的索引無法得知限制屬於哪一個對話
+				tags = append(tags, slices.DeleteFunc(scopeTags(e.Scope), func(tag string) bool { return slices.Contains(item.Lifted, tag) })...)
+			}
+		}
+		if item.Scope = scopeTags(tags); len(indexes[id]) > 0 && len(v.spoken()) > 0 {
+			item.Indexed = withIndexed(item.Indexed, v.latest.item.end())
+		}
+		p.items[id] = item
+	}
+	unsure := map[string]bool{}
+	for _, e := range entries {
+		chats := chatsOf(e.Entry)
+		if e.Kind != "history" || !slices.ContainsFunc(chats, func(id string) bool { return s.platforms[strings.Split(id, ":")[0]] }) {
+			continue
+		}
+		next, sure := s.revise(e.Entry, p.items)
+		readable := a.Check(Read, Resource{Path: e.Path, Scope: next.Scope}) == nil
+		if !sure {
+			for _, id := range chats {
+				unsure[id] = true
+			}
+			if readable {
+				p.unsure = append(p.unsure, a.settings.id(e.ID))
+			}
+		}
+		if !slices.ContainsFunc(chats, func(id string) bool { return s.views[id] != nil }) {
+			continue // 這台電腦沒有紀錄也沒有來源，內容不變
+		}
+		if !sameIndex(next, e.Entry) {
+			if a.Check(Write, Resource{Path: e.Path, Scope: next.Scope}) != nil {
+				p.bar(chats)
+			} else {
+				if p.edits[e.Path] == nil {
+					p.edits[e.Path] = map[string][]string{}
+				}
+				p.edits[e.Path][e.ID] = chats
+				if next.Title != e.Title && strings.TrimSpace(e.Title) != "" && !isCurrentIndex(e.Entry) && readable {
+					p.retitled = append(p.retitled, a.settings.id(e.ID))
+				}
+				for _, id := range chats {
+					if item, ok := p.items[id]; ok {
+						p.indexed[id] = true
+						item.Notice = item.Notice || !narrower(e.Scope, next.Scope)
+						p.items[id] = item
+					}
+				}
+			}
+		}
+		if readable && isCurrentIndex(next) && !isGenericTitle(next.Title) && slices.ContainsFunc(chats, func(id string) bool {
+			item, recorded := p.items[id]
+			if !recorded {
+				item, recorded = s.record[id]
+			}
+			return recorded && !item.Open
+		}) {
+			p.withheld = append(p.withheld, a.settings.id(e.ID))
+		}
+		for _, id := range chats {
+			if item, ok := p.items[id]; ok {
+				title := next.Title
+				if title == e.Title && title != item.Titles[e.ID] {
+					title = "" // 已由使用者或其他設備改寫
+				}
+				p.items[id] = item.titled(e.ID, title)
+			}
+			if p.items[id].Notice && readable {
+				p.notices = append(p.notices, ScopeNotice{Entry: a.settings.id(e.ID), Item: id, Scope: a.settings.tags(next.Scope)})
+			}
+		}
+	}
+	for _, id := range s.order {
+		v, item := s.views[id], p.items[id]
+		if v == nil {
+			continue
+		}
+		if len(indexes[id]) > 0 {
+			if !unsure[id] {
+				item.Title = ""
+			}
+		} else if spoken := v.spoken(); len(spoken) > 0 {
+			end := v.latest.item.end()
+			at := indexedAt(item.Indexed, end)
+			if rebuild := item.Indexed == "" || at > 0 && end > at; rebuild {
+				month := "undated"
+				if first := v.latest.item.messages[0].time; !first.IsZero() {
+					month = first.Local().Format("2006-01")
+				}
+				path := filepath.Join("history", month+".md")
+				e, _ := s.revise(Entry{ID: NewID("m-"), Kind: "history", Sources: []string{id}, Status: "active"}, p.items)
+				if a.Check(Write, Resource{Path: path, Scope: e.Scope}) == nil {
+					p.created[path] = append(p.created[path], e)
+					p.indexed[id] = true
+					item.Indexed, item.Title = withIndexed(item.Indexed, end), ""
+					item = item.titled(e.ID, e.Title)
+				} else {
+					p.bar([]string{id})
+				}
+			} else if at == 0 { // 使用者已移除這筆索引，改由另一種格式提供時不重建
+				item.Indexed = withIndexed(item.Indexed, end)
+			}
+		}
+		p.items[id] = item
+	}
+	for id := range p.barred {
+		if item, ok := p.items[id]; ok {
+			p.items[id] = incomplete(s.record[id], item)
+		}
+	}
+	return p
+}
+
+func (p *indexPlan) bar(chats []string) {
+	for _, id := range chats {
+		p.barred[id] = true
+	}
+}
+
+// incomplete 是索引寫入以前的紀錄，其他欄位仍保留先前的狀態，中斷後會重新核對。範圍限制只會增加。
+// 有沒有未提供的內容與主題採用這次完整核對的結果，來源解除遮蔽後，即使索引沒有寫入，人工標題也會恢復顯示。
+func incomplete(before, item importedItem) importedItem {
+	item.Source, item.Done, item.Indexed, item.Title, item.Titles = "", false, before.Indexed, before.Title, before.Titles
+	item.From = slices.Compact(slices.Sorted(slices.Values(slices.Concat(before.From, item.From))))
+	if len(item.From) == 0 {
+		item.From = nil
+	}
+	return item
+}
+
+// revise 是一筆索引應有的內容，保留其他欄位。sure 為 false 表示舊版的標題無法確認是誰寫的，須由使用者決定。
+// 標題空白，或與這台電腦最後寫入這一筆的標題相同時，才確定屬於程式。
+func (s *importScan) revise(e Entry, items map[string]importedItem) (next Entry, sure bool) {
+	chats := chatsOf(e)
+	next = e
+	// 只有來源改變時才更新，索引由另一台設備更新時不改回。
+	if v := s.views[chats[0]]; len(chats) == 1 && v != nil && v.item.Source != s.record[v.id].Source {
+		if spoken := v.spoken(); len(spoken) > 0 {
+			count := len(slices.DeleteFunc(slices.Clone(spoken), func(m message) bool { return m.more }))
+			next.Body = setField(next.Body, "來源", v.latest.source.Name())
+			next.Body = setField(next.Body, "期間", fmt.Sprintf("%s 至 %s，%d 則訊息", cmp.Or(day(spoken[0].time), "不明"), cmp.Or(day(spoken[len(spoken)-1].time), "不明"), count))
+			next.Body = setField(next.Body, "原文", "munin memory-history "+v.id)
+			if isCurrentIndex(e) && next.Title == s.record[v.id].Titles[e.ID] {
+				next.Title = genericTitle(next)
+			}
+		}
+	}
+	var tags []string
+	for _, id := range chats {
+		item, ok := items[id]
+		if !ok {
+			item = s.record[id]
+		}
+		tags = append(tags, item.Scope...)
+	}
+	next.Scope = withTags(e.Scope, tags)
+
+	switch {
+	case strings.TrimSpace(e.Title) == "":
+		next.Title = genericTitle(next)
+	case isCurrentIndex(e) || isGenericTitle(e.Title):
+	case slices.ContainsFunc(chats, func(id string) bool {
+		// 舊版程式與使用者寫過相同的標題時，紀錄的摘要也相同，因此只在這次完整讀取後，確認對話有未提供的內容時先移除它。
+		v := s.views[id]
+		return s.retitles(id, e) && v != nil && v.latest != nil && !v.item.Open
+	}):
+		next.Title = genericTitle(next)
+	default:
+		return next, false
+	}
+	if !isCurrentIndex(e) {
+		if next.extra = maps.Clone(e.extra); next.extra == nil {
+			next.extra = map[string]json.RawMessage{}
+		}
+		next.extra[indexMark] = currentIndex
+	}
+	return next, true
+}
+
+// unreadIndexes 列出 history/ 中有內容不能提供的檔案。只使用讀取的判定：檔案能不能讀取、pieces 列舉的每一段，以及 serve。
+// 不另外計算，否則讀取不提供的內容會沒有任何說明。只有這次對話能讀取的內容才列入。
+func (s *importScan) unreadIndexes() (places []string) {
+	files, unreadable, blocked := markdownFiles(s.dataRoot)
+	add := func(name string) {
+		if place := s.access.settings.place(name); !slices.Contains(places, place) {
+			places = append(places, place)
+		}
+	}
+	past := func(f markdown) bool { return placeOf(f).past }
+	topics := &indexTopics{runtimeRoot: s.RuntimeRoot}
+	for _, f := range files {
+		if !past(f) {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(s.dataRoot, filepath.FromSlash(f.name)))
+		if err != nil || !utf8.Valid(data) {
+			add(f.name)
+			continue
+		}
+		for _, p := range pieces(f, data) {
+			if p.hidden || p.broken != intact {
+				add(f.name)
+				continue
+			}
+			e := p.judged
+			e.Scope = topics.scope(e)
+			if s.access.Check(Read, Resource{Path: filepath.FromSlash(f.name), Scope: e.Scope}) == nil &&
+				serve(e, f.name, s.fits(e.Scope, s.Context), topics, s.access).barred != "" {
+				add(f.name)
+			}
+		}
+	}
+	for _, name := range slices.Concat(unreadable, blocked) {
+		if past(markdown{name: name, real: name}) {
+			add(name)
+		}
+	}
+	return places
+}
+
+// fits 與讀取的 match 相同，但目前專案不明時當成不屬於任何專案：匯入處理所有專案的來源，設有隔離對象時這樣的對話本來就不能匯入。
+func (s *importScan) fits(scope []string, c Context) int {
+	c.Project = cmp.Or(c.Project, None)
+	return match(scope, c, nil)
+}
+
+// retitles 表示這是舊版索引，而且標題與這個對話的紀錄的摘要相符。
+func (s *importScan) retitles(id string, e Entry) bool {
+	return e.Kind == "history" && !isCurrentIndex(e) && !isGenericTitle(e.Title) && s.record[id].Title == shortHash(e.Title)
+}
+
+func sameIndex(a, b Entry) bool {
+	return a.Title == b.Title && a.Body == b.Body && slices.Equal(a.Scope, b.Scope) && isCurrentIndex(a) == isCurrentIndex(b)
+}
+
+// withTags 加上缺少的限制，已有的寫法不變。
+func withTags(scope, tags []string) []string {
+	tags = slices.DeleteFunc(scopeTags(tags), func(tag string) bool { return narrower(scope, []string{tag}) })
+	if len(tags) == 0 && len(scope) > 0 {
+		return scope
+	}
+	kept := slices.DeleteFunc(slices.Clone(scope), func(tag string) bool { return foldTag(tag) == "global" })
+	if kept = append(kept, tags...); len(kept) == 0 {
+		return []string{"global"}
+	}
+	return kept
+}
+
+// changed 表示紀錄或索引需要寫入。
+func (s *importScan) changed(p *indexPlan) bool {
+	return len(s.changes)+len(p.indexed) > 0 || s.keyFresh && s.keyUsed ||
+		slices.ContainsFunc(slices.Collect(maps.Keys(p.items)), func(id string) bool { return !p.items[id].same(s.record[id]) })
+}
+
+var errRaced = errors.New("部分對話同時由另一個程序處理，這次沒有更新，請重新執行")
+
+// dropForgotten 以鎖內的紀錄與條目更新要寫入與輸出的結果，讀取來源期間遺忘或排除的內容都不再出現。
+func (s *importScan) dropForgotten(entries []StoredEntry, record importRecord) {
+	excluded := func(id string) bool { return record[id].Excluded && !s.record[id].Excluded }
+	maps.DeleteFunc(s.views, func(id string, _ *chatView) bool { return excluded(id) })
+	maps.DeleteFunc(s.changes, func(id string, _ importedItem) bool { return excluded(id) })
+	var left []Candidate
+	for _, c := range s.report.Candidates {
+		for i, ref := range slices.Backward(c.Refs) {
+			if id, _, _ := strings.Cut(ref, "@"); excluded(id) {
+				if len(c.At) == len(c.Refs) { // 有未提供的部分時，各來源的原處與代號一一對應
+					c.At, c.Finds = slices.Delete(c.At, i, i+1), slices.Delete(c.Finds, i, i+1)
+				}
+				c.Refs = slices.Delete(c.Refs, i, i+1)
+			}
+		}
+		c.Related = slices.DeleteFunc(c.Related, func(e StoredEntry) bool {
+			return !slices.ContainsFunc(entries, func(now StoredEntry) bool { return now.Version() == e.Version() })
+		})
+		if len(c.Refs) > 0 {
+			left = append(left, c)
+		}
+	}
+	s.report.Candidates = left
+	s.report.Pending = s.countPending(entries)
+}
+
+// commit 在記憶庫鎖內寫入紀錄與索引。等待期間授權與索引可能已改變，因此重新核對與計算。
+// 先寫入含有保護的紀錄，再逐檔寫入索引，最後才記下完成，任何一步中斷都不會提供先前遮蔽的內容。
+func (s *importScan) commit() error {
+	if !s.changed(s.planned) && len(s.report.Candidates) == 0 {
+		release, err := s.hold()
+		if err != nil {
+			return err
+		}
+		release()
+		return nil
+	}
+	w, unlock, err := openWriter(s.RuntimeRoot, s.Context)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	release, err := s.hold()
+	if err != nil {
+		return err
+	}
+	defer release()
+	if err := s.recheck(); err != nil {
+		return err
+	}
+	before, err := loadImportRecord(s.RuntimeRoot)
+	if err != nil {
+		return err
+	}
+	s.dropForgotten(w.entries, before)
+	if !s.changed(s.planned) { // 沒有要寫入的內容，但即將提供讀到的內容
+		return nil
+	}
+	if err := s.saveKey(); err != nil {
+		return err
+	}
+	// 其他程序已處理的項目以較新的紀錄為準，索引也不能改回較舊的內容。
+	var failed []error
+	for id, v := range s.views {
+		if now := before[id]; !now.same(s.record[id]) {
+			if now.Source != v.item.Source || now.Seen != v.item.Seen || now.Source == "" {
+				failed = append(failed, errRaced)
+			}
+			delete(s.views, id)
+		}
+	}
+	for id := range s.changes {
+		if !before[id].same(s.record[id]) {
+			delete(s.changes, id)
+		}
+	}
+	s.record = before
+	p := s.plan(w.access, w.entries)
+	s.planned = p
+	save := func(item func(id string) importedItem) error {
+		changes := maps.Clone(s.changes)
+		for id := range p.items {
+			changes[id] = item(id)
+		}
+		maps.DeleteFunc(changes, func(id string, item importedItem) bool { return item.same(s.record[id]) })
+		if len(changes) == 0 {
+			return nil
+		}
+		s.record = maps.Clone(s.record)
+		maps.Copy(s.record, changes)
+		return updateImportRecord(s.RuntimeRoot, func(record importRecord) { maps.Copy(record, changes) })
+	}
+	prior := maps.Clone(before)
+	if err := save(func(id string) importedItem {
+		if p.indexed[id] {
+			return incomplete(prior[id], p.items[id])
+		}
+		return p.items[id]
+	}); err != nil {
+		return fmt.Errorf("匯入紀錄無法寫入，沒有更新索引。先前的主題在下次成功匯入以前仍可能出現在這台電腦的搜尋結果：%w", err)
+	}
+	unwritten := map[string]bool{}
+	s.record = before // 索引須依寫入以前的紀錄計算
+	for _, err := range s.writeIndexes(w, p, unwritten) {
+		failed = append(failed, err)
+	}
+	s.record, err = loadImportRecord(s.RuntimeRoot)
+	if err == nil {
+		err = save(func(id string) importedItem {
+			if unwritten[id] {
+				return s.record[id]
+			}
+			return p.items[id]
+		})
+	}
+	if err != nil {
+		failed = append(failed, fmt.Errorf("匯入紀錄無法寫入，下次會重新核對：%w", err))
+	}
+	return errors.Join(slices.CompactFunc(failed, func(a, b error) bool { return a == b })...)
+}
+
+// writeIndexes 逐檔改寫 history/<月份>.md。一個檔案失敗時其他照常完成，沒有寫入的對話記在 unwritten。
+func (s *importScan) writeIndexes(w *writer, p *indexPlan, unwritten map[string]bool) (failed []error) {
+	paths := slices.Collect(maps.Keys(p.edits))
+	paths = append(paths, slices.Collect(maps.Keys(p.created))...)
+	slices.Sort(paths)
+	for _, path := range slices.Compact(paths) {
+		lost := func(err error, what string, chats []string) {
+			failed = append(failed, fmt.Errorf("索引 %s 的%s沒有寫入：%w", w.access.settings.place(filepath.ToSlash(path)), what, err))
+			for _, id := range chats {
+				unwritten[id] = true
+			}
+		}
+		_, err := w.apply("", w.change(path, func(doc *Document) error {
+			for _, e := range doc.Entries() {
+				chats := p.edits[path][e.ID]
+				if chats == nil {
+					continue
+				}
+				next, _ := s.revise(e, p.items)
+				if err := doc.Put(next); err != nil {
+					lost(err, "條目 "+w.access.settings.id(e.ID)+" ", chats)
+				}
+			}
+			for _, e := range p.created[path] {
+				err := w.checkContent(e, path)
+				if err == nil {
+					err = doc.Put(e)
+				}
+				if err != nil {
+					lost(err, "新對話 "+e.Sources[0]+" ", e.Sources)
+				}
+			}
+			return nil
+		}))
+		if err != nil {
+			for _, entry := range slices.Sorted(maps.Keys(p.edits[path])) {
+				lost(err, "條目 "+w.access.settings.id(entry)+" ", p.edits[path][entry])
+			}
+			for _, e := range p.created[path] {
+				lost(err, "新對話 "+e.Sources[0]+" ", e.Sources)
+			}
+		}
+	}
+	return failed
+}
+
+// ClearScopeNotices 在使用者看到之後，不再重複告知。
+func ClearScopeNotices(runtimeRoot string, notices []ScopeNotice) (err error) {
+	defer conceal(runtimeRoot, &err)
+	if len(notices) == 0 {
+		return nil
+	}
+	unlock, err := lockLibrary(runtimeRoot)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return updateImportRecord(runtimeRoot, func(record importRecord) {
+		for _, n := range notices {
+			if item, ok := record[n.Item]; ok {
+				item.Notice = false
+				record[n.Item] = item
+			}
+		}
+	})
+}
+
+// zoneYears 是時區資料涵蓋的時間，超出範圍的對話每次都重新讀取，見 version。
+var zoneYears = [2]time.Time{time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)}
+
+// zoneData 是目前時區的起始時差與每次切換，訊息的日期由它決定。
+func zoneData() string {
+	var b strings.Builder
+	for at := zoneYears[0]; ; {
+		_, offset := at.In(time.Local).Zone()
+		fmt.Fprintf(&b, "%d:%d,", at.Unix(), offset)
+		_, end := at.In(time.Local).ZoneBounds()
+		if end.IsZero() || !end.Before(zoneYears[1]) {
+			return b.String()
+		}
+		at = end
+	}
+}

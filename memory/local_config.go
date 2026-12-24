@@ -132,14 +132,24 @@ func WriteFileAtomic(path string, data []byte) error {
 	if err := BeforeWrite(path, false); err != nil {
 		return err
 	}
-	temp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
+	temp, err := writeTemp(path, data)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(temp.Name())
+	defer os.Remove(temp)
+	return os.Rename(temp, path)
+}
+
+// writeTemp 在 path 所在的目錄寫好暫存檔，由呼叫端更名或移除。失敗時不留下檔案。
+func writeTemp(path string, data []byte) (string, error) {
+	temp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
+	if err != nil {
+		return "", err
+	}
 	_, err = temp.Write(data)
 	if err := errors.Join(err, temp.Close()); err != nil {
-		return err
+		os.Remove(temp.Name())
+		return "", err
 	}
-	return os.Rename(temp.Name(), path)
+	return temp.Name(), nil
 }

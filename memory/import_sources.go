@@ -31,6 +31,9 @@ type ImportSource struct {
 // ID 只供在這台電腦指明來源。
 func (s ImportSource) ID() string { return shortHash(s.Format, s.Path)[:8] }
 
+// Chats 表示這個來源提供對話，只有對話有主題。
+func (s ImportSource) Chats() bool { return importFormats[s.Format].chats }
+
 // Name 是來源種類的顯示名稱。
 func (s ImportSource) Name() string { return cmp.Or(importFormats[s.Format].name, s.Format) }
 
@@ -116,7 +119,8 @@ func importSources(config map[string]json.RawMessage) (sources []ImportSource, e
 }
 
 // AllowImportSource 授權一個來源或改變它的範圍，須由使用者本人確認。
-func AllowImportSource(runtimeRoot string, s ImportSource, confirmed bool) error {
+func AllowImportSource(runtimeRoot string, s ImportSource, confirmed bool) (err error) {
+	defer conceal(runtimeRoot, &err)
 	if _, _, err := openLibrary(runtimeRoot); err != nil {
 		return err
 	}
@@ -126,10 +130,19 @@ func AllowImportSource(runtimeRoot string, s ImportSource, confirmed bool) error
 	if err := s.validate(); err != nil {
 		return err
 	}
+	// 整理路徑可能拆開或去除憑證，因此先檢查原值。
+	const next = "它在來源位置或帳號中，請改用不含憑證的名稱"
+	if err := explicitSecret(s.Path+"\n"+s.Account, next); err != nil {
+		return err
+	}
 	if !filepath.IsAbs(s.Path) {
 		return InvalidInput("來源位置須為完整路徑")
 	}
-	s.Path = filepath.Clean(s.Path)
+	path, err := EnteredPath("", s.Path, next)
+	if err != nil {
+		return err
+	}
+	s.Path = path
 	if _, err := os.Stat(s.Path); err != nil {
 		return InvalidInput("找不到或無法讀取這個來源位置")
 	}

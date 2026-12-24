@@ -215,15 +215,20 @@ func TestForgettingRemovesTheIndexOfItsConversation(t *testing.T) {
 	out = apply(t, exitOK, items[0], "--kind", "decision", "--scope", "project:"+f.idA, "--title", "資料庫", "--body", "選用單檔資料庫。")
 	apply(t, exitOK, items[1], "--skip")
 	target := []string{"--id", idOf(t, out), "--seen", versionOf(t, out)}
-	index := filepath.Join(f.library, "history", "2026-01.md")
-	wantContains(t, readFile(t, index), "單檔資料庫", "討論快取")
+	index, record := filepath.Join(f.library, "history", "2026-01.md"), f.path(".munin", "import-record.json")
+	one, _, _ := strings.Cut(items[0][0], "@") // 索引的檔案只有來源，主題留在匯入紀錄
+	two, _, _ := strings.Cut(items[1][0], "@")
+	wantContains(t, readFile(t, index), one, two)
+	wantContains(t, readFile(t, record), "單檔資料庫", "討論快取")
 
 	wantContains(t, lifecycle(t, exitOK, "memory-forget", target), "歷史索引 1 筆")
 	rebuilt := func() {
 		t.Helper()
 		wantWaiting(t, 0)
-		wantLacks(t, readFile(t, index), "單檔資料庫")
-		wantContains(t, readFile(t, index), "討論快取")
+		wantLacks(t, readFile(t, index), one)
+		wantContains(t, readFile(t, index), two)
+		wantLacks(t, readFile(t, record), "單檔資料庫")
+		wantContains(t, munin(t, exitUsage, "memory-history", "--project", f.idA, one), "已排除")
 		wantLacks(t, munin(t, exitOK, "memory-search", "--deep", "--project", f.idA, "單檔資料庫"), "選用單檔")
 	}
 	rebuilt()
@@ -232,8 +237,11 @@ func TestForgettingRemovesTheIndexOfItsConversation(t *testing.T) {
 	rebuilt()
 
 	munin(t, exitOK, "memory-restore", "--id", target[1])
-	wantContains(t, readFile(t, index), "單檔資料庫", "討論快取")
+	wantContains(t, readFile(t, index), one, two)
+	wantLacks(t, readFile(t, record), "單檔資料庫") // 排除時已移除，下次匯入重新核對後才有
 	wantWaiting(t, 1)
+	wantContains(t, readFile(t, record), "單檔資料庫")
+	wantContains(t, munin(t, exitOK, "memory-search", "--deep", "--project", f.idA, "單檔資料庫"), one)
 }
 
 // 全程只使用暫存的記憶庫副本與本機 bare 遠端。
@@ -307,7 +315,7 @@ func TestAnotherVersionOfTheIndexKeepsItsOwnRecord(t *testing.T) {
 	index := filepath.Join(f.library, "history", "2026-01.md")
 	text := readFile(t, index)
 	lifecycle(t, exitOK, "memory-forget", target[:4])
-	write(t, index, strings.Replace(text, "單檔資料庫", "單檔資料庫（使用者改過）", 1))
+	write(t, index, strings.Replace(text, "## ", "## 單檔資料庫（使用者改過）", 1))
 	lifecycle(t, exitOK, "memory-forget", second)
 	munin(t, exitOK, "memory-restore", "--id", second[1])
 	wantContains(t, readFile(t, forgottenFile(f.library)), "單檔資料庫（使用者改過）")
@@ -334,7 +342,7 @@ func TestSharedSourceStaysExcludedUntilEveryEntryIsRestored(t *testing.T) {
 			write(t, path, readFile(t, path)+claudeLines(f.a, said{"user", "2026-01-04", "後續"}))
 			want := map[bool]int{true: 1}[back]
 			wantWaiting(t, want)
-			if got := strings.Contains(snapshot(t, f.library)["history/2026-01.md"], "單檔資料庫"); got != back {
+			if got := strings.Contains(snapshot(t, f.library)["history/2026-01.md"], "claude-chat:"); got != back {
 				t.Errorf("索引存在為 %v，預期 %v", got, back)
 			}
 		}
@@ -2433,7 +2441,7 @@ func TestForgottenContentCanAlwaysComeBack(t *testing.T) {
 							if code, out := act("memory-restore", "--id", e.ID); code != exitOK {
 								t.Errorf("%s，%s %s：遺忘成功後立即復原，結束碼 %d：%s", when, e.Kind, e.Status, code, out)
 							}
-							want, got := maps.Clone(start), maps.Clone(now)
+							want, got := withoutTopics(start), withoutTopics(now)
 							if start[recordName] == "" { // 沒有紀錄時金鑰一併移除
 								delete(want, keyName)
 							}
@@ -2477,6 +2485,24 @@ func TestForgottenContentCanAlwaysComeBack(t *testing.T) {
 		}
 	}
 	t.Logf("對象 %d 種，接受 %d 次，拒絕 %d 次", len(targets), accepted, refused)
+}
+
+// withoutTopics 去掉匯入紀錄中排除對話時移除的主題與核對依據。復原不會補回，下次匯入才重新核對來源，
+// 見 TestForgettingRemovesTheIndexOfItsConversation。其他檔案與欄位都不變。
+func withoutTopics(files map[string]string) map[string]string {
+	const name = ".munin/import-record.json"
+	files = maps.Clone(files)
+	var record map[string]map[string]any
+	if json.Unmarshal([]byte(files[name]), &record) == nil {
+		for _, item := range record {
+			for _, field := range []string{"topic", "basis", "source", "done"} {
+				delete(item, field)
+			}
+		}
+		data, _ := json.Marshal(record)
+		files[name] = string(data)
+	}
+	return files
 }
 
 // 緊接著不能復原，或只能復原一部分時，遺忘的當下就要說明，不能只說可以復原。
@@ -3265,8 +3291,8 @@ func TestImportsAreNotCoveredByMuninsSummary(t *testing.T) {
 		if !mine {
 			write(t, daily, sumField.ReplaceAllString(readFile(t, daily), ""))
 		}
-		folder := regexp.MustCompile(`[^a-zA-Z0-9]`).ReplaceAllString(f.a, "-") // 平台以專案路徑命名
-		write(t, f.path(".claude", "projects", folder, "memory", "a.md"), "---\nname: a\ndescription: a\n---\n- 進行中\n- 已完成\n")
+		folder := regexp.MustCompile(`[^a-zA-Z0-9]`).ReplaceAllString(f.a, "-")                                                // 平台以專案路徑命名
+		write(t, f.path(".claude", "projects", folder, "memory", "甲.md"), "---\nname: 甲\ndescription: a\n---\n- 進行中\n- 已完成\n") // 標題也相同
 		allow(t, "claude-memory", f.path(".claude", "projects"))
 		out, _ := wantWaiting(t, map[bool]int{true: 1}[mine])
 		if strings.Contains(out, "已有相同內容 1 項") == mine {
@@ -3662,7 +3688,44 @@ func TestUnreadableRecordsKeepTheirLimits(t *testing.T) {
 	})
 }
 
-// 標題、正文或其他條目含有與註解完全相同的文字時，每一個會改寫這筆註解的命令都只改註解。
+// 標題或正文另有一個完整的條目註解時，無法分辨是範例還是另一筆，每一個命令都不變更它。
+func TestEntriesHoldingAnotherCommentAreLeftAlone(t *testing.T) {
+	for _, where := range []string{"標題", "正文"} {
+		t.Run(where, func(t *testing.T) {
+			f := newImport(t)
+			progress(t, f, "已完成")
+			daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+			e := only(t, dailies(t, f))
+			lines := strings.SplitAfter(readFile(t, daily), "\n")
+			comment := strings.TrimSpace(lines[1])
+			if where == "標題" {
+				lines[0] = "## " + comment + "\n"
+			} else {
+				lines[2] += comment + "\n"
+			}
+			changed := strings.Join(lines, "")
+			write(t, daily, changed)
+			for _, args := range [][]string{
+				{"memory-forget", "--id", e.ID, "--seen", e.Version()},
+				{"memory-archive", "--id", e.ID, "--seen", e.Version()},
+				{"memory-purge", "--id", e.ID},
+				{"memory-write", "--id", e.ID, "--seen", e.Version(), "--basis", "requested", "--body", "- 改寫"},
+			} {
+				munin(t, exitUsage, append(args, "--confirm")...)
+				wantText(t, changed, readFile(t, daily))
+			}
+			target := overviewOf(t, f, f.idA)
+			wantContains(t, lifecycle(t, exitOK, "memory-forget", target), "daily/2026-01-05.md")
+			munin(t, exitOK, "memory-restore", "--id", target[1])
+			out := lifecycle(t, exitNeedsConfirm, "memory-purge", target[:2])
+			wantContains(t, out, "daily/2026-01-05.md")
+			lifecycle(t, exitOK, "memory-purge", target[:2], "--confirm", field(t, out, "範圍代碼："))
+			wantText(t, changed, readFile(t, daily))
+		})
+	}
+}
+
+// 標題、正文或其他條目含有與註解後半段完全相同的文字時，每一個會改寫這筆註解的命令都只改註解。
 func TestTextThatLooksLikeTheCommentIsLeftAlone(t *testing.T) {
 	for _, where := range []string{"標題", "正文", "標題與正文", "另一筆"} {
 		for _, command := range []string{"遺忘概覽", "徹底刪除概覽", "封存", "更正", "採用候選"} {
@@ -3673,11 +3736,12 @@ func TestTextThatLooksLikeTheCommentIsLeftAlone(t *testing.T) {
 				lines := strings.SplitAfter(readFile(t, daily), "\n")
 				at := slices.IndexFunc(lines, func(line string) bool { return strings.HasPrefix(line, "<!-- munin ") })
 				comment := strings.TrimSpace(lines[at])
+				copied := comment[strings.Index(comment, `"status"`):] // 有識別與更多欄位時是另一個條目註解，見上一個測試
 				if where != "正文" && where != "另一筆" {
-					lines[at-1] = "## " + comment + "\n"
+					lines[at-1] = "## " + copied + "\n"
 				}
 				if where != "標題" && where != "另一筆" {
-					lines[at+1] += "- 使用者 " + comment + "\n"
+					lines[at+1] += "- 使用者 " + copied + "\n"
 				}
 				lines[at] = "  " + comment + " \t\n"
 				if where == "另一筆" {

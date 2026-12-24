@@ -7,11 +7,11 @@
 作業系統排程或 ORCA 每小時的第 17 分執行一次 `munin keeper-run`。它只用本機程式檢查，沒有常駐服務：
 
 1. 找出已選用、條件符合且到期的工作。錯過的週期只補做一次。
-2. 呼叫該工作的 `Check`。沒有增量就更新到期時間並結束，不呼叫模型、不通知、不留執行紀錄。
+2. 呼叫該工作的 `Check`。沒有增量就更新到期時間並結束，不呼叫模型、不通知、不留執行紀錄。`Check` 可以 `*keeper.Unchanged` 回報目前的數量，數量改變時才留下紀錄並通知。
 3. 有增量才呼叫 `Run`。程式無法判斷的工作合併成一次 AI 呼叫，待決事項合併成一次通知。
 4. AI 以 `munin keeper-status` 取得待判斷的工作，完成後執行 `munin keeper-done`。未回報前不算完成，最快 24 小時後才再次請求。工作間隔較短時以間隔為準。
 
-待決事項在使用者決定前一直保留。沒有增量或執行失敗時沿用上次的數量，也不重複通知。
+待決事項在使用者決定前一直保留。沒有增量或執行失敗時沿用上次的數量，也不重複通知。沒有完成的安全核對與待決事項分開計算與顯示，任一種大於 0 時結果為 `pending`，處理方法見[沒有完整讀取](memory-import.md#沒有完整讀取)。
 
 每次喚醒也會移除這台電腦期滿的[復原內容](memory-lifecycle.md#復原內容)，不受工作選擇與管理電腦影響，沒有期滿內容時不寫入。
 
@@ -66,7 +66,7 @@
 - `SetManager` 會取代原管理電腦，呼叫前先取得使用者確認。`keeper.json` 有同步衝突時會拒絕，需先處理該檔案。
 - `SyncRecord` 在 `Apply` 的鎖內重讀設定，再補寫或移除啟用紀錄。其他模組不可直接寫入 `keeper-devices/`，以免把舊狀態寫回。
 - `EnabledElsewhere` 讀取記憶庫中的啟用紀錄，沒有時為 nil。多台時優先採用管理電腦的設定。
-- `Outcome.Decisions` 是該工作目前未決的總數，包含先前的事項。使用者決定後以 `Finish` 或 `munin keeper-done --decisions <剩餘數量>` 更新，不影響下次到期時間。
+- `Outcome.Decisions` 是該工作目前未決的總數，包含先前的事項。`Outcome.Unfinished` 是目前沒有完成的安全核對。使用者決定後以 `Finish` 或 `munin keeper-done --decisions <剩餘數量>` 更新，不影響下次到期時間。
 - `Run` 的錯誤只含工作名稱與類別，因為排程平台可能保存輸出。
 - 執行模組在 `cmd/munin` 的 `init()` 將 `keeper.Job` 登記到 `keeperJobs`。錯誤以 `keeper.Failure` 標明類別：`offline`、`auth`、`storage`、`timeout`。
 - 排程沒有對話可以回覆，結果留在狀態檔，由 `munin notices` 依通知模式合併告知，見[設定中心與通知](settings.md)。`Keeper.Notify` 供日後有主動通知管道時接手，每次喚醒最多一次。

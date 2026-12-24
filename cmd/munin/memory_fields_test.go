@@ -143,7 +143,7 @@ func TestEntriesWithARepeatedFieldAreNotRewritten(t *testing.T) {
 				before := snapshot(t, f.home)
 				refused := func(args ...string) {
 					t.Helper()
-					wantContains(t, munin(t, exitUsage, args...), "不只一個", "只保留要使用的一個")
+					wantContains(t, munin(t, exitUsage, args...), "改寫會遺失其中的值", "只保留要使用的一個")
 					wantSame(t, before, snapshot(t, f.home))
 				}
 				refused("memory-pending", "--id", p.ID, "--seen", p.Version(), "--current", e.Version(), "--accept")
@@ -366,7 +366,7 @@ func TestGeneratedFieldsAreKeptOrRefused(t *testing.T) {
 			}
 			switch {
 			case c.rewrite && twice:
-				if code != exitUsage || !strings.Contains(out, "不只一個") || !maps.Equal(before, after) {
+				if code != exitUsage || !strings.Contains(out, "改寫會遺失其中的值") || !maps.Equal(before, after) {
 					t.Errorf("種子 %d，%s有重複的欄位，%s應拒絕且不變更，結束碼 %d：%s\n%.600s", seed, where, c.name, code, out, comment)
 				}
 			case code != exitOK:

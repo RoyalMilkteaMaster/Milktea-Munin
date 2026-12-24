@@ -116,7 +116,7 @@ func (s setAside) putInto(doc *Document) (bool, error) {
 func (s setAside) entry() StoredEntry {
 	e := ParseDocument([]byte(s.Text)).Entries()[0] // 讀取時已確認
 	name := filepath.ToSlash(s.Path)
-	return StoredEntry{judge(markdown{name, name}, e), s.Path}
+	return StoredEntry{judge(markdown{name: name, real: name}, e), s.Path}
 }
 
 // signed 填入訊息鑑別碼，涵蓋整次的內容與各項的順序。沒有金鑰就算不出來，
@@ -202,25 +202,23 @@ func readForgotten(data json.RawMessage, key []byte) (f forgotten) {
 // MismatchedKey 是金鑰可能找得回來時的原因。
 const MismatchedKey = "與鑑別碼不符，金鑰遺失或換過，或內容已改動"
 
-// check 在遺忘變更任何資料以前，確認紀錄能通過讀取時的驗證，並由移出後的 docs 重建出原本的檔案 before。
-func (f forgotten) check(docs map[string]*Document, before map[string]string) error {
-	data, err := json.Marshal(f.signed(nil)) // 只檢查內容，還不保存
-	if err != nil {
-		return err
-	}
+// check 在遺忘變更任何資料以前，確認紀錄能通過讀取時的驗證，並由 edits 移出後的檔案重建出原本的檔案。
+func (f forgotten) check(dataRoot string, edits []*fileEdit) bool {
+	data, _ := json.Marshal(f.signed(nil)) // 只檢查內容，還不保存
 	again := readForgotten(data, nil)
 	ok := again.damaged == nil
+	rebuilt := map[string]*Document{}
+	for _, e := range edits {
+		rebuilt[e.real] = ParseDocument(e.after.Bytes())
+	}
 	for _, s := range slices.Backward(again.Items) {
-		done, err := s.putInto(docs[s.Path])
+		done, err := s.putInto(rebuilt[realPath(filepath.Join(dataRoot, s.Path))])
 		ok = ok && done && err == nil
 	}
-	for path, text := range before {
-		ok = ok && string(docs[path].Bytes()) == text
+	for _, e := range edits {
+		ok = ok && string(rebuilt[e.real].Bytes()) == string(e.before)
 	}
-	if !ok {
-		return InvalidInput("這筆或一併停用的內容，寫法無法保證復原後相同，未變更。請先整理條目註解，或查看範圍後徹底刪除：munin memory-purge --id " + f.ID)
-	}
-	return nil
+	return ok
 }
 
 func (f forgotten) until() time.Time { return f.At.Add(RecoveryPeriod) }
@@ -292,7 +290,7 @@ func loadForgotten(runtimeRoot string, now time.Time) (list []forgotten, changed
 }
 
 func saveKey(runtimeRoot string, key []byte) error {
-	return WriteFileAtomic(filepath.Join(runtimeRoot, forgottenKeyFile), []byte(hex.EncodeToString(key)+"\n"))
+	return writeState(filepath.Join(runtimeRoot, forgottenKeyFile), []byte(hex.EncodeToString(key)+"\n"))
 }
 
 // saveForgotten 須持有記憶庫鎖。失敗時紀錄與金鑰維持原狀，呼叫端不必還原它們。讀不懂的紀錄逐位元組保留。
@@ -328,7 +326,7 @@ func saveForgotten(runtimeRoot string, list []forgotten) error {
 		batches[i] = data
 	}
 	// 不以 json.Marshal 合併：它會重新編碼讀不懂的紀錄，改寫後可能與另一批相同而讓兩批都不能復原。
-	err := WriteFileAtomic(path, slices.Concat([]byte("["), bytes.Join(batches, []byte(",")), []byte("]\n")))
+	err := writeState(path, slices.Concat([]byte("["), bytes.Join(batches, []byte(",")), []byte("]\n")))
 	if err != nil && fresh {
 		_ = removeFile(filepath.Join(runtimeRoot, forgottenKeyFile))
 	}
@@ -336,7 +334,8 @@ func saveForgotten(runtimeRoot string, list []forgotten) error {
 }
 
 // RemoveExpired 移除期滿的復原內容，沒有時不取得鎖也不寫入。
-func RemoveExpired(runtimeRoot string, now time.Time) error {
+func RemoveExpired(runtimeRoot string, now time.Time) (err error) {
+	defer conceal(runtimeRoot, &err)
 	if _, expired, err := loadForgotten(runtimeRoot, now); err != nil || !expired {
 		return err
 	}
@@ -352,12 +351,19 @@ func RemoveExpired(runtimeRoot string, now time.Time) error {
 	return saveForgotten(runtimeRoot, list)
 }
 
-// exclude 設定或解除來源項目的排除，回傳實際改變的項目。紀錄只有項目識別，須持有記憶庫鎖。
-func exclude(runtimeRoot string, items []string, on bool) (changed []string, err error) {
+// exclude 設定或解除來源項目的排除，回傳實際改變的項目。須持有記憶庫鎖。
+// 排除時會一併清掉對話的主題與情境，因此以 undo 放回原本的紀錄，不能只解除排除。
+func exclude(runtimeRoot string, items []string, on bool) (changed []string, undo func() error, err error) {
+	undo = func() error { return nil }
 	if len(items) == 0 {
-		return nil, nil
+		return nil, undo, nil
 	}
-	return changed, updateImportRecord(runtimeRoot, func(record importRecord) {
+	path := filepath.Join(runtimeRoot, importRecordFile)
+	before, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, undo, err
+	}
+	err = updateImportRecord(runtimeRoot, func(record importRecord) {
 		for _, id := range items {
 			item := record[id]
 			if item.Excluded == on {
@@ -365,11 +371,17 @@ func exclude(runtimeRoot string, items []string, on bool) (changed []string, err
 			}
 			item.Excluded = on
 			changed = append(changed, id)
-			if record[id] = item; item == (importedItem{}) {
+			if record[id] = item; item.same(importedItem{}) {
 				delete(record, id) // 留下空紀錄會被當成有新內容
 			}
 		}
 	})
+	return changed, func() error {
+		if before == nil {
+			return removeFile(path)
+		}
+		return writeState(path, before)
+	}, err
 }
 
 // ForgetResult 只描述實際發生的事。
@@ -394,13 +406,12 @@ type Remaining struct {
 	Readable []StoredEntry // 仍讀得到概覽目前進度的每日摘要與它的待確認更正，使用者改過的一筆不自動移出
 	Entries  []StoredEntry // 其他條目
 	Files    []string      // 手寫內容與記憶庫內的其他檔案
-
-	fileVersions []string // Files 的路徑與內容摘要，供確認代碼使用
 }
 
 // Forget 依設定遺忘或封存一筆條目，action 為空字串時採用 forget_action。
 // 遺忘會移出正文與衍生內容，隔離到期限為止，並排除同一來源項目。它不永久移除任何內容，無法復原的內容只能徹底刪除。
-func Forget(r LifecycleRequest, action string) (*ForgetResult, error) {
+func Forget(r LifecycleRequest, action string) (_ *ForgetResult, err error) {
+	defer conceal(r.RuntimeRoot, &err)
 	w, unlock, err := r.open()
 	if err != nil {
 		return nil, err
@@ -416,6 +427,7 @@ func Forget(r LifecycleRequest, action string) (*ForgetResult, error) {
 		return w.forget(r)
 	case ForgetArchive:
 		result, err := w.archive(r)
+		w.show(result)
 		return &ForgetResult{Archived: result}, err
 	}
 	return nil, InvalidInput("處理方式須為 forget 或 archive")
@@ -431,26 +443,23 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 		return nil, err
 	}
 	f := forgotten{ID: e.ID, At: r.Now.UTC()}
-	docs, before := map[string]*Document{}, map[string]string{} // 依序試算移出後的檔案，記下放回的位置
+	var changes []fileChange // 依序移出，記下放回的位置
 	for _, p := range pieces {
 		if _, err := p.markdown(); err != nil { // 先於紅燈的確認，那項確認不包含永久移除
-			return nil, &NeedsConfirmation{"這筆或一併停用的內容含明確的憑證，或手動改動後不符合條目格式，遺忘後無法復原，未變更。請使用者修正檔案後再遺忘，或查看範圍後徹底刪除：munin memory-purge --id " + e.ID}
+			return nil, &NeedsConfirmation{"這筆或一併停用的內容含明確的憑證，或手動改動後不符合條目格式，遺忘後無法復原，未變更。請使用者修正檔案後再遺忘，或查看範圍後徹底刪除：munin memory-purge --id " + r.ID}
 		}
-		if docs[p.Path] == nil {
-			data, err := os.ReadFile(filepath.Join(w.dataRoot, p.Path))
-			if err != nil {
-				return nil, err
-			}
-			docs[p.Path], before[p.Path] = ParseDocument(data), string(data)
-		}
-		item, err := takeOut(p, docs[p.Path])
-		if err != nil {
-			return nil, err
-		}
-		f.Items = append(f.Items, item)
+		changes = append(changes, w.change(p.Path, func(doc *Document) error {
+			item, err := takeOut(p, doc)
+			f.Items = append(f.Items, item)
+			return err
+		}))
 	}
-	if err := f.check(docs, before); err != nil {
+	edits, err := prepareEdits(w.dataRoot, changes...)
+	if err != nil {
 		return nil, err
+	}
+	if !f.check(w.dataRoot, edits) {
+		return nil, InvalidInput("這筆或一併停用的內容，寫法無法保證復原後相同，未變更。請先整理條目註解，或查看範圍後徹底刪除：munin memory-purge --id " + r.ID)
 	}
 	if !e.deep() {
 		if err := r.checkRed(e.Entry); err != nil {
@@ -492,31 +501,29 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 	if slices.ContainsFunc(old, damaged) && (!f.alone() || len(sources) > 0 || !slices.ContainsFunc(old, func(f forgotten) bool { return !damaged(f) })) {
 		return nil, errors.New("隔離中有無法確認的復原紀錄，現在遺忘不能保證之後可以復原，未變更任何資料。請先處理那些紀錄再遺忘。" + DamagedHelp)
 	}
-	added, err := exclude(r.RuntimeRoot, sources, true)
+	added, include, err := exclude(r.RuntimeRoot, sources, true)
 	if err != nil {
 		return nil, err
 	}
 	f.Excluded = mergeSources(f.Excluded, added...)
 	if err := saveForgotten(r.RuntimeRoot, append(list, f)); err != nil {
-		_, undone := exclude(r.RuntimeRoot, added, false)
-		return nil, errors.Join(err, undone)
+		return nil, errors.Join(err, include())
 	}
-	if _, err := w.rewrite(removals(pieces)); err != nil {
-		if errors.Is(err, errHalfway) { // 移出的部分只剩復原紀錄中的這一份
-			return nil, fmt.Errorf("%w。復原內容已保留，問題排除後可放回：munin memory-restore --id %s", err, f.ID)
+	if err := writeFiles(edits, nil); err != nil {
+		if errors.Is(err, ErrNotRestored) { // 移出的部分只剩復原紀錄中的這一份
+			return nil, fmt.Errorf("%w。復原內容已保留，問題排除後可放回：munin memory-restore --id %s", err, r.ID)
 		}
 		// 原樣放回紀錄檔，原本沒有時移除。金鑰只移除這次新產生的。
 		var undone error
 		if stored != nil {
-			undone = WriteFileAtomic(record, stored)
+			undone = writeState(record, stored)
 		} else {
 			undone = removeFile(record)
 		}
 		if undone == nil && fresh {
 			undone = removeFile(filepath.Join(r.RuntimeRoot, forgottenKeyFile))
 		}
-		_, included := exclude(r.RuntimeRoot, added, false)
-		return nil, errors.Join(err, undone, included)
+		return nil, errors.Join(err, undone, include())
 	}
 	w.reload()
 	var waits string
@@ -524,8 +531,9 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 		waits = w.named(list[j].Items[0].entry())
 	}
 	partly := slices.ContainsFunc(f.entries()[1:], func(e StoredEntry) bool { return holder(list, f.ID, e) >= 0 })
-	result := &ForgetResult{Entry: pieces[0], Until: f.until(), Waits: waits, Partly: partly, Restricted: restricted, Sources: len(sources),
-		Remaining: w.remaining(pieces, pieces), Remote: w.remote(pieces[0].Path, true)}
+	remaining, _ := w.remaining(pieces, pieces)
+	result := &ForgetResult{Entry: w.access.listed(pieces[0]), Until: f.until(), Waits: waits, Partly: partly, Restricted: restricted, Sources: len(sources),
+		Remaining: remaining, Remote: w.remote(pieces[0].Path, true)}
 	for _, p := range pieces[1:] {
 		switch {
 		case p.Kind == "history":
@@ -533,7 +541,7 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 		case p.Status == "pending":
 			result.Proposals++
 		default:
-			result.Dailies = append(result.Dailies, p)
+			result.Dailies = append(result.Dailies, w.access.listed(p))
 		}
 	}
 	return result, nil
@@ -577,7 +585,7 @@ func (f *forgotten) absorb(old forgotten) bool {
 func (w *writer) withDerived(e StoredEntry) (pieces []StoredEntry, restricted bool) {
 	found := related([]StoredEntry{e}, w.entries, func(i int) bool {
 		other := w.entries[i]
-		denied := w.checkWrite(other.Path, other.Entry, &other) != nil
+		denied := w.checkWrite(other.Path, other.Entry, &other) != nil || !w.canHandle(other)
 		restricted = restricted || denied
 		return !denied
 	})
@@ -600,78 +608,9 @@ func (w *writer) unique(pieces []StoredEntry) error {
 
 // reload 在寫入完成後重新讀取，之後輸出的版本才是改寫後的。內容已保存，讀取失敗不算失敗。
 func (w *writer) reload() {
-	if entries, _, err := loadEntries(w.dataRoot); err == nil {
-		w.entries = entries
+	if next := *w; next.load() == nil {
+		*w = next
 	}
-}
-
-// rewriting 是對一個檔案的改寫。
-type rewriting struct {
-	path   string
-	change func(*Document) error
-}
-
-func removals(pieces []StoredEntry) (changes []rewriting) {
-	for _, p := range pieces {
-		changes = append(changes, rewriting{p.Path, func(doc *Document) error { return removeSeen(doc, p) }})
-	}
-	return changes
-}
-
-// errHalfway 表示寫入失敗後，已改寫的檔案也無法還原。
-var errHalfway = errors.New("已改寫的檔案無法還原")
-
-// rewrite 先算出所有檔案改寫後的內容，全部成功才開始寫入，寫入失敗時還原已改寫的部分，還原也失敗時為 errHalfway。
-// 回傳還原全部檔案的動作。
-func (w *writer) rewrite(changes []rewriting) (undo func() error, err error) {
-	type file struct {
-		path, before string
-		doc          *Document
-	}
-	var files []file
-	for _, c := range changes {
-		i := slices.IndexFunc(files, func(f file) bool { return f.path == c.path })
-		if i < 0 {
-			data, err := os.ReadFile(filepath.Join(w.dataRoot, c.path))
-			if err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return nil, err
-			}
-			i, files = len(files), append(files, file{c.path, string(data), ParseDocument(data)})
-		}
-		if err := c.change(files[i].doc); err != nil {
-			return nil, err
-		}
-	}
-	replace := func(path, from string, to *Document) error {
-		_, err := w.edit(path, func(doc *Document) error {
-			if string(doc.Bytes()) != from {
-				return ErrVersionChanged
-			}
-			*doc = *to
-			return nil
-		}, "")
-		return err
-	}
-	written := 0
-	undo = func() (err error) {
-		for _, f := range files[:written] {
-			err = errors.Join(err, replace(f.path, string(f.doc.Bytes()), ParseDocument([]byte(f.before))))
-		}
-		return err
-	}
-	for _, f := range files {
-		if err := replace(f.path, f.before, f.doc); err != nil {
-			if data, _ := os.ReadFile(filepath.Join(w.dataRoot, f.path)); string(data) == string(f.doc.Bytes()) { // 已寫入，之後才失敗
-				written++
-			}
-			if undone := undo(); undone != nil {
-				err = errors.Join(err, errHalfway, undone)
-			}
-			return nil, err
-		}
-		written++
-	}
-	return undo, nil
 }
 
 // needles 是在其他位置找出同一筆內容的文字。太短的文字到處都有，不使用。
@@ -731,22 +670,41 @@ func (a alike) shows(other StoredEntry) bool {
 	})
 }
 
+// keeps 表示讀取不提供的一段原文仍含概覽的進度，與 shows 相同但沒有可用的條目。
+func (a alike) keeps(raw string) bool {
+	return slices.ContainsFunc(a.entries, func(e StoredEntry) bool {
+		progress := foldText(fieldOf(e.Body, "進度"))
+		return e.Kind == "overview" && progress != "" && strings.Contains(raw, projectOf(e.Entry)) && strings.Contains(foldText(raw), progress)
+	})
+}
+
 // file 比對手寫內容與其他檔案，它們沒有來源，因此也比對標題。
 func (a alike) file(text string) bool { return saysAny(text, a.texts) || saysAny(text, a.titles) }
 
 // remaining 列出處理 pieces 之後，記憶庫中仍可能含相同資訊的內容。current 是 pieces 中位於記憶庫的部分。
-// 只列出目前對話可讀的部分，是否處理由使用者決定。
-func (w *writer) remaining(pieces, current []StoredEntry) (r Remaining) {
+// 只列出目前對話可讀的部分，是否處理由使用者決定。versions 是各項的位置與版本或內容的摘要，供確認代碼使用。
+func (w *writer) remaining(pieces, current []StoredEntry) (r Remaining, versions []string) {
 	like := alikeTo(pieces)
 	for _, e := range w.entries {
-		if slices.ContainsFunc(current, func(p StoredEntry) bool { return p.ID == e.ID }) || !w.canRead(e) || !like.entry(e) {
+		if slices.ContainsFunc(current, func(p StoredEntry) bool { return p.ID == e.ID }) || !w.access.offers(e) || unrecognized(e.Scope) || !like.entry(e) {
 			continue
 		}
 		if like.shows(e) {
-			r.Readable = append(r.Readable, e)
+			r.Readable = append(r.Readable, w.access.listed(e))
 		} else {
-			r.Entries = append(r.Entries, e)
+			r.Entries = append(r.Entries, w.access.listed(e))
 		}
+		versions = append(versions, shortHash(e.Path, e.ID, e.Version()))
+	}
+	add := func(path, version string) {
+		if place := w.access.settings.known(path); !slices.Contains(r.Files, place) {
+			r.Files = append(r.Files, place)
+		}
+		versions = append(versions, shortHash(path, version))
+	}
+	masked := w.maskedAnywhere(func(StoredEntry) bool { return true }) // 起始標記之後的內容不能比對，因此不論前面的內容都列出
+	for _, path := range masked {
+		add(path, "")
 	}
 	root := realPath(w.dataRoot)
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
@@ -764,22 +722,24 @@ func (w *writer) remaining(pieces, current []StoredEntry) (r Remaining) {
 		if err != nil {
 			return nil
 		}
-		text := string(data)
+		text, kept := string(data), false
 		if strings.EqualFold(filepath.Ext(path), ".md") { // 條目已在上面比對
 			text = ""
 			for _, s := range ParseDocument(data).sections {
-				if s.entry == nil {
-					text += s.raw
+				// 讀取不提供的段落只在能確定不屬於隔離對象時比對。
+				unsure := s.broken != intact || s.entry != nil && unrecognized(s.entry.Scope)
+				if s.hidden || !unsure && s.entry != nil || unsure && (w.access.settings.isolates() || w.access.scopeLevel(s.scope) == Isolated) {
+					continue
 				}
+				text, kept = text+s.raw, kept || unsure && like.keeps(s.raw)
 			}
 		}
-		if like.file(text) {
-			r.Files = append(r.Files, rel)
-			r.fileVersions = append(r.fileVersions, rel+" "+shortHash(text))
+		if (kept || like.file(text)) && !slices.Contains(masked, rel) {
+			add(rel, shortHash(text))
 		}
 		return nil
 	})
-	return r
+	return r, versions
 }
 
 // Recoverable 是期限內可復原的一筆。
@@ -803,29 +763,32 @@ func unreadable(list []forgotten, access *Access) (found []Unreadable) {
 	for i, f := range list {
 		if f.damaged != nil {
 			level := min(access.Level, access.scopeLevel(scopesIn(f.damaged)))
+			if access.settings.names(string(f.damaged)) { // 只剩識別的 16 位也算，與讀取相同
+				level = Isolated
+			}
 			found = append(found, Unreadable{fmt.Sprintf("%d-%s", i+1, shortHash(string(f.damaged))), len(f.damaged), f.why, level})
 		}
 	}
 	return found
 }
 
-const gap = `[\pZ\pC]*` // 空白、換行、控制字元與零寬字元
+const unseen = `[\pZ\pC]*` // 空白、換行、控制字元與零寬字元
 
 // 以下比對的文字都已轉成小寫，與 splitTag 相同。
 var (
 	limitNames  = `(` + strings.Join(limitKinds, "|") + `)`
 	jsonEscapes = regexp.MustCompile(`(?:\\u[0-9a-fA-F]{4})+|\\["\\/bfnrt]`)
 	projectID   = regexp.MustCompile(`\bp-[0-9a-f]{16}\b`) // NewID 的結果
-	projectNext = regexp.MustCompile(`^` + gap + `(p-[0-9a-f]{16})(?:[^\pL\pN_-]|$)`)
+	projectNext = regexp.MustCompile(`^` + unseen + `(p-[0-9a-f]{16})(?:[^\pL\pN_-]|$)`)
 	// 概覽的目錄名稱，在結尾處可以是截斷的。
 	overviewName = regexp.MustCompile(`\bproject-(?:overviews|[overiw]*(?:$|["\\\r\n]))[/\\]*`)
 	// 類型名稱後接冒號。
-	limitTag = regexp.MustCompile(`\b` + limitNames + gap + `[:：]`)
+	limitTag = regexp.MustCompile(`\b` + limitNames + unseen + `[:：]`)
 	// 類型名稱之後就截斷：在文字結尾，或是字串只有它，也可能停在跳脫的中間。
-	limitCut = regexp.MustCompile(`\b` + limitNames + gap + `(?:\\+(?:u[0-9a-f]{0,3})?)?$` +
-		`|"` + gap + limitNames + `(?:` + gap + `(?:\\+u?[0-9a-f]{0,3})?"|\pZ*[\r\n])`)
-	quoteBefore = regexp.MustCompile(`[\[,]` + gap + `(\\*)"` + gap + `$`)
-	quotedValue = regexp.MustCompile(`^` + gap + `([^\pZ\pC",\[\]{}]*[^\pZ\pC",\[\]{}\\])` + gap + `(\\*)"` + gap + `(?:[,\]}:\\]|$)`)
+	limitCut = regexp.MustCompile(`\b` + limitNames + unseen + `(?:\\+(?:u[0-9a-f]{0,3})?)?$` +
+		`|"` + unseen + limitNames + `(?:` + unseen + `(?:\\+u?[0-9a-f]{0,3})?"|\pZ*[\r\n])`)
+	quoteBefore = regexp.MustCompile(`[\[,]` + unseen + `(\\*)"` + unseen + `$`)
+	quotedValue = regexp.MustCompile(`^` + unseen + `([^\pZ\pC",\[\]{}]*[^\pZ\pC",\[\]{}\\])` + unseen + `(\\*)"` + unseen + `(?:[,\]}:\\]|$)`)
 )
 
 // scopesIn 是讀不懂的紀錄仍看得出的適用範圍，取聯集，寧可多不可少。它的結構不可靠，因此檢查其中每一段文字，
@@ -855,6 +818,9 @@ func scopesInText(text string) (scope []string) {
 	text = strings.ToLower(text)
 	for _, id := range projectID.FindAllString(text, -1) {
 		scope = append(scope, scopeProject+id)
+	}
+	for _, m := range anyProject.FindAllStringSubmatch(foldComment(text), -1) { // 夾了其他字元的寫法，與讀取相同
+		scope = append(scope, scopeProject+"p-"+notHex.ReplaceAllString(m[1], ""))
 	}
 	for _, m := range overviewName.FindAllStringIndex(text, -1) {
 		if !projectNext.MatchString(text[m[1]:]) {
@@ -901,7 +867,8 @@ type RecordRemoval struct {
 }
 
 // RemoveRecord 只移除 record 所指的一筆讀不懂的復原紀錄，其他期限內的紀錄逐位元組不變。confirm 與預覽的代碼相符時才執行。
-func RemoveRecord(r LifecycleRequest, record, confirm string) (*RecordRemoval, error) {
+func RemoveRecord(r LifecycleRequest, record, confirm string) (_ *RecordRemoval, err error) {
+	defer conceal(r.RuntimeRoot, &err)
 	w, unlock, err := r.open()
 	if err != nil {
 		return nil, err
@@ -944,6 +911,7 @@ func RemoveRecord(r LifecycleRequest, record, confirm string) (*RecordRemoval, e
 
 // Recoverables 列出目前對話可讀的復原內容，不變更任何資料。Blocked 與 Waits 和 Restore 的判定相同。damaged 是無法列出內容與復原的紀錄。
 func Recoverables(runtimeRoot string, c Context, now time.Time) (found []Recoverable, damaged []Unreadable, err error) {
+	defer conceal(runtimeRoot, &err)
 	if _, _, err := openLibrary(runtimeRoot); err != nil {
 		return nil, nil, err
 	}
@@ -960,16 +928,17 @@ func Recoverables(runtimeRoot string, c Context, now time.Time) (found []Recover
 		if f.damaged != nil {
 			continue
 		}
-		if e := f.Items[0].entry(); access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
+		if e := f.Items[0].entry(); access.offers(e) {
 			blocked := len(damaged) > 0 && (!f.alone() || list[latest(list, f.ID)].damaged != nil)
-			found = append(found, Recoverable{e, f.until(), blocked, holder(list, f.ID, e) >= 0})
+			found = append(found, Recoverable{access.listed(e), f.until(), blocked, holder(list, f.ID, e) >= 0})
 		}
 	}
 	return found, damaged, err
 }
 
 // Restore 將期限內遺忘的內容放回原本的位置，並解除因此設定的來源排除。Seen 不使用。
-func Restore(r LifecycleRequest) (*WriteResult, error) {
+func Restore(r LifecycleRequest) (_ *WriteResult, err error) {
+	defer conceal(r.RuntimeRoot, &err)
 	w, unlock, err := r.open()
 	if err != nil {
 		return nil, err
@@ -993,6 +962,12 @@ func Restore(r LifecycleRequest) (*WriteResult, error) {
 		if err := w.checkWrite(item.Path, item.Entry, nil); err != nil {
 			return nil, err
 		}
+		if !w.canHandle(item) {
+			return nil, &Restricted{"內容所屬範圍的授權不允許這項操作"}
+		}
+	}
+	if file, err := fileAt(w.dataRoot, filepath.Join(w.dataRoot, e.Path)); err == nil { // 同一個檔案的其他名稱可能更嚴，例如紅燈
+		e.Entry = judge(file, ParseDocument([]byte(e.raw)).Entries()[0])
 	}
 	if j := holder(rest, r.ID, e); j >= 0 {
 		return nil, InvalidInput("這筆衍生自仍在遺忘中的" + w.named(rest[j].Items[0].entry()) + "，放回會讓那筆內容重新出現，未變更。請先復原那一筆")
@@ -1010,12 +985,12 @@ func Restore(r LifecycleRequest) (*WriteResult, error) {
 		if e.Kind == "overview" {
 			return nil, InvalidInput("這個專案已有另一份概覽，未變更：" + w.named(*other) + "。請由使用者決定保留哪一份，先遺忘另一份")
 		}
-		return nil, sameTopicError(*other)
+		return nil, w.sameTopicError(*other)
 	}
 
 	// 衍生內容若也來自另一筆仍在遺忘中的內容，連同來源排除改由那一筆持有。
-	result := &WriteResult{State: Saved}
-	var changes []rewriting
+	var notes []string
+	var changes []fileChange
 	for _, s := range f.Items {
 		item := s.entry()
 		if j := holder(rest, r.ID, item); j >= 0 {
@@ -1025,7 +1000,7 @@ func Restore(r LifecycleRequest) (*WriteResult, error) {
 			case !s.same(rest[j].Items[i]): // 另一個版本，留在自己的一次遺忘中
 				rest = append(rest, forgotten{ID: item.ID, At: f.At, Items: []setAside{s}})
 			}
-			result.Notes = []string{"相關的索引或摘要也來自另一筆仍在遺忘中的內容，到那一筆也復原時才放回"}
+			notes = []string{"相關的索引或摘要也來自另一筆仍在遺忘中的內容，到那一筆也復原時才放回"}
 			continue
 		}
 		change, err := w.putBack(s, item)
@@ -1052,24 +1027,29 @@ func Restore(r LifecycleRequest) (*WriteResult, error) {
 		}
 	}
 	slices.Reverse(changes) // 與移出的順序相反，同一個檔案的位置才相符
-	undo, err := w.rewrite(changes)
+	edits, err := prepareEdits(w.dataRoot, changes...)
 	if err != nil {
 		return nil, err
 	}
-	released, err := exclude(r.RuntimeRoot, excluded, false)
+	if err := writeFiles(edits, nil); err != nil {
+		return nil, err
+	}
+	_, include, err := exclude(r.RuntimeRoot, excluded, false)
 	if err == nil {
 		if err = saveForgotten(r.RuntimeRoot, rest); err != nil {
-			_, undone := exclude(r.RuntimeRoot, released, true)
-			err = errors.Join(err, undone)
+			err = errors.Join(err, include())
 		}
 	}
 	if err != nil {
-		return nil, errors.Join(err, undo())
+		return nil, errors.Join(err, unwrite(edits))
 	}
 	w.reload()
-	result.Current, result.Remote = &e, w.remote(e.Path, true)
+	result := &WriteResult{State: Saved, Current: w.shown(&e), Remote: w.remote(e.Path, true), Notes: notes}
 	if current, err := w.byID(e.ID); err == nil {
-		result.Current = current
+		result.Current = w.shown(current)
+	}
+	if !e.deep() {
+		result.Notes = append(result.Notes, w.maskedNote()...)
 	}
 	return result, nil
 }
@@ -1098,7 +1078,7 @@ func (w *writer) rival(e StoredEntry, beside []string) *StoredEntry {
 
 // putBack 將復原內容放回原本的位置，不需要變更時為 nil。原處在遺忘期間沒有改動時逐位元組還原，
 // 否則以原文加在檔案結尾，不與期間的內容合併。
-func (w *writer) putBack(s setAside, item StoredEntry) (*rewriting, error) {
+func (w *writer) putBack(s setAside, item StoredEntry) (*fileChange, error) {
 	if _, err := fileAt(w.dataRoot, filepath.Join(w.dataRoot, item.Path)); err != nil {
 		return nil, err
 	}
@@ -1108,7 +1088,7 @@ func (w *writer) putBack(s setAside, item StoredEntry) (*rewriting, error) {
 		}
 		return nil, InvalidInput("記憶庫已有相同識別但內容不同的條目，未復原：" + w.named(w.entries[j]))
 	}
-	return &rewriting{item.Path, func(doc *Document) error {
+	change := w.change(item.Path, func(doc *Document) error {
 		if done, err := s.putInto(doc); done {
 			return err
 		}
@@ -1116,8 +1096,9 @@ func (w *writer) putBack(s setAside, item StoredEntry) (*rewriting, error) {
 		if strings.Contains(text, "\r\n") {
 			newline = "\r\n"
 		}
-		gap, err := blankLine(text, newline)
+		gap, err := paragraphGap(text, newline)
 		*doc = *ParseDocument([]byte(text + gap + s.Text))
 		return err
-	}}, nil
+	})
+	return &change, nil
 }

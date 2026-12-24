@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -58,11 +60,41 @@ type Project struct {
 
 	at     location // 目前位置，尚未寫入設定
 	mapped bool     // ID 來自本機對照
+
+	settings AccessSettings // 只供決定怎麼說出位置
+	dataRoot string
+}
+
+// OverviewPlace 是供顯示的概覽位置，見 AccessSettings.known。
+func (p *Project) OverviewPlace() string {
+	if name, err := filepath.Rel(p.dataRoot, p.Overview.Path); err == nil && p.settings.names(name) {
+		return p.settings.place(name)
+	}
+	return p.Overview.Path
 }
 
 // IdentifyProject 判斷 dir 屬於哪個專案，不變更任何資料，不判斷存取授權。
-// 其他模組一律由此取得專案識別。
-func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
+// 其他模組一律由此取得專案識別。名稱與位置都由路徑衍生，拆開後就認不出憑證，因此路徑含明確的憑證時為 *SecretError。
+func IdentifyProject(runtimeRoot, dir string) (_ *Project, err error) {
+	defer conceal(runtimeRoot, &err)
+	const next = "它在專案目錄的路徑中，請使用者更改目錄名稱後再執行"
+	entered, err := EnteredPath("", dir, next)
+	if err != nil {
+		return nil, err
+	}
+	p, err := identifyProject(runtimeRoot, entered)
+	if err != nil {
+		return nil, err
+	}
+	// 工作樹的主要位置由 Git 提供，不在輸入的路徑中。
+	if err := explicitSecret(p.at.Git, next); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// identifyProject 不檢查路徑，只供不使用名稱與位置的讀取，必讀的規則才不會因目錄名稱而缺少。
+func identifyProject(runtimeRoot, dir string) (*Project, error) {
 	config, dataRoot, err := openLibrary(runtimeRoot)
 	if err != nil {
 		return nil, err
@@ -71,9 +103,10 @@ func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
 	if err != nil {
 		return nil, err
 	}
+	settings := strictSettings(config)
 	overviews, broken, err := loadOverviews(dataRoot)
 	if err != nil {
-		return nil, err
+		return nil, settings.unreadableOverview(dataRoot, err)
 	}
 	if dir, err = filepath.Abs(dir); err != nil {
 		return nil, err
@@ -87,7 +120,7 @@ func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
 		return nil, fmt.Errorf("%s 不是目錄", dir)
 	}
 
-	p := &Project{}
+	p := &Project{settings: settings, dataRoot: dataRoot}
 	if p.Root, p.at, err = findRoot(dir, locations); err != nil {
 		return nil, err
 	}
@@ -105,6 +138,10 @@ func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
 	current := p.evidence()
 	var matches []string
 	for _, o := range overviews {
+		if o.afterPEM {
+			p.Candidates = append(p.Candidates, "檔案內有 PEM 的起始標記，不能排除標記之後是同一專案。"+maskedAdvice+"："+settings.file(dataRoot, o.Path))
+			continue
+		}
 		id := projectOf(o.Entry)
 		reason := ""
 		evidence := compareEvidence(o.Sources, current)
@@ -140,13 +177,14 @@ func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
 		return p, nil
 	}
 	for _, path := range broken {
-		p.Candidates = append(p.Candidates, "概覽無法讀取或註解無法解析，不能排除是同一專案："+path)
+		p.Candidates = append(p.Candidates, "概覽無法讀取或註解無法解析，不能排除是同一專案："+settings.file(dataRoot, path))
 	}
 	return p, nil
 }
 
 // FindProject 以識別取得概覽，並找出它在本機的位置。
-func FindProject(runtimeRoot, id string) (*Project, error) {
+func FindProject(runtimeRoot, id string) (_ *Project, err error) {
+	defer conceal(runtimeRoot, &err)
 	config, dataRoot, err := openLibrary(runtimeRoot)
 	if err != nil {
 		return nil, err
@@ -166,13 +204,13 @@ func FindProject(runtimeRoot, id string) (*Project, error) {
 	}
 	overviews, _, err := loadOverviews(dataRoot)
 	if err != nil {
-		return nil, err
+		return nil, strictSettings(config).unreadableOverview(dataRoot, err)
 	}
 	o := overviewOf(overviews, id)
 	if o == nil {
 		return nil, InvalidInput("找不到專案 " + id)
 	}
-	return &Project{ID: id, Name: o.Title, Overview: o}, nil
+	return &Project{ID: id, Name: o.Title, Overview: o, settings: strictSettings(config), dataRoot: dataRoot}, nil
 }
 
 // DocumentPath 將本專案的文件來源轉成本機路徑，不屬於本專案或本機沒有位置時為空字串。
@@ -411,6 +449,7 @@ func overlaps(a, b []string) bool {
 }
 
 // loadOverviews 讀取共用與本機限定的概覽，檔案的列舉與判定都和 ReadMemory 相同。
+// 概覽在 PEM 起始標記之後時只有檔案位置，歸屬由檔名而來，只供說明與拒絕寫入。
 // broken 是含有無法解析註解、不是 UTF-8 文字、無法讀取或連到不供讀取位置的檔案與目錄。
 func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err error) {
 	dirs := []string{"project-overviews", "private/project-overviews"}
@@ -429,7 +468,7 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 		}
 		data, err := os.ReadFile(full(file.name))
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, &unreadableFile{file.name, err}
 		}
 		doc, err := parseText(file.name, data)
 		if err != nil || doc.Broken() {
@@ -444,8 +483,41 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 				overviews = append(overviews, Overview{e, full(file.name)})
 			}
 		}
+		if doc.masked() != nil { // 即使有可讀的概覽，後面仍可能有同名或 Git 紀錄相符的另一筆
+			e := placeOf(file)
+			e.afterPEM = true
+			overviews = append(overviews, Overview{e, full(file.name)})
+		}
 	}
 	return overviews, broken, nil
+}
+
+// overviewFile 是概覽的標準位置，識別的格式見 NewID。
+var overviewFile = regexp.MustCompile(`^(?:private/)?project-overviews/(p-[0-9a-f]{16})\.md$`)
+
+// otherProject 表示檔名證明這是 id 以外的專案。不在標準位置、識別不完整，或另有名稱是這個專案時不能證明。
+func (f markdown) otherProject(id string) bool {
+	named := func(name string) string {
+		if m := overviewFile.FindStringSubmatch(name); m != nil {
+			return m[1]
+		}
+		return ""
+	}
+	return named(f.real) != "" && named(f.real) != id && !slices.ContainsFunc(f.names(), func(a markdown) bool { return named(a.name) == id })
+}
+
+// unreadableOverview 說明因讀取失敗而停止的原因與下一步，位置依授權設定決定能說到哪一層。其他錯誤不變。
+func (s AccessSettings) unreadableOverview(dataRoot string, err error) error {
+	var file *unreadableFile
+	if !errors.As(err, &file) {
+		return err
+	}
+	cause := file.err
+	if failed := (*fs.PathError)(nil); errors.As(cause, &failed) {
+		cause = failed.Err // 原本的訊息含完整路徑
+	}
+	return fmt.Errorf("無法確認這個專案是否已有概覽，未變更任何資料。請使用者檢查下列檔案或目錄的讀取權限，修正後再執行：%s：%w",
+		s.file(dataRoot, filepath.Join(dataRoot, filepath.FromSlash(file.name))), cause)
 }
 
 func overviewOf(overviews []Overview, id string) *Overview {

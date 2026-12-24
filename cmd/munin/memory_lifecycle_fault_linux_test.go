@@ -29,6 +29,7 @@ func TestRestoreExcludesAgainWhenTheRecordCannotBeSaved(t *testing.T) {
 			t.Fatal(err)
 		}
 		now = func() time.Time { return at }
+		t.Setenv("HOME", os.Getenv("MUNIN_TEST_HOME")) // TestMain 會換成沒有設定的家目錄
 		os.Exit(run(command, os.Stdout, os.Stderr))
 	}
 
@@ -45,7 +46,7 @@ func TestRestoreExcludesAgainWhenTheRecordCannotBeSaved(t *testing.T) {
 
 	args, _ := json.Marshal([]string{"memory-restore", "--id", imported[1]})
 	child := exec.Command(os.Args[0], "-test.run=^TestRestoreExcludesAgainWhenTheRecordCannotBeSaved$")
-	child.Env = append(os.Environ(), "MUNIN_TEST_LIMITED="+string(args), "MUNIN_TEST_NOW="+now().Format(time.RFC3339))
+	child.Env = append(os.Environ(), "MUNIN_TEST_LIMITED="+string(args), "MUNIN_TEST_HOME="+f.home, "HOME="+t.TempDir(), "MUNIN_TEST_NOW="+now().Format(time.RFC3339))
 	out, _ := child.CombinedOutput()
 	if code := child.ProcessState.ExitCode(); code != exitFailed || !strings.Contains(string(out), "forgotten.json") || !strings.Contains(string(out), "file too large") {
 		t.Fatalf("應因復原紀錄過大而失敗，結束碼 %d：%s", code, out)
