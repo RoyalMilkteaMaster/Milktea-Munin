@@ -28,22 +28,32 @@ func maskSecrets(name string) bool {
 
 func (m *maskedOutput) stream(to io.Writer) io.Writer { return maskedStream{m, to} }
 
-// flush 遮蔽並送出目前的輸出，只回傳這一次的錯誤。之後的輸出另外遮蔽。
-func (m *maskedOutput) flush() (err error) {
+// flush 遮蔽並送出目前的輸出，回傳確實送到 seen 的文字與這一次的錯誤。之後的輸出另外遮蔽。
+func (m *maskedOutput) flush(seen io.Writer) (sent string, err error) {
 	for i, text := range m.text {
-		_, failed := io.WriteString(m.to[i], memory.MaskSecrets(text))
-		err = errors.Join(err, failed)
+		text = memory.MaskSecrets(text)
+		if _, failed := io.WriteString(m.to[i], text); failed != nil {
+			err = errors.Join(err, failed)
+		} else if m.to[i] == seen {
+			sent += text
+		}
 	}
 	m.to, m.text, m.err = nil, nil, cmp.Or(m.err, err)
-	return err
+	return sent, err
 }
 
-// deliver 確認寫入 w 的內容已實際送出。寫入 maskedStream 成功只表示已暫存，要記下「已告知」的命令須先呼叫。
-func deliver(w io.Writer) error {
-	if s, ok := w.(maskedStream); ok {
-		return s.flush()
+// deliver 寫入 text，連同先前暫存的內容一起送出，回傳使用者實際看得到的文字。寫入 maskedStream 成功只表示已暫存，
+// 送出後也可能已被前面的內容連帶遮蔽。因此要記下「已告知」的命令，只能記通知的文字完整出現在 sent 的項目。
+func deliver(w io.Writer, text string) (sent string, err error) {
+	if text != "" {
+		if _, err = io.WriteString(w, text); err != nil {
+			return "", err
+		}
 	}
-	return nil
+	if s, ok := w.(maskedStream); ok {
+		return s.flush(s.target)
+	}
+	return text, nil
 }
 
 type maskedStream struct {

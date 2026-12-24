@@ -1136,6 +1136,31 @@ func TestUndeliveredScopeNoticeIsToldAgain(t *testing.T) {
 	wantLacks(t, munin(t, exitOK, "memory-import"), "同時符合")
 }
 
+// 說明被前面的內容連帶遮蔽時，使用者看不到限制，因此保留到看得見的那一次。
+func TestMaskedScopeNoticeIsToldAgain(t *testing.T) {
+	c := newChats(t, false)
+	c.put("one", claudeLines(c.a, said{"user", "2026-02-01", echo}))
+	c.update()
+	index := readFile(t, c.indexFile())
+	write(t, c.indexFile(), strings.Replace(index, `"scope":["project:`+c.idA+`"]`, `"scope":["global"]`, 1))
+	broken := c.path("-----BEGIN-SYNTHETIC")
+	write(t, filepath.Join(broken, "x", conversation(2)+".jsonl"), claudeLines(c.a, said{"user", "2026-02-01", "合成"})+"{毀損\n")
+	config := c.path(".munin", "config.json")
+	settings := readFile(t, config) // 正常的授權會拒絕這個位置，因此直接改寫設定
+	write(t, config, strings.Replace(settings, `"import_sources": [`, `"import_sources": [{"format":"claude-sessions","path":`+strings.TrimSpace(jsonLine(broken))+`},`, 1))
+	for range 2 {
+		out := munin(t, exitOK, "memory-import")
+		wantContains(t, out, memory.Hidden)
+		wantLacks(t, out, "同時符合")
+	}
+	if readFile(t, c.indexFile()) != index {
+		t.Error("限制應已補回")
+	}
+	write(t, config, settings)
+	wantContains(t, munin(t, exitOK, "memory-import"), "同時符合", "project:"+c.idA)
+	wantLacks(t, munin(t, exitOK, "memory-import"), "同時符合")
+}
+
 // B-4：移除限制時當場重新核對來源，仍有效的不能移除。
 func TestRemovingALimitChecksTheSources(t *testing.T) {
 	c := newChats(t, false)

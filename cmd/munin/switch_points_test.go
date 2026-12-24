@@ -567,8 +567,8 @@ var stopReasons = []string{
 //     結束碼仍為 0，Hook 才不會讓對話失去背景，通知下次會再列出。
 //   - settings 一次設定多項時，第 1 到 j 項已套用，其餘沒有，並以 1 結束說明停在哪一項與原因。
 //     甲庫與設定須等於只設定前 j 項的結果，因此由實際執行取得，j 由 1 到總數減 1。都沒有套用時屬於 wrong 的停止。
-//   - memory-import-apply 先保存條目，再另外取得記憶庫的鎖更新這台電腦的匯入紀錄。兩者之間改接時，條目已完整保存，
-//     匯入紀錄不變，輸出說明下次可能再列出這一項。
+//   - memory-import-apply 新增或以 --into 保存時，先保存條目，再另外取得記憶庫的鎖更新這台電腦的匯入紀錄。
+//     兩者之間改接時，條目已完整保存，匯入紀錄不變，輸出必須說明紀錄未能更新。其他呼叫只有一次寫入，沒有部分完成。
 //   - keeper-run 先更新這台設備的啟用紀錄，再逐項執行維護工作，每一項各自取得授權。匯入中途改變時整項不寫入，
 //     以 1 結束並記為失敗，下次喚醒重做。
 func (h *pointHome) stages(t *testing.T, args []string, before, whole pointResult) (states []pointResult) {
@@ -577,10 +577,19 @@ func (h *pointHome) stages(t *testing.T, args []string, before, whole pointResul
 		background, _, found := strings.Cut(whole.out, "需要告知使用者：")
 		if !found {
 			t.Errorf("啟動訊息沒有通知：\n%s", whole.out)
+			return nil
 		}
 		return []pointResult{{code: exitOK, out: background, a: before.a, left: before.config, told: before.told}}
 	case "memory-import-apply":
-		out := regexp.MustCompile(`(?m)^遠端：.*\n`).ReplaceAllString(whole.out, "${0}注意：內容已處理，但匯入紀錄未能更新，下次可能再列出這一項\n")
+		if !slices.Contains(args, "--kind") && !slices.Contains(args, "--into") {
+			return nil // 不保存條目，只有一次寫入
+		}
+		remote := regexp.MustCompile(`(?m)^遠端：.*\n`)
+		if len(remote.FindAllString(whole.out, -1)) != 1 {
+			t.Errorf("找不到加上說明的位置：\n%s", whole.out)
+			return nil
+		}
+		out := remote.ReplaceAllString(whole.out, "${0}注意：內容已處理，但匯入紀錄未能更新，下次可能再列出這一項\n")
 		return []pointResult{{code: whole.code, out: out, a: whole.a, left: whole.config, told: before.told}}
 	case "keeper-run":
 		recorded := maps.Clone(before.a)
@@ -617,6 +626,7 @@ func (h *pointHome) stages(t *testing.T, args []string, before, whole pointResul
 			head, ok := strings.CutSuffix(done.out, "以上為套用後重新讀取的結果，未列出的設定沒有變更。\n")
 			if !ok || done.code != exitOK {
 				t.Errorf("只設定前 %d 項時沒有完成：\n%s", j, done.out)
+				return nil
 			}
 			var keys []string
 			for _, pair := range steps[j] {
@@ -655,6 +665,40 @@ func TestPointResultComparesConfig(t *testing.T) {
 			r.left, r.config = left, next
 			if problem, _ := r.wrong(before, whole, []pointResult{stage}, next); (problem == "") != (left == name || left == before.config && r.code != exitOK) {
 				t.Errorf("預期 %s，實際 %s：%q", name, left, problem)
+			}
+		}
+	}
+}
+
+// 判準本身：匯入紀錄沒有更新卻保留完整成功的輸出，不論哪一種呼叫都不能接受。
+func TestPointResultComparesImportRecord(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("時點以 Unix 的系統呼叫記錄")
+	}
+	f := newPointFixture(t)
+	h := f.homes(t, onlyGit(t))()
+	calls := pointCommands(f)["memory-import-apply"]
+	if len(calls) != 5 {
+		t.Errorf("應涵蓋保存、--into、--skip、--exclude 與 --scope：%q", calls)
+	}
+	for _, args := range calls {
+		args = append([]string{"memory-import-apply"}, args...)
+		before := pointResult{config: h.local(f.configA), told: h.local(h.initial[".munin/import-record.json"])}
+		whole := h.run(t, args, f.configA, f.configB, 0)
+		before.b = whole.b
+		if whole.told == before.told {
+			t.Fatalf("munin %v 沒有更新匯入紀錄：\n%s", args, whole.out)
+		}
+		states := h.stages(t, args, before, whole)
+		if saves := slices.Contains(args, "--kind") || slices.Contains(args, "--into"); saves != (len(states) == 1) {
+			t.Errorf("munin %v 有 %d 種部分完成", args, len(states))
+		}
+		fake := whole
+		fake.config, fake.left, fake.told = h.local(f.configB), whole.config, before.told
+		for name, code := range map[string]int{"成功": whole.code, "結束碼 0": exitOK} {
+			fake.code = code
+			if problem, _ := fake.wrong(before, whole, states, fake.config); problem == "" {
+				t.Errorf("munin %v 沒有更新匯入紀錄，以%s結束仍被接受：\n%s", args, name, whole.out)
 			}
 		}
 	}

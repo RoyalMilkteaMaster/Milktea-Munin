@@ -153,7 +153,7 @@ func runSettings(args []string, stdout, stderr io.Writer) int {
 			return exitFailed
 		}
 		tidyKeeper(s.runtimeRoot, s.stdout)
-		out.flush()
+		out.flush(nil)
 		return code
 	}
 	return s.change(changes, *confirm)

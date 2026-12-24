@@ -60,9 +60,6 @@ func SetChatScope(d ImportDecision) error {
 		return err
 	}
 	defer release()
-	if err := s.recheck(); err != nil {
-		return err
-	}
 	record, err := loadImportRecord(d.RuntimeRoot)
 	if err != nil {
 		return err

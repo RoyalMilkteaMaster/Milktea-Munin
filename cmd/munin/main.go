@@ -37,7 +37,7 @@ func run(args []string, stdout, stderr io.Writer) (code int) {
 			var out maskedOutput
 			direct := stderr
 			defer func() {
-				if out.flush(); out.err == nil {
+				if out.flush(nil); out.err == nil {
 					return
 				}
 				fmt.Fprintln(direct, "輸出未能完整送出，命令可能已經執行，重做前先確認結果：", out.err)

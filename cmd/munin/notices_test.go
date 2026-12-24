@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -157,6 +159,35 @@ func TestMaskedNoticeIsNotRecorded(t *testing.T) {
 			write(t, state, `{"checked_at":"2026-01-05T09:00:00Z","current":"`+version+`","latest":"v9.0.0","result":"available"}`)
 			wantContains(t, munin(t, exitOK, command), "有新版本 v9.0.0")
 			wantLacks(t, munin(t, exitOK, command), "需要告知使用者")
+		}
+	}
+}
+
+// 是否已告知只依實際送出的文字判斷。單獨看不含憑證的通知，也可能因相鄰的文字而一起被遮蔽。
+func TestOnlyVisibleNoticesAreRecorded(t *testing.T) {
+	list := func(texts ...string) (notices []notice) {
+		for i, text := range texts {
+			notices = append(notices, notice{fmt.Sprint(i), urgent, 1, text})
+		}
+		return notices
+	}
+	for name, c := range map[string]struct {
+		notices []notice
+		want    map[string]int
+	}{
+		"都看得到":     {list("通知一", "通知二"), map[string]int{"0": 1, "1": 1}},
+		"其中一則含憑證":  {list("通知一", "password=synthetic-value", "通知三"), map[string]int{"0": 1, "2": 1}},
+		"連帶遮蔽下一則":  {list("通知一", "password:", "通知三"), map[string]int{"0": 1}},
+		"連帶遮蔽後面的行": {list("通知一", "password:"), map[string]int{"0": 1}},
+	} {
+		var shown strings.Builder
+		var out maskedOutput
+		next := map[string]int{}
+		if err := printNotices(out.stream(&shown), noticeImportant, c.notices, nil, next); err != nil {
+			t.Fatal(err)
+		}
+		if !maps.Equal(next, c.want) {
+			t.Errorf("%s：記為已告知 %v，預期 %v\n%s", name, next, c.want, shown.String())
 		}
 	}
 }

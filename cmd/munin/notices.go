@@ -329,28 +329,34 @@ func tellOnce(runtimeRoot string, access *memory.Access, h health, w io.Writer) 
 	})
 }
 
-// printNotices 合併輸出比 told 新的事項，next 不是 nil 時記下目前已告知的數量。回傳 nil 表示內容已送出。
+// printNotices 合併輸出比 told 新的事項，next 不是 nil 時記下目前已告知的數量，使用者看不到完整內容的不算。回傳 nil 表示內容已送出。
 func printNotices(w io.Writer, mode string, notices []notice, told, next map[string]int) error {
+	line := func(text string) string { return "  - " + text + "\n" }
+	fresh := func(n notice) bool { return n.count > told[n.key] && tells(mode, n.weight) }
 	var lines []string
 	for _, n := range notices {
+		if text := line(memory.MaskSecrets(n.text)); fresh(n) && !slices.Contains(lines, text) {
+			lines = append(lines, text)
+		}
+	}
+	sent := ""
+	if len(lines) > 0 {
+		deliver(w, "") // 與前面的背景分開遮蔽，背景中的起始標記才不會連通知一起遮住。背景的錯誤由出口回報
+		var err error
+		if sent, err = deliver(w, "需要告知使用者：\n"+strings.Join(lines, "")+"詳情可執行 munin settings 查看。\n"); err != nil {
+			return err
+		}
+	}
+	for _, n := range notices {
 		count := min(n.count, told[n.key])
-		if n.count > told[n.key] && tells(mode, n.weight) {
-			text := memory.MaskSecrets(n.text)
-			if line := "  - " + text + "\n"; !slices.Contains(lines, line) {
-				lines = append(lines, line)
-			}
-			if count = n.count; text != n.text { // 使用者只看得到有這一項，看不到完整內容，不算已告知
-				count = 0
+		if fresh(n) {
+			if count = 0; strings.Contains(sent, line(n.text)) {
+				count = n.count
 			}
 		}
 		if count > 0 && next != nil {
 			next[n.key] = count
 		}
 	}
-	if len(lines) == 0 {
-		return nil
-	}
-	deliver(w) // 與前面的背景分開遮蔽，背景中的起始標記才不會連通知一起遮住。背景的錯誤由出口回報
-	_, err := fmt.Fprintf(w, "需要告知使用者：\n%s詳情可執行 munin settings 查看。\n", strings.Join(lines, ""))
-	return errors.Join(err, deliver(w))
+	return nil
 }

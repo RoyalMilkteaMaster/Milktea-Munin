@@ -306,11 +306,8 @@ func (s *importScan) commit() error {
 		if err != nil {
 			return err
 		}
-		defer release()
-		if len(s.report.Candidates) == 0 {
-			return nil
-		}
-		return s.recheck()
+		release()
+		return nil
 	}
 	w, unlock, err := openWriter(s.RuntimeRoot, s.Context)
 	if err != nil {
@@ -322,9 +319,6 @@ func (s *importScan) commit() error {
 		return err
 	}
 	defer release()
-	if err := s.recheck(); err != nil {
-		return err
-	}
 	if err := s.saveKey(); err != nil {
 		return err
 	}

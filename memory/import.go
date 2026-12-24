@@ -143,6 +143,7 @@ type importScan struct {
 	special  []string          // 另有設定的專案
 	projects map[string]string // 目錄所屬的專案
 	accounts map[string]string // 來源所屬的帳號
+	chats    map[string]bool   // 判斷過的對話，識別的雜湊
 	key      []byte
 	keyFresh bool // 金鑰尚未保存
 	keyUsed  bool
@@ -209,7 +210,7 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 	}
 	r.Context.Project = foldTag(r.Context.Project)
 	r.Context = r.Context.outside()
-	s := &importScan{ImportRequest: r, dataRoot: dataRoot, report: &ImportReport{}, projects: map[string]string{}, accounts: map[string]string{},
+	s := &importScan{ImportRequest: r, dataRoot: dataRoot, report: &ImportReport{}, projects: map[string]string{}, accounts: map[string]string{}, chats: map[string]bool{},
 		seen: map[string]bool{}, files: map[string]*hiddenFile{}, changes: map[string]importedItem{}, groups: map[string]int{},
 		due: map[string]bool{}, copies: map[string][]chatCopy{}, views: map[string]*chatView{}, failed: map[string]*readFailure{}, zone: zoneData()}
 	if s.access, err = openAccess(r.RuntimeRoot, config, r.Context); err != nil { // 與來源、記憶庫位置取自同一份設定
@@ -263,7 +264,8 @@ func importGuard(config, shared map[string]json.RawMessage) string {
 	return shortHash(append(parts, string(shared[keyPreferences]), string(shared[keyProjectPreferences]))...)
 }
 
-// hold 取得本機設定的鎖，確認接入的記憶庫、來源授權、存取限制與偏好自讀取後沒有改變。
+// hold 取得本機設定的鎖，確認接入的記憶庫、來源授權、存取限制、偏好與來源的辨識結果自讀取後都沒有改變。
+// 它是匯入唯一的核對入口，每次寫入、提供原文或列出位置以前都須呼叫，不能只做其中一部分。
 // 持有到寫入完成，撤回授權的命令結束後就不會再有依舊授權的寫入。須在記憶庫鎖之後取得。
 func (s *importScan) hold() (release func(), err error) {
 	release, err = lockConfig(s.RuntimeRoot)
@@ -278,6 +280,9 @@ func (s *importScan) hold() (release func(), err error) {
 	shared, err := readSettings(filepath.Join(s.dataRoot, settingsFile))
 	if err == nil && importGuard(config, shared) != s.guard {
 		err = &Restricted{"來源授權、存取限制或設定在處理期間已改變，請重新執行"}
+	}
+	if err == nil {
+		err = s.recheck()
 	}
 	if err != nil {
 		release()
@@ -572,7 +577,7 @@ func ephemeralChats(runtimeRoot string) (map[string]string, error) {
 	return chats, err
 }
 
-// recheck 核對不在設定檔中的依據：帳號、專案的辨識結果、隨拋對話與金鑰。須持有鎖。
+// recheck 核對來源的辨識依據：帳號、專案、隨拋對話與金鑰。只由 hold 呼叫，須持有鎖。
 func (s *importScan) recheck() error {
 	changed := &Restricted{"來源所屬的帳號、專案或隨拋對話在處理期間已改變，請重新執行"}
 	for _, src := range s.sources {
@@ -589,8 +594,8 @@ func (s *importScan) recheck() error {
 	if err != nil {
 		return err
 	}
-	for _, copies := range s.copies {
-		if hash := chatHash(copies[0].item.conversation); ephemeral[hash] != s.ephemeral[hash] {
+	for hash := range s.chats {
+		if ephemeral[hash] != s.ephemeral[hash] {
 			return changed
 		}
 	}
@@ -667,6 +672,9 @@ func (s *importScan) read(src ImportSource, skip func(item *sourceItem, stamp fu
 // originOf 還原項目原本的存取情境。無法辨識的部分留空，由授權檢查採用該類最嚴的限制。
 func (s *importScan) originOf(src ImportSource, item sourceItem) origin {
 	f := importFormats[src.Format]
+	if item.conversation != "" {
+		s.chats[chatHash(item.conversation)] = true
+	}
 	base := Context{AI: f.ai, Account: s.account(src), Environment: s.Here, Conversation: item.conversation}
 	if s.Here == "wsl" && strings.HasPrefix(realPath(src.Path), "/mnt/") {
 		base.Environment = "" // 可能是 Windows 端的資料
@@ -1423,6 +1431,7 @@ func (i *imported) acceptUnread(id string) error {
 	if !recorded {
 		return InvalidInput("沒有這個對話的匯入紀錄，識別須照 munin memory-import 列出的內容填寫")
 	}
+	i.scan.chats[known.Chat] = true
 	o := i.scan.basisOrigin(id, known)
 	if err := i.scan.access.Check(Write, Resource{Path: LocalState, Scope: known.Scope, Origins: o.contexts}); err != nil {
 		return err
