@@ -374,11 +374,7 @@ func Import(r ImportRequest) (_ *ImportReport, err error) {
 	}
 	found.Indexed, found.Restricted = len(s.planned.indexed), found.Restricted+len(s.planned.barred)
 	found.Notices, found.Unsure, found.Retitled, found.Unshown = s.planned.notices, s.planned.unsure, s.planned.retitled, s.planned.withheld
-	for _, name := range unreadIndexes(s.dataRoot) {
-		if place := s.access.settings.place(name); !slices.Contains(found.Unread, place) {
-			found.Unread = append(found.Unread, place)
-		}
-	}
+	found.Unread = s.unreadIndexes()
 	return s.report, err
 }
 
@@ -845,7 +841,7 @@ func (s *importScan) considerNote(src ImportSource, item sourceItem, o origin) e
 	}
 	s.groups[key] = len(s.report.Candidates)
 	s.report.Candidates = append(s.report.Candidates, Candidate{Refs: []string{ref}, Source: src.Name(), Place: item.place, Project: o.project,
-		Date: day(item.time), Text: item.text, Hidden: at != nil, At: at, Finds: finds, Related: s.related(item.id, item.text)})
+		Date: day(item.time), Text: item.text, Hidden: at != nil, At: at, Finds: finds, Related: s.related(item.id, item.text, o)})
 	return nil
 }
 
@@ -1076,7 +1072,7 @@ func (s *importScan) considerChat(id string) error {
 	known.Seen = done.String()
 	offer.Text = strings.Join(texts, "\n")
 	offer.Refs = []string{id + "@" + part.String() + "/" + s.offerCode(id, part, offer.Text)}
-	offer.Related = s.related(item.id, offer.Text)
+	offer.Related = s.related(item.id, offer.Text, o)
 	s.report.Candidates = append(s.report.Candidates, offer)
 	finish(false)
 	return nil
@@ -1123,7 +1119,7 @@ var muninOutput = regexp.MustCompile(`<!-- munin|Munin 啟動訊息|(?:共同記
 func fromMunin(text string) bool { return muninOutput.MatchString(text) }
 
 // related 找出可能同義或矛盾的既有內容，只用文字比對，語意由 AI 判斷。
-func (s *importScan) related(id, text string) []StoredEntry {
+func (s *importScan) related(id, text string, about origin) []StoredEntry {
 	type match struct {
 		StoredEntry
 		score float64
@@ -1131,7 +1127,7 @@ func (s *importScan) related(id, text string) []StoredEntry {
 	var matches []match
 	pairs := pairsOf(strings.ReplaceAll(text, Hidden, ""))
 	for _, e := range s.entries {
-		if e.Kind == "history" || e.Status == "archived" || s.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) != nil {
+		if e.Kind == "history" || e.Status == "archived" || !s.offered(e, about) {
 			continue
 		}
 		score := overlap(pairs, pairsOf(e.Title+" "+e.Body))
@@ -1145,10 +1141,21 @@ func (s *importScan) related(id, text string) []StoredEntry {
 	slices.SortStableFunc(matches, func(a, b match) int { return cmp.Compare(b.score, a.score) })
 	var found []StoredEntry
 	for _, m := range matches[:min(relatedMost, len(matches))] {
-		m.Path = s.access.settings.known(m.Path)
-		found = append(found, m.StoredEntry)
+		found = append(found, s.access.settings.shown(m.StoredEntry))
 	}
 	return found
+}
+
+// offered 表示既有條目可以列在 about 這一項旁邊，授權與範圍的判定與讀取相同。無法辨識的範圍一律不列出。
+// 設有隔離對象時，還須適用這次對話或這一項原本的情境，因為寫錯的範圍可能只是看起來屬於別的對象。
+// 沒有隔離對象時，其他專案的條目照常列出，才不會重複保存。
+func (s *importScan) offered(e StoredEntry, about origin) bool {
+	if s.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) != nil || s.fits(e.Scope, s.Context) == matchHidden {
+		return false
+	}
+	return !s.access.settings.isolates() || slices.ContainsFunc(append([]Context{s.Context}, about.contexts...), func(c Context) bool {
+		return s.fits(e.Scope, c) >= matchUnknown
+	})
 }
 
 func pairsOf(text string) map[string]bool {

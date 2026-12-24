@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // Level 是允許的讀寫範圍。零值是隔離，漏填時不會放寬。
@@ -363,14 +365,64 @@ func (s AccessSettings) known(name string) string {
 	return name
 }
 
-// names 表示文字含隔離專案的識別。
+// names 表示文字含隔離專案的識別，不論夾了什麼字元或用什麼寫法，與 identity 相同。
 func (s AccessSettings) names(text string) bool {
+	folded := ""
 	for target, level := range s.Limits {
-		if kind, id := splitTag(target); level == Isolated && kind == "project" && strings.Contains(strings.ToLower(text), id) {
+		kind, id := splitTag(target)
+		if level != Isolated || kind != "project" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(text), id) {
 			return true
+		}
+		if formalProject.MatchString(id) {
+			rule, ok := projectSpellings.Load(id)
+			if !ok {
+				rule, _ = projectSpellings.LoadOrStore(id, regexp.MustCompile(spell(skip, "p"+id[len("p-"):])))
+			}
+			if folded = cmp.Or(folded, foldComment(text)); rule.(*regexp.Regexp).MatchString(folded) {
+				return true
+			}
 		}
 	}
 	return false
+}
+
+var (
+	formalProject    = regexp.MustCompile(`^p-[0-9a-f]{16}$`)
+	projectSpellings sync.Map // 隔離專案的識別對應到比對各種寫法的樣式
+)
+
+// hiddenID 代替不能說出來的條目識別。它不能用在命令中，因此使用者須開啟檔案處理。
+const hiddenID = "（識別未顯示）"
+
+// id 是輸出中的條目識別。使用者可以手寫任何文字，因此含隔離專案的識別時不顯示。與 place、known 相同，須在組成訊息以前套用。
+func (s AccessSettings) id(id string) string {
+	if s.names(id) {
+		return hiddenID
+	}
+	return id
+}
+
+// tags 是輸出中的適用範圍，寫法不認得時仍可能含隔離專案的識別。
+func (s AccessSettings) tags(scope []string) []string {
+	if !slices.ContainsFunc(scope, s.names) {
+		return scope
+	}
+	shown := slices.Clone(scope)
+	for i, tag := range shown {
+		if s.names(tag) {
+			shown[i] = "（範圍未顯示）"
+		}
+	}
+	return shown
+}
+
+// shown 是供顯示的條目，須已確認可以提供給這次對話。
+func (s AccessSettings) shown(e StoredEntry) StoredEntry {
+	e.Path, e.ID, e.Scope = s.known(e.Path), s.id(e.ID), s.tags(e.Scope)
+	return e
 }
 
 // strictSettings 供沒有授權檢查的命令決定能否說出位置。設定無效時當成設有隔離對象，不因此停止。

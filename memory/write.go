@@ -448,13 +448,12 @@ func (w *writer) maskedFiles(match func(StoredEntry) bool) []string {
 	return files
 }
 
-// shown 是供顯示的條目，位置見 AccessSettings.known。
+// shown 是供顯示的條目，見 AccessSettings.shown。
 func (w *writer) shown(e *StoredEntry) *StoredEntry {
 	if e == nil {
 		return nil
 	}
-	shown := *e
-	shown.Path = w.access.settings.known(e.Path)
+	shown := w.access.settings.shown(*e)
 	return &shown
 }
 

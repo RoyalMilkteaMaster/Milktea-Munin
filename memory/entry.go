@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -40,9 +39,10 @@ var (
 	dash   = `[\p{Pd}−]`
 	fields = spell(inWord, `(id)`, `(kind)`, `(scope)`, `(sources)`, `(status)`)
 
-	identity = regexp.MustCompile(spell(skip, "project") + skip + `:` + skip + `p` + skip + dash + skip + hex16)
-	ownID    = regexp.MustCompile(`(?:^|[^a-z0-9]|` + control + `)m` + skip + dash + skip + hex16)
-	formalID = regexp.MustCompile(`^m-[0-9a-f]{16}$`)
+	identity   = regexp.MustCompile(spell(skip, "project") + skip + `:` + skip + `p` + skip + dash + skip + hex16)
+	ownID      = regexp.MustCompile(`(?:^|[^a-z0-9]|` + control + `)m` + skip + dash + skip + hex16)
+	formalID   = regexp.MustCompile(`^m-[0-9a-f]{16}$`)
+	anyProject = regexp.MustCompile(`p` + skip + dash + skip + hex16)
 	// 識別的 16 位都是數字時可能是日期或編號。隨機識別也可能如此，因此只用於提示。
 	dated         = regexp.MustCompile(`(?:^|[^a-z0-9]|` + control + `)[mp]` + skip + dash + skip + `[0-9](?:` + skip + `[0-9]){15}`)
 	markedComment = regexp.MustCompile(`<` + between(`[^\pL\pN<]`) + `[!\-–—]` + between(`[^\pL\pN<]`) + spell(inWord, "munin") + gap + `(?:\{|["'“”„‟‘’]` + fields + `["'“”„‟‘’]` + gap + `:)`)
@@ -439,7 +439,11 @@ func (d *Document) Put(e Entry) error {
 	for i, s := range d.sections {
 		if s.entry != nil && s.entry.ID == e.ID {
 			if at >= 0 {
-				return fmt.Errorf("檔案內有多筆條目使用識別 %s，未變更", e.ID)
+				id := "識別 " + e.ID
+				if anyProject.MatchString(foldComment(e.ID)) { // 這裡沒有授權設定可以核對，看起來像專案識別就不說出來
+					id = "相同的識別"
+				}
+				return errors.New("檔案內有多筆條目使用" + id + "，未變更")
 			}
 			at = i
 		}

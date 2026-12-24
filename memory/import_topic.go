@@ -159,17 +159,18 @@ func (t *indexTopics) title(e Entry, a *Access) string {
 		}
 		e.Title = genericTitle(e)
 	}
-	var topics []string
+	title, mark := e.Title, "："
 	for _, id := range chats {
-		// 主題沒有經過 ParseDocument，同樣的文字寫在檔案中會整筆不提供，因此以相同的規則判斷。
-		if item := t.record[id]; item.Topic != "" && t.allowed(id, item, a) && !misread(item.Topic, e.Scope) {
-			topics = append(topics, item.Topic)
+		item := t.record[id]
+		if item.Topic == "" || !t.allowed(id, item, a) {
+			continue
+		}
+		// 加上主題的標題沒有經過 ParseDocument，因此以相同的規則判斷。須連同先前的主題與正文一起看，各自正常的文字接起來可能是另一個專案的識別。
+		if next := title + mark + item.Topic; !misread(next+"\n"+e.Body, e.Scope) {
+			title, mark = next, "、"
 		}
 	}
-	if len(topics) == 0 {
-		return e.Title
-	}
-	return e.Title + "：" + strings.Join(topics, "、")
+	return title
 }
 
 func (t *indexTopics) allowed(id string, item importedItem, a *Access) bool {

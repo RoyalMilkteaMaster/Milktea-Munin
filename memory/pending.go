@@ -34,7 +34,7 @@ func Pending(runtimeRoot string, c Context) (pending []PendingEntry, err error) 
 	for _, e := range w.entries {
 		// 正文含標記的候選不能採用也不能捨棄，由所在的檔案代表。
 		if e.Status == "pending" && !hasPEM(e.raw) && w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
-			locked := e.duplicated()
+			locked := w.shown(&e).duplicated()
 			if locked == nil {
 				locked = w.lockedOverview(e)
 				conceal(runtimeRoot, &locked)

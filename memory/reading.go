@@ -349,10 +349,12 @@ func (n faultCount) String() string {
 // 原始條目與換上標題後的完整條目都須通過憑證檢查，憑證可能由兩個欄位合起來才成立。
 // 不提供時只留下可以列出的識別，以及決定優先順序與版本所需的欄位，因此之後無法比對或輸出其他文字。
 func serve(e Entry, name string, fits int, topics *indexTopics, access *Access) Found {
-	f := Found{Entry: e, Path: name, fits: fits}
+	topic := ""
 	if e.ID != "" && !e.deep() {
-		f.topic = StoredEntry{e, name}.topic()
+		topic = StoredEntry{e, name}.topic()
 	}
+	e.ID, e.Scope = access.settings.id(e.ID), access.settings.tags(e.Scope) // 之後的訊息與輸出都由這裡取得
+	f := Found{Entry: e, Path: name, fits: fits, topic: topic}
 	if fits == matchHidden {
 		f.barred = "因專案或適用範圍無法辨識而未提供"
 	} else if f.barred = (StoredEntry{e, name}).Withheld(); f.barred == "" && isImportedIndex(e) {

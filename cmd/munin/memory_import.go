@@ -325,7 +325,7 @@ func printIndexNotes(w io.Writer, r *memory.ImportReport) {
 		fmt.Fprintf(w, "%d 筆索引先前的標題因對話有未提供的內容而移除，改為來源與日期：%s\n", len(r.Retitled), shortList(r.Retitled))
 	}
 	if len(r.Unread) > 0 {
-		fmt.Fprintf(w, "有條目的註解無法解析或位置不對、內容含其他專案的正式識別（project:p- 開頭）、標題前的「## 」已刪除，或在 PEM 起始標記之後，修正以前查不到也不更新：%s\n", shortList(r.Unread))
+		fmt.Fprintf(w, "有條目的註解無法解析或位置不對、內容含其他專案的正式識別（project:p- 開頭）或明確的憑證、範圍無法辨識、標題前的「## 」已刪除、檔案無法讀取，或在 PEM 起始標記之後，修正以前查不到也不更新：%s\n", shortList(r.Unread))
 	}
 	if len(r.Unsure) > 0 {
 		fmt.Fprintf(w, "舊版索引 %d 筆無法確認標題取自對話還是由你修改。確認以前不改寫標題，檔案照常同步，各設備搜尋時都不顯示這個標題：%s\n", len(r.Unsure), shortList(r.Unsure))

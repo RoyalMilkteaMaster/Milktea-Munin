@@ -472,7 +472,12 @@ var writers = map[string]*regexp.Regexp{
 // directWrites 列出原始碼中直接使用上述函式的位置，格式是「所在的函式 使用的函式」，套件層級的宣告沒有所在的函式。
 // 以匯入路徑辨識套件，因此別名與句點匯入也算。所有引用都算，不只呼叫，因此先把函式放進變數或當成參數也算。
 // inside 是檔案所屬套件的匯入路徑，套件內不寫套件名稱也能使用自己的函式。
-func directWrites(t *testing.T, name string, source any, inside string) (found []string) {
+func directWrites(t *testing.T, name string, source any, inside string) []string {
+	t.Helper()
+	return directUses(t, name, source, inside, func(at, name string) bool { return writers[at] != nil && writers[at].MatchString(name) })
+}
+
+func directUses(t *testing.T, name string, source any, inside string, writes func(at, name string) bool) (found []string) {
 	t.Helper()
 	tree, err := parser.ParseFile(token.NewFileSet(), name, source, parser.SkipObjectResolution)
 	if err != nil {
@@ -490,7 +495,6 @@ func directWrites(t *testing.T, name string, source any, inside string) (found [
 			packages[spec.Name.Name] = at
 		}
 	}
-	writes := func(at, name string) bool { return writers[at] != nil && writers[at].MatchString(name) }
 	for _, decl := range tree.Decls {
 		in := ""
 		if f, ok := decl.(*ast.FuncDecl); ok {
@@ -590,5 +594,39 @@ func TestOnlyTheSharedWriterChangesMemory(t *testing.T) {
 	})
 	if err != nil || checked == 0 {
 		t.Fatal(checked, err)
+	}
+}
+
+// 匯入的命令只能使用下列已由 memory 套件判定過的結果，不能自行讀取記憶庫或另外判斷。memory 套件內的輸出由 TestMemoryContentIsJudgedBeforeItIsShown 檢查。
+func TestImportCommandsOnlyShowJudgedContent(t *testing.T) {
+	allowed := map[string]*regexp.Regexp{
+		"milktea-munin/memory": regexp.MustCompile(`^(Import|ImportSources|DecideImport|SetChatScope|ReadHistory|FindHidden|ClearScopeNotices|AllowImportSource|RemoveImportSource` + // 結果由 memory 判定
+			`|ImportReport|ImportRequest|ImportDecision|ImportSource|ImportRange|ImportKind|Candidate|HistoryRequest|Context|InvalidInput|Restricted|NeedsConfirmation|SecretError` + // 型別
+			`|ImportNotes|ImportChats|ImportBudget|ImportFormats|Hidden|None|Read|Write|EstimateTokens|MaskSecrets)$`), // 常數與不接觸記憶庫的函式
+		"os":            regexp.MustCompile(`^(File|ModeCharDevice|Stat)$`), // 判斷輸出是不是終端機，以及背景作業的狀態檔是否存在
+		"path/filepath": regexp.MustCompile(`^Join$`),
+		"io/fs":         regexp.MustCompile(`^$`),
+		"io/ioutil":     regexp.MustCompile(`^$`),
+	}
+	files, err := filepath.Glob("memory_import*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		for _, use := range directUses(t, file, nil, "milktea-munin/cmd/munin", func(at, name string) bool {
+			if allowed[at] != nil {
+				checked++
+			}
+			return allowed[at] != nil && !allowed[at].MatchString(name)
+		}) {
+			t.Errorf("%s 的 %s：確認結果已由 memory 套件判定，不會說出讀取不提供的內容時，才加入清單", file, use)
+		}
+	}
+	if checked < 30 {
+		t.Errorf("只檢查了 %d 處", checked)
 	}
 }
