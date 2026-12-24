@@ -193,6 +193,9 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 						faults[at] = &faultCount{}
 					}
 					faults[at][section.broken]++
+					if section.dated {
+						faults[at][datedCount]++
+					}
 				}
 				continue
 			case section.entry != nil:
@@ -311,11 +314,14 @@ func (n faultCount) String() string {
 	if n[afterStray] > 0 {
 		parts = append(parts, fmt.Sprintf("之後沒有註解的 %d 段內容可能屬於它，一併未提供", n[afterStray]))
 	}
-	text := strings.Join(parts, "；")
-	if n[unparsed]+n[misplaced]+n[extraComment] == 0 {
-		return text + "。請使用者開啟檔案，只要記錄專案識別時，省略 project:，只寫 p- 開頭的部分。若是範例，專案識別改成 project:p-x。若是寫壞的條目，請修正註解"
+	text, hint := strings.Join(parts, "；"), ""
+	if n[datedCount] > 0 {
+		hint = datedHint
 	}
-	return text + "。請使用者開啟檔案，將註解移到所屬二級標題的下一行並修正格式。若是範例，請移除，或把其中的 < 與所有引號（含單引號與彎引號）改成 HTML 寫法，例如 &lt;、&quot;、&#39;，專案識別改成 project:p-x"
+	if n[unparsed]+n[misplaced]+n[extraComment] == 0 {
+		return text + "。請使用者開啟檔案，只要記錄專案識別時，省略 project:，只寫 p- 開頭的部分。若是範例，專案識別改成 project:p-x。若是寫壞的條目，請修正註解" + hint
+	}
+	return text + "。請使用者開啟檔案，將註解移到所屬二級標題的下一行並修正格式。若是範例，請移除，或把其中的 < 與所有引號（含單引號與彎引號）改成 HTML 寫法，例如 &lt;、&quot;、&#39;，專案識別改成 project:p-x" + hint
 }
 
 func (r *ReadResult) addGap(name, reason string) {

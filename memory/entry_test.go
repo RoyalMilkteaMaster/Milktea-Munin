@@ -173,6 +173,7 @@ func TestScopeThatDoesNotTakeEffectIsDamage(t *testing.T) {
 		`"scope":["account:x"],"scope":["global"],`, `"scope":["account:x"],"Scope":["global"],`, `"\u0073cope":["account:x"],"scope":[],`,
 		`"scop":["account:x"],`, `"scop":[" account:x"],`, `"scop":["\u0061ccount\u003ax"],`, `"scop":"account:x",`,
 		`"scop":["acc\u0000ount:x"],`, `"scop":["account\u001b:x"],`, `"scop":["proj\bect:p-0123456789abcdef"],`, `"scop":["project:p-0123\f4567\r89ab\tcd\nef"],`, // 夾了控制字元
+		`"scop":["acc\nount:x"],`, `"scop":["acc\u000aount:x"],`, `"scop":["envir\tonment:x"],`, `"scop":["a\ri:x"],`, `"scop":"dom\fain\b:x",`, `"scop":["acc\/ount:x"],`, `"scop":["environme\nt:x"],`, // 短跳脫
 		`"scop":["account:x"],"scop":[],`, `"scop":["project:p-0123456789abcdef"],"scop":[],`, `"scop":[],"scop":["account:x"],"scop":[],"scope":[],`, // 每一次出現都要看
 		`"scop":["project:p-0123456789abcdef"],"scope":["global"],`, `"sources":["project:p-0123456789abcdef"],`, // 沒有生效的專案識別
 	} {
@@ -185,6 +186,66 @@ func TestScopeThatDoesNotTakeEffectIsDamage(t *testing.T) {
 		`"scope":["project:p-0123456789abcdef"],"note":"project:p-0123.4567.89ab.cdef",`} {
 		if broken(scope) {
 			t.Errorf("誤認為損壞：%s", scope)
+		}
+	}
+}
+
+// JSON 的短跳脫與等價的 \uXXXX 夾在任何名稱中，結果都相同：控制字元與標點略過，反斜線後的字母也可能屬於名稱。
+func TestShortEscapesReadTheSameAsUnicodeEscapes(t *testing.T) {
+	pairs := [][2]string{{`\b`, `\u0008`}, {`\f`, `\u000c`}, {`\n`, `\u000a`}, {`\r`, `\u000d`}, {`\t`, `\u0009`}, {`\/`, `\u002f`}, {`\\`, `\u005c`}, {`\"`, `\u0022`}}
+	broken := func(text string) bool { return memory.ParseDocument([]byte(text)).Broken() }
+	// 範圍名稱的每一個字元之間與冒號前後。外層分別只能靠自訂欄位、條目識別、三個欄位認出。
+	for _, scope := range []string{"account:codex/x", "environment:x", "ai:x", "domain:x", "project:p-0123456789abcdef"} {
+		for name, outer := range map[string]string{
+			"有效的註解": "## 標題\n<!-- munin {\"id\":\"m-1\",\"kind\":\"rule\",\"scop\":[\"%s\"],\"status\":\"active\"} -->\n正文\n",
+			"條目識別":  "{\"id\":\"m-0123456789abcdef\",\"scop\":[\"%s\"]}\n",
+			"三個欄位":  "{\"id\":\"x\",\"kind\":\"rule\",\"status\":\"active\",\"scop\":[\"%s\"]}\n",
+		} {
+			for at := 0; at <= strings.Index(scope, ":")+1; at++ {
+				for _, pair := range pairs {
+					for _, c := range pair {
+						if text := scope[:at] + c + scope[at:]; !broken(fmt.Sprintf(outer, text)) {
+							t.Errorf("%s沒有認出 %s", name, text)
+						}
+					}
+				}
+				if strings.ContainsRune("bfnrt", rune(scope[at])) { // 反斜線接著名稱自己的字母，前面另有控制字元時各自解讀
+					for _, text := range []string{scope[:at] + `\` + scope[at:], scope[:1] + `\n` + scope[1:at] + `\` + scope[at:]} {
+						if at > 0 && !broken(fmt.Sprintf(outer, text)) {
+							t.Errorf("%s沒有認出 %s", name, text)
+						}
+					}
+				}
+			}
+		}
+	}
+	// 欄位、種類與 munin 只略過控制字元與反斜線。
+	for _, c := range []struct{ word, text string }{
+		{"id", `{"@":"x","kind":"rule","status":"a","x":["ai:x"]}`}, {"kind", `{"id":"x","@":"rule","status":"a","x":["ai:x"]}`},
+		{"scope", `{"id":"m-0123456789abcdef","@":[]}`}, {"sources", `{"id":"m-0123456789abcdef","@":[]}`}, {"status", `{"id":"m-0123456789abcdef","@":"a"}`},
+		{"preference", `{"id":"x","kind":"@","status":"a","x":["ai:x"]}`}, {"lesson", `{"id":"x","kind":"@","status":"a","x":["ai:x"]}`},
+		{"munin", `<!-- @ {"x":1}`}, {"munin", `@ {"id":"x","kind":"rule","status":"a"}`}, {"scope", `<!-- munin "@":[]`},
+	} {
+		for at := 1; at < len(c.word); at++ {
+			for _, pair := range pairs {
+				if pair[0] == `\/` || pair[0] == `\"` {
+					continue
+				}
+				for _, escape := range pair {
+					if text := strings.Replace(c.text, "@", c.word[:at]+escape+c.word[at:], 1); !broken("前言\n" + text + "\n") {
+						t.Errorf("沒有認出 %s", text)
+					}
+				}
+			}
+			if text := strings.Replace(c.text, "@", c.word[:at]+`\`+c.word[at:], 1); !broken("前言\n" + text + "\n") {
+				t.Errorf("沒有認出 %s", text)
+			}
+		}
+	}
+	// 冒號與逗號隔開不同的字串，不能合成一個名稱。
+	for _, text := range []string{`{"id":1,"kind":"rule","status":"on","a":{"i":1}}`, `{"id":1,"kind":"rule","status":"on","grade":"a","i":3}`, `{"id":1,"kind":"daily","status":"on","log":"第一行\n第二行\taccount 說明"}`} {
+		if broken("## 說明\n" + text + "\n") {
+			t.Errorf("誤認 %s", text)
 		}
 	}
 }

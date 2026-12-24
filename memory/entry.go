@@ -30,47 +30,67 @@ const (
 // 沒有解析成有效條目的文字，不能只憑位置當成全域的手寫內容，界線見 docs/memory-format.md。比對前一律先經過 foldComment。
 // 專案的正式識別是隨機產生的，出現就足以判斷，不需要任何結構。帳號、環境、AI 與領域沒有這種識別，
 // 一般 JSON 也有 scope、id 或以 project: 開頭的文字，因此須有條目的正式識別，或多個條目欄位一起出現。
-const (
-	// \n 這類跳脫可能是控制字元，也可能是反斜線接著原本的字母，因此 foldComment 不解開，比對時兩種都試。
-	control = `\\[bfnrt]`
-	gap     = `(?:[^\pL\pN]|` + control + `)*`
-	start   = `(?:^|[^\pL\pN]|` + control + `)`
+var (
 	// 尋找正式識別時，只有英數字與必要的冒號、橫線有意義，其他字元不論種類都略過，等於先刪除再比對。
-	skip  = `(?:[^a-z0-9]|` + control + `)*`
-	hex16 = `([0-9a-f](?:` + skip + `[0-9a-f]){15})`
-	dash  = `[\p{Pd}−]`
+	skip   = between(`[^a-z0-9]`)
+	gap    = between(`[^\pL\pN]`)
+	inWord = between(`\\`)
+	start  = `(?:^|[^\pL\pN]|` + control + `)`
+	hex16  = `([0-9a-f](?:` + skip + `[0-9a-f]){15})`
+	dash   = `[\p{Pd}−]`
+	fields = spell(inWord, `(id)`, `(kind)`, `(scope)`, `(sources)`, `(status)`)
+
+	identity = regexp.MustCompile(spell(skip, "project") + skip + `:` + skip + `p` + skip + dash + skip + hex16)
+	ownID    = regexp.MustCompile(`(?:^|[^a-z0-9]|` + control + `)m` + skip + dash + skip + hex16)
+	formalID = regexp.MustCompile(`^m-[0-9a-f]{16}$`)
+	// 識別的 16 位都是數字時可能是日期或編號。隨機識別也可能如此，因此只用於提示。
+	dated         = regexp.MustCompile(`(?:^|[^a-z0-9]|` + control + `)[mp]` + skip + dash + skip + `[0-9](?:` + skip + `[0-9]){15}`)
+	markedComment = regexp.MustCompile(`<` + between(`[^\pL\pN<]`) + `[!\-–—]` + between(`[^\pL\pN<]`) + spell(inWord, "munin") + gap + `(?:\{|["'“”„‟‘’]` + fields + `["'“”„‟‘’]` + gap + `:)`)
+	bareComment   = regexp.MustCompile(spell(inWord, "munin") + gap + `\{`)
+	ownKind       = regexp.MustCompile(start + spell(inWord, "kind") + gap + `:` + gap + spell(inWord, "profile", "preference", "rule", "decision", "lesson", "overview", "daily", "history") + `(?:$|[^\pL\pN])`)
+	entryField    = regexp.MustCompile(start + fields + gap + `:`)
+	// 冒號與逗號隔開 JSON 的不同字串，不能略過，否則 {"a":{"i":1}} 會當成 ai 的範圍。
+	anyScope   = regexp.MustCompile(`[\["'“”„‟‘’]` + gap + spell(between(`[^a-z0-9:,]`), "project", "account", "environment", "ai", "domain") + gap + `:`)
+	jsonEscape = regexp.MustCompile(`\\\\|(?:\\u[0-9a-f]{4})+|\\[/"]`)
+	notHex     = regexp.MustCompile(`[^0-9a-f]`)
 )
 
-var (
-	identity      = regexp.MustCompile(strings.Join(strings.Split("project", ""), skip) + skip + `:` + skip + `p` + skip + dash + skip + hex16)
-	ownID         = regexp.MustCompile(`(?:^|[^a-z0-9]|` + control + `)m` + skip + dash + skip + hex16)
-	formalID      = regexp.MustCompile(`^m-[0-9a-f]{16}$`)
-	markedComment = regexp.MustCompile(`<(?:[^\pL\pN<]|` + control + `)*[!\-–—](?:[^\pL\pN<]|` + control + `)*munin` + gap + `(?:\{|["'“”„‟‘’](?:id|kind|scope|sources|status)["'“”„‟‘’]` + gap + `:)`)
-	bareComment   = regexp.MustCompile(`munin` + gap + `\{`)
-	ownKind       = regexp.MustCompile(start + `kind` + gap + `:` + gap + `(?:profile|preference|rule|decision|lesson|overview|daily|history)(?:$|[^\pL\pN])`)
-	entryField    = regexp.MustCompile(start + `(id|kind|scope|sources|status)` + gap + `:`)
-	anyScope      = regexp.MustCompile(`[\["'“”„‟‘’]` + gap + `(?:project|account|environment|ai|domain)` + gap + `:`)
-	jsonEscape    = regexp.MustCompile(`\\\\|(?:\\u[0-9a-f]{4})+|\\[/"]`)
-	notHex        = regexp.MustCompile(`[^0-9a-f]`)
-)
+// control 是 JSON 的短跳脫。它可能是控制字元，也可能是反斜線接著原本的字母，因此 foldComment 不解開。
+const control = `\\[bfnrt]`
+
+// between 是可以略過的內容：class 中的字元與短跳脫。
+func between(class string) string { return `(?:` + class + `|` + control + `)*` }
+
+// spell 比對任一個詞在 JSON 與文字中的所有寫法：每兩個字母之間可以有 ignored。
+// ignored 含反斜線時，每個短跳脫各自嘗試兩種解讀，等於逐一列出 2 的 n 次方種結果再比對。
+// 專案、範圍、欄位與種類的名稱都由此產生，不要另外直接寫出名稱。
+// 詞的前後可加括號成為一組，供呼叫端分辨是哪一個。
+func spell(ignored string, words ...string) string {
+	for i, word := range words {
+		words[i] = strings.Join(strings.Split(word, ""), ignored)
+	}
+	return `(?:` + strings.Join(words, "|") + `)`
+}
+
+const datedHint = "。若其中的 m- 或 p- 後面是日期或編號，連續的數字合計達 16 位會被當成識別，請移除 m 或 p 後面的橫線"
 
 // hasEntryComment 表示經過 foldComment 的文字含條目註解。寫壞的註解通常只壞一兩處，其餘部分仍足以辨識。
 func hasEntryComment(text string) bool {
-	if !strings.Contains(text, ":") && !strings.Contains(text, "munin") {
+	if !strings.ContainsAny(text, ":{") {
 		return false
 	}
 	if markedComment.MatchString(text) {
 		return true
 	}
-	fields := map[string]bool{}
+	found := map[int]bool{}
 	for _, m := range entryField.FindAllStringSubmatch(text, -1) {
-		fields[m[1]] = true
+		found[slices.IndexFunc(m[1:], func(name string) bool { return name != "" })] = true
 	}
 	scoped := anyScope.MatchString(text)
-	if (len(fields) >= 2 || scoped) && ownID.MatchString(text) {
+	if (len(found) >= 2 || scoped) && ownID.MatchString(text) {
 		return true
 	}
-	return len(fields) >= 3 && ownKind.MatchString(text) && (scoped || bareComment.MatchString(text))
+	return len(found) >= 3 && ownKind.MatchString(text) && (scoped || bareComment.MatchString(text))
 }
 
 // namesOthers 表示經過 foldComment 的文字含有 scope 以外的正式專案識別。
@@ -160,6 +180,7 @@ type section struct {
 	raw    string
 	entry  *Entry     // nil 表示使用者手寫內容
 	broken fault      // 不提供內容的原因，視同手寫內容保留
+	dated  bool       // broken 時，內容有看似日期或編號的識別，只供提示
 	scope  []string   // 條目的範圍，broken 時仍保留，只供填入 owners
 	hidden bool       // 第一個 PEM 起始標記之後的全部原文，只為了保留檔案而留著，不解析也不輸出
 	owners [][]string // hidden 用，標記所在與之後各筆的範圍，nil 表示由位置決定。只供核對能否告知檔案位置
@@ -175,6 +196,7 @@ const (
 	extraComment       // 條目自己的註解正確，標題或正文另有一個
 	identified         // 沒有條目註解，但含有專案的正式識別，而且不是條目自己的範圍
 	afterStray         // 沒有自己的註解，前面有位置不對的註解
+	datedCount         // 不是原因，只在 faultCount 中計算 dated 的段數
 	faultKinds
 )
 
@@ -256,7 +278,7 @@ func (d *Document) add(raw string) {
 	}
 	d.stray = d.stray || s.broken == extraComment || s.broken == misplaced || s.broken == identified
 	if s.broken != intact {
-		s.entry = nil
+		s.entry, s.dated = nil, s.broken != afterStray && dated.MatchString(rest)
 	}
 	d.sections = append(d.sections, s)
 }
@@ -485,7 +507,11 @@ func (e Entry) markdown() (string, error) {
 	}
 	check := ParseDocument([]byte(text + "\n## 後續內容\n")).sections
 	if len(check) != 2 || check[0].entry == nil || check[0].entry.Title != e.Title || check[0].entry.Body != body {
-		return "", errors.New("條目的標題或正文會破壞檔案結構：標題須為單行，正文不得含二級標題、munin 註解、適用範圍以外的專案識別（project:p- 開頭）或未關閉的程式碼區塊。只要記錄專案識別時，請省略 project:，只寫 p- 開頭的部分")
+		reason := "條目的標題或正文會破壞檔案結構：標題須為單行，正文不得含二級標題、munin 註解、適用範圍以外的專案識別（project:p- 開頭）或未關閉的程式碼區塊。只要記錄專案識別時，請省略 project:，只寫 p- 開頭的部分"
+		if dated.MatchString(foldComment(e.Title + "\n" + body)) {
+			reason += datedHint
+		}
+		return "", errors.New(reason)
 	}
 	return text, nil
 }

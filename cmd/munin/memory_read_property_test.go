@@ -8,6 +8,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -361,7 +362,8 @@ func insertions(r *rand.Rand, n int) map[string][]rune {
 		}
 		return c < 0x80 && (unicode.IsLetter(c) || unicode.IsDigit(c))
 	}
-	for name, table := range unicode.Categories {
+	for _, name := range slices.Sorted(maps.Keys(unicode.Categories)) { // 固定順序，同一個種子才會得到同一批字元
+		table := unicode.Categories[name]
 		if len(name) != 2 || name == "LC" {
 			continue
 		}
@@ -384,12 +386,18 @@ func insertions(r *rand.Rand, n int) map[string][]rune {
 	return all
 }
 
+// shortEscapes 是 JSON 的短跳脫。寫法不同但與 \uXXXX 等價，兩者的結果必須相同。
+var shortEscapes = map[rune]string{'\b': `\b`, '\f': `\f`, '\n': `\n`, '\r': `\r`, '\t': `\t`, '/': `\/`, '\\': `\\`, '"': `\"`}
+
 // 識別的任何一個位置夾入任何字元，直接寫出或以 JSON 跳脫，都仍認得出來。
 func TestAnyCharacterInsideAnIdentityIsIgnored(t *testing.T) {
 	f := newReadFixture(t)
 	memoryAccess(t, exitOK, "--limit", "project:"+f.idB+"=isolated")
 	r := rand.New(rand.NewPCG(4, 3))
 	kinds := insertions(r, 4)
+	if again := insertions(rand.New(rand.NewPCG(4, 3)), 4); !reflect.DeepEqual(kinds, again) {
+		t.Fatal("同一個種子得到不同的字元")
+	}
 	for _, name := range []string{"Cc", "Cf", "Cn", "Co", "Cs", "Lu", "Mn", "Nd", "Pd", "Po", "So", "Zs"} {
 		if len(kinds[name]) == 0 {
 			t.Fatalf("沒有取到 %s", name)
@@ -408,22 +416,26 @@ func TestAnyCharacterInsideAnIdentityIsIgnored(t *testing.T) {
 			return fmt.Sprintf(`\u%04x`, c)
 		},
 		"重複跳脫": func(c rune) string { return fmt.Sprintf(`\\u%04x`, c&0xffff) },
+		"短跳脫":  func(c rune) string { return shortEscapes[c] },
 	}
 	n := 0
 	for _, kind := range slices.Sorted(maps.Keys(kinds)) {
 		for _, c := range kinds[kind] {
-			for form, write := range forms {
-				if kind == "Cs" && form == "直接寫出" || c > 0xffff && form == "重複跳脫" { // 前者不是有效的文字，後者會變成別的字元
+			for _, form := range slices.Sorted(maps.Keys(forms)) {
+				write := forms[form]
+				if kind == "Cs" && form == "直接寫出" || c > 0xffff && form == "重複跳脫" || write(c) == "" { // 前兩項不是有效的文字，或會變成別的字元
 					continue
 				}
 				project, id := "project:"+f.idB, "m-0123456789abcdef"
 				put := func(s string, at int) string { return s[:at] + write(c) + s[at:] }
 				for at := 1; at < len(project); at++ {
-					for place, text := range map[string]string{
+					texts := map[string]string{
 						"條目":  "## 乙案機密標題\n<!-- munin {" + entry(id, put(project, at)),
 						"壞標題": "# 乙案機密標題\n<!-- mnuin {" + entry("x", put(project, at)),
 						"文字":  "乙案機密 " + put(project, at) + "\n",
-					} {
+					}
+					for _, place := range slices.Sorted(maps.Keys(texts)) {
+						text := texts[place]
 						n++
 						if !memory.ParseDocument([]byte(text)).Broken() {
 							t.Errorf("%s U+%04X %s，在第 %d 個字元之前（%s）沒有認出", kind, c, form, at, place)
@@ -442,12 +454,94 @@ func TestAnyCharacterInsideAnIdentityIsIgnored(t *testing.T) {
 						t.Errorf("%s U+%04X %s，條目識別第 %d 個字元之前沒有認出", kind, c, form, at)
 					}
 				}
+				if strings.ContainsRune(":,：，﹕︰∶꞉", c) { // 隔開 JSON 的不同字串，見 anyScope
+					continue
+				}
+				for _, scope := range []string{"account:x", "environment:x", "ai:x", "domain:x"} {
+					first, last := 0, strings.Index(scope, ":")+1
+					if unicode.IsLetter(c) || unicode.IsNumber(c) { // 名稱前後接文字時是另一個詞
+						first, last = 1, last-2
+					}
+					for at := first; at <= last; at++ { // 只有這一個範圍可以辨認
+						n++
+						if !memory.ParseDocument([]byte("# 標題\n{\"id\":\"" + id + "\",\"scop\":[\"" + put(scope, at) + "\"]}\n")).Broken() {
+							t.Errorf("%s U+%04X %s，%s 的第 %d 個字元之前沒有認出", kind, c, form, scope, at)
+						}
+					}
+				}
 			}
 		}
 	}
 	t.Logf("%d 個類別，共 %d 種", len(kinds), n)
 	for _, args := range [][]string{{"memory-read"}, {"memory-check", "--budget", "9999999", "乙案"}, {"memory-search", "--budget", "9999999", "--deep", "乙案機密"}} {
 		wantLacks(t, munin(t, exitOK, args...), "乙案機密", f.idB)
+	}
+}
+
+// 限定範圍的紅燈寫壞欄名，範圍名稱又夾了 JSON 的跳脫時，不提供給範圍以外的對話。短跳脫與等價的 \uXXXX 成對測試。
+func TestEscapesInScopeNamesNeverMakeAnEntryGlobal(t *testing.T) {
+	f := newReadFixture(t)
+	memoryAccess(t, exitOK, "--limit", "account:codex/x=isolated", "--limit", "project:"+f.idB+"=isolated")
+	context := []string{"--account", "codex/y", "--ai", "claude", "--environment", "wsl", "--domain", "web", "--budget", "9999999"}
+	n := 0
+	add := func(key, scope, body string) {
+		text := strings.Replace(lesson(0x1000+n, "red", "合成測項", scope, "受限測項 "+body), `"scope":`, `"`+key+`":`, 1)
+		write(t, filepath.Join(f.library, "lessons", "red", fmt.Sprintf("x%d.md", n)), text)
+	}
+	add("scope", `"account:codex/y","ai:claude","environment:wsl","domain:web"`, "對照")
+	for _, scope := range []string{"account:codex/x", "environment:staging", "ai:other", "domain:video", "project:" + f.idB} {
+		for _, key := range []string{"scope", "scop"} {
+			for _, c := range slices.Sorted(maps.Keys(shortEscapes)) {
+				for _, escape := range []string{shortEscapes[c], fmt.Sprintf(`\u%04x`, c)} {
+					for at := 0; at <= strings.Index(scope, ":")+1; at++ {
+						n++
+						text := scope[:at] + escape + scope[at:]
+						add(key, `"`+text+`"`, key+" "+text)
+					}
+				}
+			}
+		}
+	}
+	for _, args := range [][]string{append([]string{"memory-read"}, context...), append(append([]string{"memory-search"}, context...), "受限測項")} {
+		var lines []string
+		for _, line := range strings.Split(munin(t, exitOK, args...), "\n") {
+			if strings.HasPrefix(line, "受限測項 ") {
+				lines = append(lines, line)
+			}
+		}
+		if len(lines) != 1 || !strings.HasSuffix(lines[0], "對照") { // 只有適用的那一筆
+			t.Errorf("%s：%d 種寫法中提供了 %d 筆：\n%s", args[0], n, len(lines), strings.Join(lines[:min(len(lines), 20)], "\n"))
+		}
+	}
+	t.Logf("%d 種寫法", n)
+}
+
+// 只是日期或編號時也會停供，缺口與拒絕寫入的訊息說明原因。照提示改寫後恢復，一般寫壞的條目不提。
+func TestDatesTakenForIdentitiesAreExplained(t *testing.T) {
+	const hint = "後面是日期或編號"
+	for text, fixed := range map[string]string{
+		`{"project":"p-2026-01-05 至 2026-01-06"}`:          `{"project":"p 2026-01-05 至 2026-01-06"}`,
+		`{"id":"m-2026-01-05 至 2026-01-06","status":"ok"}`: `{"id":"m 2026-01-05 至 2026-01-06","status":"ok"}`,
+		"Project: P-工單 2026/01/05 至 2026/01/06":            "Project: P 工單 2026/01/05 至 2026/01/06",
+	} {
+		f := newReadFixture(t)
+		rules := func(text string) string {
+			write(t, filepath.Join(f.library, "RULES.md"), "## 設定\n"+text+"\n\n## 部署\n部署前先備份\n")
+			return munin(t, exitOK, "memory-read", "--budget", "2000")
+		}
+		save := func(code int, title, text string) string {
+			return remember(t, code, append(preference(title, text), "--project", f.idA)...)
+		}
+		out := rules(text)
+		wantContains(t, out, hint)
+		wantLacks(t, out, "部署前先備份", text)
+		wantContains(t, save(exitUsage, "設定範例", text), hint)
+		out = rules(fixed)
+		wantContains(t, out, "部署前先備份", fixed)
+		wantLacks(t, out, "缺口")
+		save(exitOK, "設定範例", fixed)
+		wantLacks(t, rules("project:p-0123456789abcdef"), hint)
+		wantLacks(t, save(exitUsage, "另一範例", "project:p-0123456789abcdef"), hint)
 	}
 }
 
