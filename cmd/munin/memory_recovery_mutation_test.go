@@ -939,10 +939,16 @@ func recut(item recoveryItem, own lifeSection, forget func(files map[string]stri
 var hexSum = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
 // listing 是列出時應有的完整輸出。good 不為 nil 時，不在其中或重複的批次都已損壞。
+// 有損壞的批次時，含有來源、索引、候選或進度的，以及最近一份已損壞的，都不能復原。
 func listing(record string, good map[string]bool) string {
-	var lines string
+	type shown struct {
+		id, line string
+		alone    bool
+	}
+	var intact []shown
+	latest := map[string]bool{} // 同一識別最近的一份是否完好
 	batches := parseNode(json.NewDecoder(strings.NewReader(record))).kids
-	count, damaged := 0, 0
+	damaged := 0
 	for _, batch := range batches {
 		text := batch.String()
 		copies := 0
@@ -959,13 +965,30 @@ func listing(record string, good map[string]bool) string {
 		}
 		if broken || copies > 1 {
 			damaged++
+			var known struct{ ID string }
+			_ = json.Unmarshal([]byte(text), &known)
+			latest[known.ID] = false
 			continue
 		}
-		count++
 		found, _ := parseSections("", one.Items[0].Text)
-		lines += fmt.Sprintf("  - %s（%s）：--id %s，%s 期滿\n", visible(found[0].title, false), visible(one.Items[0].Path, false), one.ID, until.Local().Format("2006-01-02 15:04"))
+		e := found[0]
+		alone := len(one.Items) == 1 && len(one.Excluded) == 0 && e.text("kind") != "history" && e.text("replaces") == "" && len(e.fields["progress_marks"]) == 0
+		latest[one.ID] = true
+		intact = append(intact, shown{one.ID, fmt.Sprintf("  - %s（%s）：--id %s，%s 期滿\n", visible(found[0].title, false), visible(one.Items[0].Path, false), one.ID, until.Local().Format("2006-01-02 15:04")), alone})
 	}
-	lines = fmt.Sprintf("可復原：%d 筆\n", count) + lines
+	count, blocked := [2]int{}, [2]string{}
+	for _, s := range intact {
+		at := 0
+		if damaged > 0 && (!s.alone || !latest[s.id]) {
+			at = 1
+		}
+		count[at]++
+		blocked[at] += s.line
+	}
+	lines := fmt.Sprintf("可復原：%d 筆\n", count[0]) + blocked[0]
+	if count[1] > 0 {
+		lines += fmt.Sprintf("因為另有損壞的復原紀錄，目前不能復原：%d 筆\n", count[1]) + blocked[1]
+	}
 	if damaged > 0 {
 		lines += fmt.Sprintf("另有 %d 筆的復原紀錄已損壞，不能復原也不會自動移除。%s\n", damaged, memory.DamagedHelp)
 	}

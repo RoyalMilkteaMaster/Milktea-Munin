@@ -680,11 +680,14 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 		if errors.Is(err, errHalfway) { // 移出的部分只剩復原紀錄中的這一份
 			return nil, fmt.Errorf("%w。復原內容已保留，問題排除後可放回：munin memory-restore --id %s", err, f.ID)
 		}
-		// 原樣放回紀錄檔。原本沒有時只需移除，金鑰只移除這次新產生的。
+		// 原樣放回紀錄檔，原本沒有時移除。金鑰只移除這次新產生的。
 		var undone error
 		if stored != nil {
 			undone = WriteFileAtomic(record, stored)
-		} else if undone = removeFile(record); undone == nil && fresh {
+		} else {
+			undone = removeFile(record)
+		}
+		if undone == nil && fresh {
 			undone = removeFile(filepath.Join(r.RuntimeRoot, forgottenKeyFile))
 		}
 		_, included := exclude(r.RuntimeRoot, added, false)
@@ -964,10 +967,12 @@ func (w *writer) remaining(pieces, current []piece) (r Remaining) {
 // Recoverable 是期限內可復原的一筆。
 type Recoverable struct {
 	StoredEntry
-	Until time.Time
+	Until   time.Time
+	Blocked bool // 因為另有損壞的紀錄，目前不能復原
+	Waits   bool // 衍生自仍在遺忘中的另一筆，須先復原它
 }
 
-// Recoverables 列出目前對話可讀的復原內容，不變更任何資料。damaged 是紀錄已損壞、無法列出與復原的次數。
+// Recoverables 列出目前對話可讀的復原內容，不變更任何資料。Blocked 與 Waits 和 Restore 的判定相同。damaged 是紀錄已損壞、無法列出與復原的次數。
 func Recoverables(runtimeRoot string, c Context, now time.Time) (found []Recoverable, damaged int, err error) {
 	if _, _, err := openLibrary(runtimeRoot); err != nil {
 		return nil, 0, err
@@ -983,8 +988,15 @@ func Recoverables(runtimeRoot string, c Context, now time.Time) (found []Recover
 	for _, f := range list {
 		if f.damaged != nil {
 			damaged++
-		} else if e := f.Items[0].entry(); access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
-			found = append(found, Recoverable{e, f.until()})
+		}
+	}
+	for _, f := range list {
+		if f.damaged != nil {
+			continue
+		}
+		if e := f.Items[0].entry(); access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
+			blocked := damaged > 0 && (!f.alone() || list[latest(list, f.ID)].damaged != nil)
+			found = append(found, Recoverable{e, f.until(), blocked, holder(list, f.ID, e) >= 0})
 		}
 	}
 	return found, damaged, err

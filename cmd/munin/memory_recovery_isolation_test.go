@@ -1,9 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -20,17 +24,18 @@ const (
 	full    = "之後全部，但仍能移除檔案" // 例如磁碟已滿
 )
 
-// faulty 讓 act 的第 from 次寫入或移除（由 1 起算）依 how 失敗，from 為 0 時不失敗。回傳寫入與移除的次數。
-func faulty(from int, how string, act func()) (writes int) {
+// faulty 讓 act 的第 from 次寫入或移除（由 1 起算）依 how 失敗，from 為 0 時不失敗。回傳寫入與移除的次數，以及其中失敗的次數。
+func faulty(from int, how string, act func()) (writes, failed int) {
 	defer func(old func(string, bool) error) { memory.BeforeWrite = old }(memory.BeforeWrite)
 	memory.BeforeWrite = func(_ string, remove bool) error {
 		if writes++; from > 0 && (writes == from && (how != full || !remove) || writes > from && (how == onwards || how == full && !remove)) {
+			failed++
 			return errors.New("測試：磁碟不能寫入")
 		}
 		return nil
 	}
 	act()
-	return writes
+	return writes, failed
 }
 
 func batchesOf(t *testing.T, files map[string]string) (list []string) {
@@ -47,12 +52,74 @@ func batchesOf(t *testing.T, files map[string]string) (list []string) {
 	return list
 }
 
+// sortBatches 依檔案中的金鑰自行驗證各批。能讀的以沒有多餘空白的寫法表示，讀不懂的 unreadable 維持原文。
+// all 依原本的順序包含兩者。期限內出現兩份的都算讀不懂。
+func sortBatches(t *testing.T, files map[string]string) (all, unreadable []string) {
+	t.Helper()
+	key, err := hex.DecodeString(strings.TrimSpace(files[keyName]))
+	usable := err == nil && len(key) == 32
+	plain := map[string]string{}
+	copies := map[string]int{}
+	batches := batchesOf(t, files)
+	for _, text := range batches {
+		var r recovery
+		var compact bytes.Buffer
+		if json.Unmarshal([]byte(text), &r) == nil && json.Compact(&compact, []byte(text)) == nil && usable && r.signed(t, key) == compact.String() {
+			plain[text] = compact.String()
+			if !past(t, r) {
+				copies[plain[text]]++
+			}
+		}
+	}
+	for _, text := range batches {
+		if same, ok := plain[text]; ok && copies[same] < 2 {
+			all = append(all, same)
+		} else {
+			all, unreadable = append(all, text), append(unreadable, text)
+		}
+	}
+	return all, unreadable
+}
+
+func past(t *testing.T, r recovery) bool {
+	t.Helper()
+	var at time.Time
+	if err := json.Unmarshal(r.At, &at); err != nil {
+		t.Fatal(err)
+	}
+	return !now().Before(at.Add(30 * 24 * time.Hour))
+}
+
+// sectionOf 是 text 中識別為 id 的條目原文，包含之後的空行。
+func sectionOf(text, id string) string {
+	entries, _ := parseSections("", text)
+	for _, e := range entries {
+		if e.id == id {
+			return e.raw
+		}
+	}
+	return ""
+}
+
+// appended 是在 text 之後空一行加上 own。檔案使用 CRLF 時，空行也使用 CRLF。
+func appended(text, own string) string {
+	newline := "\n"
+	if strings.Contains(text, "\r\n") {
+		newline = "\r\n"
+	}
+	if text == "" {
+		return own
+	}
+	return strings.TrimRight(text, "\r\n") + strings.Repeat(newline, max(2, strings.Count(text[len(strings.TrimRight(text, "\r\n")):], "\n"))) + own
+}
+
 // 沒有被這次操作指定的隔離內容，不論操作成功、拒絕，或在任何一次寫入失敗，都不受影響：
 //
-//  1. 讀不懂的批次逐位元組相同。
-//  2. 原本的金鑰逐位元組相同，除非這次操作成功移除了最後一筆紀錄。
-//  3. 原本可以復原的批次仍然可以復原，結果逐位元組相同。
+//  1. 讀不懂的批次不多不少、逐位元組相同、順序不變。
+//  2. 原本的金鑰逐位元組相同，除非這次操作應當移除最後一筆紀錄。
+//  3. 原本可以復原的批次仍然可以復原，復原後整個記憶庫與預期逐位元組相同。
 //
+// 預期的結果都由測試推算：遺忘以前保存的檔案、測試建立的批次，以及這次操作的對象，不使用復原命令的結果。
 // 另外，只有一次寫入失敗時全部檔案都還原。遺忘失敗時對象不能遺失：留在原處，或仍可由復原放回。
 func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 	f, _ := chatDecision(t)
@@ -63,7 +130,25 @@ func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 	munin(t, exitOK, "project-update", "--dir", f.b, "--seen", overviewOf(t, f, f.idB)[3], "--progress", "進行中")
 	first := saved(t, "隔離的偏好", "先遺忘的正文 <甲>。")
 	remember(t, exitOK, "--basis", "requested", "--confirm", "--kind", "lesson", "--level", "red", "--scope", "global", "--reason", "測試原因", "--title", "教訓", "--body", "教訓的正文。")
+	saved(t, "留下的偏好", "留下的正文。")
 	second := overviewOf(t, f, f.idA)
+	edit := func(name string, change func(string) string) {
+		path := filepath.Join(f.library, filepath.FromSlash(name))
+		old := readFile(t, path)
+		if text := change(old); text != old {
+			write(t, path, text)
+			return
+		}
+		t.Fatal("檔案沒有改變", name)
+	}
+	const preferences, daily = "PREFERENCES.md", "daily/2026-01-05.md"
+	// 整筆移出的在 CRLF 檔案中間，檔尾沒有換行。只移出一行的在 LF 檔案，前後都有使用者的文字。
+	edit(preferences, func(s string) string { return strings.ReplaceAll(strings.TrimRight(s, "\n"), "\n", "\r\n") })
+	edit(daily, func(s string) string {
+		return strings.Replace(s, "- 已完成\n", "- 使用者的記錄\n- 已完成\n- 之後的記錄\n", 1)
+	})
+	original := snapshot(t, f.home)
+	first[3] = only(t, slices.DeleteFunc(stored(t, f.library, "active"), func(e memory.Entry) bool { return e.ID != first[1] })).Version()
 	lifecycle(t, exitOK, "memory-forget", first)
 	day(10)
 	lifecycle(t, exitOK, "memory-forget", second)
@@ -73,6 +158,15 @@ func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 		t.Fatal("應有兩次遺忘", len(records))
 	}
 	owners := []string{first[1], second[1]}
+	contents := make([]recovery, len(records))
+	for i, record := range records {
+		if err := json.Unmarshal([]byte(record), &contents[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a, b := contents[0].Items, contents[1].Items; len(a) != 1 || a[0].From != "" || !strings.Contains(a[0].Text, "\r\n") || len(b) != 2 || b[0].From != "" || b[1].From == "" {
+		t.Fatalf("隔離的內容應有 CRLF 的整筆、整個檔案與其中一行：%+v", contents)
+	}
 	key := base[keyName]
 	delete(base, recordName)
 	delete(base, keyName)
@@ -83,6 +177,38 @@ func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 				target[e.Kind] = e
 			}
 		}
+	}
+
+	for _, r := range contents { // 紀錄中的原文也要與遺忘以前保存的檔案核對，才能當成預期的結果
+		for _, item := range r.Items {
+			whole, left := original[libraryDir+item.Path], base[libraryDir+item.Path]
+			if item.From == "" && (strings.Count(whole, item.Text) != 1 || strings.Replace(whole, item.Text, "", 1) != left) {
+				t.Fatalf("移出的不是原本的整筆：%q", item.Text)
+			}
+			one, _ := parseSections("", item.Text)
+			if item.From != "" && (strings.Replace(sectionOf(whole, item.From), "- 已完成\n", "", 1) == sectionOf(whole, item.From) || len(one) != 1 || one[0].id == item.From || strings.TrimSpace(one[0].body) != "- 已完成") {
+				t.Fatalf("移出的不是原本的一行：%q", item.Text)
+			}
+		}
+	}
+
+	// restored 是由 from 復原一批後應有的記憶庫。每一項都在不同的檔案。
+	restored := func(from map[string]string, owner int) map[string]string {
+		want := maps.Clone(from)
+		for _, item := range contents[owner].Items {
+			name := libraryDir + item.Path
+			text, left, whole := from[name], base[name], original[name]
+			part := sectionOf(left, item.From)
+			switch {
+			case text == left: // 原處沒有改動
+				want[name] = whole
+			case part != "" && strings.Count(text, part) == 1: // 檔案的其他部分有改動
+				want[name] = strings.Replace(text, part, sectionOf(whole, item.From), 1)
+			default:
+				want[name] = appended(text, item.Text)
+			}
+		}
+		return want
 	}
 
 	type form struct {
@@ -112,6 +238,7 @@ func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 	type state struct {
 		name, key string
 		batches   []batch
+		more      map[string]string // 與 base 不同的檔案
 	}
 	var states []state
 	keys := []struct{ name, text string }{{"原本的", key}, {"遺失", ""}, {"另一把", strings.Repeat("0f", 32) + "\n"}, {"截斷", key[:20]}}
@@ -128,7 +255,7 @@ func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 	for _, k := range keys {
 		for _, a := range forms {
 			for _, b := range forms {
-				states = append(states, state{a.name + "、" + b.name + "／金鑰" + k.name, k.text, slices.Concat(of(0, a), of(1, b))})
+				states = append(states, state{a.name + "、" + b.name + "／金鑰" + k.name, k.text, slices.Concat(of(0, a), of(1, b)), nil})
 			}
 		}
 	}
@@ -138,10 +265,22 @@ func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 				for _, c := range []form{{"相同", same, false}, {"加空白", loose, false}, {"等值的跳脫", plain, true}, {"損壞加空白", func(s string) string { return loose(damage(s)) }, true}} {
 					both := slices.Concat(of(owner, forms[1]), of(1-owner, b))
 					name := []string{"第一筆", "第二筆"}[owner] + "的副本" + c.name + "、另一筆" + b.name + "／金鑰" + k.name
-					states = append(states, state{name + "／在前", k.text, slices.Concat(of(owner, c), both)}, state{name + "／在後", k.text, slices.Concat(both, of(owner, c))})
+					states = append(states, state{name + "／在前", k.text, slices.Concat(of(owner, c), both), nil}, state{name + "／在後", k.text, slices.Concat(both, of(owner, c)), nil})
 				}
 			}
 		}
+	}
+
+	for _, k := range keys {
+		states = append(states, state{"空清單／金鑰" + k.name, k.text, nil, map[string]string{recordName: "[]\n"}})
+	}
+	edited := map[string]string{ // 使用者在遺忘以後另有改動，不能放回原處
+		libraryDir + preferences: base[libraryDir+preferences] + "\r\n手寫的一行",
+		libraryDir + daily:       strings.Replace(base[libraryDir+daily], "- 之後的記錄\n", "- 之後的記錄\n- 又一行\n", 1),
+	}
+	for _, pair := range [][2]int{{1, 0}, {0, 1}, {1, 1}, {1, 3}, {3, 1}, {1, 5}} {
+		a, b := forms[pair[0]], forms[pair[1]]
+		states = append(states, state{a.name + "、" + b.name + "／檔案另有改動", key, slices.Concat(of(0, a), of(1, b)), edited})
 	}
 
 	type operation struct {
@@ -149,10 +288,10 @@ func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 		day          int
 	}
 	operations := []operation{
-		{"遺忘", "lesson", 10}, {"遺忘", "overview", 10}, {"遺忘", "decision", 10}, {"遺忘", "lesson", 31},
+		{"遺忘", "lesson", 10}, {"遺忘", "overview", 10}, {"遺忘", "decision", 10}, {"遺忘", "preference", 10}, {"遺忘", "lesson", 31},
 		{"復原", "第一筆", 10}, {"復原", "第二筆", 10}, {"復原", "第二筆", 31},
 		{"預覽", "lesson", 10}, {"預覽", "第二筆", 10},
-		{"徹底刪除", "lesson", 10}, {"徹底刪除", "decision", 10}, {"徹底刪除", "第一筆", 10}, {"徹底刪除", "第二筆", 10}, {"徹底刪除", "lesson", 31},
+		{"徹底刪除", "lesson", 10}, {"徹底刪除", "decision", 10}, {"徹底刪除", "preference", 10}, {"徹底刪除", "第一筆", 10}, {"徹底刪除", "第二筆", 10}, {"徹底刪除", "lesson", 31},
 		{"列出", "", 10}, {"列出", "", 31}, {"列出", "", 41}, {"讀取", "", 31},
 	}
 	files := snapshot(t, f.home)
@@ -174,143 +313,186 @@ func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 	}
 	runs, failures, outcomes, wrong := 0, 0, map[string]int{}, map[string]int{}
 	for _, s := range states {
-		begin := maps.Clone(base)
-		var texts []string
-		for _, b := range s.batches {
-			texts = append(texts, b.text)
-		}
-		if len(texts) > 0 {
-			begin[recordName] = "[" + strings.Join(texts, ",\n ") + "]\n"
-		}
-		if s.key != "" {
-			begin[keyName] = s.key
-		}
-		type before struct {
-			ok   bool
-			want map[string]string
-		}
-		known := map[int]before{} // 日期與批次
-		for _, op := range operations {
-			day(op.day)
-			expired := func(owner int) bool { return op.day >= 30+10*owner }
-			var unreadable []string
+		t.Run(s.name, func(t *testing.T) {
+			begin := maps.Clone(base)
+			var texts []string
 			for _, b := range s.batches {
-				copies := 0
-				for _, x := range s.batches {
-					if !x.broken && x.owner == b.owner {
-						copies++
-					}
-				}
-				if b.broken || s.key != key || copies > 1 && !expired(b.owner) {
-					unreadable = append(unreadable, strings.TrimSpace(b.text))
-				}
+				texts = append(texts, b.text)
 			}
-			for owner, id := range owners {
-				if at := op.day*2 + owner; known[at].want == nil {
-					ok, want := comeBack(begin, id)
-					known[at] = before{ok, want}
-				}
+			if len(texts) > 0 {
+				begin[recordName] = "[" + strings.Join(texts, ",\n ") + "]\n"
 			}
-			e := target[op.target]
-			args := map[string][]string{
-				"遺忘": {"memory-forget", "--id", e.ID, "--confirm"}, "復原": {"memory-restore", "--id", e.ID, "--confirm"},
-				"預覽": {"memory-purge", "--id", e.ID}, "列出": {"memory-restore"}, "讀取": {"memory-read"},
-			}[op.what]
-			switch op.what {
-			case "遺忘":
-				args = append(args, "--seen", e.Version())
-			case "徹底刪除":
-				to(begin)
-				_, out := safely("memory-purge", "--id", e.ID)
-				files = snapshot(t, f.home)
-				code := rangeCode.FindStringSubmatch(out)
-				if args = []string{"memory-purge", "--id", e.ID, "--confirm", "0"}; code != nil {
-					args[4] = code[1]
-				}
+			if s.key != "" {
+				begin[keyName] = s.key
 			}
-
-			try := func(from int, how string) (writes int) {
-				to(begin)
-				code, out := 0, ""
-				writes = faulty(from, how, func() { code, out = safely(args...) })
-				files = snapshot(t, f.home)
-				end := maps.Clone(files)
-				runs++
-				outcomes[op.what+map[bool]string{true: "成功", false: "未完成"}[code == exitOK]]++
-				report := func(format string, more ...any) {
-					t.Helper()
-					kind, _, _ := strings.Cut(format, "：")
-					wrong[kind]++
-					if failures++; failures <= 20 {
-						t.Errorf("%s：第 %d 天%s%s，第 %d 次寫入失敗（%s），結束碼 %d：%s\n"+format,
-							append([]any{s.name, op.day, op.what, op.target, from, how, code, out}, more...)...)
-					}
-				}
-				if code == -1 {
-					report("當機")
-				}
-				left := batchesOf(t, end)
-				for _, text := range unreadable {
-					i := slices.Index(left, text)
-					if i < 0 {
-						report("讀不懂的批次沒有原樣保留：%s\n%s", text, end[recordName])
-						break
-					}
-					left = left[i+1:]
-				}
-				if emptied := code == exitOK && begin[recordName] != "" && end[recordName] == ""; begin[keyName] != "" && end[keyName] != begin[keyName] && !emptied {
-					report("金鑰改變：%q", end[keyName])
-				}
+			maps.Copy(begin, s.more)
+			for _, op := range operations {
+				day(op.day)
+				expired := func(owner int) bool { return op.day >= 30+10*owner }
+				// 由測試建立的批次推算哪些讀不懂、哪些還在期限內，以及各筆能不能復原。
+				var all, readable, unreadable []string // all 依順序包含兩者
+				last := map[int]bool{}                 // 最近一份是否讀得懂
 				for _, b := range s.batches {
-					if from == 0 && code == exitOK && expired(b.owner) && !b.broken && s.key == key && slices.Contains(batchesOf(t, end), strings.TrimSpace(b.text)) {
+					copies := 0
+					for _, x := range s.batches {
+						if !x.broken && x.owner == b.owner {
+							copies++
+						}
+					}
+					if b.broken || s.key != key || copies > 1 && !expired(b.owner) {
+						unreadable, last[b.owner] = append(unreadable, strings.TrimSpace(b.text)), false
+						all = append(all, strings.TrimSpace(b.text))
+					} else if !expired(b.owner) {
+						all = append(all, records[b.owner])
+						readable, last[b.owner] = append(readable, records[b.owner]), true
+					}
+				}
+				can := func(owner int) bool { return last[owner] && (owner == 0 || len(unreadable) == 0) } // 第一筆與其他遺忘無關
+				e := target[op.target]
+				args := map[string][]string{
+					"遺忘": {"memory-forget", "--id", e.ID, "--confirm"}, "復原": {"memory-restore", "--id", e.ID, "--confirm"},
+					"預覽": {"memory-purge", "--id", e.ID}, "列出": {"memory-restore"}, "讀取": {"memory-read"},
+				}[op.what]
+				switch op.what {
+				case "遺忘":
+					args = append(args, "--seen", e.Version())
+				case "徹底刪除":
+					to(begin)
+					_, out := safely("memory-purge", "--id", e.ID)
+					files = snapshot(t, f.home)
+					code := rangeCode.FindStringSubmatch(out)
+					if args = []string{"memory-purge", "--id", e.ID, "--confirm", "0"}; code != nil {
+						args[4] = code[1]
+					}
+				}
+
+				try := func(from int, how string) int {
+					to(begin)
+					code, out := 0, ""
+					writes, failed := faulty(from, how, func() { code, out = safely(args...) })
+					files = snapshot(t, f.home)
+					end := maps.Clone(files)
+					runs++
+					outcomes[op.what+map[bool]string{true: "成功", false: "未完成"}[code == exitOK]]++
+					report := func(format string, more ...any) {
+						t.Helper()
+						kind, _, _ := strings.Cut(format, "：")
+						wrong[kind]++
+						if failures++; failures <= 20 {
+							t.Errorf("第 %d 天%s%s，第 %d 次寫入失敗（%s），結束碼 %d：%s\n"+format,
+								append([]any{op.day, op.what, op.target, from, how, code, out}, more...)...)
+						}
+					}
+					if code == -1 {
+						report("當機")
+					}
+					succeeded := code == exitOK && (op.what != "讀取" || failed == 0) // 讀取時的清理失敗不影響結束碼
+					designated := func(text string) bool {
+						var r recovery
+						_ = json.Unmarshal([]byte(text), &r)
+						return r.ID == e.ID
+					}
+
+					// 1. 批次。讀得懂的也要逐一相符，除了這次的對象，以及失敗時尚未移除的期滿內容。
+					left, broken := sortBatches(t, end)
+					if !slices.Equal(broken, unreadable) {
+						report("讀不懂的批次應不多不少且原樣保留：%q\n原本 %q", broken, unreadable)
+					}
+					mine, others, stale := 0, []string{}, 0
+					for _, text := range left {
+						var r recovery
+						_ = json.Unmarshal([]byte(text), &r)
+						switch {
+						case slices.Contains(broken, text):
+							others = append(others, text)
+						case past(t, r):
+							stale++
+						case designated(text):
+							mine++
+						default:
+							others = append(others, text)
+						}
+					}
+					if want := slices.DeleteFunc(slices.Clone(all), func(text string) bool { return designated(text) && !slices.Contains(unreadable, text) }); !slices.Equal(others, want) {
+						report("其他批次的內容與順序應不變：%q\n原本 %q", others, want)
+					}
+					if succeeded && stale > 0 {
 						report("期滿的內容沒有移除")
 					}
-				}
-				if from > 0 && how == once && code != exitOK && !maps.Equal(begin, end) { // 其他寫入都成功，還原也會成功
-					report("只有一次寫入失敗時，應還原全部檔案：%s", firstDifference(begin, end))
-				}
-				if op.what == "遺忘" && code != exitOK && !maps.Equal(library(begin), library(end)) {
-					if ok, got := comeBack(end, e.ID); !ok || !maps.Equal(library(begin), got) {
-						report("遺忘失敗後，對象已移出又不能放回：%s", firstDifference(library(begin), got))
+					if want := map[string]int{"遺忘": 1}[op.what]; succeeded && mine != want {
+						report("對象的復原紀錄應有 %d 筆，實際 %d 筆", want, mine)
 					}
-				}
-				if maps.Equal(begin, end) {
-					return writes
-				}
-				for owner, id := range owners {
-					old := known[op.day*2+owner]
-					if !old.ok || id == e.ID {
-						continue
-					}
-					ok, got := comeBack(end, id)
-					if !ok {
-						report("原本可以復原的%s不能復原", id)
-						continue
-					}
-					var r recovery
-					if err := json.Unmarshal([]byte(records[owner]), &r); err != nil {
-						t.Fatal(err)
-					}
-					for _, item := range r.Items {
-						name := libraryDir + item.Path
-						if end[name] == begin[name] && got[name] != old.want[name] {
-							report("復原 %s 的結果不同：%q\n原本 %q", id, got[name], old.want[name])
+
+					// 2. 金鑰。這次操作應當移除最後一筆時才一併移除。
+					emptied := succeeded && len(s.batches) > 0 && len(unreadable) == 0 && op.what != "遺忘" && !slices.ContainsFunc(readable, func(text string) bool { return !designated(text) })
+					switch _, kept := end[keyName]; {
+					case emptied:
+						if _, ok := end[recordName]; ok || kept && (failed == 0 || end[keyName] != begin[keyName]) {
+							report("最後一筆移除後，不應留下紀錄與金鑰：%q %q", end[recordName], end[keyName])
 						}
-						for _, x := range memory.ParseDocument([]byte(item.Text)).Entries() { // 這次操作改寫了同一個檔案
-							if !strings.Contains(got[name], strings.TrimSpace(x.Body)) {
-								report("復原 %s 後缺少 %q：%q", id, x.Body, got[name])
+					case begin[keyName] != "" && end[keyName] != begin[keyName]:
+						report("金鑰改變：%q", end[keyName])
+					case begin[keyName] == "" && kept && mine == 0 && (from == 0 || how == once):
+						report("留下沒有用途的金鑰")
+					}
+
+					if from > 0 && how == once && code != exitOK && !maps.Equal(begin, end) { // 其他寫入都成功，還原也會成功
+						report("只有一次寫入失敗時，應還原全部檔案：%s", firstDifference(begin, end))
+					}
+					if op.what == "遺忘" && code != exitOK && !maps.Equal(library(begin), library(end)) {
+						if ok, got := comeBack(end, e.ID); !ok || !maps.Equal(library(begin), got) {
+							report("遺忘失敗後，對象已移出又不能放回：%s", firstDifference(library(begin), got))
+						}
+					}
+
+					// 3. 復原結果。
+					if owner := slices.Index(owners, e.ID); op.what == "復原" && from == 0 {
+						if succeeded != can(owner) {
+							report("是否能復原應為 %v", can(owner))
+						} else if want := library(restored(begin, owner)); succeeded && !maps.Equal(library(end), want) {
+							report("復原的結果與預期不同：%s", firstDifference(want, library(end)))
+						}
+					}
+					if op.what == "列出" && from == 0 && succeeded {
+						count := 0
+						for owner := range owners {
+							if can(owner) {
+								count++
+							}
+						}
+						listed, blocked, _ := strings.Cut(out, "目前不能復原：")
+						if !strings.HasPrefix(out, fmt.Sprintf("可復原：%d 筆\n", count)) || strings.HasPrefix(blocked, fmt.Sprintf("%d 筆\n", len(readable)-count)) != (len(readable) > count) {
+							report("可復原的應有 %d 筆，另有 %d 筆不能復原", count, len(readable)-count)
+						}
+						for owner, id := range owners {
+							if strings.Contains(listed, "--id "+id) != can(owner) {
+								report("清單應與能不能復原一致")
 							}
 						}
 					}
+					if maps.Equal(begin, end) && from > 0 { // 與沒有操作相同，已由沒有失敗的一次核對
+						return writes
+					}
+					for owner, id := range owners {
+						if !can(owner) || id == e.ID {
+							continue
+						}
+						ok, got := comeBack(end, id)
+						if !ok {
+							report("原本可以復原的不能復原：%s", id)
+						} else if want := library(restored(end, owner)); !maps.Equal(got, want) {
+							report("其他批次復原的結果與預期不同：%s", firstDifference(want, got))
+						}
+					}
+					return writes
 				}
-				return writes
-			}
-			for n := range try(0, "") {
-				for _, how := range []string{once, onwards, full} {
-					try(n+1, how)
+				for n := range try(0, "") {
+					for _, how := range []string{once, onwards, full} {
+						try(n+1, how)
+					}
 				}
 			}
-		}
+		})
 	}
 	t.Logf("起始狀態 %d 種，操作 %d 種，執行 %d 次 %v，不符 %d 次 %v", len(states), len(operations), runs, outcomes, failures, wrong)
 }

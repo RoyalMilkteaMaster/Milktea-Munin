@@ -4,6 +4,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 
 	"milktea-munin/memory"
@@ -180,10 +181,22 @@ func runMemoryRestore(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return writeFailure(err, stdout, stderr)
 	}
-	fmt.Fprintf(stdout, "可復原：%d 筆\n", len(found))
-	for _, f := range found {
-		fmt.Fprintf(stdout, "  - %s（%s）：--id %s，%s 期滿\n", shownTitle(f.StoredEntry), visible(f.Path, false), visible(f.ID, false), localTime(f.Until, ""))
+	show := func(heading string, blocked bool) {
+		some := slices.DeleteFunc(slices.Clone(found), func(f memory.Recoverable) bool { return f.Blocked != blocked })
+		if blocked && len(some) == 0 {
+			return
+		}
+		fmt.Fprintf(stdout, "%s：%d 筆\n", heading, len(some))
+		for _, f := range some {
+			waits := ""
+			if f.Waits {
+				waits = "，須先復原它所依據的另一筆"
+			}
+			fmt.Fprintf(stdout, "  - %s（%s）：--id %s，%s 期滿%s\n", shownTitle(f.StoredEntry), visible(f.Path, false), visible(f.ID, false), localTime(f.Until, ""), waits)
+		}
 	}
+	show("可復原", false)
+	show("因為另有損壞的復原紀錄，目前不能復原", true)
 	if damaged > 0 {
 		fmt.Fprintf(stdout, "另有 %d 筆的復原紀錄已損壞，不能復原也不會自動移除。%s\n", damaged, memory.DamagedHelp)
 	}

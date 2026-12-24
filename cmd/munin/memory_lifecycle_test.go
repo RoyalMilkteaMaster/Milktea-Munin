@@ -2604,6 +2604,7 @@ func TestForgetSaysWhatMustComeBackFirst(t *testing.T) {
 	munin(t, exitOK, "project-update", "--dir", f.a, "--progress", "已完成")
 	daily := only(t, dailies(t, f))
 	wantContains(t, munin(t, exitOK, "memory-forget", "--id", daily.ID, "--seen", daily.Version()), "須先復原那一筆", first[1])
+	wantContains(t, munin(t, exitOK, "memory-restore"), "可復原：3 筆", "須先復原它所依據的另一筆")
 	wantContains(t, munin(t, exitUsage, "memory-restore", "--id", daily.ID), "請先復原那一筆", first[1])
 }
 
