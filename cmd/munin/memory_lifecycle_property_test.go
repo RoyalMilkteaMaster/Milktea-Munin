@@ -267,7 +267,7 @@ func (e *lifeEntry) mine() bool {
 	}
 	found, _ := parseSections(e.path, e.raw)
 	for name := range found[0].fields {
-		if !slices.Contains([]string{"id", "kind", "scope", "sources", "status", "progress_sum"}, name) {
+		if !slices.Contains(lifeFields, name) {
 			return false
 		}
 	}
@@ -399,7 +399,13 @@ func (w *life) sameFiles(rule, when string, want map[string]string) {
 // lifeSection 是檔案中的一筆條目，由測試自行解析。
 type lifeSection struct {
 	id, path, title, comment, body, raw string
+	at                                  int // comment 在 raw 中的位置，標題與正文可能有相同的文字
 	fields                              map[string]json.RawMessage
+}
+
+// annotated 是把註解換成 comment 之後的 raw。
+func (s lifeSection) annotated(comment string) string {
+	return s.raw[:s.at] + comment + s.raw[s.at+len(s.comment):]
 }
 
 var (
@@ -460,6 +466,12 @@ func (s lifeSection) marks() (found []string) {
 // lifeCustom 是使用者的自訂欄位。任何文字都是合法的欄名，包含空字串。
 var lifeCustom = []string{"custom", "note", "", " ", strings.Repeat("長", 300)}
 
+// lifeFields 是 project-update 寫入的欄位。
+var lifeFields = []string{"id", "kind", "scope", "sources", "status", "progress_sum"}
+
+// lifeEmpties 是 project-update 不會寫入的每一個已知欄位的空值。欄位存在就是使用者的改動。
+var lifeEmpties = []string{`"level":""`, `"level":null`, `"reason":""`, `"reason":null`, `"time":""`, `"time":null`, `"exceptions":[]`, `"exceptions":null`, `"replaces":""`, `"replaces":null`}
+
 // lifeName 是註解中的已知欄位。
 var lifeName = regexp.MustCompile(`"(?:id|kind|scope|sources|status|level|reason|time|exceptions|replaces|progress_sum)"\s*:`)
 
@@ -479,12 +491,15 @@ func parseSections(path, text string) (entries []lifeSection, hand string) {
 		rest := s.raw
 		for first := true; rest != ""; first = false {
 			line, after, _ := strings.Cut(rest, "\n")
+			at := len(s.raw) - len(rest)
 			rest = after
 			if first {
 				s.title = strings.TrimSpace(line[2:])
 				continue
 			}
-			if m := lifeComment.FindStringSubmatch(line); m != nil {
+			if place := lifeComment.FindStringSubmatchIndex(line); place != nil {
+				m := []string{"", line[place[2]:place[3]]}
+				s.at = at + place[2]
 				if json.Unmarshal([]byte(m[1]), &s.fields) == nil {
 					for name, value := range s.fields {
 						if lower := strings.ToLower(name); lower != name && lifeName.MatchString(`"`+lower+`":`) { // 已知欄位不分大小寫
@@ -679,6 +694,7 @@ func (w *life) settle(gone []string, changed map[string]func(e *lifeEntry, s lif
 			if s.title == e.title && headingOf(s.raw) != headingOf(e.raw) {
 				w.fail("P2", "%s 沒有要修改標題，標題行應不變：%q → %q", e.name(), headingOf(e.raw), headingOf(s.raw))
 			}
+			w.fields(e, s)
 			check(e, s)
 			if e.see(s); strings.TrimRight(before, "\r\n") != strings.TrimRight(e.raw, "\r\n") { // 改寫過，不相同的從此是使用者的
 				if !was || !e.mine() {
@@ -706,6 +722,29 @@ func (w *life) settle(gone []string, changed map[string]func(e *lifeEntry, s lif
 	}
 }
 
+// fields 要求改寫 e 以後，沒有宣稱要改的欄位都不變：來源可以增加，狀態與歸屬資訊另外核對。已知欄位的空值與沒有這一欄相同。
+// 標題行由 settle 核對，正文的每一行由各操作核對，其他條目與手寫段落逐位元組相同。
+func (w *life) fields(e *lifeEntry, s lifeSection) {
+	found, _ := parseSections(e.path, e.raw)
+	for name, value := range found[0].fields {
+		var old, now bytes.Buffer
+		_ = json.Compact(&old, value)
+		_ = json.Compact(&now, s.fields[name])
+		switch {
+		case name == "status" || name == "progress_sum" || old.String() == now.String():
+		case s.fields[name] == nil && slices.Contains(lifeEmpties, quoted(name)+":"+old.String()):
+		case name == "sources":
+			var was, is []string
+			_, _ = json.Unmarshal(value, &was), json.Unmarshal(s.fields[name], &is)
+			if slices.ContainsFunc(was, func(source string) bool { return !slices.Contains(is, source) }) {
+				w.fail("P2", "%s 的來源減少：%q → %q", e.name(), was, is)
+			}
+		default:
+			w.fail("P2", "%s 沒有要修改 %q，值應不變：%s → %s", e.name(), name, value, s.fields[name])
+		}
+	}
+}
+
 func (w *life) unchanged(rule, when string) {
 	w.sameFiles(rule, when, w.before)
 	w.settle(nil, nil, nil)
@@ -730,7 +769,7 @@ func (w *life) onlySum(e *lifeEntry, s lifeSection) {
 	for head < len(s.comment) && head < len(was.comment) && s.comment[head] == was.comment[head] {
 		head++
 	}
-	if !strings.HasSuffix(was.comment, s.comment[head:]) || strings.Replace(e.raw, was.comment, s.comment, 1) != s.raw {
+	if !strings.HasSuffix(was.comment, s.comment[head:]) || was.annotated(s.comment) != s.raw {
 		w.fail("P2", "%s 不只移除一段註解：\n前 %q\n後 %q", e.name(), e.raw, s.raw)
 	}
 }
@@ -1213,8 +1252,15 @@ func (w *life) hand(a, b, c int) bool {
 		"改寫 Munin 的行", "Munin 的行尾加空白", "複製 Munin 的行到另一筆",
 		"註解加空白", "註解換欄位順序並加自訂欄位", "格式化註解並加自訂欄位", "註解欄名改大小寫", "範圍與來源換成另一個專案",
 		"標題行尾加全形空白", "標題前多一個空白", "只改標題", "標題後加空行", "混合換行",
+		"標題加入這筆註解的文字", "正文加入這筆註解的文字", "另一筆的標題加入這筆註解的文字", "另一筆的正文加入這筆註解的文字",
+		"新增已知欄位的空值", "新增未知欄位的空值",
 		"換行格式", "檔案開頭手寫", "檔案開頭加 BOM", "檔案結尾去掉換行", "複製整筆並換識別"}
 	kind := kinds[b%len(kinds)]
+	// 標題或正文超過讀取額度時本來就只顯示一部分，因此註解不能太長，標題也只加入一次。
+	titled := func(x *lifeEntry) bool { return strings.Contains(x.title, "<!-- munin ") }
+	if strings.Contains(kind, "加入這筆註解") && (len(s.comment) > 600 || strings.Contains(kind, "標題") && slices.ContainsFunc(w.entries, titled)) {
+		return false
+	}
 	w.did("%s：%s", e.name(), kind)
 	heading, rest, _ := strings.Cut(e.raw, "\n")
 	heading = strings.TrimSuffix(heading, "\r")
@@ -1253,6 +1299,38 @@ func (w *life) hand(a, b, c int) bool {
 		text := strings.TrimRight(other.raw, "\r\n")
 		file = strings.Replace(file, other.raw, text+newline+e.lines[own].text+other.raw[len(text):], 1)
 		other.lines = number(append(other.lines, lifeLine{text: e.lines[own].text}))
+	case "標題加入這筆註解的文字":
+		raw = heading + " <!-- munin " + s.comment + " --> 我的註記" + end + rest
+	case "正文加入這筆註解的文字":
+		lines = append(lines, lifeLine{text: "<!-- munin " + s.comment + " -->"}, mine)
+	case "另一筆的標題加入這筆註解的文字", "另一筆的正文加入這筆註解的文字":
+		other := w.pick(c, func(x *lifeEntry) bool { return x.kind == "daily" && x != e && x.path == e.path })
+		if other == nil {
+			return false
+		}
+		copy, text := "<!-- munin "+s.comment+" -->", strings.TrimRight(other.raw, "\r\n")
+		if kind == "另一筆的標題加入這筆註解的文字" {
+			title := headingOf(other.raw)
+			file = strings.Replace(file, other.raw, title+" "+copy+other.raw[len(title):], 1)
+		} else {
+			file = strings.Replace(file, other.raw, text+newline+copy+other.raw[len(text):], 1)
+			other.lines = number(append(other.lines, lifeLine{text: copy}))
+		}
+	case "新增已知欄位的空值", "新增未知欄位的空值":
+		empties := lifeEmpties
+		if kind == "新增未知欄位的空值" {
+			empties = nil
+			for _, value := range []string{`""`, "[]", "{}", "null", "0", "false"} {
+				empties = append(empties, `"custom":`+value)
+			}
+		}
+		field := empties[c%len(empties)]
+		name, _, _ := strings.Cut(strings.TrimPrefix(field, `"`), `"`)
+		if s.fields[name] != nil {
+			return false
+		}
+		w.did("%s", field)
+		comment = comment[:len(comment)-1] + "," + field + "}"
 	case "註解加空白":
 		comment = spaced(comment)
 	case "註解換欄位順序並加自訂欄位":
@@ -1295,13 +1373,13 @@ func (w *life) hand(a, b, c int) bool {
 			copied.lines[i].seq = 0
 		}
 		number(copied.lines)
-		file = strings.TrimRight(file, "\r\n") + newline + newline + strings.Replace(e.raw, e.id, copied.id, 1)
+		file = strings.TrimRight(file, "\r\n") + newline + newline + s.annotated(strings.Replace(s.comment, e.id, copied.id, 1))
 	}
 	if !slices.Equal(lines, e.lines) {
 		e.lines = number(lines)
-		raw = e.raw[:strings.Index(e.raw, s.comment)] + comment + " -->" + newline + strings.Join(e.texts(), newline) + e.raw[len(strings.TrimRight(e.raw, "\r\n")):]
+		raw = e.raw[:s.at] + comment + " -->" + newline + strings.Join(e.texts(), newline) + e.raw[len(strings.TrimRight(e.raw, "\r\n")):]
 	} else if comment != s.comment { // 正文逐位元組不變
-		raw = strings.Replace(raw, s.comment, comment, 1)
+		raw = s.annotated(comment)
 	}
 	if copied != nil {
 		w.entries = append(w.entries, copied)
@@ -1340,8 +1418,10 @@ func (w *life) undo(a, _, _ int) bool {
 	w.did("%s（命令改寫過 %v）", e.name(), !e.marked)
 	section, _ := parseSections(e.path, e.raw)
 	fields := section[0].fields
-	for _, name := range lifeCustom {
-		delete(fields, name)
+	for name := range fields {
+		if !slices.Contains(lifeFields, name) {
+			delete(fields, name)
+		}
 	}
 	project := json.RawMessage(quoted([]string{"project:" + e.last.project}))
 	fields["scope"], fields["sources"] = project, project

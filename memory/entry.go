@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -48,6 +49,7 @@ type Entry struct {
 	extra map[string]json.RawMessage // 不認得的欄位，改寫時保留
 	twice []string                   // 註解中出現不只一次的欄位，見 parseEntry。任何文字都是合法的欄名，包含空字串
 	raw   string
+	added bool // 註解有 project-update 不會寫入的欄位，值為空也算
 
 	past    bool   // 位於歷史目錄，由 judge 判定
 	unclear string // judge 無法辨識的欄位
@@ -82,10 +84,12 @@ func ParseDocument(data []byte) *Document {
 	lines := strings.SplitAfter(text, "\n")
 	start, fence := 0, ""
 	for i, line := range lines {
-		if isHeading(line) && (fence == "" || strings.HasPrefix(commentAfter(lines, i), commentStart)) {
-			doc.add(bom + strings.Join(lines[start:i], ""))
-			start, fence, bom = i, "", ""
-			continue
+		if isHeading(line) {
+			if _, comment := commentAfter(lines[i:]); fence == "" || strings.HasPrefix(comment, commentStart) {
+				doc.add(bom + strings.Join(lines[start:i], ""))
+				start, fence, bom = i, "", ""
+				continue
+			}
 		}
 		fence = nextFence(fence, line)
 	}
@@ -99,8 +103,8 @@ func (d *Document) add(raw string) {
 	}
 	s := section{raw: raw}
 	lines := strings.SplitAfter(raw, "\n")
-	if comment := commentAfter(lines, 0); isHeading(lines[0]) && strings.HasPrefix(comment, commentStart) {
-		s.entry = parseEntry(raw, lines[0], comment)
+	if at, comment := commentAfter(lines); isHeading(lines[0]) && strings.HasPrefix(comment, commentStart) {
+		s.entry = parseEntry(raw, lines[0], at, comment)
 		s.broken = s.entry == nil
 	}
 	d.sections = append(d.sections, s)
@@ -126,8 +130,11 @@ func fieldName(name string) string {
 	return name
 }
 
-// parseEntry 解析註解。同一欄位出現不只一次時，讀取以最後一個為準，但改寫會遺失其他的值，由 markdown 拒絕。
-func parseEntry(raw, heading, comment string) *Entry {
+// progressFields 是 project-update 寫入每日摘要的欄位。
+var progressFields = []string{"id", "kind", "scope", "sources", "status", "progress_sum"}
+
+// parseEntry 解析註解，at 是它在 raw 中的位置。同一欄位出現不只一次時，讀取以最後一個為準，但改寫會遺失其他的值，由 markdown 拒絕。
+func parseEntry(raw, heading string, at int, comment string) *Entry {
 	content, closed := strings.CutSuffix(comment[len(commentStart):], commentEnd)
 	if !closed || !json.Valid([]byte(content)) {
 		return nil
@@ -140,6 +147,7 @@ func parseEntry(raw, heading, comment string) *Entry {
 			e.twice = append(e.twice, field.name)
 		}
 		seen[field.name] = true
+		e.added = e.added || !slices.Contains(progressFields, field.name)
 		if value := json.RawMessage(content[field.value:field.end]); slices.Contains(entryFields, field.name) {
 			known[field.name] = value
 		} else {
@@ -149,8 +157,7 @@ func parseEntry(raw, heading, comment string) *Entry {
 	if data, err := json.Marshal(known); err != nil || json.Unmarshal(data, e) != nil || e.ID == "" {
 		return nil
 	}
-	_, body, _ := strings.Cut(raw, comment)
-	e.Body = trimBody(textLines(body))
+	e.Body = trimBody(textLines(raw[at+len(comment):]))
 	// 在任何改寫以前就依原文判定，之後整理格式或改變狀態也不會再相符。種類與狀態的寫法與 judge 相同，不分大小寫。
 	asRead := *e
 	asRead.Kind, asRead.Status = foldTag(e.Kind), foldTag(e.Status)
@@ -164,14 +171,17 @@ func isHeading(line string) bool {
 	return strings.HasPrefix(line, "## ") || strings.HasPrefix(line, "##\t") || strings.TrimRight(line, blank) == "##"
 }
 
-// commentAfter 回傳標題後第一個非空白行，容許格式化工具在標題後插入空行。
-func commentAfter(lines []string, heading int) string {
-	for _, line := range lines[heading+1:] {
-		if line = strings.TrimSpace(line); line != "" {
-			return line
+// commentAfter 回傳標題後第一個非空白行與它的位置，容許格式化工具在標題後插入空行。lines 的第一行是標題。
+// 標題與正文可能含有相同的文字，因此解析與改寫都使用這個位置，不搜尋文字。
+func commentAfter(lines []string) (at int, comment string) {
+	at = len(lines[0])
+	for _, line := range lines[1:] {
+		if comment = strings.TrimSpace(line); comment != "" {
+			return at + len(line) - len(strings.TrimLeftFunc(line, unicode.IsSpace)), comment
 		}
+		at += len(line)
 	}
-	return ""
+	return at, ""
 }
 
 // nextFence 回傳讀過 line 之後仍開啟的程式碼區塊標記。
@@ -374,7 +384,7 @@ func (e Entry) meta() string {
 // automatic 表示這一筆是 Munin 的：現在的內容與 project-update 最後寫入時的摘要相符，也沒有它不會寫入的欄位。
 // 其他每日摘要都是使用者的。只看這一筆，因此任何設備與狀態目錄的判定都相同。
 func (e Entry) automatic() bool {
-	return e.Sum != "" && e.Sum == e.sum() && e.Kind == "daily" && (e.Status == "active" || e.Status == "archived") &&
+	return e.Sum != "" && e.Sum == e.sum() && !e.added && e.Kind == "daily" && (e.Status == "active" || e.Status == "archived") &&
 		len(e.Scope) == 1 && slices.Equal(e.Scope, e.Sources) && len(e.extra)+len(e.twice)+len(e.Exceptions) == 0 &&
 		e.Level+e.Reason+e.Time+e.Replaces == ""
 }

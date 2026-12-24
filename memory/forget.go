@@ -795,15 +795,81 @@ type Unreadable struct {
 	Code   string // 在清單中的位置與原始位元組的摘要，不需要解析內容
 	Size   int    // 位元組
 	Reason string
+	Level  Level // 目前對話對這一筆的權限，依仍看得出的範圍，見 scopesIn
 }
 
-func unreadable(list []forgotten) (found []Unreadable) {
+// unreadable 供列出、預覽與確認共用。
+func unreadable(list []forgotten, access *Access) (found []Unreadable) {
 	for i, f := range list {
 		if f.damaged != nil {
-			found = append(found, Unreadable{fmt.Sprintf("%d-%s", i+1, shortHash(string(f.damaged))), len(f.damaged), f.why})
+			level := min(access.Level, access.scopeLevel(scopesIn(f.damaged)))
+			found = append(found, Unreadable{fmt.Sprintf("%d-%s", i+1, shortHash(string(f.damaged))), len(f.damaged), f.why, level})
 		}
 	}
 	return found
+}
+
+var (
+	overviewPath = regexp.MustCompile(`(?i)project-overviews[/\\]+`)
+	limitTag     = regexp.MustCompile(`(?i)\b(` + strings.Join(limitKinds, "|") + `)\s*:\s*`)
+	jsonEscapes  = regexp.MustCompile(`(?:\\u[0-9a-fA-F]{4})+|\\["\\/nrt]`)
+)
+
+// scopesIn 是讀不懂的紀錄仍看得出的適用範圍，取聯集，寧可多不可少。它的結構不可靠，因此檢查其中每一段文字，
+// 包含重複與改名的欄位、多層跳脫的內容：概覽的路徑，以及 scope 與 sources 使用的 類型:識別。
+// 識別不完整時只回傳類型，limitOf 會套用這一類最嚴的限制。
+func scopesIn(record json.RawMessage) (scope []string) {
+	d := json.NewDecoder(bytes.NewReader(record))
+	for {
+		token, err := d.Token()
+		if err != nil {
+			return scope
+		}
+		text, _ := token.(string)
+		for before := ""; text != before; {
+			scope = append(scope, scopesInText(text)...)
+			before, text = text, jsonEscapes.ReplaceAllStringFunc(text, func(escape string) (plain string) {
+				_ = json.Unmarshal([]byte(`"`+escape+`"`), &plain)
+				return plain
+			})
+		}
+	}
+}
+
+func scopesInText(text string) (scope []string) {
+	// value 是 at 之後到引號或換行為止的文字，ended 表示由引號結束。
+	value := func(at int) (value string, ended bool) {
+		end := strings.IndexAny(text[at:], "\"\n")
+		if end < 0 {
+			return text[at:], false
+		}
+		return text[at : at+end], text[at+end] == '"'
+	}
+	for _, m := range overviewPath.FindAllStringIndex(text, -1) {
+		path, _ := value(m[1])
+		for _, name := range strings.FieldsFunc(path, func(c rune) bool { return c == '/' || c == '\\' }) {
+			id, _, whole := strings.Cut(strings.ToLower(name), ".md")
+			if scope = append(scope, scopeProject+id); !whole {
+				scope = append(scope, scopeProject)
+			}
+		}
+	}
+	for _, m := range limitTag.FindAllStringSubmatchIndex(text, -1) {
+		kind := text[m[2]:m[3]] + ":"
+		id, ended := value(m[1])
+		quoted := strings.HasSuffix(strings.TrimRight(text[:m[0]], blank), `"`)
+		if quoted && (!ended || id == "") {
+			scope = append(scope, kind)
+		}
+		short, _, _ := strings.Cut(id, "/") // 來源在專案識別後接檔案位置，帳號識別則本來就含有斜線
+		first, _, _ := strings.Cut(strings.NewReplacer(",", " ", "]", " ").Replace(id), " ")
+		for _, id := range []string{id, short, first} {
+			if id != "" {
+				scope = append(scope, kind+id)
+			}
+		}
+	}
+	return scope
 }
 
 // RecordRemoval 是移除一筆讀不懂的紀錄的預覽，或執行後的結果。
@@ -812,9 +878,10 @@ type RecordRemoval struct {
 	Confirm string // 代表這一筆的原始位元組，確認時須相同
 	Changed bool   // 提供了代碼，但與這一筆不符
 	Done    bool
+	Expired bool // 同時移除了已期滿的復原內容
 }
 
-// RemoveRecord 只移除 record 所指的一筆讀不懂的復原紀錄，其他紀錄逐位元組不變。confirm 與預覽的代碼相符時才執行。
+// RemoveRecord 只移除 record 所指的一筆讀不懂的復原紀錄，其他期限內的紀錄逐位元組不變。confirm 與預覽的代碼相符時才執行。
 func RemoveRecord(r LifecycleRequest, record, confirm string) (*RecordRemoval, error) {
 	w, unlock, err := r.open()
 	if err != nil {
@@ -824,26 +891,19 @@ func RemoveRecord(r LifecycleRequest, record, confirm string) (*RecordRemoval, e
 	if err := w.access.Check(Read, Resource{}); err != nil { // 帳號尚未接入時拒絕，寫入權已在 open 核對
 		return nil, err
 	}
-	list, _, err := loadForgotten(r.RuntimeRoot, r.Now)
+	list, expired, err := loadForgotten(r.RuntimeRoot, r.Now)
 	if err != nil {
 		return nil, err
 	}
-	found := unreadable(list)
+	found := unreadable(list, w.access)
 	i := slices.IndexFunc(found, func(u Unreadable) bool { return u.Code == record })
 	if i < 0 {
 		return nil, InvalidInput("沒有這個代號的讀不懂的復原紀錄，可能已移除、恢復，或內容與位置已改變，未變更任何資料。請以 munin memory-restore 重新列出")
 	}
 	at, _ := strconv.Atoi(record[:strings.Index(record, "-")])
 	raw := list[at-1].damaged
-	var known struct{ Items []setAside } // 看得出屬於哪裡時，與徹底刪除相同，須有權處理其中每一筆
-	_ = json.Unmarshal(raw, &known)
-	for _, s := range known.Items {
-		for _, e := range ParseDocument([]byte(s.Text)).Entries() {
-			name := filepath.ToSlash(s.Path)
-			if err := w.access.Check(Write, Resource{Path: LocalState, Scope: judge(markdown{name, name}, e).Scope}); err != nil {
-				return nil, err
-			}
-		}
+	if found[i].Level < ReadWrite {
+		return nil, &Restricted{"內容所屬範圍的授權不允許這項操作"}
 	}
 	result := &RecordRemoval{Unreadable: found[i], Confirm: shortHash(realPath(r.RuntimeRoot), record, string(raw))}
 	if confirm != result.Confirm {
@@ -859,7 +919,7 @@ func RemoveRecord(r LifecycleRequest, record, confirm string) (*RecordRemoval, e
 			rest = append(rest, f)
 		}
 	}
-	result.Done = true
+	result.Done, result.Expired = true, expired
 	return result, saveForgotten(r.RuntimeRoot, rest)
 }
 
@@ -876,7 +936,7 @@ func Recoverables(runtimeRoot string, c Context, now time.Time) (found []Recover
 		return nil, nil, err
 	}
 	list, _, err := loadForgotten(runtimeRoot, now)
-	damaged = unreadable(list)
+	damaged = unreadable(list, access)
 	for _, f := range list {
 		if f.damaged != nil {
 			continue

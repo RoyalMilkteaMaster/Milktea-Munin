@@ -27,8 +27,8 @@ func progressOf(e, other StoredEntry) bool {
 
 // withoutSum 移除註解中的 progress_sum，其他部分逐位元組不變。只在解析後的欄位內定位，不搜尋其他欄位、標題或正文。
 func withoutSum(raw string) string {
-	comment := commentAfter(strings.SplitAfter(raw, "\n"), 0)
-	start := strings.Index(raw, comment) + len(commentStart)
+	start, _ := commentAfter(strings.SplitAfter(raw, "\n"))
+	start += len(commentStart)
 	for {
 		fields := jsonItems(raw, start)
 		i := slices.IndexFunc(fields, func(f jsonItem) bool { return f.name == "progress_sum" })

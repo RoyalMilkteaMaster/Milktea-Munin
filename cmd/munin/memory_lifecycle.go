@@ -228,7 +228,14 @@ func runMemoryRestore(args []string, stdout, stderr io.Writer) int {
 	if len(damaged) > 0 {
 		fmt.Fprintf(stdout, "另有 %d 筆的復原紀錄已損壞，不能復原也不會自動移除。%s\n", len(damaged), memory.DamagedHelp)
 		for _, u := range damaged {
-			fmt.Fprintf(stdout, "  - 代號 %s\n", describeRecord(u))
+			switch u.Level {
+			case memory.Isolated:
+				fmt.Fprintln(stdout, "  - 有一筆因授權限制不能顯示")
+			case memory.ReadOnly:
+				fmt.Fprintf(stdout, "  - 代號 %s，目前的授權不允許移除\n", describeRecord(u))
+			default:
+				fmt.Fprintf(stdout, "  - 代號 %s\n", describeRecord(u))
+			}
 		}
 	}
 	return exitOK
@@ -253,13 +260,17 @@ func removeRecord(r memory.LifecycleRequest, record, code string, stdout, stderr
 	}
 	fmt.Fprintf(stdout, "對象：讀不懂的復原紀錄 %s\n", describeRecord(result.Unreadable))
 	if result.Done {
-		fmt.Fprintln(stdout, "已移除，無法復原。其他復原內容不變")
+		if result.Expired {
+			fmt.Fprintln(stdout, "已移除，無法復原。另有復原內容已滿 30 天，依期限一併移除。其他復原內容不變")
+		} else {
+			fmt.Fprintln(stdout, "已移除，無法復原。其他復原內容不變")
+		}
 		return exitOK
 	}
 	if result.Changed {
 		fmt.Fprintln(stdout, "代碼與這一筆不符，請重新確認")
 	}
-	fmt.Fprintln(stdout, "尚未變更任何資料。移除後，這一筆的內容永遠無法復原。其他復原內容不變")
+	fmt.Fprintln(stdout, "尚未變更任何資料。移除後，這一筆的內容永遠無法復原。其他復原內容不變，但執行時已滿 30 天的會依期限一併移除")
 	if result.Reason == memory.MismatchedKey {
 		fmt.Fprintln(stdout, "若原因是金鑰遺失或換過，找回原本的 forgotten.key 放回本機狀態目錄（預設 ~/.munin），才是不失去內容的做法")
 	}

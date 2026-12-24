@@ -64,6 +64,16 @@ func parseNode(d *json.Decoder) *jnode {
 	return n
 }
 
+// rawBatches 是各次遺忘的原始位元組。重新編碼會改變非規範的跳脫，代號、長度與保留的內容都要以原文核對。
+func rawBatches(record string) (list []string) {
+	var batches []json.RawMessage
+	_ = json.Unmarshal([]byte(record), &batches)
+	for _, batch := range batches {
+		list = append(list, string(batch))
+	}
+	return list
+}
+
 func quoted(value any) string {
 	data, _ := json.Marshal(value)
 	return string(data)
@@ -236,6 +246,10 @@ func mutants(root *jnode) (list []mutant) {
 					}
 				}
 				replace("改文字", quoted(text+text))
+				replace("加入 BOM 的跳脫", `"\uFEFF`+kid.text[1:])
+				if len(runes) > 0 && runes[0] < 0x80 {
+					replace("值相同的跳脫", fmt.Sprintf(`"\u%04X`, runes[0])+quoted(string(runes[1:]))[1:])
+				}
 				for _, edge := range []string{"\n" + text, "\r\n" + text, text + "\n", text + "\r\n", strings.TrimLeft(text, "\r\n"), strings.TrimRight(text, "\r\n")} {
 					replace("增刪換行", quoted(edge))
 				}
@@ -565,8 +579,7 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 		var target string // 對象所在的一批
 		good, copies := map[string]bool{}, map[string]int{}
 		if json.Valid([]byte(text)) {
-			for _, batch := range parseNode(json.NewDecoder(strings.NewReader(text))).kids {
-				raw := batch.String()
+			for _, raw := range rawBatches(text) {
 				copies[raw]++
 				var one recovery
 				if json.Unmarshal([]byte(raw), &one) == nil && one.ID == id {
@@ -704,9 +717,9 @@ func onlyExpired(before, after map[string]string, record string) bool {
 		return true
 	}
 	kept := []string{}
-	for _, batch := range parseNode(json.NewDecoder(strings.NewReader(record))).kids {
-		if at := batch.all("at"); len(at) == 0 || !strings.HasPrefix(at[0].text, `"2025-`) || strings.Contains(after[recordName], batch.String()) {
-			kept = append(kept, batch.String())
+	for _, batch := range rawBatches(record) {
+		if at := parseNode(json.NewDecoder(strings.NewReader(batch))).all("at"); len(at) == 0 || !strings.HasPrefix(at[0].text, `"2025-`) || strings.Contains(after[recordName], batch) {
+			kept = append(kept, batch)
 		}
 	}
 	return len(kept) == 0 && after[recordName] == "" || after[recordName] == "["+strings.Join(kept, ",")+"]\n"
@@ -821,13 +834,12 @@ func listing(record string, good map[string]bool) string {
 	}
 	var intact []shown
 	latest := map[string]bool{} // 同一識別最近的一份是否完好
-	batches := parseNode(json.NewDecoder(strings.NewReader(record))).kids
+	batches := rawBatches(record)
 	damaged, at, codes := 0, 0, ""
-	for _, batch := range batches {
-		text := batch.String()
+	for _, text := range batches {
 		copies := 0
 		for _, x := range batches {
-			if x.String() == text {
+			if x == text {
 				copies++
 			}
 		}
@@ -908,13 +920,13 @@ func expected(before map[string]string, record, id, what string, normal result, 
 	delete(files, keyName)
 	var kept []string
 	var batch lifeStored
-	for _, node := range parseNode(json.NewDecoder(strings.NewReader(record))).kids {
+	for _, raw := range rawBatches(record) {
 		var one lifeStored
-		_ = json.Unmarshal([]byte(node.String()), &one)
+		_ = json.Unmarshal([]byte(raw), &one)
 		if one.ID == id {
 			batch = one
-		} else if !sound(node.String()) || now().Before(one.At.Add(30*24*time.Hour)) {
-			kept = append(kept, node.String())
+		} else if !sound(raw) || now().Before(one.At.Add(30*24*time.Hour)) {
+			kept = append(kept, raw)
 		}
 	}
 	if len(kept) > 0 {

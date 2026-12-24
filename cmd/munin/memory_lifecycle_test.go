@@ -2792,6 +2792,11 @@ func TestSummariesWithTheUsersFieldsAreKept(t *testing.T) {
 	for name, add := range map[string]string{
 		"自訂欄位": `"team":"甲組"`, "等級": `"level":"yellow"`, "原因": `"reason":"原因"`, "時間": `"time":"2026-01-01"`,
 		"例外": `"exceptions":["例外"]`, "來源": "", "多個範圍": "scope", "沒有": "none",
+		// 值為空也是使用者新增的欄位。
+		"空的等級": `"level":""`, "空的原因": `"reason":""`, "空的時間": `"time":""`, "空的例外": `"exceptions":[]`, "空的取代": `"replaces":""`,
+		"等級為 null": `"level":null`, "原因為 null": `"reason":null`, "時間為 null": `"time":null`, "例外為 null": `"exceptions":null`, "取代為 null": `"replaces":null`,
+		"大小寫不同的空欄位": `"Reason":""`, "空的自訂欄位": `"team":""`, "自訂欄位為 null": `"team":null`, "自訂欄位為 0": `"team":0`,
+		"自訂欄位為 false": `"team":false`, "自訂欄位為空陣列": `"team":[]`, "自訂欄位為空物件": `"team":{}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newImport(t)
@@ -3458,4 +3463,299 @@ func TestRemovingOneUnreadableRecord(t *testing.T) {
 			munin(t, exitOK, "memory-purge", "--record", codeOf(2, record), "--confirm", confirm)
 		}
 	})
+}
+
+// 讀不懂的紀錄仍看得出範圍時，任何一個範圍不允許就不能移除：損壞的方式 × 看得出的範圍 × 授權。
+// 列出、預覽與確認的判定相同，拒絕時整個家目錄不變。
+func TestUnreadableRecordsKeepTheirLimits(t *testing.T) {
+	u, installed := connected(t) // newImport 會換工作目錄，因此先準備
+	f := newImport(t)
+	const id = "p-0123456789abcdef"
+	scopes := []struct{ name, tag, path string }{
+		{"專案", "project:" + id, "project-overviews/" + id + ".md"},
+		{"帳號", "account:claude/work", "MEMORY.md"},
+		{"AI", "ai:codex", "MEMORY.md"},
+		{"環境", "environment:windows", "MEMORY.md"},
+		{"本機限定", "project:" + id, "private/project-overviews/" + id + ".md"},
+	}
+	quote := func(v any) string {
+		data, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	record := func(path, text string) string {
+		return `{"target":"m-0000000000000001","time":"` + now().Format(time.RFC3339) + `","items":[{"path":` + quote(path) + `,"at":0,"text":` + quote(text) + `}]}`
+	}
+	comment := func(tag string) string {
+		return `<!-- munin {"id":"m-0000000000000001","kind":"overview","scope":["` + tag + `"],"sources":["user:2026-01-05"],"status":"active"} -->`
+	}
+	// 每一種損壞都說明它是否仍看得出範圍，path 表示只剩路徑，因此只適用於專案與本機限定。
+	damages := []struct {
+		name string
+		path bool
+		make func(path, tag string) string
+	}{
+		{"可解析的舊格式", false, func(path, tag string) string { return record(path, "## KEEP\n"+comment(tag)+"\nKEEP\n") }},
+		{"缺少標題", false, func(path, tag string) string { return record(path, comment(tag)+"\nKEEP\n") }},
+		{"註解在範圍之後截斷", false, func(path, tag string) string {
+			before, _, _ := strings.Cut(comment(tag), `,"status"`)
+			return record(path, "## KEEP\n"+before)
+		}},
+		{"註解在識別中間截斷", false, func(path, tag string) string {
+			before, _, _ := strings.Cut(comment(tag), tag)
+			return record("MEMORY.md", "## KEEP\n"+before+tag[:len(tag)-3])
+		}},
+		{"狀態型別錯誤", false, func(path, tag string) string {
+			return record(path, "## KEEP\n"+strings.Replace(comment(tag), `"active"`, `7`, 1)+"\nKEEP\n")
+		}},
+		{"範圍型別錯誤", false, func(path, tag string) string {
+			return record(path, "## KEEP\n"+strings.Replace(comment(tag), `["`+tag+`"]`, `{"a":["`+tag+`"]}`, 1)+"\nKEEP\n")
+		}},
+		{"範圍只在 sources", false, func(path, tag string) string {
+			text := strings.Replace(comment(tag), `"scope":["`+tag+`"],`, "", 1)
+			return record("MEMORY.md", "## KEEP\n"+strings.Replace(text, "user:2026-01-05", tag, 1)+"\nKEEP\n")
+		}},
+		{"重複的範圍", false, func(path, tag string) string {
+			return record("MEMORY.md", "## KEEP\n"+strings.Replace(comment(tag), `"sources"`, `"scope":["global"],"sources"`, 1)+"\nKEEP\n")
+		}},
+		{"大小寫不同", false, func(path, tag string) string {
+			return record(strings.ToUpper(path), "## KEEP\n"+comment(strings.ToUpper(tag))+"\nKEEP\n")
+		}},
+		{"範圍有跳脫", false, func(path, tag string) string {
+			return record("MEMORY.md", "## KEEP\n"+comment(strings.Replace(tag, ":", `\u003a`, 1))+"\nKEEP\n")
+		}},
+		{"正文不可解析", true, func(path, tag string) string { return record(path, "KEEP") }},
+		{"結構損壞但路徑完好", true, func(path, tag string) string {
+			return `{"items":[7,{"at":"KEEP","path":` + quote(path) + `}],"mac":[]}`
+		}},
+		{"整筆成為一段文字", false, func(path, tag string) string { return quote(record(path, "## KEEP\n"+comment(tag)+"\nKEEP\n")) }},
+		{"路徑異常但註解完好", false, func(path, tag string) string {
+			return record("../../"+strings.ReplaceAll(path, "/", "?"), "## KEEP\n"+comment(tag)+"\nKEEP\n")
+		}},
+		{"欄位改名", false, func(path, tag string) string {
+			return strings.NewReplacer(`"items"`, `"entries"`, `"path"`, `"file"`, `"text"`, `"body"`).Replace(record(path, "## KEEP\n"+comment(tag)+"\nKEEP\n"))
+		}},
+	}
+	other := `{"b":2}`
+	count := 0
+	// 已確認不屬於任何帳號、AI 與環境的對話，因此下面的限制只作用在紀錄的範圍。
+	here := func(t *testing.T, wantCode int, args ...string) string {
+		return munin(t, wantCode, append(args, "--ai", "none", "--account", "none", "--environment", "none")...)
+	}
+	check := func(t *testing.T, one, limit, level string) {
+		count++
+		write(t, forgottenFile(f.library), "["+other+","+one+"]\n")
+		code := "2-" + shortSum(one)
+		if limit != "" {
+			munin(t, exitOK, "memory-access", "--limit", limit+"=read-write", "--confirm")
+		}
+		confirm := field(t, here(t, exitNeedsConfirm, "memory-purge", "--record", code), "範圍代碼：")
+		if limit != "" {
+			munin(t, exitOK, "memory-access", "--limit", limit+"="+level, "--confirm")
+			defer munin(t, exitOK, "memory-access", "--limit", limit+"=read-write", "--confirm")
+		}
+		before, list := snapshot(t, f.home), here(t, exitOK, "memory-restore")
+		wantContains(t, list, "  - 代號 1-"+shortSum(other)+"（7 位元組")
+		wantLacks(t, list, "KEEP")
+		if limit == "" || level == "read-write" {
+			wantContains(t, list, code)
+			wantLacks(t, list, "不允許移除", "不能顯示")
+			here(t, exitNeedsConfirm, "memory-purge", "--record", code)
+			wantSame(t, before, snapshot(t, f.home))
+			here(t, exitOK, "memory-purge", "--record", code, "--confirm", confirm)
+			if got := batchesOf(t, snapshot(t, f.home)); !slices.Equal(got, []string{other}) {
+				t.Errorf("應只移除這一筆：%q", got)
+			}
+			return
+		}
+		if level == "isolated" {
+			wantContains(t, list, "  - 有一筆因授權限制不能顯示\n")
+			wantLacks(t, list, code)
+		} else {
+			wantContains(t, list, code, "，目前的授權不允許移除\n")
+		}
+		for _, more := range [][]string{nil, {"--confirm", confirm}} {
+			out := here(t, exitFailed, append([]string{"memory-purge", "--record", code}, more...)...)
+			wantContains(t, out, "受限")
+			wantLacks(t, out, "KEEP", "範圍代碼", id)
+		}
+		wantSame(t, before, snapshot(t, f.home))
+	}
+	for _, d := range damages {
+		for _, s := range scopes {
+			if d.path && !strings.HasPrefix(s.tag, "project:") {
+				continue
+			}
+			for _, level := range []string{"read-write", "read-only", "isolated"} {
+				t.Run(d.name+"／"+s.name+"／"+level, func(t *testing.T) { check(t, d.make(s.path, s.tag), s.tag, level) })
+			}
+		}
+	}
+	// 範圍取聯集：路徑與註解指向不同的專案，任何一個不允許就拒絕。
+	both := record("project-overviews/"+id+".md", "## KEEP\n"+comment("project:p-fedcba9876543210")+"\nKEEP\n")
+	for _, limit := range []string{"project:" + id, "project:p-fedcba9876543210"} {
+		t.Run("聯集／"+limit, func(t *testing.T) { check(t, both, limit, "read-only") })
+	}
+	for name, one := range map[string]string{
+		"來源後接檔案位置": record("MEMORY.md", "## KEEP\n"+strings.Replace(comment("global"), "user:2026-01-05", "project:"+id+"/README.md", 1)),
+		"沒有引號":     record("MEMORY.md", "scope: [project: "+id+", global]"),
+		"大小寫不同的路徑": record("Project-Overviews/"+strings.ToUpper(id)+".MD", "KEEP"),
+		"截斷的路徑":    record("project-overviews/"+id[:6], "KEEP"),
+	} {
+		t.Run(name, func(t *testing.T) { check(t, one, "project:"+id, "read-only") })
+	}
+	t.Run("唯讀的對話", func(t *testing.T) { // 紀錄本身看不出範圍，也要註明目前不能移除
+		write(t, forgottenFile(f.library), "["+other+"]\n")
+		t.Setenv("MUNIN_EPHEMERAL", "1")
+		wantContains(t, munin(t, exitOK, "memory-restore", "--conversation", "synthetic"), shortSum(other), "，目前的授權不允許移除\n")
+		munin(t, exitFailed, "memory-purge", "--record", "1-"+shortSum(other), "--conversation", "synthetic")
+	})
+	// 兩者都看不出時只需要寫入權，即使另有受限的專案，否則沒有任何做法可以處理。
+	for _, one := range []string{`{"a":1}`, `"KEEP"`, `null`, record("../KEEP", "KEEP"), record("MEMORY.md", "## KEEP\n<!-- munin {\"id\":")} {
+		t.Run("看不出範圍／"+one, func(t *testing.T) {
+			munin(t, exitOK, "memory-access", "--limit", "project:"+id+"=isolated")
+			check(t, one, "", "")
+		})
+	}
+	t.Logf("共 %d 種組合", count)
+
+	t.Run("帳號未接入", func(t *testing.T) {
+		u.mkdir("work-profile")
+		file := u.path(".munin/forgotten.json")
+		for _, d := range damages {
+			for _, s := range scopes {
+				one := d.make(s.path, s.tag)
+				write(t, file, "["+one+"]\n")
+				confirm := field(t, u.run(installed, exitNeedsConfirm, "memory-purge", "--record", "1-"+shortSum(one)), "範圍代碼：")
+				before := readFile(t, file)
+				for _, more := range [][]string{nil, {"--confirm", confirm}} {
+					out := u.inClaude("work-profile").run(installed, exitFailed, append([]string{"memory-purge", "--record", "1-" + shortSum(one)}, more...)...)
+					wantContains(t, out, "尚未接入")
+				}
+				wantLacks(t, u.inClaude("work-profile").run(installed, exitFailed, "memory-restore"), shortSum(one))
+				wantText(t, before, readFile(t, file))
+			}
+		}
+	})
+}
+
+// 標題、正文或其他條目含有與註解完全相同的文字時，每一個會改寫這筆註解的命令都只改註解。
+func TestTextThatLooksLikeTheCommentIsLeftAlone(t *testing.T) {
+	for _, where := range []string{"標題", "正文", "標題與正文", "另一筆"} {
+		for _, command := range []string{"遺忘概覽", "徹底刪除概覽", "封存", "更正", "採用候選"} {
+			t.Run(where+"／"+command, func(t *testing.T) {
+				f := newImport(t)
+				progress(t, f, "已完成")
+				daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+				lines := strings.SplitAfter(readFile(t, daily), "\n")
+				at := slices.IndexFunc(lines, func(line string) bool { return strings.HasPrefix(line, "<!-- munin ") })
+				comment := strings.TrimSpace(lines[at])
+				if where != "正文" && where != "另一筆" {
+					lines[at-1] = "## " + comment + "\n"
+				}
+				if where != "標題" && where != "另一筆" {
+					lines[at+1] += "- 使用者 " + comment + "\n"
+				}
+				lines[at] = "  " + comment + " \t\n"
+				if where == "另一筆" {
+					lines[at+1] += "- 使用者\n"
+					lines = append([]string{item(0xe1, comment, "daily", `"project:`+f.idA+`"`, "active", "", "- 手寫\n  "+comment)}, lines...)
+				}
+				lines = strings.SplitAfter(strings.Join(lines, ""), "\n")
+				at = slices.IndexFunc(lines, func(line string) bool {
+					return strings.HasPrefix(line, "  <!-- munin ") && strings.HasSuffix(line, " \t\n")
+				})
+				write(t, daily, strings.Join(lines, ""))
+				var e memory.Entry
+				for _, one := range dailies(t, f) {
+					if one.ID != "m-00000000000000e1" {
+						e = one
+					}
+				}
+				args := []string{"--id", e.ID, "--seen", e.Version()}
+				want := slices.Clone(lines)
+				switch command {
+				case "遺忘概覽":
+					lifecycle(t, exitOK, "memory-forget", overviewOf(t, f, f.idA))
+					wantText(t, strings.Join(lines, ""), readFile(t, daily))
+					return
+				case "徹底刪除概覽":
+					target := overviewOf(t, f, f.idA)[:2]
+					out := lifecycle(t, exitNeedsConfirm, "memory-purge", target)
+					lifecycle(t, exitOK, "memory-purge", target, "--confirm", field(t, out, "範圍代碼："))
+					want[at] = sumField.ReplaceAllString(want[at], "")
+				case "封存":
+					lifecycle(t, exitOK, "memory-archive", args)
+				case "更正":
+					revise(t, exitOK, e, e.Version(), "--source", "wiki:page-1")
+				case "採用候選":
+					revise(t, exitNeedsConfirm, e, "0", "--source", "wiki:page-1")
+					p := only(t, stored(t, f.library, "pending"))
+					munin(t, exitOK, "memory-pending", "--id", p.ID, "--seen", p.Version(), "--current", e.Version(), "--accept")
+				}
+				if command == "徹底刪除概覽" {
+					wantText(t, strings.Join(want, ""), readFile(t, daily))
+					return
+				}
+				// 註解依命令重新產生，封存會移到另一個檔案，採用候選會在後面留下原本的版本。
+				others, body := strings.Join(want[:at-1], ""), strings.TrimRight(strings.Join(want[at+1:], ""), "\n")+"\n"
+				if others != "" && !strings.HasPrefix(readFile(t, daily), others) {
+					t.Errorf("另一筆已改變：\n%s", readFile(t, daily))
+				}
+				found := 0
+				for name, text := range snapshot(t, f.library) {
+					got := strings.SplitAfter(text, "\n")
+					for i, line := range got {
+						if strings.HasPrefix(line, `<!-- munin {"id":"`+e.ID+`"`) {
+							found++
+							wantLacks(t, line, "progress_sum")
+							if got[i-1] != want[at-1] || !strings.HasPrefix(strings.Join(got[i+1:], ""), body) {
+								t.Errorf("%s 的標題或正文已改變：\n%s", name, text)
+							}
+						}
+					}
+				}
+				if found != 1 {
+					t.Errorf("應找到一筆，實際 %d", found)
+				}
+			})
+		}
+	}
+}
+
+// 預覽後、確認前另一筆正常的紀錄跨過 30 天時，會依期限一併移除，輸出要說明。
+func TestRemovingARecordSaysWhatElseExpired(t *testing.T) {
+	library := newMemory(t)
+	start := time.Date(2026, 1, 5, 9, 0, 0, 0, time.Local)
+	at := start
+	now = func() time.Time { return at }
+	t.Cleanup(func() { now = time.Now })
+	lifecycle(t, exitOK, "memory-forget", saved(t, "甲", "甲正文。"))
+	at = start.AddDate(0, 0, 10)
+	lifecycle(t, exitOK, "memory-forget", saved(t, "乙", "乙正文。"))
+	good := batchesOf(t, snapshot(t, filepath.Dir(library)))
+
+	for i, broken := range []string{`{"a":1}`, `{"b":2}`, `{"c":3}`} {
+		at = start.AddDate(0, 0, 29)
+		write(t, forgottenFile(library), "["+strings.Join(append([]string{broken}, good...), ",")+"]\n") // 前面的紀錄期滿時代號會改變，見文件
+		code := "1-" + shortSum(broken)
+		out := munin(t, exitNeedsConfirm, "memory-purge", "--record", code)
+		wantContains(t, out, "其他復原內容不變，但執行時已滿 30 天的會依期限一併移除")
+		confirm := field(t, out, "範圍代碼：")
+		at = start.AddDate(0, 0, []int{29, 31, 41}[i])
+		out = munin(t, exitOK, "memory-purge", "--record", code, "--confirm", confirm)
+		if i == 0 {
+			wantLacks(t, out, "30 天")
+		} else {
+			wantContains(t, out, "另有復原內容已滿 30 天，依期限一併移除")
+		}
+		if got := batchesOf(t, snapshot(t, filepath.Dir(library))); !slices.Equal(got, good[i:]) {
+			t.Errorf("剩下的紀錄應為 %q，實際 %q", good[i:], got)
+		}
+	}
+	if _, err := os.Stat(keyFile(library)); !errors.Is(err, os.ErrNotExist) {
+		t.Error("最後一筆移除時金鑰應一併移除：", err)
+	}
 }
