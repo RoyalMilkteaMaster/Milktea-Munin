@@ -23,7 +23,7 @@
 
 - **唯讀與隔離。** 設為唯讀的帳號或隨拋聊天只能讀取，隔離的不可用，見[存取範圍](access-scope.md)。
 - **提到換電腦。** 不會啟動任何入口。手動啟動建置後，仍要確認清單才安裝。
-- **驗證範圍。** 全域安裝只在暫存設定目錄驗證，搭配不需登入的替代模型服務。真實模型只在專案層級的副本驗證。**以真實帳號進行的全域安裝與互動操作尚未驗證。**
+- **驗證範圍。** 全域安裝只在暫存設定目錄驗證，搭配不需登入的替代模型服務。真實模型只在專案層級的副本驗證。**以真實帳號進行的全域安裝與互動操作尚未驗證**，包含上表的核准與許可流程。
 
 細節與失敗過的行為見 [Codex](../ai-platforms/codex/README.md)、[Claude Code](../ai-platforms/claude/README.md) 與[實測結果](../tests/cross-ai/results.md)。
 
@@ -48,4 +48,17 @@
 - **沒有安裝命令。** 它的 [Skills 文件](https://antigravity.google/docs/skills/)說明 AI 會依提示自行啟動 Skill，也可以用 `/名稱`，但沒有提到限定手動的方法。Munin 的入口必須只能手動啟動，因此目前不提供。請不要自行把四個入口複製過去，否則提到換電腦就可能啟動建置流程。
 - **指引與啟動 Hook。** 官方文件列有全域指引（例如 `~/.gemini/GEMINI.md`）與 `SessionStart` Hook，Munin 都沒有接入，也不會修改這些檔案。
 - **手動使用記憶。** 若它能執行本機命令，可以要求它執行 `~/.munin/app/munin memory-read --ai antigravity`。
-- **授權限制不會自動套用。** Munin 無法辨識 Antigravity，會當成你自己的終端機，因此不會以「尚未接入」拒絕。`munin memory-access --limit ai:antigravity=isolated` 只在命令附上 `--ai antigravity` 時生效。不想讓它讀寫時，請在 Antigravity 不核准 `munin` 命令。
+- **不會被當成未接入的帳號。** Munin 只辨識 Codex 與 Claude Code。從其他平台執行時和你自己的終端機一樣，沒有設定限制就能讀寫記憶。
+- **`ai:antigravity` 限制會影響你自己的終端機，也能被繞過，不是安全邊界。** 沒有附上 `--ai` 又無法辨識平台時，Munin 會套用所有 `ai:` 限制中最嚴的一項。命令也可以自稱其他平台，因此擋不住不遵守的 AI。
+- **不想讓它讀寫時，請在 Antigravity 不核准 `munin` 命令。**
+
+本機模擬執行 `munin memory-access --limit ai:antigravity=isolated` 後的結果：
+
+| 執行的位置與參數 | 讀寫記憶 |
+|---|---|
+| 沒有平台標識，包含你自己的終端機，不附 `--ai` | 拒絕，查看設定的 `munin settings` 也一樣 |
+| 同上，附上 `--ai antigravity` | 拒絕 |
+| 同上，附上 `--ai none` 或 `--ai codex` | 可以 |
+| 已接入的 Claude Code 對話 | 可以，不受影響 |
+
+要從自己的終端機查看或讀寫時，加上 `--ai none`。解除限制用 `munin memory-access --limit ai:antigravity=read-write --confirm`。

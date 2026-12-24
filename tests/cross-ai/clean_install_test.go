@@ -55,9 +55,13 @@ var publish = sync.OnceValues(func() (dir string, err error) {
 			err = os.WriteFile(path, data, 0o600)
 		}
 	}
-	for name := range strings.SplitSeq(run("../..", "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"), "\x00") {
-		if data, missing := os.ReadFile(filepath.Join("..", "..", name)); name != "" && missing == nil {
-			copyTo(name, data)
+	if _, missing := os.Stat("../../.git"); missing != nil {
+		err = os.CopyFS(author, os.DirFS("../..")) // 解壓的原始碼 ZIP，建置產物由下方的 .gitignore 排除
+	} else {
+		for name := range strings.SplitSeq(run("../..", "git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"), "\x00") {
+			if data, missing := os.ReadFile(filepath.Join("..", "..", name)); name != "" && missing == nil {
+				copyTo(name, data)
+			}
 		}
 	}
 	for _, name := range []string{"docs/work/v1/spec.md", "docs/planning/me.local.md", "agents-memory/USER.md", "private/note.md", ".munin/config.json", ".env"} {
@@ -90,9 +94,6 @@ var goEnv = sync.OnceValue(func() []string {
 
 func published(t *testing.T) string {
 	t.Helper()
-	if _, err := os.Stat("../../.git"); err != nil {
-		t.Skip("不是 Git 工作目錄，無法判斷公開清單")
-	}
 	dir, err := publish()
 	if err != nil {
 		t.Fatal(err)
@@ -100,7 +101,8 @@ func published(t *testing.T) string {
 	return dir
 }
 
-func (u *user) unzip(pattern, inside, to string) {
+// unzip 保留 ZIP 原本的資料夾結構。
+func (u *user) unzip(pattern, to string) {
 	u.t.Helper()
 	found, err := filepath.Glob(pattern)
 	if err != nil || len(found) != 1 {
@@ -109,33 +111,82 @@ func (u *user) unzip(pattern, inside, to string) {
 	archive, err := zip.OpenReader(found[0])
 	u.must(err)
 	defer archive.Close()
-	files, err := fs.Sub(archive, inside)
-	u.must(err)
 	syscall.ForkLock.RLock() // 理由見 write
 	defer syscall.ForkLock.RUnlock()
-	u.must(os.CopyFS(to, files))
+	u.must(os.CopyFS(to, archive))
 }
 
-// follow 在 dir 執行 README 中含有 part 的指令區塊。without 是這位使用者依說明不需要的那一行。
-func (u *user) follow(dir, part, without string) {
-	u.t.Helper()
-	ai := claude
-	if strings.Contains(part, codex) {
-		ai = codex
+// README 的每個 Bash 區塊，以其中的文字辨認。
+const (
+	openPackage = "<解壓發行包的資料夾>"
+	cloneSource = "git clone"
+	openSource  = "<含有 go.mod 的資料夾>"
+	buildSource = "go build"
+)
+
+func installBlock(ai string) string { return "./munin " + ai + "-install" }
+func connectBlock(ai string) string { return "app/munin " + ai + "-install --connect" }
+
+var bashBlock = regexp.MustCompile("(?s)```bash\n(.*?)```")
+
+// 測試執行 README 的全部指令區塊，入口名稱也與實際相同。新增區塊時須補上執行它的步驟。
+func TestReadmeIsFullyCovered(t *testing.T) {
+	data, err := os.ReadFile("../../README.md")
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, found := range regexp.MustCompile("(?s)```bash\n(.*?)```").FindAllStringSubmatch(u.read("../../README.md"), -1) {
-		if block := found[1]; strings.Contains(block, part) {
-			block = strings.NewReplacer("<公開庫網址>", "'"+filepath.Join(buildDir, "public", "munin.git")+"'",
-				"<另一個設定目錄>", "'"+filepath.Join(u.home, "other-"+ai)+"'").Replace(block)
-			if without != "" {
-				block = regexp.MustCompile(`(?m)^`+without+`.*$`).ReplaceAllString(block, "")
-			}
-			env := append(goEnv(), "PATH="+u.programs+":"+filepath.Join(goValue("GOROOT"), "bin"))
-			u.run(env, dir, "/bin/sh", 0, "-e", "-c", block)
-			return
+	readme := string(data)
+	known := []string{openPackage, cloneSource, openSource, buildSource}
+	for _, ai := range platforms {
+		known = append(known, installBlock(ai), connectBlock(ai))
+	}
+	blocks := bashBlock.FindAllStringSubmatch(readme, -1)
+	for _, part := range known {
+		if n := len(slices.DeleteFunc(slices.Clone(blocks), func(b []string) bool { return !strings.Contains(b[1], part) })); n != 1 {
+			t.Errorf("含 %q 的指令區塊有 %d 個，應為 1 個", part, n)
 		}
 	}
-	u.t.Fatalf("README 沒有含 %q 的指令區塊", part)
+	names := regexp.MustCompile("(?s)```text\n(.*?)```").FindAllStringSubmatch(readme, -1)
+	if all := strings.Count(readme, "```") / 2; len(blocks) != len(known) || len(names) != len(platforms) || all != len(blocks)+len(names) {
+		t.Errorf("README 有 %d 個區塊，其中 Bash %d 個、入口清單 %d 個，測試只涵蓋 Bash %d 個、入口清單 %d 個", all, len(blocks), len(names), len(known), len(platforms))
+	}
+	for _, call := range []string{"$", "/"} {
+		var want []string
+		for _, e := range cleanEntries {
+			want = append(want, call+e.name)
+		}
+		slices.Sort(want)
+		if !slices.ContainsFunc(names, func(block []string) bool {
+			got := strings.Fields(block[1])
+			slices.Sort(got)
+			return slices.Equal(got, want)
+		}) {
+			t.Errorf("README 沒有列出 %v", want)
+		}
+	}
+}
+
+// follow 從 dir 開始，在同一個 sh 依序執行 README 中含有各 part 的指令區塊，回傳結束時所在的資料夾。
+// 只替換占位文字，opened 是使用者解壓後找到的資料夾。
+func (u *user) follow(dir, opened string, parts ...string) string {
+	u.t.Helper()
+	script := ""
+	for _, part := range parts {
+		ai := claude
+		if strings.Contains(part, codex) {
+			ai = codex
+		}
+		blocks := slices.DeleteFunc(bashBlock.FindAllStringSubmatch(u.read("../../README.md"), -1), func(b []string) bool { return !strings.Contains(b[1], part) })
+		if len(blocks) == 0 {
+			u.t.Fatalf("README 沒有含 %q 的指令區塊", part)
+		}
+		script += strings.NewReplacer("<公開庫網址>", "'"+filepath.Join(buildDir, "public", "munin.git")+"'",
+			openPackage, opened, openSource, opened, "<另一個設定目錄>", "'"+filepath.Join(u.home, "other-"+ai)+"'").Replace(blocks[0][1])
+	}
+	env := append(goEnv(), "PATH="+u.programs+":"+filepath.Join(goValue("GOROOT"), "bin"))
+	ended := filepath.Join(u.t.TempDir(), "ended")
+	u.run(env, dir, "/bin/sh", 0, "-e", "-c", script+"\npwd > '"+ended+"'")
+	return strings.TrimSpace(u.read(ended))
 }
 
 // cleanUser 是取得公開內容、但還沒有安裝的使用者。每個平台另有一個設定目錄，代表另一個帳號。
@@ -147,25 +198,35 @@ func cleanUser(t *testing.T, way string) *user {
 	for _, ai := range platforms {
 		u.must(os.Mkdir(filepath.Join(u.home, "other-"+ai), 0o700))
 	}
+	unpacked := filepath.Join(u.home, "新的 資料夾")
 	switch way {
 	case fromPackage:
-		u.unzip(filepath.Join(dir, "dist", "v1.0.0", "*.zip"), ".", u.download)
+		u.unzip(filepath.Join(dir, "dist", "v1.0.0", "*.zip"), unpacked)
+		u.download = u.follow(u.home, unpacked, openPackage)
 	case fromSource:
-		u.download = filepath.Join(u.home, "munin-source")
-		u.unzip(filepath.Join(dir, "source.zip"), "munin-main", u.download)
-		u.follow(u.home, "go build", "git clone")
+		u.unzip(filepath.Join(dir, "source.zip"), unpacked)
+		u.download = u.follow(u.home, u.sourceRoot(unpacked), openSource, buildSource)
 	default:
-		u.download = filepath.Join(u.home, "munin-source")
-		u.follow(u.home, "go build", "")
+		u.download = u.follow(u.home, "", cloneSource, buildSource)
 	}
 	return u
+}
+
+// sourceRoot 找出解壓後含有 go.mod 的資料夾，名稱由 ZIP 決定。
+func (u *user) sourceRoot(unpacked string) string {
+	u.t.Helper()
+	found, err := filepath.Glob(filepath.Join(unpacked, "*", "go.mod"))
+	if err != nil || len(found) != 1 {
+		u.t.Fatalf("解壓後應有一個 go.mod：%v %v", found, err)
+	}
+	return filepath.Dir(found[0])
 }
 
 // setUp 依 README 安裝入口，接著刪除下載的資料夾。
 func (u *user) setUp(ais ...string) {
 	u.t.Helper()
 	for _, ai := range ais {
-		u.follow(u.download, "./munin "+ai+"-install", "")
+		u.follow(u.download, "", installBlock(ai))
 	}
 	u.must(os.RemoveAll(u.download))
 }
@@ -173,7 +234,7 @@ func (u *user) setUp(ais ...string) {
 // connect 依 README 接入兩個帳號。
 func (u *user) connect(ai string) {
 	u.t.Helper()
-	u.follow(u.home, ai+"-install --connect", "")
+	u.follow(u.home, "", connectBlock(ai))
 }
 
 // npm 放入替代的 npm，只記錄命令並改變合成的已安裝清單，回傳紀錄檔。
@@ -375,7 +436,8 @@ func TestPublicContentExcludesTheAuthor(t *testing.T) {
 	check := filepath.Join(buildDir, "munin")
 	clone, source, unpacked := filepath.Join(u.home, "clone"), filepath.Join(u.home, "source"), filepath.Join(u.home, "package")
 	u.run(nil, u.home, filepath.Join(u.programs, "git"), 0, "clone", "-q", filepath.Join(dir, "munin.git"), clone)
-	u.unzip(filepath.Join(dir, "source.zip"), "munin-main", source)
+	u.unzip(filepath.Join(dir, "source.zip"), source)
+	source = u.sourceRoot(source)
 	for _, root := range []string{clone, source} {
 		has(t, root, u.run(nil, u.home, check, 0, "release-check-source", "--marker", authorOnly, root), "通過")
 	}
@@ -386,7 +448,7 @@ func TestPublicContentExcludesTheAuthor(t *testing.T) {
 	packages, err := filepath.Glob(filepath.Join(dir, "dist", "v1.0.0", "*.zip"))
 	u.must(err)
 	u.run(goEnv(), u.home, check, 0, append([]string{"release-check-package", "--marker", authorOnly}, packages...)...)
-	u.unzip(filepath.Join(dir, "dist", "v1.0.0", "*.zip"), ".", unpacked)
+	u.unzip(filepath.Join(dir, "dist", "v1.0.0", "*.zip"), unpacked)
 	want := []string{"munin"}
 	for line := range strings.Lines(u.read("../../release/package-files.txt")) {
 		if name := strings.TrimSpace(line); name != "" && !strings.HasPrefix(name, "#") {
@@ -441,6 +503,29 @@ func TestSetupWaitsForConfirmation(t *testing.T) {
 			}
 		})
 	}
+}
+
+// 沒有平台標識時的 ai: 限制，與 docs/platform-support.md 的 Antigravity 一節相同。行為改變時一併更新該文件。
+func TestLimitsWithoutAPlatform(t *testing.T) {
+	t.Parallel()
+	u := newUser(t)
+	u.install(claude)
+	read := func(ai string, code int, args ...string) {
+		t.Helper()
+		title := "合成決策 " + ai + strings.Join(args, "")
+		u.in(ai, "s", code, append([]string{"memory-read"}, args...)...)
+		u.in(ai, "s", code, append([]string{"memory-write", "--basis", "requested", "--kind", "decision", "--scope", "global", "--title", title, "--body", title + "。"}, args...)...)
+	}
+	read("", 0)
+	u.in("", "", 0, "memory-access", "--limit", "ai:antigravity=isolated")
+	read("", 1)
+	u.in("", "", 1, "settings")
+	read("", 1, "--ai", "antigravity")
+	read("", 0, "--ai", "none")
+	read("", 0, "--ai", "codex")
+	read(claude, 0)
+	u.in("", "", 0, "memory-access", "--limit", "ai:antigravity=read-write", "--confirm")
+	u.in("", "", 0, "settings")
 }
 
 // wantTool 在記憶庫放入一項合成的可攜需求。
