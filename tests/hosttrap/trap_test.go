@@ -19,9 +19,22 @@ import (
 // keepEnv 在測試結束後還原 Set 改過的環境變數。
 func keepEnv(t *testing.T) {
 	t.Helper()
-	for _, name := range []string{"PATH", "HOME", "USERPROFILE", "ORCA_CLI_COMMAND", "GOCACHE", "GOPATH", "GOMODCACHE", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "MUNIN_RUNTIME_ROOT"} {
+	for _, name := range []string{"PATH", "HOME", "USERPROFILE", "ORCA_CLI_COMMAND", "GOCACHE", "GOPATH", "GOMODCACHE", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "MUNIN_RUNTIME_ROOT", "TMPDIR", "GOTMPDIR"} {
 		t.Setenv(name, os.Getenv(name))
 	}
+}
+
+// oddNames 是合法、但在 shell、GOFLAGS 或 -ldflags 中有特殊意義的資料夾名稱。
+var oddNames = []string{"a b", "a'b", `a"b`, "a$HOME", `a\b`, "a `b` $(c) 'd' \"e\" \\ ; & | * ? # ! ~ : = 中"}
+
+// oddTemp 建立名稱特殊的暫存目錄。
+func oddTemp(t *testing.T, name string) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), name)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 // 陷阱本身要有效：碰到任一替身就失敗，沒有碰到時維持原本的結果。選用測試開啟時也一樣，不碰呼叫端的家目錄。
@@ -50,36 +63,70 @@ func TestTrapCatchesCalls(t *testing.T) {
 		}
 		return hosttrap.Set()
 	}
+	catches := func(t *testing.T) {
+		if code := set().Check(0); code != 0 {
+			t.Errorf("沒有碰到替身時結束碼為 %d", code)
+		}
+		for _, call := range []func(*hosttrap.Trap) string{
+			func(*hosttrap.Trap) string { return os.Getenv("ORCA_CLI_COMMAND") },
+			func(*hosttrap.Trap) string { return filepath.Join(os.Getenv("HOME"), ".orca", "cli", "bin", "orca") },
+			func(t *hosttrap.Trap) string { return t.PowerShell },
+			func(*hosttrap.Trap) string { return "orca-ide" },
+			func(*hosttrap.Trap) string { return "crontab" },
+			func(*hosttrap.Trap) string { return "systemctl" },
+		} {
+			trap := set()
+			for _, env := range os.Environ() {
+				if strings.Contains(env, outer) || strings.HasPrefix(env, "PATH=") && strings.Contains(env, "/mnt/") {
+					t.Errorf("仍指向呼叫端的環境：%s", env)
+				}
+			}
+			program := call(trap)
+			exec.Command(program, "probe").Run()
+			if code := trap.Check(0); code == 0 {
+				t.Errorf("沒有抓到 %s", program)
+			}
+		}
+	}
+	for _, variable := range []string{"TMPDIR", "GOTMPDIR"} {
+		for _, name := range oddNames {
+			t.Run(variable+" "+name, func(t *testing.T) {
+				t.Setenv(variable, oddTemp(t, name))
+				catches(t)
+			})
+		}
+	}
 	for _, mode := range []string{"MUNIN_TEST_NONE", "MUNIN_TEST_MODELS", "MUNIN_TEST_PLATFORMS", "MUNIN_TEST_CODEX"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv(mode, "synthetic")
-			if code := set().Check(0); code != 0 {
-				t.Errorf("沒有碰到替身時結束碼為 %d", code)
-			}
-			for _, call := range []func(*hosttrap.Trap) string{
-				func(*hosttrap.Trap) string { return os.Getenv("ORCA_CLI_COMMAND") },
-				func(*hosttrap.Trap) string { return filepath.Join(os.Getenv("HOME"), ".orca", "cli", "bin", "orca") },
-				func(t *hosttrap.Trap) string { return t.PowerShell },
-				func(*hosttrap.Trap) string { return "orca-ide" },
-				func(*hosttrap.Trap) string { return "crontab" },
-				func(*hosttrap.Trap) string { return "systemctl" },
-			} {
-				trap := set()
-				for _, env := range os.Environ() {
-					if strings.Contains(env, outer) || strings.HasPrefix(env, "PATH=") && strings.Contains(env, "/mnt/") {
-						t.Errorf("仍指向呼叫端的環境：%s", env)
-					}
-				}
-				program := call(trap)
-				exec.Command(program, "probe").Run()
-				if code := trap.Check(0); code == 0 {
-					t.Errorf("沒有抓到 %s", program)
-				}
-			}
+			catches(t)
 		})
 	}
 	if data, err := os.ReadFile(calls); err == nil {
 		t.Errorf("執行了呼叫端的程式：%s", data)
+	}
+}
+
+// 在特殊的暫存位置執行一條乾淨安裝路徑，涵蓋 GOFLAGS、-ldflags、連結與各測試自己的腳本。
+func TestCleanInstallInOddTempFolders(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("乾淨安裝測試使用 sh")
+	}
+	program := filepath.Join(t.TempDir(), "cross-ai.test")
+	if out, err := exec.Command("go", "test", "-c", "-o", program, "../cross-ai").CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	for _, name := range oddNames {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			cmd := exec.Command(program, "-test.v", "-test.run", "^TestFollowingTheReadme$/^package-zip$/^codex$")
+			cmd.Dir = "../cross-ai"
+			cmd.Env = append(os.Environ(), "TMPDIR="+oddTemp(t, name), "GOTMPDIR=")
+			out, err := cmd.CombinedOutput()
+			if err != nil || !strings.Contains(string(out), "--- PASS: TestFollowingTheReadme/package-zip/codex") {
+				t.Errorf("%v\n%s", err, out)
+			}
+		})
 	}
 }
 

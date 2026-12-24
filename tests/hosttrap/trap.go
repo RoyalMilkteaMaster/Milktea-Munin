@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -28,6 +29,7 @@ func Run(m *testing.M) {
 
 // Set 換掉整個測試程序的環境。各測試仍須自行設定所需的替代程式，碰到替身即視為漏了隔離。
 func Set() *Trap {
+	usePlainTemp()
 	dir, err := os.MkdirTemp("", "munin-hosttrap-")
 	must(err)
 	t := &Trap{dir: dir, log: filepath.Join(dir, "calls"), PowerShell: filepath.Join(dir, "windows", "powershell.exe"), SystemSkills: filepath.Join(dir, "system-skills")}
@@ -72,6 +74,25 @@ exec "$tool" "$@"
 		must(os.Unsetenv(name))
 	}
 	return t
+}
+
+var plainPath = regexp.MustCompile(`^/[A-Za-z0-9/._+-]*$`)
+
+// usePlainTemp 確保暫存位置不含在 shell、GOFLAGS 與 -ldflags 中有特殊意義的字元，否則整個測試程序改用 /tmp。
+// 三者的引號規則不同，各測試的替代程式也會把暫存路徑寫進腳本，因此不逐一跳脫。/tmp 不能使用時，Set 會停止測試。
+func usePlainTemp() {
+	if runtime.GOOS == "windows" { // 不執行腳本，路徑只用於 -ldflags 的單引號內
+		if strings.Contains(os.TempDir(), "'") {
+			must(fmt.Errorf("暫存目錄 %s 含單引號，請以 TMP 指定其他位置", os.TempDir()))
+		}
+		return
+	}
+	if !plainPath.MatchString(os.TempDir()) {
+		must(os.Setenv("TMPDIR", "/tmp"))
+	}
+	if !plainPath.MatchString(os.Getenv("GOTMPDIR")) {
+		must(os.Unsetenv("GOTMPDIR")) // t.TempDir 與 go 指令優先使用它，移除後沿用 TMPDIR
+	}
 }
 
 // Flags 是建置 munin 的參數，讓執行檔使用替身而不是寫在程式中的主機位置。
