@@ -91,7 +91,7 @@ func entryPoints(f readFixture, version, other, clone string) map[string]entryPo
 			{"--dir", f.a, "--summary", "新"}, {"--dir", f.a, "--project", f.idB}, {"--dir", other, "--project", f.idA},
 			{"--dir", clone, "--new"}, {"--dir", clone, "--project", f.idB}, {"--dir", clone, "--project", f.idA}, {"--doc", "沒有.md"}, {"--doc", "沒有.md", "--dir", other},
 		}},
-		"notices":       {exempt: "經過存取情境，但受限時以結束碼 0 不輸出，留給其他對話告知", probe: [][]string{nil, {"--project", "none"}}},
+		"notices":       {exempt: "經過存取情境，並列出待確認記憶的筆數，但受限時以結束碼 0 不輸出，留給其他對話告知。沒有輸出另外檢查", probe: [][]string{nil, {"--project", "none"}}},
 		"memory-access": {exempt: "經過存取情境，只顯示等級。--list 與變更是使用者調整授權的入口，見 docs/access-scope.md", probe: [][]string{nil, {"--project", "none"}}},
 
 		"claude-session-start":  {exempt: "沒有參數，內容由 memory-read 與 notices 取得", probe: [][]string{nil}},
@@ -130,6 +130,8 @@ func libraryState(t *testing.T, home string) map[string]string {
 // 登記表中的每個命令都要說明如何取得記憶內容。經過存取情境的命令，在每一種受限的對話中都被拒絕，
 // 以任何宣告都不能解除，輸出不含受限專案的名稱、識別、位置與內容，也不變更檔案。
 func TestEveryCommandGoesThroughAccessContext(t *testing.T) {
+	flag, value, _ := strings.Cut(trap.GoFlags(), "=")
+	t.Setenv(flag, value) // 登記表含發行流程的命令，即使日後會建置也只使用替身
 	f := newReadFixture(t)
 	t.Setenv(memory.EphemeralEnv, "0")
 	connectPlatforms(t, f.home)
@@ -212,6 +214,9 @@ func TestEveryCommandGoesThroughAccessContext(t *testing.T) {
 					for _, args := range p.probe {
 						_, out := call(append([]string{name}, args...)...)
 						wantLacks(t, out, append([]string{f.idA, f.idB, "乙"}, secretWords...)...)
+						if name == "notices" && (chat.target != "unconnected" && out != "" || strings.Contains(out, "待決：記憶")) {
+							t.Errorf("受限的對話仍取得通知：%s", out)
+						}
 					}
 				}
 			}

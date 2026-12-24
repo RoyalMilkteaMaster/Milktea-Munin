@@ -76,6 +76,11 @@ func Inspect(home, runtimeRoot string) (*InitReport, error) {
 	if err != nil {
 		return nil, err
 	}
+	return InspectAt(home, runtimeRoot, root)
+}
+
+// InspectAt 同 Inspect，但檢查指定的位置，供尚未改寫本機設定前使用。
+func InspectAt(home, runtimeRoot, root string) (*InitReport, error) {
 	report := &InitReport{DataRoot: root, Sync: "尚未接入記憶庫"}
 	checkPlatforms(home, runtimeRoot, report)
 	if root == "" {

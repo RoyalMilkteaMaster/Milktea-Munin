@@ -84,13 +84,7 @@ func runMemoryWrite(args []string, stdout, stderr io.Writer) int {
 		return writeFailure(err, stdout, stderr)
 	}
 	code := printWriteResult(stdout, result, r.NotSecret)
-	if result.State == memory.Saved {
-		if r.Basis == memory.Requested {
-			fmt.Fprintln(stdout, "已保存，可回覆使用者")
-		} else {
-			fmt.Fprintln(stdout, "例行保存，不需另行通知")
-		}
-	}
+	printSavedNotice(stdout, r.RuntimeRoot, r.Context, r.Basis == memory.Requested, result.State == memory.Saved)
 	return code
 }
 
@@ -123,7 +117,10 @@ func runMemoryPending(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return writeFailure(err, stdout, stderr)
 		}
-		return printWriteResult(stdout, result, d.NotSecret && result.State == memory.Saved) // 其他結果的雙方不一定是所見的版本
+		saved := result.State == memory.Saved                           // 捨棄不是保存
+		code := printWriteResult(stdout, result, d.NotSecret && saved)  // 其他結果的雙方不一定是所見的版本
+		printSavedNotice(stdout, d.RuntimeRoot, d.Context, true, saved) // 採用由使用者本人決定，視為明確要求
+		return code
 	}
 	pending, err := memory.Pending(d.RuntimeRoot, d.Context)
 	if err != nil {

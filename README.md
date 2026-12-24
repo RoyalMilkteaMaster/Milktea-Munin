@@ -23,25 +23,49 @@
 
 ## 取得 Munin
 
-可以請能操作本機的 AI 依本頁完成。公開庫網址尚未公布，以下以 `<公開庫網址>` 代表。兩種來源擇一，完成後都會在目前資料夾得到執行檔 `munin`（Windows 為 `munin.exe`）。
+可以請能操作本機的 AI 依本頁完成。公開庫網址尚未公布，以下以 `<公開庫網址>` 代表。`<…>` 都要換成你的實際內容。兩種來源擇一，完成後都會在目前資料夾得到執行檔 `munin`（Windows 為 `munin.exe`）。
 
-**發行包，不需要開發工具。** 從 `<公開庫網址>` 的 Releases 下載符合系統的 ZIP，解壓後進入該資料夾。檔名為 `munin_<版本>_<系統>_<架構>.zip`。
+### 發行包，不需要開發工具
 
-**原始碼，需要 Go 1.27 以上。** 用 Git 複製，或下載原始碼 ZIP 解壓。原始碼不含執行檔，須先在根目錄建置：
+從 `<公開庫網址>` 的 Releases 下載符合系統的 ZIP，檔名為 `munin_<版本>_<系統>_<架構>.zip`。它沒有外層資料夾，請解壓到一個新的資料夾，再進入該資料夾：
 
 ```bash
-git clone <公開庫網址> munin-source    # 下載原始碼 ZIP 時改為解壓
+cd "<解壓發行包的資料夾>"
+```
+
+### 原始碼，需要 Go 1.27 以上
+
+用 Git 複製：
+
+```bash
+git clone <公開庫網址> munin-source
 cd munin-source
+```
+
+或下載原始碼 ZIP。解壓後會多一層資料夾，名稱依公開庫與分支而定，請進入含有 `go.mod` 的那一層：
+
+```bash
+cd "<含有 go.mod 的資料夾>"
+```
+
+原始碼不含執行檔，兩種方式都要接著在這個資料夾建置：
+
+```bash
 go build -buildvcs=false -o munin ./cmd/munin    # Windows 改為 -o munin.exe
 ```
 
 沒有 Go 時請改用發行包。自行建置的版本不會自動更新。
 
-接著依使用的 AI 安裝。安裝命令在上述資料夾執行，Windows 以 `.\munin.exe` 代替 `./munin`。它會把程式複製到家目錄的 `.munin/app/`，完成後可以刪除下載的資料夾。
+### 安裝
+
+接著依使用的 AI 安裝，只用一種就裝一種。該 AI 須先啟動過一次，否則會因為找不到設定目錄而停止。安裝命令在 `munin` 所在的資料夾執行，它會把程式複製到家目錄的 `.munin/app/`，完成後可以刪除下載的資料夾。
+
+本頁的指令以 Bash 為準。Windows PowerShell 改用 `.\munin.exe` 代替 `./munin`，`& "$HOME\.munin\app\munin.exe"` 代替 `~/.munin/app/munin`。**PowerShell 的寫法尚未在 Windows 實測。** Windows 與 WSL 是兩個環境，在哪裡使用 AI 就在哪裡安裝。
 
 - **可重複執行。** 只更新 Munin 自己的部分，原有指令、Skills 與工具設定不變。
-- **安裝入口不等於使用共同記憶。** 需要時才另外接入，從新對話開始生效。執行初始化入口時，它會在完成後詢問是否接入目前的帳號，也可以自己執行各平台的接入命令。
+- **安裝入口不等於使用共同記憶。** 需要時才另外接入，從新對話開始生效。先執行初始化入口建立記憶庫，它會在完成後詢問是否接入目前的帳號。在新電腦以 `munin-newpc-requirement-setup` 接回 Memory 時也會詢問，不必再執行初始化。也可以之後自己執行各平台的接入命令。
 - **多個帳號分別安裝。** 每個帳號有自己的設定目錄，需要共用記憶的才接入，並各取不同的名稱。
+- **其他 AI 與介面。** 目前只提供 Codex 與 Claude Code 的安裝命令。IDE、桌面版、網頁聊天與 Antigravity 的支援情況與驗證範圍，見原始碼庫的 `docs/platform-support.md`。
 
 ## Codex
 
@@ -92,6 +116,8 @@ Codex 使用 `$`，輸入 `/munin-settings` 不會啟動入口。
 ~/.munin/app/munin claude-install --connect work   # work 是你為這個帳號取的名稱
 CLAUDE_CONFIG_DIR=<另一個設定目錄> ~/.munin/app/munin claude-install --connect home   # 另一個帳號
 ```
+
+PowerShell 先執行 `$env:CLAUDE_CONFIG_DIR = "<另一個設定目錄>"`，再執行接入命令。它在同一個視窗會持續生效，完成後請關閉視窗，否則之後的命令仍會指向另一個帳號。這個寫法同樣尚未實測。
 
 命令許可、限制、移除方式與實測範圍見 [ai-platforms/claude/README.md](ai-platforms/claude/README.md)。
 

@@ -33,7 +33,7 @@ func newCodexUser(t *testing.T) *codexUser {
 			write(t, filepath.Join(u.download, name), readFile(t, filepath.Join("..", "..", name)))
 		}
 	}
-	if out, err := exec.Command("go", "build", "-buildvcs=false", "-o", filepath.Join(u.download, exeFile()), ".").CombinedOutput(); err != nil {
+	if out, err := exec.Command("go", "build", "-buildvcs=false", "-ldflags", trap.Flags(), "-o", filepath.Join(u.download, exeFile()), ".").CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	u.account(u.codex)

@@ -17,14 +17,23 @@ type PendingEntry struct {
 // Pending 列出目前對話可讀的待確認內容，不變更任何資料。
 // PEM 起始標記之後可能還有候選，無法得知有幾筆，因此每個檔案列為一項，只有位置。
 func Pending(runtimeRoot string, c Context) ([]PendingEntry, error) {
-	_, dataRoot, err := openLibrary(runtimeRoot)
+	if _, _, err := openLibrary(runtimeRoot); err != nil {
+		return nil, err
+	}
+	access, err := OpenAccess(runtimeRoot, c)
 	if err != nil {
 		return nil, err
 	}
-	w := &writer{dataRoot: dataRoot}
-	if w.access, err = OpenAccess(runtimeRoot, c); err != nil {
+	return access.Pending()
+}
+
+// Pending 同上，供已取得授權的同一次操作沿用，不再次辨識專案。
+func (a *Access) Pending() ([]PendingEntry, error) {
+	_, dataRoot, err := openLibrary(a.runtimeRoot)
+	if err != nil {
 		return nil, err
 	}
+	w := &writer{dataRoot: dataRoot, access: a}
 	if err := w.access.Check(Read, Resource{}); err != nil {
 		return nil, err
 	}

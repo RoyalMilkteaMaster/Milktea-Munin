@@ -13,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"milktea-munin/tests/hosttrap"
 )
 
 const (
@@ -42,25 +44,29 @@ func other(ai string) string {
 	return codex
 }
 
-var buildDir string
+var (
+	buildDir string
+	trap     *hosttrap.Trap
+)
 
 func TestMain(m *testing.M) {
 	if runtime.GOOS == "windows" {
 		fmt.Println("略過：替代程式使用 sh")
 		return
 	}
+	trap = hosttrap.Set()
 	dir, err := os.MkdirTemp("", "munin-cross-ai-")
 	if err != nil {
 		panic(err)
 	}
 	buildDir = dir
-	out, err := exec.Command("go", "build", "-buildvcs=false", "-o", filepath.Join(dir, "munin"), "../../cmd/munin").CombinedOutput()
+	out, err := exec.Command("go", "build", "-buildvcs=false", "-ldflags", trap.Flags(), "-o", filepath.Join(dir, "munin"), "../../cmd/munin").CombinedOutput()
 	if err != nil {
 		panic(string(out))
 	}
 	code := m.Run()
 	os.RemoveAll(dir)
-	os.Exit(code)
+	os.Exit(trap.Check(code))
 }
 
 // user 是一位在同一台電腦使用兩個平台的合成使用者，有自己的指令、Skill 與兩個專案。
@@ -106,7 +112,8 @@ case "$1" in
 -) exec /bin/cat > '`+u.tablesFile+`';;
 esac
 `)
-	for _, name := range []string{"systemctl", "orca", codex, claude} {
+	// 在 WSL 找不到 powershell.exe 時，munin 會改用 Windows 的真實路徑，因此也要替代。
+	for _, name := range []string{"systemctl", "orca", "powershell.exe", codex, claude} {
 		u.program(filepath.Join(u.programs, name), "#!/bin/sh\nexit 1\n")
 	}
 	return u

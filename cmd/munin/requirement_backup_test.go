@@ -724,3 +724,24 @@ func TestBackupHidesCredentials(t *testing.T) {
 		t.Errorf("不應顯示憑證：\n%s", out)
 	}
 }
+
+// 要帶走或待決的項目都提醒，忽略的不提醒。只在其中一個環境找不到時仍要提醒，因此不以未偵測到排除。
+func TestInstructionsNotSaved(t *testing.T) {
+	item := func(id, category string) environment.Requirement {
+		return environment.Requirement{ID: id, Category: category}
+	}
+	kept, ignored := item("orca-automation:保留", environment.Required), item("orca-automation:忽略", environment.Ignored)
+	partly, removed := item("orca-automation:只在 WSL", environment.Required), item("orca-automation:由 Windows 移除", environment.Required)
+	got := instructionsNotSaved(&environment.Report{
+		Requirements: []environment.Requirement{kept, ignored, partly, removed, item("orca-setting:theme", environment.Required)},
+		Missing:      []environment.Requirement{partly},
+		Pending: []environment.Pending{
+			{Reason: environment.RemovedItem, Item: removed},
+			{Reason: environment.Changed, Item: kept},
+			{Reason: environment.NewItem, Item: item("orca-bot:新的", "")},
+		},
+	})
+	if want := []string{"orca-automation:保留", "orca-automation:只在 WSL", "orca-automation:由 Windows 移除", "orca-bot:新的"}; !slices.Equal(got, want) {
+		t.Errorf("得到 %v，預期 %v", got, want)
+	}
+}

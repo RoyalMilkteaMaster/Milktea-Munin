@@ -1,6 +1,8 @@
 package main
 
 import (
+	"cmp"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -10,6 +12,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -98,14 +101,21 @@ func openLocalState(runtimeRoot string, c memory.Context, op memory.Operation) (
 type health struct {
 	library    *memory.InitReport
 	libraryErr error
+	pending    []memory.PendingEntry // 這次對話可讀的待確認記憶
+	pendingErr error
 	keeper     *keeper.Status
 	keeperErr  error
 	update     release.State
 	updateErr  error
 }
 
-func inspect(home, runtimeRoot string) (h health) {
+// inspect 沿用這次操作的授權列出待確認的記憶，不再次辨識專案。
+func inspect(home, runtimeRoot string, access *memory.Access) (h health) {
 	h.library, h.libraryErr = memory.Inspect(home, runtimeRoot)
+	var enabled bool
+	if h.pendingErr = memory.ReadConfigKey(runtimeRoot, "memory_enabled", &enabled); h.pendingErr == nil && enabled {
+		h.pending, h.pendingErr = access.Pending()
+	}
 	k, err := newKeeper(runtimeRoot)
 	if err == nil {
 		h.keeper, err = k.Status()
@@ -113,6 +123,15 @@ func inspect(home, runtimeRoot string) (h health) {
 	h.keeperErr = err
 	h.update, h.updateErr = release.LoadState(runtimeRoot)
 	return h
+}
+
+// pendingKey 是待確認記憶的通知鍵開頭。無法列出時，已告知的紀錄須保留，否則其他對話會重複告知。
+const pendingKey = "memory-pending:"
+
+// pendingHidden 表示這次對話無權查看待確認的記憶，不能據此說沒有。
+func (h health) pendingHidden() bool {
+	var restricted *memory.Restricted
+	return errors.As(h.pendingErr, &restricted)
 }
 
 // updateStale 表示紀錄屬於另一個版本，例如使用者已自行換過版本。
@@ -133,6 +152,15 @@ func (h health) notices() (list []notice) {
 		if h.library.Exposed {
 			add("private", urgent, "隱私：本機限定內容已被 Git 追蹤，可能隨同步離開這台電腦")
 		}
+	}
+
+	for _, p := range h.pending {
+		// 每項各有一個鍵，才能分辨解決一項又新增一項。文字相同，顯示時合併為一行。
+		id := sha256.Sum256([]byte(cmp.Or(p.Proposal.ID, p.Proposal.Path)))
+		add(fmt.Sprintf("%s%x", pendingKey, id), ordinary, "待決：記憶待確認 %d 項，執行 munin memory-pending 查看並決定", len(h.pending))
+	}
+	if h.pendingErr != nil && !h.pendingHidden() && h.libraryErr == nil && !h.library.Unwritable {
+		add(pendingKey+"error", ordinary, "記憶：無法確認有沒有待確認內容，執行 munin memory-pending 查看原因")
 	}
 
 	switch {
@@ -227,8 +255,8 @@ func runNotices(args []string, stdout, stderr io.Writer) int {
 	} else if err != nil {
 		return exitOK // 隔離的對話不取得任何 Munin 狀態，留給其他對話告知
 	}
-	mode, notices := noticeModeOf(access), inspect(home, runtimeRoot).notices()
-	if err := tellOnce(filepath.Join(runtimeRoot, "notices.json"), mode, notices, stdout); err != nil {
+	h := inspect(home, runtimeRoot, access)
+	if err := tellOnce(filepath.Join(runtimeRoot, "notices.json"), noticeModeOf(access), h, stdout); err != nil {
 		fmt.Fprintln(stderr, "未能記錄已告知的事項，下次會再列出：", err)
 		return exitFailed
 	}
@@ -236,7 +264,8 @@ func runNotices(args []string, stdout, stderr io.Writer) int {
 }
 
 // tellOnce 輸出尚未告知的事項，確實送出後才記為已告知。已解決的事項從紀錄移除，再次發生時重新告知。
-func tellOnce(path, mode string, notices []notice, w io.Writer) error {
+func tellOnce(path, mode string, h health, w io.Writer) error {
+	notices := h.notices()
 	unlock, err := memory.Lock(path + ".lock")
 	if err != nil {
 		return errors.Join(err, printNotices(w, mode, notices, nil, nil))
@@ -252,6 +281,11 @@ func tellOnce(path, mode string, notices []notice, w io.Writer) error {
 	}
 	if err := printNotices(w, mode, notices, told, next); err != nil {
 		return err
+	}
+	for key, count := range told {
+		if h.pendingErr != nil && strings.HasPrefix(key, pendingKey) {
+			next[key] = count
+		}
 	}
 	if maps.Equal(told, next) {
 		return nil
@@ -269,8 +303,10 @@ func printNotices(w io.Writer, mode string, notices []notice, told, next map[str
 		count := min(n.count, told[n.key])
 		if n.count > told[n.key] && tells(mode, n.weight) {
 			text := memory.MaskSecrets(n.text)
-			lines, count = append(lines, "  - "+text+"\n"), n.count
-			if text != n.text { // 使用者只看得到有這一項，看不到完整內容，不算已告知
+			if line := "  - " + text + "\n"; !slices.Contains(lines, line) {
+				lines = append(lines, line)
+			}
+			if count = n.count; text != n.text { // 使用者只看得到有這一項，看不到完整內容，不算已告知
 				count = 0
 			}
 		}

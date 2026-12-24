@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -119,6 +120,64 @@ func texts(value any) string {
 	return b.String()
 }
 
+// useModel 讓兩個平台連到替代服務。Claude Code 由 platformEnv 的環境變數指定。
+func (u *user) useModel(m *model) {
+	u.write(filepath.Join(u.home, ".codex", "config.toml"), fmt.Sprintf(`model_provider = "synthetic"
+[model_providers.synthetic]
+name = "synthetic"
+base_url = "%s/v1"
+wire_api = "responses"
+[features]
+plugins = false
+`, m.URL))
+}
+
+func (m *model) platformEnv(u *user) []string {
+	return []string{"HOME=" + u.home, "PATH=" + os.Getenv("PATH"),
+		"ANTHROPIC_BASE_URL=" + m.URL, "ANTHROPIC_API_KEY=synthetic", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"}
+}
+
+// entries 列出平台在甲專案提供給使用者呼叫的 Munin 入口。
+func (m *model) entries(u *user, ai string) (found []string) {
+	u.t.Helper()
+	var names []string
+	if ai == codex {
+		var result struct {
+			Data []struct{ Skills []struct{ Name string } }
+		}
+		u.askCodex("skills/list", &result)
+		for _, data := range result.Data {
+			for _, skill := range data.Skills {
+				names = append(names, skill.Name)
+			}
+		}
+	} else {
+		cmd := exec.Command("claude", "-p", "列出入口", "--model", "haiku", "--output-format", "stream-json", "--verbose")
+		cmd.Dir, cmd.Env = u.projectA, m.platformEnv(u)
+		out, err := cmd.Output()
+		u.must(err)
+		for line := range strings.Lines(string(out)) {
+			var event struct {
+				Subtype  string
+				Commands []string `json:"slash_commands"`
+			}
+			if json.Unmarshal([]byte(line), &event) == nil && event.Subtype == "init" {
+				names = event.Commands
+			}
+		}
+	}
+	if !slices.ContainsFunc(names, func(name string) bool { return strings.HasPrefix(name, "synthetic-") }) {
+		u.t.Fatalf("%s 沒有列出使用者原有的 Skill：%v", ai, names)
+	}
+	for _, name := range names {
+		if strings.Contains(name, "munin") {
+			found = append(found, name)
+		}
+	}
+	slices.Sort(found)
+	return found
+}
+
 // turn 以真正的 CLI 送出一則訊息，回傳這個對話的識別，以及最後一次請求的全部文字。session 為空時開新對話。
 func (m *model) turn(u *user, ai, session, message string) (string, string) {
 	u.t.Helper()
@@ -141,8 +200,7 @@ func (m *model) turn(u *user, ai, session, message string) (string, string) {
 		cmd = exec.Command("claude", args...)
 	}
 	cmd.Dir = u.projectA
-	cmd.Env = []string{"HOME=" + u.home, "PATH=" + os.Getenv("PATH"),
-		"ANTHROPIC_BASE_URL=" + m.URL, "ANTHROPIC_API_KEY=synthetic", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"}
+	cmd.Env = m.platformEnv(u)
 	var out, problems bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &problems
 	err := cmd.Run()
@@ -168,14 +226,7 @@ func TestActualInput(t *testing.T) {
 		t.Run(ai, func(t *testing.T) {
 			t.Parallel()
 			u, m := newUser(t), newModel(t)
-			u.write(filepath.Join(u.home, ".codex", "config.toml"), fmt.Sprintf(`model_provider = "synthetic"
-[model_providers.synthetic]
-name = "synthetic"
-base_url = "%s/v1"
-wire_api = "responses"
-[features]
-plugins = false
-`, m.URL))
+			u.useModel(m)
 			for _, name := range platforms {
 				u.install(name)
 			}

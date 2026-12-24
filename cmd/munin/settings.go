@@ -524,7 +524,7 @@ func (s *settingsCenter) show() int {
 			}
 		}
 	}
-	h := inspect(s.home, s.runtimeRoot)
+	h := inspect(s.home, s.runtimeRoot, s.access)
 
 	fmt.Fprintln(s.stdout, "記憶庫")
 	var enabled bool
@@ -638,13 +638,17 @@ func (s *settingsCenter) printHealth(h health) {
 	// 這裡是使用者主動查看，不受通知模式影響，也不改變已告知的紀錄。
 	var attention []string
 	for _, n := range h.notices() {
-		if n.weight > routine {
-			attention = append(attention, "  - "+n.text)
+		if line := "  - " + n.text; n.weight > routine && !slices.Contains(attention, line) {
+			attention = append(attention, line)
 		}
 	}
+	hidden := ""
+	if h.pendingHidden() {
+		hidden = "（不含記憶的待確認內容，這次對話無權查看）"
+	}
 	if len(attention) == 0 {
-		fmt.Fprintln(s.stdout, "待處理：無")
+		fmt.Fprintf(s.stdout, "待處理：無%s\n", hidden)
 		return
 	}
-	fmt.Fprintf(s.stdout, "待處理：\n%s\n", strings.Join(attention, "\n"))
+	fmt.Fprintf(s.stdout, "待處理：%s\n%s\n", hidden, strings.Join(attention, "\n"))
 }

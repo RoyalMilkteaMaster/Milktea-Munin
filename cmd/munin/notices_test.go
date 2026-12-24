@@ -109,6 +109,27 @@ func TestUndeliveredNoticeIsToldAgain(t *testing.T) {
 	}
 }
 
+// 待確認的記憶每項各有紀錄、合併為一行，送出失敗時全部不記錄。
+func TestUndeliveredPendingIsToldAgain(t *testing.T) {
+	for _, command := range []string{"claude-session-start", "notices"} {
+		home := riskUser(t, "agents-memory")
+		candidate(t, "合成主題甲", "global")
+		candidate(t, "合成主題乙", "global")
+		record := filepath.Join(home, ".munin", "notices.json")
+		if code := run([]string{command}, &cutWriter{}, io.Discard); code != exitFailed {
+			t.Errorf("%s 結束碼 %d，預期 %d", command, code, exitFailed)
+		}
+		if _, err := os.Stat(record); err == nil {
+			t.Errorf("%s 沒有送出卻記為已告知：%s", command, readFile(t, record))
+		}
+		out := munin(t, exitOK, command)
+		if strings.Count(out, pendingLine(2)) != 1 || strings.Count(readFile(t, record), pendingKey) != 2 {
+			t.Errorf("%s 應以一行列出 2 項並各自記錄：%s\n%s", command, out, readFile(t, record))
+		}
+		wantLacks(t, munin(t, exitOK, command), "待決：")
+	}
+}
+
 // 背景的起始標記會遮住之後的背景，但不能連通知一起遮住。
 func TestNoticeSurvivesMaskedBackground(t *testing.T) {
 	home := riskUser(t, "-----BEGIN "+"PRIVATE KEY-----")
