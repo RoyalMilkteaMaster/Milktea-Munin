@@ -125,6 +125,9 @@ func (r *ReadResult) notes() string {
 	if r.hidden > 0 {
 		notes = append(notes, plural(r.hidden, "在封存、待確認或歷史索引中相符，需要追溯時加上 --deep"))
 	}
+	if r.barred > 0 {
+		notes = append(notes, plural(r.barred, "匯入的歷史索引不能提供，也沒有比對關鍵詞，加上 --deep 查看原因"))
+	}
 	if len(notes) == 0 {
 		return ""
 	}

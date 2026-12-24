@@ -72,6 +72,9 @@ func chatsOf(e Entry) (chats []string) {
 	return chats
 }
 
+// isImportedIndex 表示條目是匯入建立的歷史索引，讀取時套用這台電腦的範圍與主題。
+func isImportedIndex(e Entry) bool { return e.Kind == "history" && len(chatsOf(e)) > 0 }
+
 var titleDay = regexp.MustCompile(`^(?: \d{4}-\d{2}-\d{2})?$`)
 
 // isGenericTitle 認出只有來源名稱與日期的標題。它不含對話的內容，但使用者也可能寫成相同的格式。
@@ -130,25 +133,21 @@ func (t *indexTopics) load() {
 
 // scope 加上這台電腦已知的限制。由同步取得較寬的舊索引時，不必等到下一次匯入就能生效。
 func (t *indexTopics) scope(e Entry) []string {
-	chats := chatsOf(e)
-	if e.Kind != "history" || len(chats) == 0 {
+	if !isImportedIndex(e) {
 		return e.Scope
 	}
 	t.load()
 	var tags []string
-	for _, id := range chats {
+	for _, id := range chatsOf(e) {
 		tags = append(tags, t.record[id].Scope...)
 	}
 	return withTags(e.Scope, tags)
 }
 
-// title 是可以顯示的標題。使用者的標題可能引用對話，因此對話有未提供的內容時不顯示。
+// title 是匯入的索引可以顯示與比對的標題。使用者的標題可能引用對話，因此對話有未提供的內容時不顯示。
 // 主題須由目前的授權與限制重新核對，與讀取原文使用同一個檢查。
 func (t *indexTopics) title(e Entry, a *Access) string {
 	chats := chatsOf(e)
-	if e.Kind != "history" || len(chats) == 0 {
-		return e.Title
-	}
 	t.load()
 	if generic := isGenericTitle(e.Title); !generic {
 		hidden := !isCurrentIndex(e) || t.damaged || slices.ContainsFunc(chats, func(id string) bool {

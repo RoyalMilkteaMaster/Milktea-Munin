@@ -2328,4 +2328,9 @@ func TestReplacedTitlesStillWithholdTheEntry(t *testing.T) {
 	c.update()
 	c.editRecord(func(record map[string]map[string]any) { record[c.item]["topic"] = title })
 	wantLacks(t, c.search("Claude"), credential+"a1", "部署紀錄")
+	if guess, other := c.search("部署紀錄"), c.search("部署紀綠"); guess != other {
+		t.Errorf("可由輸出的差異確認不能提供的主題：\n%s---- 差一個字\n%s", guess, other)
+	} else {
+		wantContains(t, guess, "含明確的憑證", "history/2026-02.md")
+	}
 }

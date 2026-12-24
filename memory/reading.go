@@ -47,9 +47,11 @@ type Found struct {
 	Path    string // 相對於記憶庫，以 / 分隔
 	Excerpt bool   // Body 只是節錄，不可直接存回
 
-	hits    int
-	inTitle bool
-	fits    int // 適用程度，見 match
+	withheld string // 已判定整筆含明確憑證時的原因
+	barred   bool   // 匯入的歷史索引整筆不能提供。文字不參與比對，查找時一律列出或計入，否則可以由此確認猜測的內容
+	hits     int
+	inTitle  bool
+	fits     int // 適用程度，見 match
 
 	local      bool // 本機限定
 	stale      bool // 名稱或實際位置在封存或歷史目錄
@@ -70,6 +72,7 @@ type ReadResult struct {
 	stage                  ReadStage
 	dataRoot               string
 	known, partial, hidden int
+	barred                 int     // 沒有要求追溯時，不能提供的匯入索引
 	continued, cramped     bool    // 續讀，以及續讀時額度放不下
 	left                   int     // 還沒供應的筆數
 	first                  []Found // 其中最優先的幾筆，供列出標題
@@ -210,14 +213,26 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				}
 				continue
 			}
-			shown := topics.title(e, access)
+			// 一、判定：以上的授權、範圍與種類，加上憑證，都只看原始條目。憑證檢查較慢，只在比對或缺口需要時執行，其他條目在供應以前檢查。
+			f := Found{Entry: e, Path: name, fits: fits, local: file.local(), stale: place.deep()}
+			indexed := isImportedIndex(e)
+			if indexed && q.Stage == Lookup || own.unclear == unclearStatus {
+				f.withheld = StoredEntry{e, name}.Withheld()
+			}
+			// 二、可用的文字：之後的比對、缺口與輸出都只使用 f，不再使用原始條目。
+			if indexed {
+				f.Title = topics.title(e, access)
+				f.barred = f.withheld != "" || fits == matchHidden ||
+					q.Stage == Lookup && f.Title != e.Title && explicitSecret(f.Title, "") != nil // 這台電腦的主題也要檢查
+			}
+			// 三、缺口與比對。
 			switch {
 			case masked:
 				if e.ID != "" && explicitSecret(e.ID, "") == nil && fits != matchHidden && (!e.deep() || q.Deep) {
 					marked = "標記在條目 " + e.ID + " 內，"
 				}
 			case own.unclear == unclearStatus:
-				problem(name, "條目的狀態無法辨識，未當成有效內容："+cmp.Or(shown, e.ID))
+				problem(name, strings.TrimSuffix("條目的狀態無法辨識，未當成有效內容："+f.label(), "："))
 			case own.deep(): // 不是有效內容，種類與等級不影響現在的規則
 			case own.unclear == unclearLevel && own.Level != "":
 				problem(name, "等級無法辨識，只能以所在的 red、orange 或 yellow 目錄判斷")
@@ -227,12 +242,9 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				problem(name, "種類無法辨識，也無法由位置判斷，可能是必要規則")
 			}
 
-			// 整筆不能提供的條目保留原本的標題，之後才會照樣扣留並列出缺口。換上的標題與主題也經過同一個檢查。
-			if shown != e.Title && (StoredEntry{e, name}).Withheld() == "" {
-				e.Title = shown
+			if !f.barred {
+				f.countHits(terms)
 			}
-			f := Found{Entry: e, Path: name, fits: fits, local: file.local(), stale: place.deep()}
-			f.countHits(terms)
 			all = append(all, f)
 		}
 	}
@@ -253,7 +265,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				r.RulesMissing = r.RulesMissing || required
 				continue
 			}
-			if reason := (StoredEntry{f.Entry, f.Path}).Withheld(); reason != "" {
+			if reason := cmp.Or(f.withheld, StoredEntry{f.Entry, f.Path}.Withheld()); reason != "" {
 				if required && f.Level == "red" {
 					reason = "必讀的紅燈教訓未提供，" + reason
 				}
@@ -340,7 +352,9 @@ func (r *ReadResult) choose(found []Found, q ReadRequest, terms []string, budget
 		found = slices.DeleteFunc(found, func(f Found) bool {
 			switch {
 			case f.deep() && !q.Deep:
-				if f.hits >= best {
+				if f.barred {
+					r.barred++
+				} else if f.hits >= best {
 					r.hidden++
 				}
 				return true
@@ -510,6 +524,17 @@ func handwritten(raw string) (depth int, title, body string) {
 	return 0, "", body
 }
 
+// label 是缺口指出這一筆的文字，不能提供時為空字串。歷史內容的標題只在追溯時提供，因此只列識別。
+func (f Found) label() string {
+	switch {
+	case f.fits == matchHidden || explicitSecret(f.ID, "") != nil:
+		return ""
+	case f.withheld != "" || f.Kind == "history" || f.past:
+		return f.ID
+	}
+	return cmp.Or(f.Title, f.ID)
+}
+
 // wanted 判斷內容是否屬於這次讀取時機。
 func (f Found) wanted(q ReadRequest) bool {
 	red := f.Level == "red"
@@ -517,7 +542,7 @@ func (f Found) wanted(q ReadRequest) bool {
 	case q.Continue != "":
 		return strings.HasPrefix(f.Version(), q.Continue)
 	case q.Stage == Lookup:
-		return f.hits > 0
+		return f.hits > 0 || f.barred
 	case f.deep():
 		return false
 	case f.leads:

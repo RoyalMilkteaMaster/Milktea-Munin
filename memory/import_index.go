@@ -187,7 +187,8 @@ func (p *indexPlan) bar(chats []string) {
 	}
 }
 
-// incomplete 是索引寫入以前的紀錄：保護與範圍已是最後的內容，其他仍保留先前的狀態，中斷後會重新核對。
+// incomplete 是索引寫入以前的紀錄，其他欄位仍保留先前的狀態，中斷後會重新核對。範圍限制只會增加。
+// 有沒有未提供的內容與主題採用這次完整核對的結果，來源解除遮蔽後，即使索引沒有寫入，人工標題也會恢復顯示。
 func incomplete(before, item importedItem) importedItem {
 	item.Source, item.Done, item.Indexed, item.Title, item.Titles = "", false, before.Indexed, before.Title, before.Titles
 	item.From = slices.Compact(slices.Sorted(slices.Values(slices.Concat(before.From, item.From))))
