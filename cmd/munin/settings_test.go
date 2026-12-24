@@ -536,6 +536,162 @@ func TestPendingNoticeFollowsDecision(t *testing.T) {
 	}
 }
 
+// pendingLine 是集中清單中代表記憶待確認內容的一行。
+func pendingLine(count int) string {
+	return fmt.Sprintf("  - 待決：記憶待確認 %d 項，執行 munin memory-pending 查看並決定\n", count)
+}
+
+// candidate 保存同主題的兩份內容，後者成為待確認，回傳含決定命令的輸出。
+func candidate(t *testing.T, title, scope string) string {
+	t.Helper()
+	args := []string{"--basis", "requested", "--kind", "daily", "--scope", scope, "--title", title, "--body"}
+	remember(t, exitOK, append(args, title+"的內容。")...)
+	return remember(t, exitNeedsConfirm, append(args, title+"的新內容。")...)
+}
+
+// 設定中心一律列出記憶的待確認內容，notices 依通知模式，兩者的數量都與同一個對話執行 memory-pending 的結果相同。
+func TestPendingMemoryIsListed(t *testing.T) {
+	for _, mode := range []string{noticeImportant, noticeQuiet, noticeInstant} {
+		for _, content := range []string{"沒有候選", "只有隔離專案的候選", "有候選"} {
+			t.Run(mode+"/"+content, func(t *testing.T) {
+				settingsUser(t)
+				memoryInit(t, exitOK)
+				library, _ := filepath.Abs("agents-memory")
+				register := func(name string) string {
+					return idIn(t, munin(t, exitOK, "project-update", "--dir", newProject(t, filepath.Join(t.TempDir(), name), name), "--summary", "合成專案"))
+				}
+				hidden, view := register("hidden"), register("view")
+				settings(t, exitOK, set("notify_mode="+mode)...)
+				count := 0
+				if content != "沒有候選" {
+					candidate(t, "合成隱藏主題", "project:"+hidden)
+				}
+				if content == "有候選" {
+					candidate(t, "合成主題甲", "global")
+					candidate(t, "合成主題乙", "project:"+view)
+					// 標記之後可能還有候選，memory-pending 每個檔案列為一項。
+					write(t, filepath.Join(library, "daily", "2026-01-04.md"), "# 合成筆記\n-----BEGIN "+"PRIVATE KEY-----\n")
+					count = 3
+				}
+				munin(t, exitOK, "memory-access", "--limit", "project:"+hidden+"=isolated", "--limit", "project:"+view+"=read-only")
+				record := filepath.Join(filepath.Dir(library), ".munin", "notices.json")
+				for _, c := range []struct {
+					name, project, ephemeral, claude string
+					settings, pending                int
+				}{
+					{"一般", "none", "0", "", exitOK, exitOK},
+					{"唯讀專案", view, "0", "", exitOK, exitOK},
+					{"隨拋", "none", "1", "", exitOK, exitOK},
+					{"隔離專案", hidden, "0", "", exitFailed, exitFailed},
+					{"未接入的帳號", "none", "0", "1", exitOK, exitFailed},
+				} {
+					t.Setenv("MUNIN_EPHEMERAL", c.ephemeral)
+					t.Setenv("CLAUDECODE", c.claude)
+					os.Remove(record)
+					shown := settings(t, c.settings, "--project", c.project)
+					told := munin(t, exitOK, "notices", "--project", c.project)
+					pending := munin(t, c.pending, "memory-pending", "--project", c.project)
+					_, attention, _ := strings.Cut(shown, "待處理：")
+					wantMissing(t, attention+told, "合成", "daily", library, hidden, view)
+					switch {
+					case c.pending != exitOK:
+						wantMissing(t, shown+told, "待決：")
+						if c.settings == exitOK {
+							wantContains(t, shown, "待處理：無（不含記憶的待確認內容，這次對話無權查看）")
+						}
+						if _, err := os.Stat(record); err == nil {
+							t.Errorf("%s：無權查看時不應記下已告知", c.name)
+						}
+					case count == 0:
+						wantContains(t, pending, "待確認：0 項")
+						wantContains(t, shown, "待處理：無\n")
+						if told != "" {
+							t.Errorf("%s：沒有待確認內容卻通知：%s", c.name, told)
+						}
+					default:
+						wantContains(t, pending, fmt.Sprintf("待確認：%d 項", count))
+						if strings.Count(shown, pendingLine(count)) != 1 || strings.Contains(shown, "待處理：無") {
+							t.Errorf("%s：設定中心應列出一行 %d 項：\n%s", c.name, count, shown)
+						}
+						want := "需要告知使用者：\n" + pendingLine(count) + "詳情可執行 munin settings 查看。\n"
+						if mode == noticeQuiet {
+							want = ""
+						}
+						if told != want {
+							t.Errorf("%s：通知為 %q，預期 %q", c.name, told, want)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+// 每項待確認內容各告知一次，解決後移除，再次發生時重新告知。看不到的對話不影響紀錄。
+func TestPendingMemoryIsToldOnce(t *testing.T) {
+	home, _ := settingsUser(t)
+	memoryInit(t, exitOK)
+	onDay(t, "2026-01-05")
+	record := filepath.Join(home, ".munin", "notices.json")
+	day := filepath.Join(home, "agents-memory", "daily", "2026-01-05.md")
+	quiet := func(what string) {
+		t.Helper()
+		if out := munin(t, exitOK, "notices"); out != "" {
+			t.Errorf("%s 不應通知：%s", what, out)
+		}
+	}
+	tells := func(count int) {
+		t.Helper()
+		wantContains(t, munin(t, exitOK, "notices"), pendingLine(count))
+		quiet("相同狀態")
+	}
+
+	settings(t, exitOK, set("notify_mode=quiet")...)
+	first := candidate(t, "合成主題甲", "global")
+	quiet("安靜模式")
+	settings(t, exitOK, set("notify_mode=important")...)
+	tells(1) // 安靜期間沒有標成已告知
+	second := candidate(t, "合成主題乙", "global")
+	tells(2)
+
+	t.Setenv("CLAUDECODE", "1")
+	quiet("未接入的帳號")
+	t.Setenv("CLAUDECODE", "")
+	quiet("其他對話看不到之後")
+
+	decide(t, exitOK, first, "捨棄")
+	quiet("解決一項")
+	candidate(t, "合成主題丙", "global")
+	tells(2) // 數量與上次告知相同，但有一項是新的
+	wantMissing(t, readFile(t, record), "合成", "daily", "m-")
+
+	before := readFile(t, day)
+	decide(t, exitOK, second, "採用")
+	quiet("採用一項")
+	write(t, day, before)
+	tells(2) // 已解決的一項再次出現
+
+	if err := os.Chmod(day, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(day, 0o600) })
+	if _, err := os.ReadFile(day); err == nil {
+		t.Skip("目前帳號不受檔案權限限制")
+	}
+	munin(t, exitFailed, "memory-pending")
+	unknown := "記憶：無法確認有沒有待確認內容，執行 munin memory-pending 查看原因"
+	shown := settings(t, exitOK)
+	wantContains(t, shown, unknown)
+	wantMissing(t, shown, "待處理：無", filepath.Base(day))
+	wantContains(t, munin(t, exitOK, "notices"), unknown)
+	quiet("相同的讀取失敗")
+	if err := os.Chmod(day, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	quiet("恢復讀取後的既有事項")
+	wantMissing(t, readFile(t, record), "error")
+}
+
 // 隔離的對話不能經設定入口查看或修改共用狀態，唯讀的對話只能查看。
 func TestSettingsRespectAccess(t *testing.T) {
 	home, _ := settingsUser(t)
