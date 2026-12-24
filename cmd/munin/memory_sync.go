@@ -120,9 +120,9 @@ func syncChange(stdout io.Writer, runtimeRoot string, c memory.Context) {
 func runMemorySync(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("memory-sync", flag.ContinueOnError)
 	c := contextFlags(flags)
-	event := memory.SyncManual
+	event, timed := memory.SyncManual, false
 	flags.Func("event", "同步`時機`：manual（使用者要求，預設）、start、end、change、reconnect 或 schedule", func(value string) error {
-		if event = memory.SyncEvent(value); !slices.Contains(memory.SyncEvents, event) {
+		if event, timed = memory.SyncEvent(value), true; !slices.Contains(memory.SyncEvents, event) {
 			return errors.New("不是可用的時機")
 		}
 		return nil
@@ -136,7 +136,7 @@ func runMemorySync(args []string, stdout, stderr io.Writer) int {
 	if err := parseFlags(flags, args, stderr); err != nil {
 		return exitUsage
 	}
-	if flags.NArg() > 0 || event != memory.SyncManual && (*remote != "" || *confirm || *takeOver || *clean || *release) || *code != "" && !*release {
+	if flags.NArg() > 0 || event != memory.SyncManual && (*remote != "" || *confirm || *takeOver || *clean) || *release && timed || *code != "" && !*release {
 		fmt.Fprintln(stderr, "用法：munin memory-sync [--event <時機>]\n設定：munin memory-sync [--remote <私人遠端>] [--take-over] [--clean-history] [--confirm]\n放行受保護的內容：munin memory-sync --release [--code <代碼>]")
 		return exitUsage
 	}
@@ -145,6 +145,13 @@ func runMemorySync(args []string, stdout, stderr io.Writer) int {
 	if err == nil {
 		if _, statErr := os.Stat(runtimeRoot); statErr != nil { // 尚未使用任何功能，不建立設備識別
 			err = errors.New("尚未接入記憶庫，請先執行 munin memory-init")
+		} else if *release && *code == "" { // 預覽只讀取，不建立設備識別，也不經過會寫入狀態的同步
+			text, err := memory.PreviewRelease(context.Background(), memory.SyncRequest{RuntimeRoot: runtimeRoot, Context: *c, Event: event, Timeout: time.Minute, Now: time.Now()})
+			if err != nil {
+				return syncFailure(err, nil, stdout, stderr)
+			}
+			fmt.Fprintf(stdout, "本機 Git：未變更\n遠端：本次未執行同步\n需要使用者決定：%s\n", text)
+			return exitNeedsConfirm
 		} else {
 			r, err = syncRequest(runtimeRoot, *c, event)
 		}

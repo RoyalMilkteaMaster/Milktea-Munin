@@ -147,8 +147,30 @@ type syncRun struct {
 	versions   []introducedFile       // 見 everyVersion
 	versionsOf []string
 	disk       map[string]*diskFile
-	gone       bool // 尚未送出的歷史有內容引用已經找不到的來源
-	released   bool // 這次已經放行，之後的重新核對不再要求代碼
+	gone       bool               // 尚未送出的歷史有內容引用已經找不到的來源
+	applying   bool               // 已取得記憶庫的鎖，代碼相符時可以保存放行的結果
+	releasing  map[[3]string]bool // 這次放行的 guard，之後每次重新核對仍以它們算出同一份計畫
+}
+
+// PreviewRelease 列出受保護而可以放行的內容與確認用的代碼。它只讀取，不取得鎖，不建立 Git，也不保存任何狀態。
+// 確認時 SyncLibrary 取得鎖之後以同一個計算重新核對，因此這裡看到的內容之後有變動也不會被放行。
+func PreviewRelease(ctx context.Context, r SyncRequest) (string, error) {
+	s := &syncRun{SyncRequest: r, result: &SyncResult{}}
+	s.Release, s.ReleaseCode = true, ""
+	var err error
+	if s.dataRoot, err = ConnectedDataRoot(s.RuntimeRoot); err != nil || s.dataRoot == "" {
+		return "", errors.Join(err, errors.New("尚未接入記憶庫，請先執行 munin memory-init"))
+	}
+	if s.Context.Project = foldTag(s.Context.Project); s.Context.Project == "" {
+		s.Context.Project = identify(s.RuntimeRoot, s.Context.Dir)
+	}
+	s.repo = openRepository(ctx, s.dataRoot)
+	s.repo.deadline = time.Now().Add(s.Timeout)
+	var question *NeedsConfirmation
+	if err = s.reload(); errors.As(err, &question) {
+		return question.Question, nil
+	}
+	return "", errors.Join(err, errors.New("無法預覽"))
 }
 
 const remoteMeaning = "接入同一遠端的設備會取得全部已同步內容與歷史，已送出的內容無法收回。"
@@ -188,6 +210,11 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (*SyncResult, error) {
 	}
 	state = trackCopies(ctx, s.dataRoot, state) // 同步可能放回同名的檔案，之前之後各核對一次
 	err = s.execute(state)
+	var refused *NeedsConfirmation
+	if s.Release && s.releasing == nil && errors.As(err, &refused) { // 代碼不符：沒有放行，也不留下這次同步的狀態
+		s.result.Question = refused.Question
+		return s.result, nil
+	}
 	state = trackCopies(ctx, s.dataRoot, state)
 	outside := 0
 	for _, name := range slices.Sorted(maps.Keys(s.withheld)) {
@@ -420,7 +447,8 @@ func (s *syncRun) execute(state SyncState) error {
 	renewed := s.renew()
 	var stopped *syncStopped
 	var restricted *Restricted
-	if errors.As(renewed, &stopped) || errors.As(renewed, &restricted) {
+	var refused *NeedsConfirmation
+	if errors.As(renewed, &stopped) || errors.As(renewed, &restricted) || s.Release && errors.As(renewed, &refused) {
 		return renewed
 	}
 	if !HasRepository(s.dataRoot) {
@@ -447,6 +475,7 @@ func (s *syncRun) execute(state SyncState) error {
 		}
 	}
 	if !s.ReceiveOnly {
+		s.applying = s.Release // 放行在這把鎖之內核對、保存並提交
 		unlock, err := s.lock()
 		if err != nil {
 			return err
@@ -546,9 +575,6 @@ func (s *syncRun) reload() error {
 	}
 	if err == nil {
 		err = s.trace()
-	}
-	if err == nil && s.Release && !s.released { // 沒有任何限制時 trace 提早結束
-		err = &NeedsConfirmation{"目前沒有受保護的內容，不需要放行"}
 	}
 	return err
 }

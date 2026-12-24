@@ -24,14 +24,14 @@ type limitRecord struct {
 	Place     string   `json:"place,omitempty"` // 在哪裡看到，見 anywhere
 	Path      string   `json:"path,omitempty"`
 	ID        string   `json:"id,omitempty"`
-	Cites     []string `json:"cites,omitempty"`     // 它引用的其他受限來源
-	Mentions  []string `json:"mentions,omitempty"`  // 它的文字提到的本機限定識別與檔案，或本機限定概覽的專案
-	Owners    []string `json:"owners,omitempty"`    // 受限的範圍，例如 project:<識別>
-	Local     bool     `json:"local,omitempty"`     // 本機限定
-	Project   string   `json:"project,omitempty"`   // 它是這個專案的本機限定概覽
-	Gone      bool     `json:"gone,omitempty"`      // 已經找不到
-	Text      string   `json:"text,omitempty"`      // guard：當時正文的雜湊
-	Confirmed bool     `json:"confirmed,omitempty"` // guard：使用者本人已經以 munin memory-sync --release 確認，不再保護
+	Cites     []string `json:"cites,omitempty"`    // 它引用的其他受限來源
+	Mentions  []string `json:"mentions,omitempty"` // 它的文字提到的本機限定識別與檔案，或本機限定概覽的專案
+	Owners    []string `json:"owners,omitempty"`   // 受限的範圍，例如 project:<識別>
+	Local     bool     `json:"local,omitempty"`    // 本機限定
+	Project   string   `json:"project,omitempty"`  // 它是這個專案的本機限定概覽
+	Gone      bool     `json:"gone,omitempty"`     // 已經找不到
+	Text      string   `json:"text,omitempty"`     // guard：當時正文的雜湊
+	Confirmed bool     `json:"released,omitempty"` // guard：使用者本人已經以 munin memory-sync --release 放行，不再保護。較早的開發版本寫的 confirmed 不採信
 }
 
 func readLimits(runtimeRoot string) (list []limitRecord, err error) {
@@ -80,32 +80,43 @@ func guardText(c piece) string {
 	return digest(c.text)
 }
 
-// releaseItem 是一段受保護、這次對話看得到的內容，以及它能不能放行。
-type releaseItem struct {
-	piece
-	sources []string // 每個來源的說明。不能確認的只說第幾個，因為它可能寫著這次對話不能看的對象
-	ready   bool
+// releasePlan 是放行受保護內容的計畫。預覽與確認都由 plan 以當下的狀態算出，差別只在確認會保存。
+type releasePlan struct {
+	text string             // 給使用者看的預覽
+	code string             // 綁定可以放行的每一段原文、它們的位置與要解除的保護，沒有可以放行的內容時為空字串
+	keys map[[3]string]bool // 要解除的 guard
 }
 
-// release 是放行受保護內容的唯一途徑：使用者本人看過預覽後，以綁定目前內容的代碼確認。
-// 確認只回答「這段內容可以離開這台電腦」，不能蓋過仍然成立的限制：每個來源都必須找得到對象而且不受限，
-// 只記日期的預設來源不算對象。沒有來源的內容沒有東西可以核對，由本人看過後決定。
-// keys 是可以放行的 guard，code 綁定它們與受保護內容現在的樣子。
-func (p *syncPolicy) release(work []piece, visible map[[2]string]bool) (text, code string, keys map[[3]string]bool) {
+// plan 不寫入任何東西。work 是工作目錄的每一段，now 另含 Git 中其他位置現在的內容。
+// 放行只回答「這段內容可以離開這台電腦」，不能蓋過仍然成立的限制：每個來源都必須找得到對象，那個對象不受限，
+// 而且這次對話對它沿著來源一路引用到的每個範圍都有寫入權。只記日期的預設來源不算對象。
+// 沒有來源的內容沒有東西可以核對，由本人看過後決定。每一段以它在檔案中的位置認定，不以識別或正文回查。
+func (p *syncPolicy) plan(work, now []piece, visible map[[2]string]bool) releasePlan {
 	var live []limitRecord
 	for _, r := range p.guards {
 		if !r.Confirmed {
 			live = append(live, r)
 		}
 	}
-	var items []releaseItem
-	unseen := 0
-	for _, c := range work {
-		if namedPrivate(c.path) || !slices.ContainsFunc(live, func(r limitRecord) bool { return r.covers(c) }) {
+	if len(live) == 0 {
+		return releasePlan{text: noGuards}
+	}
+	var writers []origin // 沿著來源找出這次對話不能寫入的範圍
+	for _, c := range now {
+		writers = append(writers, origin{path: c.path, id: c.ID, sources: c.Sources, owners: p.access.owners(Write, c.Entry)})
+	}
+	writable := traceOrigins(writers)
+	covered := func(r limitRecord, i int) bool { return !namedPrivate(work[i].path) && r.covers(work[i]) }
+	guarded := func(i int) bool {
+		return slices.ContainsFunc(live, func(r limitRecord) bool { return covered(r, i) })
+	}
+	ready, notes, unseen := make([]bool, len(work)), make([][]string, len(work)), 0
+	for i, c := range work {
+		if !guarded(i) {
 			continue
 		}
-		item := releaseItem{piece: c, ready: true}
-		for i, source := range c.Sources {
+		ready[i] = true
+		for n, source := range c.Sources {
 			found := false
 			for name := range phrases(source, p.origins.longest) {
 				if found = visible[[2]string{anywhere, name}]; found {
@@ -114,87 +125,104 @@ func (p *syncPolicy) release(work []piece, visible map[[2]string]bool) (text, co
 			}
 			switch {
 			case p.origins.of([]string{source}) != unlimited:
-				item.ready, item.sources = false, append(item.sources, fmt.Sprintf("第 %d 個來源仍受限", i+1))
+				ready[i], notes[i] = false, append(notes[i], fmt.Sprintf("第 %d 個來源仍受限", n+1))
+			case writable.of([]string{source}) != unlimited:
+				ready[i], notes[i] = false, append(notes[i], fmt.Sprintf("第 %d 個來源屬於這次對話沒有寫入權的範圍", n+1))
 			case found:
-				item.sources = append(item.sources, strings.TrimSpace(source)+"（找得到，不受限）")
+				notes[i] = append(notes[i], strings.TrimSpace(source)+"（找得到，不受限）")
 			case dateSource.MatchString(sourceForms(source)[1]):
-				item.sources = append(item.sources, strings.TrimSpace(source)+"（只記日期）")
+				notes[i] = append(notes[i], strings.TrimSpace(source)+"（只記日期）")
 			default:
-				item.ready, item.sources = false, append(item.sources, fmt.Sprintf("第 %d 個來源找不到對象", i+1))
+				ready[i], notes[i] = false, append(notes[i], fmt.Sprintf("第 %d 個來源找不到對象", n+1))
 			}
 		}
 		at := Resource{Path: filepath.FromSlash(c.path), Scope: c.Scope}
 		if p.access.Check(Write, at) != nil || len(p.access.owners(Write, c.Entry)) > 0 {
-			if p.access.Check(Read, at) != nil || len(p.access.owners(Read, c.Entry)) > 0 {
-				unseen++ // 不能說出它在哪裡
+			if ready[i] = false; p.access.Check(Read, at) != nil || len(p.access.owners(Read, c.Entry)) > 0 {
+				notes[i] = nil // 不能說出它在哪裡
+				unseen++
 				continue
 			}
-			item.ready, item.sources = false, append(item.sources, "這次對話對它的範圍沒有寫入權")
+			notes[i] = append(notes[i], "這次對話對它的範圍沒有寫入權")
 		}
-		items = append(items, item)
+		if len(notes[i]) == 0 {
+			notes[i] = []string{"沒有來源，由使用者本人看過內容後決定"}
+		}
 	}
-	// 一筆內容要放行，保護它的每一個 guard 都要放行；一個 guard 要放行，它保護的每一段都要能放行。
-	keys = map[[3]string]bool{}
+	// 一段內容要放行，保護它的每一個 guard 都要放行；一個 guard 要放行，它保護的每一段都要能放行。
+	keys := map[[3]string]bool{}
 	for _, r := range live {
 		keys[r.key()] = true
 	}
-	freed := func(c piece) bool {
-		return !slices.ContainsFunc(live, func(r limitRecord) bool { return r.covers(c) && !keys[r.key()] })
+	freed := func(i int) bool {
+		return ready[i] && !slices.ContainsFunc(live, func(r limitRecord) bool { return covered(r, i) && !keys[r.key()] })
 	}
 	for again := true; again; {
 		again = false
 		for _, r := range live {
-			covered := slices.DeleteFunc(slices.Clone(work), func(c piece) bool { return namedPrivate(c.path) || !r.covers(c) })
-			blocked := slices.ContainsFunc(covered, func(c piece) bool {
-				i := slices.IndexFunc(items, func(item releaseItem) bool { return item.path == c.path && item.ID == c.ID && item.text == c.text })
-				return i < 0 || !items[i].ready || !freed(c)
-			})
-			if keys[r.key()] && (len(covered) == 0 || blocked) {
+			any, all := false, true
+			for i := range work {
+				if covered(r, i) {
+					any, all = true, all && freed(i)
+				}
+			}
+			if keys[r.key()] && !(any && all) {
 				delete(keys, r.key())
 				again = true
 			}
 		}
 	}
 	var yes, no, bound []string
-	for _, item := range items {
-		line := "  - " + item.path
-		if item.ID != "" {
-			line += "　" + item.ID
+	order := make([]int, len(work))
+	for i := range work {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int { // 檔案之間依名稱，檔案之內依實際的順序
+		return cmp.Or(cmp.Compare(work[a].path, work[b].path), cmp.Compare(work[a].at, work[b].at))
+	})
+	for _, i := range order {
+		c := work[i]
+		if !guarded(i) || notes[i] == nil {
+			continue
 		}
-		if line += "　" + cmp.Or(strings.Join(item.sources, "、"), "沒有來源，由使用者本人看過內容後決定"); item.ready && freed(item.piece) {
-			yes, bound = append(yes, line), append(bound, item.path+"\x00"+item.ID+"\x00"+digest(item.full))
-		} else if item.ready {
+		line := "  - " + c.path
+		if c.ID != "" {
+			line += "　" + c.ID
+		}
+		switch line += "　" + strings.Join(notes[i], "、"); {
+		case freed(i):
+			yes, bound = append(yes, line), append(bound, fmt.Sprintf("%s\x00%d\x00%s", c.path, c.at, c.raw))
+		case ready[i]:
 			no = append(no, line+"。同一個檔案或同一筆內容還有其他部分不能放行")
-		} else {
+		default:
 			no = append(no, line)
 		}
 	}
-	if len(yes) == 0 {
-		keys = nil
-	} else {
+	plan := releasePlan{}
+	if len(yes) > 0 {
+		var names []string
 		for key := range keys {
-			bound = append(bound, strings.Join(key[:], "\x00"))
+			names = append(names, strings.Join(key[:], "\x00"))
 		}
-		slices.Sort(bound)
-		code = digest(strings.Join(bound, "\n"))[:10]
-		text = "下列受保護的內容可以放行。放行後會同步到遠端，已送出的內容無法收回：\n" + strings.Join(yes, "\n") + "\n"
+		slices.Sort(names)
+		plan.keys, plan.code = keys, digest(strings.Join(append(bound, names...), "\x01"))[:10]
+		plan.text = "下列受保護的內容可以放行。放行後會同步到遠端，已送出的內容無法收回：\n" + strings.Join(yes, "\n") + "\n"
 	}
 	if len(no) > 0 {
-		text += "下列還不能放行，須先移除或改正無法確認的來源：\n" + strings.Join(no, "\n") + "\n"
+		plan.text += "下列還不能放行，須先移除或改正無法確認的來源：\n" + strings.Join(no, "\n") + "\n"
 	}
 	if unseen > 0 {
-		text += fmt.Sprintf("另有 %d 段受保護的內容這次對話無權查看，須由有權限的對話處理\n", unseen)
+		plan.text += fmt.Sprintf("另有 %d 段受保護的內容這次對話無權查看，須由有權限的對話處理\n", unseen)
 	}
-	switch {
-	case len(live) == 0:
-		text = "目前沒有受保護的內容，不需要放行"
-	case code == "":
-		text += "目前沒有可以放行的內容，沒有變更"
-	default:
-		text += "請使用者本人開啟檔案看過上列內容。確定可以離開這台電腦後，執行 munin memory-sync --release --code " + code + "。只放行上列內容，之後有變動須重新預覽"
+	if plan.code == "" {
+		plan.text += "目前沒有可以放行的內容，沒有變更"
+	} else {
+		plan.text += "請使用者本人開啟檔案看過上列內容。確定可以離開這台電腦後，執行 munin memory-sync --release --code " + plan.code + "。只放行上列內容，之後有任何變動須重新預覽"
 	}
-	return text, code, keys
+	return plan
 }
+
+const noGuards = "目前沒有受保護的內容，不需要放行"
 
 func (r limitRecord) key() [3]string { return [3]string{r.ID, r.Path, r.Text} }
 
@@ -212,7 +240,7 @@ func (s *syncRun) trace() error {
 	if err != nil {
 		return err
 	}
-	records := saved
+	records := slices.Clone(saved)
 	files, seen, err := s.everyFile()
 	if err != nil {
 		return err
@@ -234,6 +262,9 @@ func (s *syncRun) trace() error {
 		!slices.ContainsFunc(files, func(file *diskFile) bool { return never(file.name) }) &&
 		!slices.ContainsFunc(states, func(at gitState) bool { return anyKey(at.tree, never) }) &&
 		!slices.ContainsFunc(history, func(file introducedFile) bool { return never(file.path) }) {
+		if s.Release {
+			return &NeedsConfirmation{noGuards}
+		}
 		return nil
 	}
 	now := s.current(files, &seen)
@@ -268,8 +299,12 @@ func (s *syncRun) trace() error {
 			work = append(work, c)
 		}
 	}
-	base, list, released := seen, []limitRecord(nil), map[[3]string]bool{}
-settle: // 只在使用者放行之後重算一次
+	// 這次放行的 guard 先當成仍在保護，才能以同一份計畫重新核對代碼。
+	for i := range records {
+		records[i].Confirmed = records[i].Confirmed && !s.releasing[records[i].key()]
+	}
+	base, list, released, verified := seen, []limitRecord(nil), map[[3]string]bool{}, false
+settle: // 核對代碼之後重算一次
 	seen = slices.Clone(base)
 	var gone []origin
 	p.gonePrivate, p.goneProjects, p.guards, p.lost = nil, map[string]bool{}, nil, false
@@ -433,25 +468,26 @@ settle: // 只在使用者放行之後重算一次
 	}
 	p.origins = traceOrigins(append(slices.Clone(seen), gone...))
 	list = p.records(seen, gone)
-	keep := func() error {
-		if !chosen && !slices.ContainsFunc(list, func(r limitRecord) bool { return len(r.Cites) > 0 }) {
-			return nil // 只是有不會同步的檔案，沒有內容引用它們
+	// 預覽與確認是同一個計算。預覽不保存任何東西。確認時每一次重新核對都要算出相同的代碼，
+	// 取得記憶庫的鎖以後才保存。代碼不符時同樣不保存。
+	if s.Release && !verified {
+		plan := p.plan(work, now, visible)
+		switch {
+		case s.ReleaseCode == "":
+			return &NeedsConfirmation{plan.text}
+		case s.ReleaseCode != plan.code:
+			return &NeedsConfirmation{"代碼與目前的內容不符，沒有放行，也沒有繼續同步。請使用者依下列預覽重新確認。\n" + plan.text}
 		}
-		return keepLimits(s.RuntimeRoot, saved, list)
-	}
-	if s.Release && !s.released {
-		text, code, keys := p.release(work, visible)
-		if s.ReleaseCode == "" || s.ReleaseCode != code {
-			if s.ReleaseCode != "" {
-				text = "代碼與目前的內容不符，沒有放行任何內容。請使用者依下列預覽重新確認。\n" + text
-			}
-			return errors.Join(keep(), &NeedsConfirmation{text})
+		if verified = true; s.applying {
+			s.releasing, released = plan.keys, plan.keys
+			goto settle
 		}
-		s.released, released = true, keys
-		goto settle
 	}
 	p.guards = slices.DeleteFunc(p.guards, func(r limitRecord) bool { return r.Confirmed })
-	return keep()
+	if !chosen && !slices.ContainsFunc(list, func(r limitRecord) bool { return len(r.Cites) > 0 }) {
+		return nil // 只是有不會同步的檔案，沒有內容引用它們
+	}
+	return keepLimits(s.RuntimeRoot, saved, list)
 }
 
 func anyKey(tree gitTree, check func(string) bool) bool {

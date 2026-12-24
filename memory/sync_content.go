@@ -364,6 +364,8 @@ type piece struct {
 	Entry
 	path, text, full string
 	place            string // 見 anywhere
+	raw              string // 這一段在檔案中的原文，未經整理
+	at               int    // 它是檔案中的第幾段
 }
 
 // piecesOf 列出一個檔案的每一段，起始標記之後的也在內。無法解析的註解、設定與需求檔以其中出現的專案識別為範圍。
@@ -372,10 +374,10 @@ func piecesOf(name string, data []byte) (list []piece) {
 	switch {
 	case strings.EqualFold(path.Ext(name), ".md"), name == "":
 		doc := parseSections(text) // 起始標記之後的範圍也決定能不能說出檔名
-		for _, s := range doc.sections {
+		for i, s := range doc.sections {
 			e := sectionOf(name, s)
 			full, _ := e.allText()
-			list = append(list, piece{e, name, sectionText(s), searchable(name + "\n" + s.raw + "\n" + full), ""})
+			list = append(list, piece{e, name, sectionText(s), searchable(name + "\n" + s.raw + "\n" + full), "", s.raw, i})
 		}
 		if stray := strayComments(doc, text); stray != nil {
 			list = append(list, piece{Entry: Entry{Scope: mentionedProjects(strings.Join(stray, "\n"))}, path: name})
@@ -385,7 +387,7 @@ func piecesOf(name string, data []byte) (list []piece) {
 		if file, err := decodePortable(data); err == nil { // 識別可能以跳脫字元寫成
 			text += "\n" + strings.Join(valueLines("", file), "\n")
 		}
-		list = append(list, piece{Entry{Scope: mentionedProjects(text)}, name, whole, searchable(name + "\n" + text), ""})
+		list = append(list, piece{Entry{Scope: mentionedProjects(text)}, name, whole, searchable(name + "\n" + text), "", string(data), 0})
 	}
 	if len(list) == 0 {
 		list = []piece{{path: name}}
