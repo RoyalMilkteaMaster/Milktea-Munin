@@ -145,7 +145,15 @@ func runSettings(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(s.stdout, s.access.ProjectNote())
 	if len(changes) == 0 {
-		return s.show()
+		var out maskedOutput // 確認結果屬於同一個記憶庫以後才送出
+		s.stdout, s.stderr = out.stream(stdout), out.stream(stderr)
+		code := s.show()
+		if err := s.access.CheckUnchanged(); err != nil {
+			fmt.Fprintln(stderr, "未提供任何設定：", err)
+			return exitFailed
+		}
+		out.flush()
+		return code
 	}
 	return s.change(changes, *confirm)
 }

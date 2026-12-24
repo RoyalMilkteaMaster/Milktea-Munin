@@ -73,7 +73,7 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	if err := u.checkMasks(access, p, overviews); err != nil {
 		return p, false, err
 	}
-	if err := u.resolveProject(p); err != nil {
+	if err := u.resolveProject(access, p); err != nil {
 		return p, false, err
 	}
 	overviews = slices.DeleteFunc(overviews, func(o Overview) bool { return projectOf(o.Entry) != p.ID })
@@ -166,7 +166,12 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	if err := writeFiles(edits, func() error { return p.rememberLocation(u.RuntimeRoot) }); err != nil || unchanged {
 		return p, false, err
 	}
-	p, err = IdentifyProject(u.RuntimeRoot, u.Dir)
+	// 重新讀取剛才記錄的專案對照，記憶庫仍是取得授權時的那一個。
+	config, err := readConfig(u.RuntimeRoot)
+	if err != nil {
+		return nil, true, err
+	}
+	p, err = identifyEntered(config, dataRoot, u.Dir)
 	return p, true, err
 }
 
@@ -382,10 +387,10 @@ func isProjectDocument(root, document string) bool {
 }
 
 // resolveProject 依辨識結果與使用者的決定確定 p.ID，歸屬不明時不自行決定。
-func (u *ProjectUpdate) resolveProject(p *Project) error {
+func (u *ProjectUpdate) resolveProject(access *Access, p *Project) error {
 	switch {
 	case u.ProjectID != "":
-		if _, err := FindProject(u.RuntimeRoot, u.ProjectID); err != nil {
+		if _, err := findIn(access.config, access.dataRoot, u.ProjectID); err != nil {
 			return err
 		}
 		p.ID = u.ProjectID

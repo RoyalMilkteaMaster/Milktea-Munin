@@ -256,6 +256,10 @@ func runNotices(args []string, stdout, stderr io.Writer) int {
 		return exitOK // 隔離的對話不取得任何 Munin 狀態，留給其他對話告知
 	}
 	h := inspect(home, runtimeRoot, access)
+	if err := access.CheckUnchanged(); err != nil {
+		fmt.Fprintln(stderr, "未列出需要告知的事項，下次會再列出：", err)
+		return exitFailed
+	}
 	if err := tellOnce(filepath.Join(runtimeRoot, "notices.json"), noticeModeOf(access), h, stdout); err != nil {
 		fmt.Fprintln(stderr, "未能記錄已告知的事項，下次會再列出：", err)
 		return exitFailed

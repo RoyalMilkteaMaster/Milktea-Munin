@@ -132,6 +132,17 @@ func OpenAccess(runtimeRoot string, c Context) (*Access, error) {
 	return openAccess(runtimeRoot, config, c)
 }
 
+// CheckUnchanged 核對授權所依據的設定仍與取得時相同，無法確認時也視為已改變。沿用同一份授權，又使用其他模組自行讀取的狀態時，提供結果以前先呼叫。
+func (a *Access) CheckUnchanged() error {
+	config, err := readConfig(a.runtimeRoot)
+	for _, key := range []string{keyDataRoot, keyMemoryEnabled, keyProjectLocations, keyAccessLimits, keyEphemeralAccess, keyEphemeralDirs} {
+		if err != nil || string(config[key]) != string(a.config[key]) {
+			return &Restricted{"接入的記憶庫或授權設定已改變，請重新執行"}
+		}
+	}
+	return nil
+}
+
 // openAccess 的授權與記憶庫位置取自同一份 config，不會混用前後兩個版本。
 func openAccess(runtimeRoot string, config map[string]json.RawMessage, c Context) (*Access, error) {
 	settings, err := decodeAccessSettings(config)

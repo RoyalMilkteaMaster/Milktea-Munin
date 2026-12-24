@@ -77,12 +77,12 @@ type ReadResult struct {
 
 // ReadMemory 依目前授權與本機最新內容取得記憶，不寫入記憶庫。
 func ReadMemory(r ReadRequest) (*ReadResult, error) {
-	_, dataRoot, err := openLibrary(r.RuntimeRoot)
+	config, dataRoot, err := openLibrary(r.RuntimeRoot)
 	if err != nil {
 		return nil, err
 	}
 	r.Context.Project = foldTag(r.Context.Project)
-	access, err := OpenAccess(r.RuntimeRoot, r.Context.outside())
+	access, err := openAccess(r.RuntimeRoot, config, r.Context.outside())
 	if err != nil {
 		return nil, err
 	}

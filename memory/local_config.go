@@ -36,8 +36,15 @@ func readConfig(runtimeRoot string) (map[string]json.RawMessage, error) {
 // ConnectedDataRoot 回傳本機已接入的記憶庫位置，尚未接入時為空字串。
 func ConnectedDataRoot(runtimeRoot string) (string, error) {
 	config, err := readConfig(runtimeRoot)
-	if err != nil || config[keyDataRoot] == nil {
+	if err != nil {
 		return "", err
+	}
+	return dataRootIn(runtimeRoot, config)
+}
+
+func dataRootIn(runtimeRoot string, config map[string]json.RawMessage) (string, error) {
+	if config[keyDataRoot] == nil {
+		return "", nil
 	}
 	var dataRoot string
 	if err := json.Unmarshal(config[keyDataRoot], &dataRoot); err != nil {
@@ -53,8 +60,15 @@ func ConnectedDataRoot(runtimeRoot string) (string, error) {
 // ReadConfigKey 將本機設定中的一個鍵讀入 into，沒有該鍵時不變更 into。
 func ReadConfigKey(runtimeRoot, key string, into any) error {
 	config, err := readConfig(runtimeRoot)
-	if err != nil || config[key] == nil {
+	if err != nil {
 		return err
+	}
+	return configKeyIn(config, key, into)
+}
+
+func configKeyIn(config map[string]json.RawMessage, key string, into any) error {
+	if config[key] == nil {
+		return nil
 	}
 	if err := json.Unmarshal(config[key], into); err != nil {
 		return fmt.Errorf("本機設定的 %s 無效：%w", key, err)
