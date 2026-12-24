@@ -374,7 +374,7 @@ func TestProjectUpdateNeverDuplicatesAnOverviewReadingCanSee(t *testing.T) {
 		"手寫":       {"private/project-overviews/@.md", byHand, "甲簡介"},
 		"手寫且副檔名大寫": {"private/project-overviews/@.MD", byHand, "甲簡介"},
 		"註解損壞":     {"private/project-overviews/@.MD", func(text string) string { return strings.Replace(text, `"kind"`, `kind`, 1) }, "條目註解無法解析"},
-		"註解位置不對":   {"private/project-overviews/@.md", func(text string) string { return strings.Replace(text, "## ", "# ", 1) }, "條目註解無法解析"},
+		"註解位置不對":   {"private/project-overviews/@.md", func(text string) string { return strings.Replace(text, "## ", "# ", 1) }, "條目註解不在二級標題的下一行"},
 		"編碼錯誤":     {"private/project-overviews/@.MD", func(text string) string { return text + "\xff\n" }, "無法讀取"},
 	} {
 		t.Run(name, func(t *testing.T) {

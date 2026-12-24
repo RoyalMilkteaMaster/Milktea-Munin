@@ -51,7 +51,7 @@ func EstimateTokens(text string) int {
 	return total
 }
 
-// titlesShown 是沒有供應正文時最多列出的標題數。初載的常駐內容不受此限，見 choose。
+// titlesShown 是沒有供應正文時最多列出的標題數。初載的常駐內容不受此限，見 titles。
 const titlesShown = 5
 
 // String 是送入對話的完整文字，額度以它計算。
@@ -76,7 +76,7 @@ func (r *ReadResult) header() string {
 	for _, gap := range r.Gaps {
 		b.WriteString("- 缺口：" + gap + "\n")
 	}
-	if len(r.Items) == 0 && r.known == 0 && r.left == 0 {
+	if len(r.Items) == 0 && r.known == 0 && r.left == 0 && len(r.titles.shown) == 0 {
 		found, applies := "沒有找到", "沒有"
 		if len(r.Gaps) > 0 { // 缺口內可能就有適用的內容，不能說成沒有
 			found, applies = "除上列缺口外，沒有找到其他", "除上列缺口外，沒有其他"
@@ -84,6 +84,8 @@ func (r *ReadResult) header() string {
 		switch {
 		case r.cramped:
 			b.WriteString("額度不足，這次無法顯示內容。先處理列出的缺口，再以相同命令續讀。\n")
+		case r.titles.version != "" && r.stage == Lookup:
+			b.WriteString("沒有可續讀的標題：可能已讀完，或記憶、專案、平台等參數與先前不同。需要時重新執行 munin memory-read。\n")
 		case r.continued:
 			b.WriteString("沒有可續讀的內容：可能已讀完、已改變，或專案、平台等參數與先前不同。請以關鍵詞重新查找。\n")
 		case r.stage == Lookup:
@@ -106,10 +108,8 @@ func (r *ReadResult) notes() string {
 			titles = append(titles, f.name())
 		}
 		list := strings.Join(titles, "、")
-		if r.stage == Background && r.first[0].Kind == "rule" { // 規則排在最前
-			notes = append(notes, plural(n, "未載入，其中含共同規則，高風險操作前先以 munin memory-search 補讀："+list))
-		} else if r.stage == Background {
-			notes = append(notes, plural(n, "未載入，需要時以 munin memory-search 查找："+list))
+		if r.stage == Background {
+			notes = append(notes, r.unloaded(list))
 		} else if r.stage == BeforeAction {
 			notes = append(notes, plural(n, "未顯示，操作前以相同命令加上 --known <版本> 續讀完："+list))
 		} else {
@@ -124,6 +124,9 @@ func (r *ReadResult) notes() string {
 	}
 	if r.hidden > 0 {
 		notes = append(notes, plural(r.hidden, "在封存、待確認或歷史索引中相符，需要追溯時加上 --deep"))
+	}
+	if len(r.titles.shown) > 0 {
+		notes = append(notes, r.titles.String())
 	}
 	if len(notes) == 0 {
 		return ""
@@ -208,7 +211,7 @@ func (r *ReadResult) describe(f Found) string {
 	}
 	version := f.Version()
 	if r.stage == Lookup { // 寫入須附識別與完整版本
-		field("檔案", f.Path)
+		field("檔案", f.place)
 		if f.ID != "" {
 			field("識別", f.ID)
 		}

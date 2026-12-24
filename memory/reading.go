@@ -2,7 +2,9 @@ package memory
 
 import (
 	"cmp"
+	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -34,7 +36,7 @@ type ReadRequest struct {
 	Stage       ReadStage
 	Domains     []string // 任務所屬領域，對應 domain: 範圍。留空表示未提供
 	Terms       []string // Lookup 必填，BeforeAction 用來排序並帶入相符的共同規則
-	Continue    string   // Lookup 續讀節錄：版本前 8 碼。取代 Terms，只取這一筆
+	Continue    string   // Lookup 續讀節錄：版本前 8 碼。取代 Terms，只取這一筆。也可以是標題清單的代號，見 titles
 	Offset      int      // 續讀的起點，單位為正文字元
 	Known       []string // 已在對話中的版本，至少前 8 碼。內容改變後版本不同，會再提供
 	Deep        bool     // Lookup 一併查找封存、待確認與歷史索引
@@ -46,6 +48,7 @@ type Found struct {
 	Entry
 	Path    string // 相對於記憶庫，以 / 分隔
 	Excerpt bool   // Body 只是節錄，不可直接存回
+	place   string // 顯示的位置，見 AccessSettings.known
 
 	hits    int
 	inTitle bool
@@ -73,6 +76,7 @@ type ReadResult struct {
 	continued, cramped     bool    // 續讀，以及續讀時額度放不下
 	left                   int     // 還沒供應的筆數
 	first                  []Found // 其中最優先的幾筆，供列出標題
+	titles                 titlePage
 }
 
 // ReadMemory 依目前授權與本機最新內容取得記憶，不寫入記憶庫。
@@ -103,6 +107,12 @@ func ReadMemory(r ReadRequest) (*ReadResult, error) {
 	if access.settings.Ephemeral == Isolated { // 其他等級不影響讀取，不占用額度
 		result.Gaps = append(result.Gaps, access.Gaps...)
 	}
+	if r.Stage == Lookup && isTitleList(r.Continue) { // 以初載的條件重新收集，授權、適用範圍與排序因此都相同
+		found := result.collect(ReadRequest{RuntimeRoot: r.RuntimeRoot, Context: r.Context, Domains: r.Domains}, access, nil)
+		sortFound(found, Background)
+		result.listTitles(found, r, budget)
+		return result, nil
+	}
 	found := result.collect(r, access, terms)
 	result.choose(found, r, terms, budget)
 	return result, nil
@@ -124,25 +134,20 @@ func identify(runtimeRoot, dir string) string {
 func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Found {
 	var all, found []Found
 	withheld, otherDomain := 0, 0
-	hidesProjects := slices.ContainsFunc(limitKinds, func(kind string) bool { return access.settings.limitOf(kind, "") == Isolated })
 	problem := func(name, reason string) {
-		if dir := path.Dir(name); hidesProjects && dir != "." {
-			name = dir // 檔名可能透露隔離對象
-		}
 		r.addGap(name, reason)
 		r.RulesMissing = true
 	}
-	// 隔離或其他專案的檔案，連損壞也不提。
-	relevant := func(name string, scope []string) bool {
-		return access.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: scope}) == nil &&
-			match(scope, q.Context, q.Domains) != matchNo
+	// 位置屬於隔離或其他專案的檔案，連損壞也不提。
+	damaged := func(name, reason string) {
+		if place, ok := access.tell(name, locate(name).Scope, q.Domains); ok {
+			problem(place, reason)
+		}
 	}
 
 	files, unreadable, blocked := markdownFiles(r.dataRoot)
 	for _, name := range blocked {
-		if relevant(name, locate(name).Scope) {
-			problem(name, "連結指向記憶庫以外或不供讀取的位置，內容未提供")
-		}
+		damaged(name, "連結指向記憶庫以外或不供讀取的位置，內容未提供")
 	}
 	if !slices.ContainsFunc(files, func(f markdown) bool { return f.name == "RULES.md" }) {
 		problem("RULES.md", "找不到共同規則")
@@ -156,6 +161,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 		}
 		sections := ParseDocument(data).sections
 		place, marked := placeOf(file), "" // marked 指出標記所在的條目
+		faults := map[string]*faultCount{}
 		for _, section := range sections {
 			if section.hidden { // 沒有種類與等級可以判斷，因此視為可能是必讀的紅燈。不論後面有什麼，每個檔案只列一次
 				fits := matchNo
@@ -171,7 +177,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				case fits == matchHidden:
 					withheld++
 				default:
-					r.addGap(name, "可能有必讀的紅燈教訓未提供，"+marked+maskedReason)
+					r.addGap(access.settings.known(name), "可能有必讀的紅燈教訓未提供，"+marked+maskedReason)
 				}
 				r.RulesMissing = r.RulesMissing || !deep
 				continue
@@ -179,9 +185,13 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 			masked := hasPEM(section.raw) // 由標記之後的那一項一起說明
 			e := Entry{raw: section.raw, Status: place.Status, Level: place.Level, Scope: place.Scope}
 			switch {
-			case section.broken:
-				if !masked && relevant(name, place.Scope) {
-					problem(name, "條目註解無法解析，或不在二級標題的下一行，內容未提供")
+			case section.broken != intact:
+				// 條目的範圍可知時不說出位置，但另一個註解可能屬於這個專案，因此仍列為缺口。
+				if at, ok := access.tell(name, section.ownScope(file), q.Domains); !masked && (ok || section.scope != nil) {
+					if faults[at] == nil {
+						faults[at] = &faultCount{}
+					}
+					faults[at][section.broken]++
 				}
 				continue
 			case section.entry != nil:
@@ -214,19 +224,22 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 					marked = "標記在條目 " + e.ID + " 內，"
 				}
 			case own.unclear == unclearStatus:
-				problem(name, "條目的狀態無法辨識，未當成有效內容："+cmp.Or(e.Title, e.ID))
+				problem(access.settings.place(name), "條目的狀態無法辨識，未當成有效內容："+cmp.Or(e.Title, e.ID))
 			case own.deep(): // 不是有效內容，種類與等級不影響現在的規則
 			case own.unclear == unclearLevel && own.Level != "":
-				problem(name, "等級無法辨識，只能以所在的 red、orange 或 yellow 目錄判斷")
+				problem(access.settings.place(name), "等級無法辨識，只能以所在的 red、orange 或 yellow 目錄判斷")
 			case own.unclear == unclearLevel:
-				problem(name, "等級無法辨識，也不在 red、orange 或 yellow 目錄，可能是紅燈")
+				problem(access.settings.place(name), "等級無法辨識，也不在 red、orange 或 yellow 目錄，可能是紅燈")
 			case own.unclear == unclearKind:
-				problem(name, "種類無法辨識，也無法由位置判斷，可能是必要規則")
+				problem(access.settings.place(name), "種類無法辨識，也無法由位置判斷，可能是必要規則")
 			}
 
-			f := Found{Entry: e, Path: name, fits: fits, local: file.local(), stale: place.deep()}
+			f := Found{Entry: e, Path: name, place: access.settings.known(name), fits: fits, local: file.local(), stale: place.deep()}
 			f.countHits(terms)
 			all = append(all, f)
+		}
+		for _, at := range slices.Sorted(maps.Keys(faults)) {
+			problem(at, faults[at].String())
 		}
 	}
 	preferLocal(all, q)
@@ -250,7 +263,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				if required && f.Level == "red" {
 					reason = "必讀的紅燈教訓未提供，" + reason
 				}
-				r.addGap(f.Path, reason) // 隔離時也列出檔名：這筆已授權給目前對話，查找本來就會列出位置
+				r.addGap(access.settings.known(f.Path), reason) // 隔離時也列出檔名：這筆已授權給目前對話，查找本來就會列出位置
 				r.RulesMissing = r.RulesMissing || required
 				continue
 			}
@@ -265,9 +278,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 		}
 	}
 	for _, name := range unreadable {
-		if relevant(name, locate(name).Scope) {
-			problem(name, "無法讀取")
-		}
+		damaged(name, "無法讀取")
 	}
 	if r.Project == "" {
 		r.Gaps = append(r.Gaps, "無法辨識目前專案，未載入專案限定的記憶。可執行 munin project-show 確認歸屬")
@@ -279,6 +290,26 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 		r.Gaps = append(r.Gaps, plural(otherDomain, "紅燈限定其他領域，工作涉及時以 --domain 重讀"))
 	}
 	return found
+}
+
+// faultCount 是一個檔案內各種註解問題的數量，依 fault 編號。
+type faultCount [faultKinds]int
+
+func (n faultCount) String() string {
+	var parts []string
+	for kind, text := range []string{unparsed: "條目註解無法解析", misplaced: "條目註解不在二級標題的下一行",
+		extraComment: "條目自己的註解正確，但標題或正文另有條目註解，無法分辨是範例還是另一筆"} {
+		if n[kind] > 1 {
+			text += fmt.Sprintf("（%d 處）", n[kind])
+		}
+		if n[kind] > 0 {
+			parts = append(parts, text+"，內容未提供")
+		}
+	}
+	if n[afterStray] > 0 {
+		parts = append(parts, fmt.Sprintf("之後沒有註解的 %d 段內容可能屬於它，一併未提供", n[afterStray]))
+	}
+	return strings.Join(parts, "；") + "。請使用者開啟檔案，將註解移到所屬二級標題的下一行並修正格式。若是範例，請移除，或把其中的 < 與 \" 寫成 &lt; 與 &quot;"
 }
 
 func (r *ReadResult) addGap(name, reason string) {
@@ -348,40 +379,56 @@ func (r *ReadResult) choose(found []Found, q ReadRequest, terms []string, budget
 		}
 		return known
 	})
-	slices.SortStableFunc(found, func(a, b Found) int { // 同等優先時先看較新的
-		return cmp.Or(slices.Compare(a.rank(q.Stage), b.rank(q.Stage)), cmp.Compare(b.date(), a.date()))
-	})
+	sortFound(found, q.Stage)
 
 	if q.Continue != "" {
 		found = found[:min(1, len(found))] // 同一版本就是同一份內容
 	}
 
-	// 常駐內容沒有載入時一律列出標題，不受筆數限制，否則 AI 不知道有這筆可以補讀。
-	standing := func(f Found) bool { return q.Stage == Background && !f.contextual() }
-	listing := func(list ...Found) (total int) { // 列出標題的估算，標題之間以「、」分開，因此可以相加
-		for _, f := range list {
-			if standing(f) {
-				total += EstimateTokens("、" + f.name())
-			}
-		}
-		return total
+	// 規則與概覽先以列出前幾個標題的成本決定，標題讓位後省下的額度再補入其餘的規則與概覽，最後才是其他內容。
+	order := make([]int, 0, len(found))
+	leads := func(f Found) bool {
+		return q.Stage == Background && (f.Kind == "rule" || f.Kind == "overview") && f.Level != "red"
 	}
-	unlisted := listing(found...) // 前幾筆以外仍要列出的標題，隨載入減少
+	last := 0 // 紅燈、規則與概覽之後的位置
+	for i, f := range found {
+		if order = append(order, i); leads(f) {
+			last = i + 1
+		}
+	}
+	again := slices.DeleteFunc(slices.Clone(order[:last]), func(i int) bool { return !leads(found[i]) })
+	order = slices.Insert(order, last, again...)
 
 	// 項目以換行結尾，估算值可以逐筆相加，不必每次重算全文。
-	used := 0
+	used, red, from := 0, 0, 0
 	kinds := map[string]bool{}
-	var skipped []Found
-	for i, f := range found {
-		rest := found[i+1:]
+	titles := newTitles(found, q.Stage == Background)
+	r.titles.version = titles.version
+	taken := make([]bool, len(found))
+	for at, i := range order {
+		if taken[i] {
+			continue
+		}
+		f := found[i]
+		for ; taken[from]; from++ {
+		}
 		trial := *r
-		trial.left = len(skipped) + len(rest)
-		trial.first = slices.Concat(skipped[:min(titlesShown, len(skipped))], rest[:min(titlesShown, len(rest))])
-		trial.first = trial.first[:min(titlesShown, len(trial.first))]
+		trial.left = len(found) - len(r.Items) - 1
 		trial.Items = append(r.Items, f)
+		trial.first = nil
+		for n := from; n < len(found) && len(trial.first) < titlesShown; n++ {
+			if n != i && !taken[n] {
+				trial.first = append(trial.first, found[n])
+			}
+		}
+		trial.titles.rules = len(trial.first) > 0 && trial.first[0].Kind == "rule" // 規則排在最前
 		frame := EstimateTokens(trial.header() + trial.notes())
-		if f.Kind != "rule" { // 標題再多也不擠掉規則，其他內容須讓出標題的位置
-			frame += unlisted - listing(f) - listing(trial.first...)
+		if q.Stage == Background {
+			if least := titles.frame(trial, f); at >= last || !leads(f) {
+				frame = least
+			} else {
+				frame = max(frame, least)
+			}
 		}
 		cost := func(f Found) int { return EstimateTokens("\n" + r.describe(f)) }
 		fits := func(f Found) bool { return used+frame+cost(f) <= budget }
@@ -389,26 +436,34 @@ func (r *ReadResult) choose(found []Found, q ReadRequest, terms []string, budget
 		titleOnly := q.Stage == Background && f.contextual()
 		ok := f.Level == "red" || !titleOnly && q.Offset == 0 && fits(f)
 		// 每種內容只節錄第一筆，不以片段湊滿額度。
-		if whole := f; !ok && !titleOnly && (q.Stage != Background && len(kinds) == 0 ||
+		if !ok && !titleOnly && (q.Stage != Background && len(kinds) == 0 ||
 			q.Stage == Background && !kinds[f.Kind] && (f.Kind == "rule" || f.Kind == "preference")) {
-			if f, ok = f.excerpt(q, terms, fits); !ok {
-				f = whole
+			if part, enough := f.excerpt(q, terms, fits); enough {
+				f, ok = part, true
 			}
 		}
 		if ok {
 			trial.Items[len(trial.Items)-1] = f
 			*r = trial
+			found[i], taken[i] = f, true
 			used += cost(f)
-			unlisted -= listing(f)
+			titles.total -= titles.cost(f)
 			if f.Level != "red" {
 				kinds[f.Kind] = true
+			} else {
+				red += cost(f)
 			}
-			continue
-		}
-		skipped = append(skipped, f)
-		if q.Stage == Lookup { // 依相關程度排序，後面較短的不拿來湊滿額度
-			skipped = append(skipped, rest...)
+		} else if q.Stage == Lookup { // 依相關程度排序，後面較短的不拿來湊滿額度
 			break
+		}
+	}
+	var skipped []Found
+	r.Items = nil
+	for i, f := range found {
+		if taken[i] {
+			r.Items = append(r.Items, f)
+		} else {
+			skipped = append(skipped, f)
 		}
 	}
 	if q.Continue != "" {
@@ -416,11 +471,9 @@ func (r *ReadResult) choose(found []Found, q ReadRequest, terms []string, budget
 		r.cramped = len(skipped) > 0 && q.Offset < utf8.RuneCountInString(skipped[0].Body)
 		skipped = nil
 	}
-	r.Omitted, r.left, r.first = skipped, len(skipped), nil
-	for i, f := range skipped {
-		if i < titlesShown || standing(f) {
-			r.first = append(r.first, f)
-		}
+	r.Omitted, r.left, r.first = skipped, len(skipped), skipped[:min(titlesShown, len(skipped))]
+	if q.Stage == Background {
+		titles.list(r, used, red, budget)
 	}
 }
 
@@ -472,7 +525,14 @@ func ownerScope(scope []string) []string {
 }
 
 // name 是列出這筆時使用的文字。
-func (f Found) name() string { return cmp.Or(f.Title, f.Path) }
+func (f Found) name() string { return cmp.Or(f.Title, f.place) }
+
+// sortFound 依這次讀取的優先順序排列，同等優先時先看較新的。
+func sortFound(found []Found, stage ReadStage) {
+	slices.SortStableFunc(found, func(a, b Found) int {
+		return cmp.Or(slices.Compare(a.rank(stage), b.rank(stage)), cmp.Compare(b.date(), a.date()))
+	})
+}
 
 func foldTag(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
 

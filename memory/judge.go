@@ -87,6 +87,14 @@ func maskedOwners(file markdown, hidden section) []Entry {
 	return owners
 }
 
+// ownScope 是 broken 的段落已知的範圍，沒有可讀的條目註解時由位置決定。
+func (s section) ownScope(file markdown) []string {
+	if s.scope == nil {
+		return placeOf(file).Scope
+	}
+	return judgeAt(file, Entry{Scope: s.scope}).Scope
+}
+
 // overview 表示檔案的任何一個名稱或實際位置在概覽目錄。
 func (f markdown) overview() bool {
 	return slices.ContainsFunc(f.names(), func(a markdown) bool {

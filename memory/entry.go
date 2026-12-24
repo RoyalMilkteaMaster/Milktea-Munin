@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -25,8 +26,30 @@ const (
 	blank        = " \t\r\n"
 )
 
-// entryComment 是條目註解的開頭，包含寫法不標準的。平台指引的 <!-- munin:begin --> 不算。
-var entryComment = regexp.MustCompile(`(?i)<!--\s*munin[\s{]`)
+// 看得出是條目註解的寫法，界線見 docs/memory-format.md。三者之間的標點、空白與看不見的字元不影響判斷，
+// 開頭、munin 或欄位名稱寫壞時，仍能由帶範圍的欄位認出。沒有欄位也沒有「{」的說明文字與平台標記不帶範圍，不算。
+var (
+	entryScope   = `["'“”„‟‘’](?:scope["'“”„‟‘’]|[^\pL\pN]*:[^\pL\pN]*\[)[^\pL\pN]*(?:global[^\pL\pN]*)*(?:project|account|environment|ai|domain)[^\pL\pN]*:`
+	scopeTag     = regexp.MustCompile(`["'](?:project|account|environment|ai|domain)[^\pL\pN]*:`)
+	entryComment = regexp.MustCompile(`<[^\pL\pN]*munin[^\pL\pN>]*\{` +
+		`|munin[^\pL\pN]*[{"'“”„‟‘’][^\pL\pN]*(?:id|kind|scope|sources|status|level|reason|time|exceptions|replaces)[^\pL\pN]*:|` + entryScope)
+)
+
+// hasEntryComment 表示文字含條目註解。所有判斷註解是否存在的地方都以此為準。
+func hasEntryComment(text string) bool {
+	text = foldComment(text)
+	return (strings.Contains(text, "munin") || strings.Contains(text, "scope") || strings.Contains(text, "[")) && entryComment.MatchString(text)
+}
+
+// foldComment 沿用憑證檢查的正規化，另移除屬於字母但看不見的字元，例如 U+3164。
+func foldComment(text string) string {
+	return strings.ToLower(strings.Map(func(c rune) rune {
+		if c > unicode.MaxLatin1 && unicode.Is(unicode.Other_Default_Ignorable_Code_Point, c) {
+			return -1
+		}
+		return c
+	}, normalizeWidth(text)))
+}
 
 // Entry 是一筆有穩定識別的記憶條目，格式見 docs/memory-format.md。
 // Body 一律使用 LF 換行。
@@ -73,11 +96,23 @@ type Document struct {
 type section struct {
 	raw    string
 	entry  *Entry     // nil 表示使用者手寫內容
-	broken bool       // 有 munin 註解但無法解析或位置不對，視同手寫內容保留，不提供內容
+	broken fault      // 不提供內容的原因，視同手寫內容保留
 	scope  []string   // 條目的範圍，broken 時仍保留，只供填入 owners
 	hidden bool       // 第一個 PEM 起始標記之後的全部原文，只為了保留檔案而留著，不解析也不輸出
 	owners [][]string // hidden 用，標記所在與之後各筆的範圍，nil 表示由位置決定。只供核對能否告知檔案位置
 }
+
+// fault 是條目註解造成內容不能提供的原因。
+type fault int
+
+const (
+	intact       fault = iota
+	unparsed           // 註解在二級標題的下一行，但無法解析
+	misplaced          // 註解在其他位置
+	extraComment       // 條目自己的註解正確，標題或正文另有一個
+	afterStray         // 沒有自己的註解，前面有位置不對的註解
+	faultKinds
+)
 
 // ParseDocument 將檔案切成手寫內容與條目，不會失敗。
 // 檔案含 PEM 的起始標記時只解析到標記為止，之後的比對、去重與輸出都拿不到後面的內容，結果也就與它無關。
@@ -133,19 +168,28 @@ func (d *Document) add(raw string) {
 	}
 	s := section{raw: raw}
 	lines := strings.SplitAfter(raw, "\n")
-	placed := 0
-	if comment := commentAfter(lines, 0); isHeading(lines[0]) && strings.HasPrefix(comment, commentStart) {
-		placed = 1
+	comment, rest := commentAfter(lines, 0), raw
+	placed := isHeading(lines[0]) && strings.HasPrefix(comment, commentStart)
+	if placed {
+		front, back, _ := strings.Cut(raw, comment)
 		if s.entry = parseEntry(raw, lines[0], comment); s.entry != nil {
-			s.scope = s.entry.Scope
+			s.scope, rest = s.entry.Scope, front+back
+		} else if hasEntryComment(comment) {
+			s.broken, rest = unparsed, front+back
 		}
-		s.broken = s.entry == nil
 	}
 	// 位置不對的註解看不出範圍屬於哪一段，之後沒有自己註解的內容也可能屬於它，都不能當成全域的手寫內容。
-	stray := len(entryComment.FindAllStringIndex(raw, placed+1)) > placed
-	d.stray = d.stray || stray
-	if stray || d.stray && placed == 0 {
-		s.entry, s.broken = nil, true
+	switch stray := hasEntryComment(rest); {
+	case stray && s.entry != nil:
+		s.broken = extraComment
+	case stray:
+		s.broken = misplaced
+	case d.stray && s.entry == nil && s.broken == intact:
+		s.broken = afterStray
+	}
+	d.stray = d.stray || s.broken == extraComment || s.broken == misplaced
+	if s.broken != intact {
+		s.entry = nil
 	}
 	d.sections = append(d.sections, s)
 }
@@ -158,6 +202,11 @@ func parseEntry(raw, heading, comment string) *Entry {
 	}
 	for _, key := range []string{"id", "kind", "scope", "sources", "status", "level", "reason", "time", "exceptions", "replaces"} {
 		delete(e.extra, key)
+	}
+	for _, value := range e.extra { // 欄位名稱打錯時讀不到範圍，不能當成全域
+		if len(e.Scope) == 0 && scopeTag.MatchString(foldComment(string(value))) {
+			return nil
+		}
 	}
 	_, body, _ := strings.Cut(raw, comment)
 	e.Body = strings.Trim(toLF(body), blank)
@@ -227,9 +276,9 @@ func (d *Document) Entries() []Entry {
 	return entries
 }
 
-// Broken 表示檔案含有無法解析的 munin 註解。
+// Broken 表示檔案含有無法解析或位置不對的 munin 註解。
 func (d *Document) Broken() bool {
-	return slices.ContainsFunc(d.sections, func(s section) bool { return s.broken })
+	return slices.ContainsFunc(d.sections, func(s section) bool { return s.broken != intact })
 }
 
 func (d *Document) Bytes() []byte {

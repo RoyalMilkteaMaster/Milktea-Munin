@@ -3,7 +3,6 @@ package memory
 import (
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -39,11 +38,11 @@ func Pending(runtimeRoot string, c Context) ([]PendingEntry, error) {
 			if locked == nil {
 				locked = w.lockedOverview(e)
 			}
-			pending = append(pending, PendingEntry{e, w.currentOf(e), locked})
+			pending = append(pending, PendingEntry{*w.shown(&e), w.shown(w.currentOf(e)), locked})
 		}
 	}
 	for _, path := range w.maskedFiles(nil) {
-		pending = append(pending, PendingEntry{Proposal: maskedIn(path)})
+		pending = append(pending, PendingEntry{Proposal: maskedIn(w.access.settings.known(path))})
 	}
 	return pending, nil
 }
@@ -93,7 +92,7 @@ func (w *writer) lockedOverview(e StoredEntry) error {
 		}
 		overviews, _, err := loadOverviews(w.dataRoot)
 		if err != nil {
-			return err
+			return w.access.settings.unreadableOverview(w.dataRoot, err)
 		}
 		if path, err = maskedOverview(w.dataRoot, projectOf(e.Entry), overviews); path == "" {
 			return err
@@ -105,11 +104,11 @@ func (w *writer) lockedOverview(e StoredEntry) error {
 	if !slices.Contains(w.maskedFiles(nil), path) {
 		path = unlisted
 	}
-	return maskedError(path)
+	return maskedError(w.access.settings.known(path))
 }
 
 // Decide 採用或捨棄待確認內容。顯示後任一方又有變更時不執行，回傳雙方的現況。
-func Decide(d Decision) (*WriteResult, error) {
+func Decide(d Decision) (result *WriteResult, err error) {
 	if err := CheckSecret(d.ID, false); err != nil {
 		return nil, err
 	}
@@ -118,6 +117,7 @@ func Decide(d Decision) (*WriteResult, error) {
 		return nil, err
 	}
 	defer unlock()
+	defer func() { w.show(result) }()
 	w.notSecret = d.NotSecret
 	proposal, err := w.byID(d.ID)
 	if err != nil {
@@ -135,9 +135,9 @@ func Decide(d Decision) (*WriteResult, error) {
 		currentVersion = current.Version()
 	}
 	if d.Accept {
-		err = CheckAccept(current, proposal)
+		err = CheckAccept(w.shown(current), w.shown(proposal))
 	} else if hasPEM(proposal.raw) {
-		err = maskedError(proposal.Path)
+		err = maskedError(w.shown(proposal).Path)
 	}
 	if err == nil {
 		err = w.lockedOverview(*proposal)
@@ -185,7 +185,7 @@ func (w *writer) currentOf(proposal StoredEntry) *StoredEntry {
 		if len(files) == 0 {
 			return nil
 		}
-		e := maskedIn(strings.Join(files, "、"))
+		e := maskedIn(w.known(files))
 		return &e
 	}
 	if proposal.Replaces == "" {

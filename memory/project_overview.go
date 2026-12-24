@@ -41,10 +41,12 @@ type ProjectUpdate struct {
 // UpdateProject 登記專案並更新概覽，進度有變化時另記入每日摘要。
 // 沒有任何變化時 changed 為 false，且不寫入檔案。
 func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
-	_, dataRoot, err := openLibrary(u.RuntimeRoot)
+	config, dataRoot, err := openLibrary(u.RuntimeRoot)
 	if err != nil {
 		return nil, false, err
 	}
+	settings := strictSettings(config)
+	defer func() { err = settings.unreadableOverview(dataRoot, err) }()
 	// 被擋下時連寫入鎖的檔案也不建立。
 	if p, err = IdentifyProject(u.RuntimeRoot, u.Dir); err != nil {
 		return nil, false, err
@@ -69,7 +71,7 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	if err != nil {
 		return p, false, err
 	}
-	if err := u.checkMasks(dataRoot, p, overviews); err != nil {
+	if err := u.checkMasks(settings, dataRoot, p, overviews); err != nil {
 		return p, false, err
 	}
 	if err := u.resolveProject(p); err != nil {
@@ -189,7 +191,7 @@ func otherOverview(dataRoot, id, target string, exists bool) (string, error) {
 			continue // 失效的連結沒有內容
 		}
 		if err != nil {
-			return "", unreadableOverview(err)
+			return "", &unreadableFile{file.name, err}
 		}
 		if slices.ContainsFunc(ParseDocument(data).Entries(), func(e Entry) bool { return ours(judge(file, e)) }) {
 			return path, nil
@@ -200,18 +202,18 @@ func otherOverview(dataRoot, id, target string, exists bool) (string, error) {
 
 // checkMasks 在決定歸屬、更換識別、比對版本與任何提前返回之前，檢查專案的概覽是否可能在起始標記之後。
 // 寫入時由 guardOverviews 再檢查一次，但它看不到歸屬是怎麼決定的，也不處理沒有寫入的情況。
-func (u *ProjectUpdate) checkMasks(dataRoot string, p *Project, overviews []Overview) error {
+func (u *ProjectUpdate) checkMasks(settings AccessSettings, dataRoot string, p *Project, overviews []Overview) error {
 	id := cmp.Or(u.ProjectID, p.ID)
 	guessed := !p.mapped && u.ProjectID == "" // 只憑 Git 紀錄推定歸屬，看不到的概覽也可能相符
 	if id == "" || guessed && u.New {         // 沒有登記的位置由使用者決定是不是新專案，看不到的概覽已列入 p.Candidates
 		return nil
 	}
 	if i := slices.IndexFunc(overviews, func(o Overview) bool { return o.afterPEM }); i >= 0 && guessed {
-		return maskedError(overviews[i].Path)
+		return maskedError(settings.file(dataRoot, overviews[i].Path))
 	}
 	path, err := maskedOverview(dataRoot, id, overviews)
 	if path != "" {
-		return maskedError(path)
+		return maskedError(settings.file(dataRoot, path))
 	}
 	return err
 }

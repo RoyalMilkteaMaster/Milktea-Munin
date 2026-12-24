@@ -318,6 +318,66 @@ func narrower(derived, source []string) bool {
 	})
 }
 
+// elsewhere 代替不能告知的檔案位置。
+const elsewhere = "另一個檔案（這次對話無權得知）"
+
+// tell 決定缺口與錯誤訊息能不能提到一個內容有問題的檔案，以及說到哪一層，讀取與寫入都以此為準。
+// scope 是內容已知的範圍，不知道時由位置決定。不能確認適用這次對話時 ok 為 false。
+func (a *Access) tell(name string, scope, domains []string) (place string, ok bool) {
+	if a.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: scope}) != nil || match(scope, a.context, domains) == matchNo {
+		return elsewhere, false
+	}
+	return a.settings.place(name), true
+}
+
+// place 在設有任何隔離對象時只留下固定的分類，因為其他目錄與檔案的名稱可能透露隔離對象。
+func (s AccessSettings) place(name string) string {
+	if !slices.ContainsFunc(limitKinds, func(kind string) bool { return s.limitOf(kind, "") == Isolated }) {
+		return name
+	}
+	parts := strings.Split(strings.ToLower(filepath.ToSlash(name)), "/")
+	known := 0
+	for known < len(parts) && slices.Contains(categories, parts[known]) {
+		known++
+	}
+	if known == 0 {
+		return "記憶庫的其他位置"
+	}
+	return strings.Join(parts[:known], "/")
+}
+
+// categories 是記憶庫固定的目錄與檔案名稱，見 locate。
+var categories = []string{"private", "memory.md", "user.md", "preferences.md", "rules.md", "preferences", "decisions",
+	"lessons", "red", "orange", "yellow", "project-overviews", "daily", "history", "archive"}
+
+// known 是已確認可讀的檔案位置。名稱含隔離專案的識別時仍只說分類。
+func (s AccessSettings) known(name string) string {
+	for target, level := range s.Limits {
+		if kind, id := splitTag(target); level == Isolated && kind == "project" && strings.Contains(strings.ToLower(name), id) {
+			return s.place(name)
+		}
+	}
+	return name
+}
+
+// strictSettings 供沒有授權檢查的命令決定能否說出位置。設定無效時當成設有隔離對象，不因此停止。
+func strictSettings(config map[string]json.RawMessage) AccessSettings {
+	settings, err := decodeAccessSettings(config)
+	if err != nil {
+		return AccessSettings{Limits: map[string]Level{"project:": Isolated}}
+	}
+	return settings
+}
+
+// file 與 place 相同，但 path 是完整路徑，可以說出檔案時照原樣回傳。專案命令只辨識歸屬，沒有對話的授權可以核對。
+func (s AccessSettings) file(dataRoot, path string) string {
+	name, err := filepath.Rel(dataRoot, path)
+	if name = filepath.ToSlash(name); err == nil && s.place(name) != name {
+		return s.place(name)
+	}
+	return path
+}
+
 func (a *Access) checkPath(op Operation, path string) error {
 	switch {
 	case path == "" && op == Read, path == LocalState && op != Sync:

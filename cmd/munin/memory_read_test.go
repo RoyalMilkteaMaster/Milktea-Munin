@@ -96,13 +96,16 @@ func TestRedLessonsAreNeverCutAndOthersStayWithinBudget(t *testing.T) {
 
 	// 沒有紅燈擠壓時，一般內容守住額度並列出未載入的標題。
 	os.Remove(filepath.Join(f.library, "lessons", "red", "long.md"))
-	for i := range 20 { // 標題一律列出，更多時規則與標題就會超過額度
+	for i := range 30 {
 		f.add(t, "PREFERENCES.md", item(100+i, fmt.Sprintf("偏好%d", i), "preference", `"global"`, "active", "", strings.Repeat("內容", 15)))
-	}
-	out = munin(t, exitOK, "memory-read")
-	wantContains(t, out, "甲只支援單機。", "未載入", "memory-search")
-	if n := memory.EstimateTokens(out); n > memory.BackgroundBudget {
-		t.Errorf("初載估算 %d，超過 %d：\n%s", n, memory.BackgroundBudget, out)
+		if i != 19 && i != 29 { // 20 筆與 30 筆都要守住額度
+			continue
+		}
+		out = munin(t, exitOK, "memory-read")
+		wantContains(t, out, "甲只支援單機。", "未載入", "memory-search")
+		if n := memory.EstimateTokens(out); n > memory.BackgroundBudget {
+			t.Errorf("%d 筆偏好時初載估算 %d，超過 %d：\n%s", i+1, n, memory.BackgroundBudget, out)
+		}
 	}
 
 	// 實驗額度只影響這一次。
@@ -768,7 +771,7 @@ func TestPrivateContentWinsOnTheSameTopic(t *testing.T) {
 	})
 }
 
-// FU-3：沒有載入的常駐內容都要列出標題，否則 AI 不知道有這筆可以補讀。
+// FU-3：沒有載入的常駐內容都要列出標題，或說明取得標題的命令，否則 AI 不知道有這筆可以補讀。
 func TestEveryStandingItemIsLoadedOrListed(t *testing.T) {
 	f := newReadFixture(t)
 	titles := []string{"回覆語言", "甲的限制", "稱呼方式"}
@@ -780,14 +783,14 @@ func TestEveryStandingItemIsLoadedOrListed(t *testing.T) {
 	}
 	for _, budget := range []string{"1", "150", "300", "600"} {
 		out := munin(t, exitOK, "memory-read", "--budget", budget)
-		wantContains(t, out, append(titles, "以 munin memory-search")...)
+		wantContains(t, out, "以 munin memory-search")
+		wantContains(t, followTitles(t, out), titles...)
 		if n := strings.Count(out, "情境"); n > 5 { // 無法確認是否相關的內容仍只列前幾筆
 			t.Errorf("額度 %s 列出 %d 筆情境偏好", budget, n)
 		}
 	}
 	out := munin(t, exitOK, "memory-read")
 	wantContains(t, out, "甲只支援單機。") // 標題再多，也不擠掉規則的內容
-	wantLacks(t, out, "內容內容")       // 標題計入額度，其他內容讓出位置
 	wantContains(t, munin(t, exitOK, "memory-search", "回覆語言"), "使用繁體中文回覆。")
 }
 
@@ -833,7 +836,7 @@ func TestMisplacedCommentsAreDamageNotGlobalNotes(t *testing.T) {
 				t.Helper()
 				for _, args := range commands {
 					out := munin(t, exitOK, args...)
-					wantContains(t, out, place+"：條目註解無法解析", "必要規則不完整")
+					wantContains(t, out, place+"：條目", "必要規則不完整")
 					wantLacks(t, out, secret, title, f.idB, "m-0000000000000051", "munin {")
 				}
 			}
@@ -842,7 +845,7 @@ func TestMisplacedCommentsAreDamageNotGlobalNotes(t *testing.T) {
 			// 寫入使用同一判定：找不到這筆，指出檔案，不變更。
 			now := snapshot(t, f.library)
 			out := remember(t, exitUsage, "--basis", "requested", "--id", "m-0000000000000051", "--seen", strings.Repeat("0", 64), "--body", "新值")
-			wantContains(t, out, "含無法解析的註解", "誤放.md")
+			wantContains(t, out, "條目註解無法解析或位置不對", "誤放.md")
 			wantSame(t, now, snapshot(t, f.library))
 
 			memoryAccess(t, exitOK, "--limit", "project:"+f.idB+"=isolated")
@@ -859,7 +862,7 @@ func TestMisplacedCommentKeepsItsNeighbours(t *testing.T) {
 	write(t, filepath.Join(f.library, "lessons", "red", "多筆.md"), "## 手寫在前\n手寫在前的正文。\n\n"+lesson(0x52, "red", "條目在前", `"global"`, "條目在前的正文。")+
 		stray+"## 手寫在後\n手寫在後的正文。\n\n"+lesson(0x53, "red", "條目在後", `"global"`, "條目在後的正文。")+"## 手寫在最後\n手寫在最後的正文。\n")
 	out := munin(t, exitOK, "memory-read")
-	wantContains(t, out, "手寫在前的正文。", "條目在前的正文。", "條目在後的正文。", "多筆.md：條目註解無法解析")
+	wantContains(t, out, "手寫在前的正文。", "條目在前的正文。", "條目在後的正文。", "多筆.md：條目註解不在二級標題的下一行", "之後沒有註解的 2 段內容")
 	wantLacks(t, out, "誤放正文。", "手寫在後的正文。", "手寫在最後的正文。")
 }
 

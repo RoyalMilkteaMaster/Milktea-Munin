@@ -132,3 +132,25 @@ func TestNewEntryIsAppendedAfterUnterminatedText(t *testing.T) {
 		t.Errorf("同一識別重複新增應被拒絕，實際 %v", err)
 	}
 }
+
+// 三種寫法各自足以認出條目註解。其中一種寫壞時，由另外兩種擋下，因此分開測試。
+func TestEntryCommentIsRecognizedByEachPart(t *testing.T) {
+	broken := func(text string) bool { return memory.ParseDocument([]byte("前言\n" + text + "\n")).Broken() }
+	for _, text := range []string{
+		"<!-- munin {}", "<!--munin{", "<!-\tMunin\u3000:\n{", "＜！－－　ＭＵＮＩＮ｛", "<!-- mu\u200bnin\u00a0{", "<!--\u3164munin\u115f{", "<!-- mun\u034fin {",
+		`munin {"id":`, `-- munin　“kind” ：`, `munin "Sources" :`,
+		`"scope":["project:x"]`, `'scope' : ['global', 'account:x']`, `"scop":["domain:x"]`, `＂範圍＂：［＂ai:x＂］`,
+	} {
+		if !broken(text) {
+			t.Errorf("沒有認出 %q", text)
+		}
+	}
+	for _, text := range []string{
+		"<!-- munin 請勿刪除 -->", "<!-- munin:begin -->", "<!-- munin:end --> {}", "munin {", `munin "說明"：`, `"scope":["global"]`, `"scope" 以 project:x 表示`,
+		`&lt;!-- munin {&quot;id&quot;:`, "[munin](https://example.invalid/{id})",
+	} {
+		if broken(text) {
+			t.Errorf("誤認 %q", text)
+		}
+	}
+}

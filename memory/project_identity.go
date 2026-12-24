@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"path"
@@ -90,9 +91,10 @@ func identifyProject(runtimeRoot, dir string) (*Project, error) {
 	if err != nil {
 		return nil, err
 	}
+	settings := strictSettings(config)
 	overviews, broken, err := loadOverviews(dataRoot)
 	if err != nil {
-		return nil, err
+		return nil, settings.unreadableOverview(dataRoot, err)
 	}
 	if dir, err = filepath.Abs(dir); err != nil {
 		return nil, err
@@ -125,7 +127,7 @@ func identifyProject(runtimeRoot, dir string) (*Project, error) {
 	var matches []string
 	for _, o := range overviews {
 		if o.afterPEM {
-			p.Candidates = append(p.Candidates, "檔案內有 PEM 的起始標記，不能排除標記之後是同一專案。"+maskedAdvice+"："+o.Path)
+			p.Candidates = append(p.Candidates, "檔案內有 PEM 的起始標記，不能排除標記之後是同一專案。"+maskedAdvice+"："+settings.file(dataRoot, o.Path))
 			continue
 		}
 		id := projectOf(o.Entry)
@@ -163,7 +165,7 @@ func identifyProject(runtimeRoot, dir string) (*Project, error) {
 		return p, nil
 	}
 	for _, path := range broken {
-		p.Candidates = append(p.Candidates, "概覽無法讀取或註解無法解析，不能排除是同一專案："+path)
+		p.Candidates = append(p.Candidates, "概覽無法讀取或註解無法解析，不能排除是同一專案："+settings.file(dataRoot, path))
 	}
 	return p, nil
 }
@@ -189,7 +191,7 @@ func FindProject(runtimeRoot, id string) (*Project, error) {
 	}
 	overviews, _, err := loadOverviews(dataRoot)
 	if err != nil {
-		return nil, err
+		return nil, strictSettings(config).unreadableOverview(dataRoot, err)
 	}
 	o := overviewOf(overviews, id)
 	if o == nil {
@@ -453,7 +455,7 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 		}
 		data, err := os.ReadFile(full(file.name))
 		if err != nil {
-			return nil, nil, unreadableOverview(err)
+			return nil, nil, &unreadableFile{file.name, err}
 		}
 		doc, err := parseText(file.name, data)
 		if err != nil || doc.Broken() {
@@ -491,9 +493,18 @@ func (f markdown) otherProject(id string) bool {
 	return named(f.real) != "" && named(f.real) != id && !slices.ContainsFunc(f.names(), func(a markdown) bool { return named(a.name) == id })
 }
 
-// unreadableOverview 說明因讀取失敗而停止的原因與下一步。
-func unreadableOverview(err error) error {
-	return fmt.Errorf("無法確認這個專案是否已有概覽，未變更任何資料。請使用者檢查下列檔案或目錄的讀取權限，修正後再執行：%w", err)
+// unreadableOverview 說明因讀取失敗而停止的原因與下一步，位置依授權設定決定能說到哪一層。其他錯誤不變。
+func (s AccessSettings) unreadableOverview(dataRoot string, err error) error {
+	var file *unreadableFile
+	if !errors.As(err, &file) {
+		return err
+	}
+	cause := file.err
+	if failed := (*fs.PathError)(nil); errors.As(cause, &failed) {
+		cause = failed.Err // 原本的訊息含完整路徑
+	}
+	return fmt.Errorf("無法確認這個專案是否已有概覽，未變更任何資料。請使用者檢查下列檔案或目錄的讀取權限，修正後再執行：%s：%w",
+		s.file(dataRoot, filepath.Join(dataRoot, filepath.FromSlash(file.name))), cause)
 }
 
 func overviewOf(overviews []Overview, id string) *Overview {
