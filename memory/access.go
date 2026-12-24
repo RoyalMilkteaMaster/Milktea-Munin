@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -49,8 +50,9 @@ const EphemeralEnv = "MUNIN_EPHEMERAL"
 
 // Context 描述一個對話的存取情境，也用來描述匯入內容原本來自哪個對話。
 type Context struct {
-	AI, Account, Project, Environment string
+	AI, Account, Environment string
 
+	Project      string // 呼叫端宣告的專案，由 Dir 辨識得出時不採用，見 Access.projectOf
 	Conversation string // 平台提供的對話識別
 	Dir          string // 對話的工作目錄或工作樹，須為本機絕對路徑
 	Ephemeral    string // 隨拋標識的原值，見 EphemeralEnv。空字串表示未提供
@@ -62,6 +64,22 @@ type Context struct {
 
 func (c Context) unconnected() bool {
 	return c.Account == Unconnected || slices.ContainsFunc(c.Via, Context.unconnected)
+}
+
+// outside 用於省略專案時由工作目錄辨識的命令：確定不在任何已登記的專案時視為 None，不套用最嚴的限制。
+func (c Context) outside() Context {
+	if c.Project == "" && c.Dir != "" {
+		c.Project = None
+	}
+	return c
+}
+
+// viewer 是判斷內容是否適用時的情境。自稱的平台不在偵測到的平台中時，仍以偵測到的為準，否則會帶出其他平台限定的內容。
+func (c Context) viewer() Context {
+	if len(c.Via) > 0 && !slices.ContainsFunc(c.Via, func(v Context) bool { return v.AI == c.AI && v.Account == c.Account }) {
+		c.AI, c.Account = c.Via[0].AI, c.Via[0].Account
+	}
+	return c
 }
 
 // Operation 是要對記憶進行的動作。
@@ -98,6 +116,7 @@ type Access struct {
 	settings    AccessSettings
 	runtimeRoot string
 	dataRoot    string
+	config      map[string]json.RawMessage // 授權、記憶庫位置與專案的對照都取自這一份
 }
 
 // OpenAccess 依目前設定核對存取情境。
@@ -119,7 +138,9 @@ func openAccess(runtimeRoot string, config map[string]json.RawMessage, c Context
 	if err := decodeKey(config, keyDataRoot, &dataRoot); err != nil {
 		return nil, err
 	}
-	a := &Access{context: c, settings: settings, runtimeRoot: runtimeRoot, dataRoot: dataRoot}
+	a := &Access{settings: settings, runtimeRoot: runtimeRoot, dataRoot: dataRoot, config: config}
+	c.Project = a.projectOf(c)
+	a.context = c
 	a.Level = a.contextLevel(c, settings.Ephemeral)
 	ephemeral, known, unidentified := a.isEphemeral(c), false, false
 	// 啟動者的對話也要記錄，否則改填識別後，實際對話遺失標識就會恢復授權。
@@ -149,6 +170,23 @@ func openAccess(runtimeRoot string, config map[string]json.RawMessage, c Context
 		}
 	}
 	return a, nil
+}
+
+// projectOf 決定對話所屬的專案。工作目錄屬於已登記的專案時以它為準，否則宣告其他專案或 none 就能避開限制。
+// 歸屬不明或無法辨識時為空字串，套用最嚴的限制，不以宣告代替使用者的決定。
+// 確定不屬於任何已登記的專案，或沒有記憶庫、沒有工作目錄而無從辨識時，宣告才生效。
+func (a *Access) projectOf(c Context) string {
+	if a.dataRoot == "" || c.Dir == "" {
+		return c.Project
+	}
+	if info, err := os.Stat(a.dataRoot); err != nil || !info.IsDir() || !filepath.IsAbs(a.dataRoot) {
+		return ""
+	}
+	p, err := identifyIn(a.config, a.dataRoot, c.Dir)
+	if err != nil || p.ID == "" && len(p.Candidates) > 0 {
+		return ""
+	}
+	return cmp.Or(p.ID, c.Project)
 }
 
 type dimension struct{ kind, name, id string }

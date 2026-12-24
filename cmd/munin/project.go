@@ -25,6 +25,7 @@ func runProjectShow(args []string, stdout, stderr io.Writer) int {
 	flags.SetOutput(stderr)
 	dir := flags.String("dir", ".", "專案或工作樹內的任一目錄")
 	id := flags.String("project", "", "改以專案識別查詢")
+	context := contextFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		return exitUsage
 	}
@@ -36,12 +37,7 @@ func runProjectShow(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return projectFailure(err, nil, stdout, stderr)
 	}
-	var p *memory.Project
-	if *id != "" {
-		p, err = memory.FindProject(runtimeRoot, *id)
-	} else {
-		p, err = memory.IdentifyProject(runtimeRoot, *dir)
-	}
+	p, err := memory.ShowProject(runtimeRoot, *context, *dir, *id)
 	switch {
 	case err != nil:
 		return projectFailure(err, nil, stdout, stderr)
@@ -72,6 +68,7 @@ func runProjectUpdate(args []string, stdout, stderr io.Writer) int {
 		u.Documents = append(u.Documents, path)
 		return nil
 	})
+	context := contextFlags(flags)
 	if err := flags.Parse(args); err != nil {
 		return exitUsage
 	}
@@ -79,17 +76,23 @@ func runProjectUpdate(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "用法：munin project-update [--dir <路徑>] [--project <專案識別> | --new] [--seen <版本>] [欄位]")
 		return exitUsage
 	}
+	u.Context = *context
 	var err error
 	if _, u.RuntimeRoot, err = localRoots(); err != nil {
 		return projectFailure(err, nil, stdout, stderr)
 	}
 	p, changed, err := memory.UpdateProject(u)
+	var restricted *memory.Restricted
+	if errors.As(err, &restricted) {
+		return writeFailure(err, stdout, stderr)
+	}
 	if err != nil {
 		return projectFailure(err, p, stdout, stderr)
 	}
 	if changed {
 		fmt.Fprintln(stdout, "已保存於本機，未執行同步")
-		printSavedNotice(stdout, u.RuntimeRoot, memory.Context{Project: p.ID, Ephemeral: os.Getenv(memory.EphemeralEnv)}, false, true)
+		context.Project = p.ID
+		printSavedNotice(stdout, u.RuntimeRoot, *context, false, true)
 	} else {
 		fmt.Fprintln(stdout, "無變化，未寫入概覽或每日摘要")
 	}

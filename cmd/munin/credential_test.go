@@ -763,7 +763,9 @@ func TestEveryPathInputIsFullyChecked(t *testing.T) {
 			munin(t, exitOK, "memory-access", "--ephemeral-dir", "benign", "--ephemeral-dir", "my-token/new", "--ephemeral-dir", "my-token/..", "--ephemeral-dir", "later/new")
 			wantContains(t, munin(t, exitOK, "memory-access", "--list"), filepath.Join(work, "benign"), filepath.Join(work, "my-token", "new"))
 			write(t, filepath.Join(work, "plain", "a.md"), "文件\n")
-			wantContains(t, munin(t, exitOK, "project-update", "--doc", "benign/a.md"), filepath.Join("benign", "a.md"))
+			munin(t, exitFailed, "project-update", "--doc", "benign/a.md") // 目前的目錄已是隨拋工作目錄，只能讀取
+			t.Chdir(t.TempDir())
+			wantContains(t, munin(t, exitOK, "project-update", "--dir", work, "--doc", "benign/a.md"), filepath.Join("benign", "a.md"))
 		})
 	}
 

@@ -96,6 +96,7 @@ func init() {
 type settingsCenter struct {
 	home, runtimeRoot string
 	context           memory.Context
+	reading           *memory.Access // 讀取偏好時共用，每次取得都會辨識專案。變更時另外重新取得
 	layer             memory.PreferenceLayer
 	stdout, stderr    io.Writer
 }
@@ -345,12 +346,13 @@ func (s *settingsCenter) verify(key, value string) error {
 	return nil
 }
 
-func (s *settingsCenter) preference(p preferenceSetting) (string, memory.PreferenceLayer, error) {
-	access, err := memory.OpenAccess(s.runtimeRoot, s.context)
-	if err != nil {
-		return "", "", err
+func (s *settingsCenter) preference(p preferenceSetting) (value string, layer memory.PreferenceLayer, err error) {
+	if s.reading == nil {
+		if s.reading, err = memory.OpenAccess(s.runtimeRoot, s.context); err != nil {
+			return "", "", err
+		}
 	}
-	return access.Preference(p.key, p.choices[0].value)
+	return s.reading.Preference(p.key, p.choices[0].value)
 }
 
 func (s *settingsCenter) changePreference(p preferenceSetting, value string) error {

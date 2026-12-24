@@ -8,7 +8,7 @@
 | `munin memory-check [操作關鍵詞…]` | 不易復原的操作前 | 適用紅燈與橘燈，以及符合關鍵詞的共同規則。符合關鍵詞者優先 | 500 |
 | `munin memory-search <關鍵詞…>` | 資訊不足時 | 符合關鍵詞的規則、決策、教訓、交接與偏好，黃燈由此取得 | 500 |
 
-存取情境參數見 [access-scope.md](access-scope.md)。省略 `--project` 時由工作目錄辨識。何時該執行、何時不該執行的規則在 `templates/memory-guidance.md`，程式以 `templates.MemoryGuidance` 取得，由平台接入放進全域指引。
+存取情境參數見 [access-scope.md](access-scope.md)。專案由工作目錄辨識，不屬於任何已登記的專案時才採用 `--project`。何時該執行、何時不該執行的規則在 `templates/memory-guidance.md`，程式以 `templates.MemoryGuidance` 取得，由平台接入放進全域指引。
 
 ## 額度
 

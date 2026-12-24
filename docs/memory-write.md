@@ -9,7 +9,7 @@ munin memory-pending                      列出待確認內容與採用、捨�
 munin memory-policy --strategy manual     調整寫入策略，--density 調整保存密度
 ```
 
-程式呼叫 `memory.Remember`、`memory.Pending`、`memory.Decide` 與 `Access.WritePolicy`。對話的 `--ai`、`--account`、`--project` 等存取情境與其他命令相同。
+程式呼叫 `memory.Remember`、`memory.Pending`、`memory.Decide` 與 `Access.WritePolicy`。對話的 `--ai`、`--account`、`--project` 等存取情境與其他命令相同，專案由工作目錄辨識。
 
 ## 依據、策略與密度
 
@@ -142,7 +142,7 @@ munin memory-policy --strategy manual     調整寫入策略，--density 調整�
 
 所有記憶檔案的改寫都經過共用寫入處（`memory/entry.go` 的 `prepareEdits` 與 `writeFiles`），概覽在那裡由 `guardOverviews` 檢查，新增的命令不需另外處理。只有剛產生專案識別的新概覽不檢查，因為記憶庫不可能已有另一份。
 
-`project-update` 另在決定歸屬、更換識別與比對版本之前檢查（`checkMasks`），`memory-pending` 在列出與決定候選時檢查（`lockedOverview`），以便提早說明原因，並處理共用寫入處看不到的情況，例如由 Git 紀錄推定歸屬，或內容沒有改變。共用寫入處不知道這次對話的授權，因此不列出其他檔案的位置。
+`project-show` 與 `project-update` 先核對對話，再核對目標專案，見[專案命令](access-scope.md#專案命令)。未授權時在這裡就停止，不會執行任何標記檢查。`project-update` 通過後，另在決定歸屬、更換識別與比對版本之前檢查標記（`checkMasks`），`memory-pending` 在列出與決定候選時檢查（`lockedOverview`），以便提早說明原因，並處理共用寫入處看不到的情況，例如由 Git 紀錄推定歸屬，或內容沒有改變。共用寫入處不知道這次對話的授權，因此不列出其他檔案的位置。`checkMasks` 與 `lockedOverview` 知道授權，找到的檔案含有這次對話不可讀的內容時，同樣不列出位置。
 
 三處使用同一份範圍（`maskedOverview`）：
 

@@ -183,6 +183,13 @@ func TestUnknownContextIsStatedNotGuessed(t *testing.T) {
 	out = munin(t, exitOK, "memory-read", "--budget", "1000")
 	wantContains(t, out, "無法辨識目前專案", "先向使用者說明", "使用繁體中文回覆。")
 	wantLacks(t, out, "先在副本驗證。", "乙禁止事項。", "單機", "雲端")
+	// 歸屬不明須由使用者決定，宣告不能代替。確定不在任何專案時宣告才生效。
+	for _, project := range []string{"none", f.idA} {
+		if got := munin(t, exitOK, "memory-read", "--budget", "1000", "--project", project); got != out {
+			t.Errorf("宣告 %s 改變了歸屬不明時的結果：\n%s", project, got)
+		}
+	}
+	t.Chdir(t.TempDir())
 	wantLacks(t, munin(t, exitOK, "memory-read", "--project", "none"), "先在副本驗證。", "先向使用者說明")
 	wantContains(t, munin(t, exitOK, "memory-read", "--project", f.idA), "先在副本驗證。")
 }

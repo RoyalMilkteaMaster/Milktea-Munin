@@ -453,7 +453,10 @@ func TestProjectUpdateStopsWhenSyncedAndLocalOverviewsCoexist(t *testing.T) {
 			} else {
 				write(t, at(c.other), string(data))
 			}
-			wantContains(t, munin(t, exitOK, "memory-search", "--deep", "--budget", "2000", "--project", id, "丁"), "本機限定")
+			t.Chdir(gone) // 專案由工作目錄決定，在甲宣告丁不會讀到丁的內容
+			wantContains(t, munin(t, exitOK, "memory-search", "--deep", "--budget", "2000", "丁"), "本機限定")
+			t.Chdir(f.a)
+			wantLacks(t, munin(t, exitOK, "memory-search", "--deep", "--budget", "2000", "--project", id, "丁"), "本機限定")
 
 			version := seen(t, gone)
 			before := snapshot(t, f.home)

@@ -27,7 +27,7 @@ const (
 	Lookup                        // 資訊不足時依關鍵詞補讀
 )
 
-// ReadRequest 描述一次讀取。Context.Project 留空時由 Context.Dir 辨識。
+// ReadRequest 描述一次讀取。專案由 Context.Dir 辨識，辨識不出時才採用 Context.Project。
 type ReadRequest struct {
 	RuntimeRoot string
 	Context     Context
@@ -81,13 +81,12 @@ func ReadMemory(r ReadRequest) (*ReadResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	if r.Context.Project = foldTag(r.Context.Project); r.Context.Project == "" {
-		r.Context.Project = identify(r.RuntimeRoot, r.Context.Dir)
-	}
-	access, err := OpenAccess(r.RuntimeRoot, r.Context)
+	r.Context.Project = foldTag(r.Context.Project)
+	access, err := OpenAccess(r.RuntimeRoot, r.Context.outside())
 	if err != nil {
 		return nil, err
 	}
+	r.Context = access.context.viewer()
 	if err := access.Check(Read, Resource{}); err != nil {
 		return nil, err
 	}
@@ -106,18 +105,6 @@ func ReadMemory(r ReadRequest) (*ReadResult, error) {
 	found := result.collect(r, access, terms)
 	result.choose(found, r, terms, budget)
 	return result, nil
-}
-
-// identify 回傳目錄所屬的專案，歸屬不明時為空字串，確定不屬於任何已登記專案時為 None。
-func identify(runtimeRoot, dir string) string {
-	if dir == "" {
-		return ""
-	}
-	p, err := identifyProject(runtimeRoot, dir)
-	if err != nil || p.ID == "" && len(p.Candidates) > 0 {
-		return ""
-	}
-	return cmp.Or(p.ID, None)
 }
 
 // collect 讀取全部 Markdown，只留下已授權、適用且符合這次讀取時機的內容。

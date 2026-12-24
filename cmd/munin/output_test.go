@@ -134,7 +134,14 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 				check(result, exitOK, "未提供", append([]string{name}, more...)...)
 				check(where, exitOK, "檔名疑似含憑證，未顯示", append([]string{name}, more...)...)
 				check(id, exitOK, "有內容含明確的憑證", append([]string{name}, more...)...)
+				check(result, exitOK, "本專案："+f.idA, append([]string{name, "--project", secret}, more...)...)
+				// 不在任何專案目錄時才採用宣告的識別，因此在沒有概覽的另一個家目錄檢查。
+				useHome(t, t.TempDir())
+				memoryInit(t, exitOK)
+				t.Chdir(t.TempDir())
 				check(result, exitOK, "本專案："+hidden, append([]string{name, "--project", secret}, more...)...)
+				useHome(t, home)
+				t.Chdir(f.a)
 				check(flags, exitUsage, badWants, name, bad)
 				check(flags, exitUsage, "未顯示", name, "--budget", secret)
 			}
