@@ -25,13 +25,22 @@ func CurrentSyncState(ctx context.Context, runtimeRoot string) (SyncState, error
 	return trackCopies(ctx, dataRoot, state), nil
 }
 
-// CopiesID 辨識目前等待說明的項目，項目不同或說明過後再次出現時都會改變。只含次數與雜湊。
+// CopiesID 辨識目前等待說明的項目，供通知記下告知過哪些。只含雜湊。
 func (state SyncState) CopiesID() string {
-	return fmt.Sprintf("%d-%s", state.Round, digest(strings.Join(slices.Sorted(slices.Values(state.Pending)), "\n"))[:16])
+	var items []string
+	for _, item := range state.Pending {
+		items = append(items, strings.TrimPrefix(item, "-"))
+	}
+	slices.Sort(items)
+	return digest(strings.Join(items, "\n"))[:16]
 }
 
 // trackCopies 找出目前屬於本機限定、但歷史或待套用版本中仍有的內容，把還沒說明的加入 Copies。
 // 依目前的狀態判斷，不依賴哪個步驟造成，因此延後套用、切換同步內容或只讀取都不會遺漏。無法讀取時維持原有紀錄，由同步本身回報。
+//
+// Pending 的每一項是「內容的雜湊@出現時的 Checks」。讀取與同步每次核對後 Checks 加一，因此移回後經過核對再移入就是新的項目，
+// 即使先前只由 notices 看過、沒有存檔。相同的存檔一定得到相同的結果，notices 與之後的存檔因此一致。
+// 說明前就移回的項目，以及同步中停止追蹤的檔案，開頭加上 -，仍須說明但不再對應目前的內容。
 func trackCopies(ctx context.Context, dataRoot string, state SyncState) SyncState {
 	p := newSyncPolicy(nil)
 	if !HasRepository(dataRoot) || p.readPrivate(dataRoot) != nil {
@@ -68,15 +77,21 @@ func trackCopies(ctx context.Context, dataRoot string, state SyncState) SyncStat
 		}
 	}
 	state.Scanned = mark
-	// 移回後再次改為限定時重新說明。還沒說明的仍計入 Copies，只是不再辨識是哪一項。
 	gone := func(item string) bool { _, ok := found[item]; return !ok }
-	state.Pending = slices.DeleteFunc(slices.Clone(state.Pending), gone)
-	state.Told = slices.DeleteFunc(slices.Clone(state.Told), gone)
+	state.Told = slices.DeleteFunc(slices.Clone(state.Told), gone) // 移回後再次改為限定時重新說明
+	state.Pending = slices.Clone(state.Pending)
+	waiting := map[string]bool{}
+	for i, item := range state.Pending {
+		name, _, _ := strings.Cut(item, "@")
+		if waiting[name] = true; !strings.HasPrefix(item, "-") && gone(name) {
+			state.Pending[i] = "-" + item
+		}
+	}
 	for _, item := range slices.Sorted(maps.Keys(found)) {
 		switch {
-		case slices.Contains(state.Told, item), slices.Contains(state.Pending, item):
+		case slices.Contains(state.Told, item), waiting[item]:
 		case found[item]:
-			state.Pending = append(state.Pending, item)
+			state.Pending = append(state.Pending, fmt.Sprintf("%s@%d", item, state.Checks))
 			state.Copies++
 		default:
 			state.Told = append(state.Told, item)

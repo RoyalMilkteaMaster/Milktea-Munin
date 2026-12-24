@@ -12,7 +12,6 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -99,10 +98,10 @@ type SyncState struct {
 	Held      int       `json:"held,omitempty"`     // 沒有同步的檔案數，包含沒有套用的
 	Behind    bool      `json:"behind,omitempty"`   // 遠端有尚未合併的內容
 	Copies    int       `json:"copies,omitempty"`   // 已停止同步、但其他位置仍可能有副本的項目，使用者要求同步時說明後歸零
-	Pending   []string  `json:"pending,omitempty"`  // Copies 中已改為本機限定的項目，只留雜湊，見 trackCopies
+	Pending   []string  `json:"pending,omitempty"`  // Copies 的各個項目，見 trackCopies
 	Told      []string  `json:"told,omitempty"`     // 已說明過的項目
 	Scanned   string    `json:"scanned,omitempty"`  // 上次核對時的內容，相同時不必重做
-	Round     int       `json:"round,omitempty"`    // 已說明過幾次，供通知辨識之後的項目
+	Checks    int       `json:"checks,omitempty"`   // 核對並保存過幾次，見 trackCopies
 }
 
 const (
@@ -133,6 +132,7 @@ type syncRun struct {
 	copies   int
 	withheld map[string]*heldReason // 沒有寫進這台電腦的變更
 	unsent   bool                   // 本機有遠端沒有的提交
+	local    bool                   // 已設為純本機
 	retried  bool                   // 剛才無法連線，這次沒有再試
 }
 
@@ -143,7 +143,7 @@ const remoteMeaning = "接入同一遠端的設備會取得全部已同步內容
 func SyncLibrary(ctx context.Context, r SyncRequest) (*SyncResult, error) {
 	s := &syncRun{SyncRequest: r, result: &SyncResult{Remote: RemoteNone}}
 	skipped, err := s.prepare(ctx)
-	if err == nil && skipped != "" {
+	if err == nil && (skipped != "" || s.result.Question != "") {
 		err = s.updateCopies(ctx)
 	}
 	if err != nil || skipped != "" {
@@ -194,8 +194,12 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (*SyncResult, error) {
 	if told := s.tell(state); r.Event == SyncManual && err == nil { // 只有使用者要求的同步確定有人看到結果
 		state = told
 	} else {
+		for n := range s.copies {
+			state.Pending = append(state.Pending, fmt.Sprintf("-%d@%d", n, state.Checks))
+		}
 		state.Copies += s.copies
 	}
+	state.Checks++
 	return s.result, errors.Join(err, s.saveState(state, err))
 }
 
@@ -203,8 +207,8 @@ const remainingCopies = "舊提交、遠端歷史與其他設備仍可能保有�
 
 // updateCopies 在不使用 Git 時仍核對並保存副本的紀錄。先前送出的副本還在，移回共用也要記下，再次移入時才會重新說明。
 func (s *syncRun) updateCopies(ctx context.Context) error {
-	if !HasRepository(s.dataRoot) {
-		return nil
+	if _, err := os.Stat(filepath.Join(s.RuntimeRoot, syncStateFile)); err != nil && !HasRepository(s.dataRoot) {
+		return nil // 從未同步
 	}
 	unlock, err := TryLock(filepath.Join(s.RuntimeRoot, "sync.lock"))
 	if errors.Is(err, ErrLocked) {
@@ -212,17 +216,19 @@ func (s *syncRun) updateCopies(ctx context.Context) error {
 	}
 	if err == nil {
 		defer unlock()
-		var state SyncState
-		if state, err = ReadSyncState(s.RuntimeRoot); err != nil {
+		state, readErr := ReadSyncState(s.RuntimeRoot)
+		if readErr != nil {
 			state = SyncState{} // 可重建
 		}
-		next := trackCopies(ctx, s.dataRoot, state)
+		if s.local { // 不再同步，先前的失敗不需繼續提醒
+			state = SyncState{Copies: state.Copies, Pending: state.Pending, Told: state.Told, Scanned: state.Scanned, Checks: state.Checks}
+		}
+		state = trackCopies(ctx, s.dataRoot, state)
 		if s.Event == SyncManual {
-			next = s.tell(next)
+			state = s.tell(state)
 		}
-		if err = nil; !reflect.DeepEqual(next, state) {
-			err = next.save(s.RuntimeRoot)
-		}
+		state.Checks++
+		err = state.save(s.RuntimeRoot)
 	}
 	if s.Event != SyncManual {
 		return nil // 讀取或保存記憶時沒有要求同步，下次再記錄
@@ -232,16 +238,19 @@ func (s *syncRun) updateCopies(ctx context.Context) error {
 
 // tell 說明仍有副本的項目，回傳已說明的狀態。
 func (s *syncRun) tell(state SyncState) SyncState {
-	if n := len(state.Pending); n > 0 {
+	var current []string // 仍屬於本機限定的
+	for _, item := range state.Pending {
+		if name, _, _ := strings.Cut(item, "@"); !strings.HasPrefix(item, "-") {
+			current = append(current, name)
+		}
+	}
+	if n := len(current); n > 0 {
 		s.note(fmt.Sprintf("%d 項已改為本機限定，之後不再同步。%s", n, remainingCopies))
 	}
-	if n := state.Copies - len(state.Pending); n > 0 && s.Event == SyncManual {
+	if n := state.Copies - len(current); n > 0 && s.Event == SyncManual {
 		s.note(fmt.Sprintf("%d 項先前的內容已停止同步。%s", n, remainingCopies))
 	}
-	if state.Copies > 0 {
-		state.Round++
-	}
-	state.Told = slices.Concat(state.Told, state.Pending)
+	state.Told = slices.Concat(state.Told, current)
 	state.Copies, state.Pending = 0, nil
 	return state
 }
@@ -286,10 +295,7 @@ func (s *syncRun) prepare(ctx context.Context) (skipped string, err error) {
 	}
 	switch {
 	case chosen.storage == "local":
-		state, _ := ReadSyncState(s.RuntimeRoot)
-		if quiet := (SyncState{Copies: state.Copies, Pending: state.Pending, Told: state.Told, Scanned: state.Scanned, Round: state.Round}); !reflect.DeepEqual(state, quiet) { // 不再同步，先前的失敗不需繼續提醒
-			return "已設為純本機，不使用 Git", quiet.save(s.RuntimeRoot)
-		}
+		s.local = true
 		return "已設為純本機，不使用 Git", nil
 	case chosen.timing == "manual" && s.Event != SyncManual:
 		return "已設為只在使用者要求時同步", nil

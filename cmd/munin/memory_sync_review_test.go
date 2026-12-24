@@ -1114,3 +1114,90 @@ func TestNoticesDistinguishCopiesWithTheSameCount(t *testing.T) {
 	wantText(t, munin(t, exitOK, "notices"), "")
 	wantMissing(t, readFile(t, filepath.Join(b.home, ".munin", "notices.json")), "topics", "a.md", "b.md", "合成")
 }
+
+// 只由 notices 告知過的項目沒有存檔。移回並經過讀取或同步後再次移入，仍是新的一次。
+func TestNoticesRepeatAfterMovingBack(t *testing.T) {
+	const text = "# 甲\n合成內容\n"
+	for _, storage := range []string{"git", "local"} {
+		for _, between := range [][]string{{"memory-read", "--project", "none"}, {"memory-sync"}, {"memory-sync", "--event", "end"}} {
+			t.Run(storage+" "+strings.Join(between, " "), func(t *testing.T) {
+				_, b, _ := twoDevices(t, func(a device) { put(t, a, map[string]string{"topics/a.md": text}) })
+				b.use(t)
+				settings(t, exitOK, "--layer", "local", "--set", "sync_storage="+storage)
+				for range 3 {
+					put(t, b, map[string]string{"private/topics/a.md": text})
+					remove(t, b, "topics/a.md")
+					wantContains(t, munin(t, exitOK, "notices"), "隱私：1 項內容已停止同步")
+					wantText(t, munin(t, exitOK, "notices"), "")
+					put(t, b, map[string]string{"topics/a.md": text})
+					remove(t, b, "private/topics/a.md")
+					munin(t, exitOK, between...)
+				}
+				put(t, b, map[string]string{"private/topics/a.md": text})
+				remove(t, b, "topics/a.md")
+				munin(t, exitOK, "notices")
+				munin(t, exitOK, "memory-read") // 存檔不改變項目的身分，不重複通知
+				wantText(t, munin(t, exitOK, "notices"), "")
+			})
+		}
+	}
+}
+
+// 改為純本機時只在取得 sync.lock 後整理狀態，不清掉進行中的同步所需的紀錄。
+func TestSwitchingToLocalWaitsForARunningSync(t *testing.T) {
+	_, b, _ := twoDevices(t, nil)
+	b.use(t)
+	settings(t, exitOK, "--layer", "local", "--set", "sync_storage=local")
+	name := filepath.Join(b.home, ".munin", "sync.json")
+	before := readFile(t, name)
+	unlock, err := memory.TryLock(filepath.Join(b.home, ".munin", "sync.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	syncNow(t, exitOK)
+	unlock()
+	wantText(t, readFile(t, name), before)
+	syncNow(t, exitOK)
+	wantMissing(t, readFile(t, name), "success", "fetched")
+}
+
+// 還沒說明就移回時，項目沒有增加，不重複通知，但仍等使用者要求的同步說明。
+func TestMovingBackDoesNotRepeatTheNotice(t *testing.T) {
+	const text = "# 甲\n合成內容\n"
+	_, b, _ := twoDevices(t, func(a device) { put(t, a, map[string]string{"topics/a.md": text}) })
+	b.use(t)
+	put(t, b, map[string]string{"private/topics/a.md": text})
+	remove(t, b, "topics/a.md")
+	munin(t, exitOK, "memory-read")
+	wantContains(t, munin(t, exitOK, "notices"), "隱私：1 項內容已停止同步")
+	put(t, b, map[string]string{"topics/a.md": text})
+	remove(t, b, "private/topics/a.md")
+	munin(t, exitOK, "memory-read")
+	wantText(t, munin(t, exitOK, "notices"), "")
+	wantContains(t, syncNow(t, exitOK), "仍可能保有副本")
+}
+
+// 同步中停止追蹤的檔案沒有對應的 private/ 內容，說明過後再次發生時同樣重新通知。
+func TestNoticesRepeatForEachStoppedFile(t *testing.T) {
+	_, b, _ := twoDevices(t, nil)
+	b.use(t)
+	for _, name := range []string{"private/one.md", "private/two.md"} {
+		put(t, b, map[string]string{name: "# " + name + "\n"})
+		gitIn(t, b.library, "add", "-f", name)
+		gitIn(t, b.library, "commit", "-qm", "誤加")
+		munin(t, exitNeedsConfirm, "memory-sync", "--event", "schedule")
+		wantContains(t, munin(t, exitOK, "notices"), "內容已停止同步")
+		runMunin("memory-sync")
+	}
+}
+
+// 由另一個執行環境負責 Git 時，使用者要求的同步會先詢問，仍有副本的提醒同時說明。
+func TestCopiesAreDisclosedWithAQuestion(t *testing.T) {
+	const text = "# 甲\n合成內容\n"
+	_, b, _ := twoDevices(t, func(a device) { put(t, a, map[string]string{"topics/a.md": text}) })
+	b.use(t)
+	put(t, b, map[string]string{".git/munin-executor": "d-0000000000000000\n", "private/topics/a.md": text})
+	remove(t, b, "topics/a.md")
+	wantContains(t, syncNow(t, exitNeedsConfirm), "--take-over", "1 項已改為本機限定")
+	wantText(t, munin(t, exitOK, "notices"), "")
+}

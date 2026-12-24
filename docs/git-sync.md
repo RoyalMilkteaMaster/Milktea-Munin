@@ -72,7 +72,18 @@
 
 ## 改為本機限定
 
-把整筆條目移到 `private/` 下的同一路徑，再執行 `munin memory-sync`。之後不再同步，並會說明舊提交、遠端歷史與其他設備仍可能保有副本。提醒依目前的狀態判斷：只要本機歷史、已取得的遠端歷史或待套用的版本中，仍有現在屬於 `private/` 的條目、段落或檔案，就會提醒，與由哪個步驟造成無關。`munin notices` 與 `munin settings` 在移入後就會列出，直到使用者執行 `munin memory-sync`。同一項只說明一次，移回共用後再次移入時重新說明，移回期間須執行過 `munin memory-read` 或同步。`sync_storage=local` 時也一樣。通知依項目辨識，數量相同但項目不同時會再告知。`sync.json` 與 `notices.json` 只記錄數量、次數與雜湊，不含路徑與內容。Munin 不改寫已送出的歷史。
+把整筆條目移到 `private/` 下的同一路徑，再執行 `munin memory-sync`。之後不再同步，並會說明舊提交、遠端歷史與其他設備仍可能保有副本。提醒依目前的狀態判斷：只要本機歷史、已取得的遠端歷史或待套用的版本中，仍有現在屬於 `private/` 的條目、段落或檔案，就會提醒，與由哪個步驟造成無關。`munin notices` 與 `munin settings` 在移入後就會列出，直到使用者執行 `munin memory-sync`。Munin 不改寫已送出的歷史。
+
+| 紀錄 | 意義 | 何時寫入 | 何時失效 |
+|---|---|---|---|
+| `notices.json` 的 `copies:<雜湊>` | 已通知：`munin notices` 列出過這一組項目 | `munin notices` | 項目增加或換成另一次移入時不再相符，會再通知 |
+| `sync.json` 的 `pending` | 還沒說明的項目，以內容的雜湊加上移入前的核對次數辨識 | 讀取與同步 | 使用者執行 `munin memory-sync` 說明後 |
+| `sync.json` 的 `told` | 已說明，不再提醒 | 使用者執行 `munin memory-sync` | 讀取或同步核對到項目已移回共用 |
+| `sync.json` 的 `checks` | 核對次數 | 每次讀取與同步 | 不失效 |
+
+- 移回共用並經過一次 `munin memory-read` 或同步後再次移入，算是新的一次，會重新通知與說明。不論先前只是通知過，還是已經說明過，`sync_storage=local` 時也一樣。
+- 移回期間沒有讀取或同步時，沿用原來的紀錄。
+- 這些紀錄只有數量、次數與雜湊，不含路徑與內容。
 
 ## 合併
 

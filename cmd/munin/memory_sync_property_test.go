@@ -24,12 +24,16 @@ import (
 )
 
 // eachSeed 以固定的種子執行，失敗時子測試的名稱就是重現方式。MUNIN_PROPERTY_SEEDS 可加大範圍。
-func eachSeed(t *testing.T, count int, check func(t *testing.T, r *rand.Rand)) {
+// found 是以前大範圍執行時找到問題的種子，每次都執行。產生器改變後它們不再對應原來的步驟，因此另有確定性的測試。
+func eachSeed(t *testing.T, count int, check func(t *testing.T, r *rand.Rand), found ...int) {
 	t.Helper()
 	if n, err := strconv.Atoi(os.Getenv("MUNIN_PROPERTY_SEEDS")); err == nil {
 		count = n
 	}
 	for seed := range count {
+		found = append(found, seed)
+	}
+	for _, seed := range found {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) { check(t, rand.New(rand.NewSource(int64(seed)))) })
 	}
 }
@@ -380,6 +384,7 @@ type syncWalk struct {
 	out, last      string
 	offlineAllowed bool
 	moves          bool          // 加入純本機模式與連續的移入、移回
+	dense          bool          // 只有移入、移回與會核對或通知的命令
 	queue          []func() bool // 需要連續發生才有意義的步驟
 }
 
@@ -467,6 +472,23 @@ func (w *syncWalk) step(t *testing.T) (command bool) {
 		next := w.queue[0]
 		w.queue = w.queue[1:]
 		return next()
+	}
+	if w.dense {
+		item = pick(w.r, "item3", "item4") // 一個手寫檔案、一筆條目
+		switch w.r.Intn(9) {
+		case 0, 1, 2, 3:
+			if w.private(item) {
+				return w.unhide(t, item)
+			}
+			return w.hide(t, item)
+		case 4, 5:
+			return b("notices") && false
+		case 6:
+			return b("memory-read", "--project", "none")
+		case 7:
+			return b(pick(w.r, []string{"memory-sync"}, []string{"memory-sync", "--event", "end"})...)
+		}
+		return b("settings", "--layer", "local", "--set", "sync_storage="+pick(w.r, "local", "git"), "--confirm") && false
 	}
 	if w.moves && w.r.Intn(5) == 0 { // 說明過一項之後，同一項移回再移入，或換成另一項
 		other := pick(w.r, items...)
@@ -572,71 +594,91 @@ func (w *syncWalk) step(t *testing.T) (command bool) {
 // 只要遠端歷史或待套用的版本仍有現在是本機限定的內容，就有提醒，直到使用者在自己要求的同步中看到。
 // 只核對使用者看得到的通知與磁碟上的狀態，不使用程式內部的判斷。
 func TestPropertyRemainingCopiesAreAlwaysDisclosed(t *testing.T) {
-	const reminder = "仍可能保有副本"
 	eachSeed(t, 10, func(t *testing.T, r *rand.Rand) {
 		w := newSyncWalk(t, r)
 		w.moves = true
-		handled, announced := map[string]bool{}, map[string]bool{} // 使用者要求的同步已說明、notices 已告知
-		var steps []string
-		// probe 以狀態檔的複本執行 notices，不影響之後的步驟。
-		probe := func(forget bool) string {
-			home := t.TempDir()
-			if err := os.CopyFS(filepath.Join(home, ".munin"), os.DirFS(filepath.Join(w.b.home, ".munin"))); err != nil {
-				t.Fatal(err)
-			}
-			if forget {
-				os.Remove(filepath.Join(home, ".munin", "notices.json"))
-			}
-			device{home, w.b.library}.use(t)
-			_, out := runMunin("notices")
-			return out
-		}
-		for range 26 {
-			command := w.step(t)
-			steps = append(steps, w.last)
-			fail := func(text, out string) {
-				t.Helper()
-				t.Fatalf("%s：\n%s\n%s", text, strings.Join(steps, "\n"), out)
-			}
-			told := strings.Contains(w.out, reminder)
-			old := gitText(w.remote, "log", "-p", "--format=", "--all") + gitText(w.b.library, "log", "-p", "-m", "--format=", "refs/munin/received")
-			waiting, fresh := false, false
-			for item := range walkFiles {
-				if !w.private(item) {
-					if command { // 移回後再次改為限定時，須重新說明
-						delete(handled, item)
-						delete(announced, item)
-					}
-					continue
-				}
-				if command && strings.HasPrefix(w.last, "乙 memory-sync") && !strings.Contains(w.last, "--event") && told {
-					handled[item] = true
-				}
-				if strings.Contains(old, item+"-v") && !handled[item] {
-					announced[item] = announced[item] || w.last == "乙 notices" && told
-					waiting, fresh = true, fresh || !announced[item]
-				}
-			}
-			if out := probe(true); waiting && !strings.Contains(out, reminder) {
-				fail("notices 沒有列出仍有副本的項目", out)
-			}
-			switch out := probe(false); {
-			case fresh && !strings.Contains(out, reminder):
-				fail("notices 把沒有告知過的項目當成已告知", out)
-			case w.last == "乙 notices" && strings.Contains(out, reminder):
-				fail("notices 重複告知同一件事", out)
-			}
-			var disk struct{ Copies int }
-			if data, err := os.ReadFile(filepath.Join(w.b.home, ".munin", "sync.json")); err != nil {
-				t.Fatal(err)
-			} else if err := json.Unmarshal(data, &disk); err != nil {
-				t.Fatal(err)
-			}
-			if command && waiting && disk.Copies == 0 {
-				fail("sync.json 沒有記錄仍有副本的項目", w.out)
-			}
-		}
+		w.checkCopies(t, 26)
+	}, 57200, 229023, 297574)
+}
+
+// 上面的步驟種類多，很少連續碰到同一項的移入與移回，因此另以少數步驟密集組合。
+func TestPropertyFrequentMovesAreAlwaysDisclosed(t *testing.T) {
+	eachSeed(t, 10, func(t *testing.T, r *rand.Rand) {
+		w := newSyncWalk(t, r)
+		w.dense = true
+		w.checkCopies(t, 30)
 	})
+}
+
+func (w *syncWalk) checkCopies(t *testing.T, count int) {
+	t.Helper()
+	const reminder = "仍可能保有副本"
+	handled, announced := map[string]bool{}, map[string]bool{} // 使用者要求的同步已說明、notices 已告知
+	recorded := map[string]bool{}                              // 最近一次讀取或同步時仍待說明。移回後還沒再次核對，notices 仍會列出
+	var steps []string
+	// probe 以狀態檔的複本執行 notices，不影響之後的步驟。
+	probe := func(forget bool) string {
+		home := t.TempDir()
+		if err := os.CopyFS(filepath.Join(home, ".munin"), os.DirFS(filepath.Join(w.b.home, ".munin"))); err != nil {
+			t.Fatal(err)
+		}
+		if forget {
+			os.Remove(filepath.Join(home, ".munin", "notices.json"))
+		}
+		device{home, w.b.library}.use(t)
+		_, out := runMunin("notices")
+		return out
+	}
+	for range count {
+		command := w.step(t)
+		steps = append(steps, w.last)
+		fail := func(text, out string) {
+			t.Helper()
+			t.Fatalf("%s：\n%s\n%s", text, strings.Join(steps, "\n"), out)
+		}
+		told := strings.Contains(w.out, reminder)
+		old := gitText(w.remote, "log", "-p", "--format=", "--all") + gitText(w.b.library, "log", "-p", "-m", "--format=", "refs/munin/received")
+		waiting, fresh := false, false
+		for item := range walkFiles {
+			announced[item] = announced[item] || recorded[item] && w.last == "乙 notices" && told
+			if !w.private(item) {
+				if command { // 移回後再次改為限定時，須重新說明
+					delete(handled, item)
+					delete(announced, item)
+					delete(recorded, item)
+				}
+				continue
+			}
+			if command && strings.HasPrefix(w.last, "乙 memory-sync") && !strings.Contains(w.last, "--event") && told {
+				handled[item] = true
+			}
+			if command {
+				recorded[item] = strings.Contains(old, item+"-v") && !handled[item]
+			}
+			if strings.Contains(old, item+"-v") && !handled[item] {
+				announced[item] = announced[item] || w.last == "乙 notices" && told
+				waiting, fresh = true, fresh || !announced[item]
+			}
+		}
+		if out := probe(true); waiting && !strings.Contains(out, reminder) {
+			fail("notices 沒有列出仍有副本的項目", out)
+		}
+		switch out := probe(false); {
+		case fresh && !strings.Contains(out, reminder):
+			fail("notices 把沒有告知過的項目當成已告知", out)
+		case w.last == "乙 notices" && strings.Contains(out, reminder):
+			fail("notices 重複告知同一件事", out)
+		}
+		var disk struct{ Copies int }
+		if data, err := os.ReadFile(filepath.Join(w.b.home, ".munin", "sync.json")); err != nil {
+			t.Fatal(err)
+		} else if err := json.Unmarshal(data, &disk); err != nil {
+			t.Fatal(err)
+		}
+		if command && waiting && disk.Copies == 0 {
+			fail("sync.json 沒有記錄仍有副本的項目", w.out)
+		}
+	}
 }
 
 // 每個時間只在對應的事真的發生時更新，發生時也一定更新。預期值由操作、連線與雙方的 Git 推導，不看實際的時間。
