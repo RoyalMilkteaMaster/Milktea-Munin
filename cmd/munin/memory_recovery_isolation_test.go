@@ -90,17 +90,6 @@ func past(t *testing.T, r recovery) bool {
 	return !now().Before(at.Add(30 * 24 * time.Hour))
 }
 
-// sectionOf 是 text 中識別為 id 的條目原文，包含之後的空行。
-func sectionOf(text, id string) string {
-	entries, _ := parseSections("", text)
-	for _, e := range entries {
-		if e.id == id {
-			return e.raw
-		}
-	}
-	return ""
-}
-
 // appended 是在 text 之後空一行加上 own。檔案使用 CRLF 時，空行也使用 CRLF。
 func appended(text, own string) string {
 	newline := "\n"
@@ -115,7 +104,7 @@ func appended(text, own string) string {
 
 // 沒有被這次操作指定的隔離內容，不論操作成功、拒絕，或在任何一次寫入失敗，都不受影響：
 //
-//  1. 讀不懂的批次不多不少、逐位元組相同、順序不變。
+//  1. 讀不懂的批次不多不少、逐位元組相同、順序不變。唯一的例外是移除單一筆紀錄時所指的那一筆，其他批次連排版都不變。
 //  2. 原本的金鑰逐位元組相同，除非這次操作應當移除最後一筆紀錄。
 //  3. 原本可以復原的批次仍然可以復原，復原後整個記憶庫與預期逐位元組相同。
 //
@@ -142,11 +131,9 @@ func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 		t.Fatal("檔案沒有改變", name)
 	}
 	const preferences, daily = "PREFERENCES.md", "daily/2026-01-05.md"
-	// 整筆移出的在 CRLF 檔案中間，檔尾沒有換行。只移出一行的在 LF 檔案，前後都有使用者的文字。
+	// 第一筆在 CRLF 檔案中間，檔尾沒有換行。隨第二筆移出的每日摘要在 LF 檔案，前面是手寫內容，後面是另一個專案的摘要。
 	edit(preferences, func(s string) string { return strings.ReplaceAll(strings.TrimRight(s, "\n"), "\n", "\r\n") })
-	edit(daily, func(s string) string {
-		return strings.Replace(s, "- 已完成\n", "- 使用者的記錄\n- 已完成\n- 之後的記錄\n", 1)
-	})
+	edit(daily, func(s string) string { return "手寫的開頭\n\n" + s })
 	original := snapshot(t, f.home)
 	first[3] = only(t, slices.DeleteFunc(stored(t, f.library, "active"), func(e memory.Entry) bool { return e.ID != first[1] })).Version()
 	lifecycle(t, exitOK, "memory-forget", first)
@@ -164,8 +151,8 @@ func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if a, b := contents[0].Items, contents[1].Items; len(a) != 1 || a[0].From != "" || !strings.Contains(a[0].Text, "\r\n") || len(b) != 2 || b[0].From != "" || b[1].From == "" {
-		t.Fatalf("隔離的內容應有 CRLF 的整筆、整個檔案與其中一行：%+v", contents)
+	if a, b := contents[0].Items, contents[1].Items; len(a) != 1 || !strings.Contains(a[0].Text, "\r\n") || len(b) != 2 || b[1].Path != daily || !strings.Contains(b[1].Text, "- 已完成") {
+		t.Fatalf("隔離的內容應有 CRLF 檔案中的一筆、整個檔案與每日摘要：%+v", contents)
 	}
 	key := base[keyName]
 	delete(base, recordName)
@@ -182,12 +169,8 @@ func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 	for _, r := range contents { // 紀錄中的原文也要與遺忘以前保存的檔案核對，才能當成預期的結果
 		for _, item := range r.Items {
 			whole, left := original[libraryDir+item.Path], base[libraryDir+item.Path]
-			if item.From == "" && (strings.Count(whole, item.Text) != 1 || strings.Replace(whole, item.Text, "", 1) != left) {
+			if strings.Count(whole, item.Text) != 1 || strings.Replace(whole, item.Text, "", 1) != left {
 				t.Fatalf("移出的不是原本的整筆：%q", item.Text)
-			}
-			one, _ := parseSections("", item.Text)
-			if item.From != "" && (strings.Replace(sectionOf(whole, item.From), "- 已完成\n", "", 1) == sectionOf(whole, item.From) || len(one) != 1 || one[0].id == item.From || strings.TrimSpace(one[0].body) != "- 已完成") {
-				t.Fatalf("移出的不是原本的一行：%q", item.Text)
 			}
 		}
 	}
@@ -197,15 +180,8 @@ func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 		want := maps.Clone(from)
 		for _, item := range contents[owner].Items {
 			name := libraryDir + item.Path
-			text, left, whole := from[name], base[name], original[name]
-			part := sectionOf(left, item.From)
-			switch {
-			case text == left: // 原處沒有改動
-				want[name] = whole
-			case part != "" && strings.Count(text, part) == 1: // 檔案的其他部分有改動
-				want[name] = strings.Replace(text, part, sectionOf(whole, item.From), 1)
-			default:
-				want[name] = appended(text, item.Text)
+			if want[name] = appended(from[name], item.Text); from[name] == base[name] { // 原處沒有改動
+				want[name] = original[name]
 			}
 		}
 		return want
@@ -276,7 +252,7 @@ func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 	}
 	edited := map[string]string{ // 使用者在遺忘以後另有改動，不能放回原處
 		libraryDir + preferences: base[libraryDir+preferences] + "\r\n手寫的一行",
-		libraryDir + daily:       strings.Replace(base[libraryDir+daily], "- 之後的記錄\n", "- 之後的記錄\n- 又一行\n", 1),
+		libraryDir + daily:       strings.Replace(base[libraryDir+daily], "手寫的開頭\n", "手寫的開頭\n又一行\n", 1),
 	}
 	for _, pair := range [][2]int{{1, 0}, {0, 1}, {1, 1}, {1, 3}, {3, 1}, {1, 5}} {
 		a, b := forms[pair[0]], forms[pair[1]]
@@ -292,6 +268,7 @@ func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 		{"復原", "第一筆", 10}, {"復原", "第二筆", 10}, {"復原", "第二筆", 31},
 		{"預覽", "lesson", 10}, {"預覽", "第二筆", 10},
 		{"徹底刪除", "lesson", 10}, {"徹底刪除", "decision", 10}, {"徹底刪除", "preference", 10}, {"徹底刪除", "第一筆", 10}, {"徹底刪除", "第二筆", 10}, {"徹底刪除", "lesson", 31},
+		{"移除紀錄", "第一筆讀不懂的", 10}, {"移除紀錄", "最後一筆讀不懂的", 10}, {"移除紀錄", "第一筆讀不懂的", 31},
 		{"列出", "", 10}, {"列出", "", 31}, {"列出", "", 41}, {"讀取", "", 31},
 	}
 	files := snapshot(t, f.home)
@@ -330,21 +307,39 @@ func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 				day(op.day)
 				expired := func(owner int) bool { return op.day >= 30+10*owner }
 				// 由測試建立的批次推算哪些讀不懂、哪些還在期限內，以及各筆能不能復原。
-				var all, readable, unreadable []string // all 依順序包含兩者
-				last := map[int]bool{}                 // 最近一份是否讀得懂
-				for _, b := range s.batches {
-					copies := 0
-					for _, x := range s.batches {
-						if !x.broken && x.owner == b.owner {
-							copies++
+				type view struct {
+					all, readable, unreadable []string     // all 依順序包含兩者
+					last                      map[int]bool // 最近一份是否讀得懂
+					rows                      []batch      // 與 all 對應
+				}
+				look := func(batches []batch) (v view) {
+					v.last = map[int]bool{}
+					for _, b := range batches {
+						copies := 0
+						for _, x := range batches {
+							if !x.broken && x.owner == b.owner {
+								copies++
+							}
 						}
+						text := strings.TrimSpace(b.text)
+						if b.broken || s.key != key || copies > 1 && !expired(b.owner) {
+							v.unreadable, v.last[b.owner] = append(v.unreadable, text), false
+						} else if !expired(b.owner) {
+							text = records[b.owner]
+							v.readable, v.last[b.owner] = append(v.readable, text), true
+						} else {
+							continue
+						}
+						v.all, v.rows = append(v.all, text), append(v.rows, b)
 					}
-					if b.broken || s.key != key || copies > 1 && !expired(b.owner) {
-						unreadable, last[b.owner] = append(unreadable, strings.TrimSpace(b.text)), false
-						all = append(all, strings.TrimSpace(b.text))
-					} else if !expired(b.owner) {
-						all = append(all, records[b.owner])
-						readable, last[b.owner] = append(readable, records[b.owner]), true
+					return v
+				}
+				had := look(s.batches)
+				all, readable, unreadable, last := had.all, had.readable, had.unreadable, had.last
+				picked := -1 // 要移除的一筆在 all 的位置
+				for i, text := range all {
+					if op.what == "移除紀錄" && slices.Contains(unreadable, text) && (picked < 0 || op.target != "第一筆讀不懂的") {
+						picked = i
 					}
 				}
 				can := func(owner int) bool { return last[owner] && (owner == 0 || len(unreadable) == 0) } // 第一筆與其他遺忘無關
@@ -356,6 +351,21 @@ func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 				switch op.what {
 				case "遺忘":
 					args = append(args, "--seen", e.Version())
+				case "移除紀錄":
+					code := "1-0123456789abcdef"
+					if picked >= 0 {
+						code = fmt.Sprintf("%d-%s", picked+1, shortSum(all[picked]))
+					}
+					to(begin)
+					_, out := safely("memory-purge", "--record", code)
+					files = snapshot(t, f.home)
+					if want := library(begin); !maps.Equal(library(files), want) || files[recordName] != begin[recordName] || files[keyName] != begin[keyName] {
+						t.Errorf("預覽不應變更任何檔案：%s", out)
+					}
+					args = []string{"memory-purge", "--record", code, "--confirm", "0"}
+					if m := rangeCode.FindStringSubmatch(out); m != nil {
+						args[4] = m[1]
+					}
 				case "徹底刪除":
 					to(begin)
 					_, out := safely("memory-purge", "--id", e.ID)
@@ -386,11 +396,30 @@ func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 					if code == -1 {
 						report("當機")
 					}
+					all, readable, unreadable, last := all, readable, unreadable, last
+					can := can
+					if op.what == "移除紀錄" {
+						if from == 0 && (code == exitOK) != (picked >= 0 && s.key != key[:20]) { // 金鑰本身損壞時一律先處理金鑰
+							report("是否能移除不符，讀不懂的有 %d 筆", len(had.unreadable))
+						}
+						if code == exitOK {
+							after := look(slices.Delete(slices.Clone(had.rows), picked, picked+1))
+							all, readable, unreadable, last = after.all, after.readable, after.unreadable, after.last
+							can = func(owner int) bool { return last[owner] && (owner == 0 || len(unreadable) == 0) }
+							var want []string
+							for _, b := range after.rows {
+								want = append(want, strings.TrimSpace(b.text))
+							}
+							if got := batchesOf(t, end); !slices.Equal(got, want) {
+								report("其他批次應連排版都不變：%q\n應為 %q", got, want)
+							}
+						}
+					}
 					succeeded := code == exitOK && (op.what != "讀取" || failed == 0) // 讀取時的清理失敗不影響結束碼
 					designated := func(text string) bool {
 						var r recovery
 						_ = json.Unmarshal([]byte(text), &r)
-						return r.ID == e.ID
+						return e.ID != "" && r.ID == e.ID
 					}
 
 					// 1. 批次。讀得懂的也要逐一相符，除了這次的對象，以及失敗時尚未移除的期滿內容。

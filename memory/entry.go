@@ -40,8 +40,10 @@ type Entry struct {
 	Reason     string   `json:"reason,omitempty"`
 	Time       string   `json:"time,omitempty"`
 	Exceptions []string `json:"exceptions,omitempty"`
-	Replaces   string   `json:"replaces,omitempty"`       // 待確認條目採用後要更新的條目識別
-	Progress   []string `json:"progress_marks,omitempty"` // project-update 寫入的進度行，見 progressMark
+	Replaces   string   `json:"replaces,omitempty"`     // 待確認條目採用後要更新的條目識別
+	Sum        string   `json:"progress_sum,omitempty"` // project-update 寫入整筆時的摘要，見 automatic
+
+	heading string // 原文的標題行，標題沒有要修改時原樣寫回
 
 	extra map[string]json.RawMessage // 不認得的欄位，改寫時保留
 	twice []string                   // 註解中出現不只一次的欄位，見 parseEntry。任何文字都是合法的欄名，包含空字串
@@ -114,7 +116,7 @@ var entryFields = func() (names []string) {
 	return names
 }()
 
-// fieldName 是欄位的正式名稱：已知欄位不分大小寫，其他名稱不變。解析、保留、合併、切除與輸出都以此辨識。
+// fieldName 是欄位的正式名稱：已知欄位不分大小寫，其他名稱不變。解析、保留、合併、清除與輸出都以此辨識。
 func fieldName(name string) string {
 	for _, known := range entryFields {
 		if strings.EqualFold(name, known) {
@@ -131,6 +133,7 @@ func parseEntry(raw, heading, comment string) *Entry {
 		return nil
 	}
 	e := &Entry{raw: raw, Title: strings.TrimSpace(heading[2:]), extra: map[string]json.RawMessage{}}
+	e.heading, _ = splitEnd(heading)
 	known, seen := map[string]json.RawMessage{}, map[string]bool{}
 	for _, field := range jsonItems(content, 0) {
 		if seen[field.name] {
@@ -148,7 +151,12 @@ func parseEntry(raw, heading, comment string) *Entry {
 	}
 	_, body, _ := strings.Cut(raw, comment)
 	e.Body = trimBody(textLines(body))
-	e.Progress = e.ownProgress()
+	// 在任何改寫以前就依原文判定，之後整理格式或改變狀態也不會再相符。種類與狀態的寫法與 judge 相同，不分大小寫。
+	asRead := *e
+	asRead.Kind, asRead.Status = foldTag(e.Kind), foldTag(e.Status)
+	if e.heading != "## "+e.Title || !asRead.automatic() {
+		e.Sum = ""
+	}
 	return e
 }
 
@@ -194,7 +202,7 @@ func textLines(raw string) (lines []string) {
 	return lines
 }
 
-// trimBody 去掉前後的空白行，以 LF 相接。第一行的縮排是內容，移出前一行後可能才成為第一行。
+// trimBody 去掉前後的空白行，以 LF 相接。第一行的縮排是內容。
 func trimBody(lines []string) string {
 	empty := func(line string) bool { return strings.Trim(line, blank) == "" }
 	for len(lines) > 0 && empty(lines[0]) {
@@ -327,7 +335,11 @@ func (e Entry) markdown() (string, error) {
 		meta = meta[:len(meta)-1] + "," + string(extra[1:])
 	}
 	body := trimBody(strings.Split(e.Body, "\n"))
-	text := "## " + e.Title + "\n" + commentStart + meta + commentEnd
+	heading := "## " + e.Title
+	if e.heading != "" && strings.TrimSpace(e.heading[2:]) == e.Title {
+		heading = e.heading
+	}
+	text := heading + "\n" + commentStart + meta + commentEnd
 	if body != "" {
 		text += "\n" + body
 	}
@@ -338,15 +350,17 @@ func (e Entry) markdown() (string, error) {
 		return "", err
 	}
 	check := ParseDocument([]byte(text + "\n## 後續內容\n")).sections
-	if len(check) != 2 || check[0].entry == nil || check[0].entry.Title != e.Title || check[0].entry.Body != body {
+	if len(check) != 2 || check[0].entry == nil || check[0].entry.Title != e.Title || check[0].entry.heading != heading || check[0].entry.Body != body {
 		return "", errors.New("條目的標題或正文會破壞檔案結構：標題須為單行，正文不得含二級標題或未關閉的程式碼區塊，行尾不得有單獨的 CR")
 	}
 	return text, nil
 }
 
-// meta 是註解中的已知欄位。不論由哪個命令改寫正文，歸屬都在此同步。
+// meta 是註解中的已知欄位。不論由哪個命令改寫，不再是 Munin 的一筆時都在此清掉摘要。
 func (e Entry) meta() string {
-	e.Progress = e.ownProgress()
+	if !e.automatic() {
+		e.Sum = ""
+	}
 	if e.Scope == nil {
 		e.Scope = []string{}
 	}
@@ -357,61 +371,17 @@ func (e Entry) meta() string {
 	return string(data)
 }
 
-// progressMark 標示條目 id 中由 project-update 寫入的一行。以條目識別加鹽，不同條目的相同內容無法直接比對。
-func progressMark(id, line string) string { return shortHash(id, line) }
-
-// ownProgress 是仍能確定歸屬的標記：正文恰有一行與寫入時相同。
-// 讀取與寫入都經過這裡，因此那一行消失或變成多行以後，標記不會再指向之後寫入的相同文字。
-func (e Entry) ownProgress() (marks []string) {
-	if len(e.Progress) == 0 {
-		return nil
-	}
-	count := map[string]int{}
-	for line := range strings.SplitSeq(e.Body, "\n") {
-		count[progressMark(e.ID, line)]++
-	}
-	for _, mark := range e.Progress {
-		if count[mark] == 1 {
-			marks = append(marks, mark)
-			count[mark] = 0
-		}
-	}
-	return marks
-}
-
-// withID 換成新的識別，歸屬隨正文轉為新識別的標記。
-func (e Entry) withID(id string) Entry {
-	lines := e.progressLines()
-	e.ID, e.Progress = id, nil
-	for _, line := range lines {
-		e.Progress = append(e.Progress, progressMark(id, line))
-	}
-	return e
-}
-
-// progressLines 是標記所指的各行。
-func (e Entry) progressLines() (lines []string) {
-	for line := range strings.SplitSeq(e.Body, "\n") {
-		if slices.Contains(e.Progress, progressMark(e.ID, line)) {
-			lines = append(lines, line)
-		}
-	}
-	return lines
-}
-
-// sameOwner 表示 a 與 b 由 project-update 寫入的部分相同。文字相同而歸屬不同時，不能互相取代。
-func sameOwner(a, b Entry) bool { return slices.Equal(a.progressLines(), b.progressLines()) }
-
-// bare 表示正文以外沒有 project-update 不會寫入的欄位。以命令更正過的會多出日期來源。
-func (e Entry) bare() bool {
-	return len(e.Scope) == 1 && slices.Equal(e.Scope, e.Sources) && len(e.extra)+len(e.twice) == 0 &&
-		e.Level+e.Reason+e.Time+e.Replaces == "" && len(e.Exceptions) == 0
-}
-
-// automatic 表示這一筆仍是自動的摘要：每一行都由 project-update 寫入，也沒有它不會寫入的欄位。
-// 以命令更正過、另有其他內容，或有標記失效的，都是使用者的摘要。
+// automatic 表示這一筆是 Munin 的：現在的內容與 project-update 最後寫入時的摘要相符，也沒有它不會寫入的欄位。
+// 其他每日摘要都是使用者的。只看這一筆，因此任何設備與狀態目錄的判定都相同。
 func (e Entry) automatic() bool {
-	return e.bare() && len(e.Progress) == len(strings.Split(e.Body, "\n"))
+	return e.Sum != "" && e.Sum == e.sum() && e.Kind == "daily" && (e.Status == "active" || e.Status == "archived") &&
+		len(e.Scope) == 1 && slices.Equal(e.Scope, e.Sources) && len(e.extra)+len(e.twice)+len(e.Exceptions) == 0 &&
+		e.Level+e.Reason+e.Time+e.Replaces == ""
+}
+
+// sum 綁定識別、專案、標題與正文。只有 prepareDaily 可以用它設定 Sum，由現有內容重算會把使用者的一筆變成 Munin 的。
+func (e Entry) sum() string {
+	return shortHash(slices.Concat([]string{e.ID}, e.Scope, []string{e.Title, e.Body})...)
 }
 
 // SaveEntry 在記憶庫鎖內將一筆條目寫入檔案，檔案不存在時建立。path 須在已接入的記憶庫內。

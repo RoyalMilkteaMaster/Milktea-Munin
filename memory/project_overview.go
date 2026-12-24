@@ -297,7 +297,7 @@ func setField(body, label, value string) string {
 }
 
 // prepareDaily 將有變化的進度寫入當日摘要，同日同專案合為一筆。只在確有進度時呼叫。
-// 只加在全部由這裡寫入的一筆，沒有時另建，不寫進使用者的條目。遺忘概覽時才能整筆或整行移出而不動到使用者的內容。
+// 只加在仍屬 Munin 的一筆，沒有時另建，不寫進使用者的條目。遺忘概覽時才能整筆移出而不動到使用者的內容。
 // 通過全部檢查才回傳寫入動作，見 prepareEntry。
 func prepareDaily(dataRoot, overview, id, title, progress string, now time.Time) (save func() error, err error) {
 	base := dataRoot
@@ -326,16 +326,15 @@ func prepareDaily(dataRoot, overview, id, title, progress string, now time.Time)
 		if err := explicitSecret(e.plain()+"\n"+e.raw, ""); err != nil { // 不在含憑證的摘要旁繼續寫入，等使用者移除
 			return nil, err
 		}
-		lines := strings.Split(e.Body, "\n")
-		if slices.Contains(lines, line) { // 已有相同的一行，不論是誰寫的都不重複，也不取得歸屬
+		if slices.Contains(strings.Split(e.Body, "\n"), line) { // 已有相同的一行，不論是誰寫的都不重複
 			return func() error { return nil }, nil
 		}
-		if entry.raw == "" && len(e.Progress) == len(lines) {
+		if entry.raw == "" && e.automatic() {
 			entry = e
 		}
 	}
 	entry.Body = strings.TrimLeft(entry.Body+"\n"+line, "\n")
-	entry.Progress = append(slices.Clone(entry.Progress), progressMark(entry.ID, line))
+	entry.Sum = entry.sum()
 	if _, err := prepareEntry(dataRoot, path, entry.Version(), entry); err != nil {
 		return nil, err
 	}

@@ -2,53 +2,58 @@ package memory
 
 import (
 	"encoding/json"
-	"fmt"
 	"math/rand/v2"
-	"slices"
 	"strings"
 	"testing"
-	"unicode"
-	"unicode/utf8"
+	"time"
 )
 
-// 使用者可能手寫或格式化的各種摘要，以正式的切除程式移出一行後，紀錄都要能通過讀取時的驗證，不能誤拒。
-// 位置、間距、片段換成原文切不出來的，則一律不通過。這裡的原文由測試產生，不使用驗證時造出的原文。
-func TestEveryRecordTheCutterWritesIsSound(t *testing.T) {
-	const line = "- 已完成 <A&B>"
-	cutOut, stale, atEnd, tight := 0, 0, 0, 0
-	for seed := range 5000 {
+// 遺忘以前確認紀錄能重建出原本的檔案。命令正常執行時一定相符，因此直接檢查移出後的檔案不符時會拒絕。
+func TestForgetRefusesWhatItCannotRebuild(t *testing.T) {
+	const text = "手寫\n\n## 甲\n<!-- munin {\"id\":\"m-1\",\"kind\":\"preference\",\"scope\":[\"global\"],\"sources\":[],\"status\":\"active\"} -->\n正文\n\n## 乙\n後面的內容\n"
+	for name, c := range map[string]struct {
+		change func(f *forgotten, docs map[string]*Document)
+		ok     bool
+	}{
+		"相符":         {func(*forgotten, map[string]*Document) {}, true},
+		"移出後的檔案不同":   {func(_ *forgotten, docs map[string]*Document) { docs["a.md"] = ParseDocument([]byte("手寫\n")) }, false},
+		"位置不同":       {func(f *forgotten, _ map[string]*Document) { f.Items[0].At-- }, false},
+		"內容少一個換行":    {func(f *forgotten, _ map[string]*Document) { f.Items[0].Text = f.Items[0].Text[:len(f.Items[0].Text)-1] }, false},
+		"紀錄讀取時會視為損壞": {func(f *forgotten, _ map[string]*Document) { f.ID = "m-2" }, false},
+	} {
+		doc := ParseDocument([]byte(text))
+		item, err := takeOut(StoredEntry{doc.Entries()[0], "a.md"}, doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, docs := forgotten{ID: "m-1", At: time.Unix(0, 0).UTC(), Items: []setAside{item}}, map[string]*Document{"a.md": doc}
+		c.change(&f, docs)
+		if err := f.check(docs, map[string]string{"a.md": text}); (err == nil) != c.ok {
+			t.Errorf("%s：應通過 %v，實際 %v", name, c.ok, err)
+		}
+	}
+}
+
+// 手寫的空白、欄位順序、跳脫、換行與標題寫法都不影響：能移出的一筆，保存的紀錄讀取時都不會視為損壞，也放得回原處。
+func TestEveryRemovedEntryIsReadable(t *testing.T) {
+	munins, users := 0, 0
+	for seed := range 2000 {
 		r := rand.New(rand.NewPCG(uint64(seed), 9))
 		pick := func(options ...string) string { return options[r.IntN(len(options))] }
-		space := func() string { return pick("", "", "", "", " ", "\t", "\r", "  \t ") }
-		if seed%2 == 0 { // 沒有任何空白的最短寫法
-			space = func() string { return "" }
+		changed := func(options ...string) string { // 一半的種子不含使用者的改動
+			if seed%2 == 0 {
+				return options[0]
+			}
+			return pick(options...)
 		}
-		id := pick("m-0123456789abcdef", "手寫的識別", "x")
-		mark := progressMark(id, line)
-		marks := []string{`"` + mark + `"`}
-		if r.IntN(4) == 0 {
-			marks[0] = `"\u00` + fmt.Sprintf("%02x", mark[0]) + mark[1:] + `"`
-		}
-		for range r.IntN(3) {
-			marks = slices.Insert(marks, r.IntN(len(marks)+1), pick(`"other"`, `""`, `"aaaaaaaaaaaaaaaa"`))
-		}
-		name := pick("daily/2026-01-05.md", "private/daily/2026-01-05.md", "archive/daily/2026-01-05.md", "PREFERENCES.md")
-		fields := []string{`"id":"` + id + `"`, `"progress_marks":[` + space() + strings.Join(marks, space()+","+space()) + space() + "]"}
-		if name == "PREFERENCES.md" || r.IntN(3) > 0 {
-			fields = append(fields, `"kind":`+pick(`"daily"`, `"Daily"`))
-		}
-		if !strings.HasPrefix(name, "archive") || r.IntN(3) > 0 {
-			fields = append(fields, `"status":`+pick(`"active"`, `"ACTIVE "`, `"pending"`, `"Ⱥ"`))
-		}
-		scope := r.IntN(3)
-		if scope != 0 {
-			fields = append(fields, `"scope":[`+pick(`"project:p"`, `"project:p","global"`, `"project:<&>"`)+"]")
-		}
-		if scope != 1 {
-			fields = append(fields, `"sources":[`+pick(`"project:p"`, `"user:2026-01-01","project:p"`, `"project:p","project:p/文件&<x>.md"`, "\"project:p/\u2028\u2029\"", `"project:p/\\u2028"`)+"]")
-		}
-		for _, more := range []string{`"replaces":"m-1"`, `"":0`, `"note":{"a":["` + mark + `"]}`, `"level":"red"`, `"ID":"` + id + `"`} {
-			if r.IntN(5) == 0 {
+		space := func() string { return pick("", "", "", " ", "\t", "\r", "  \t ") }
+		newline := pick("\n", "\n", "\r\n")
+		e := Entry{ID: pick("m-0123456789abcdef", "手寫的識別"), Kind: "daily", Status: "active", Title: "甲 <b>", Body: "- 已完成 <A&B>", Scope: []string{"project:<&>"}}
+		e.Sources = e.Scope
+		text := func(v any) string { data, _ := json.Marshal(v); return string(data) }
+		fields := []string{`"id":` + text(e.ID), pick(`"kind":"daily"`, `"KIND":"Daily"`), pick(`"status":"active"`, `"status":"\u0061ctive"`), pick(`"scope":["project:<&>"]`, `"scope":["project:\u003c&>"]`), `"sources":["project:<&>"]`, `"progress_sum":"` + changed(e.sum(), "0123456789abcdef") + `"`}
+		for _, more := range []string{`"replaces":"m-1"`, `"":0`, `"note":{"a":["} -"]}`, `"level":"red"`, `"ID":"m-0123456789abcdef"`} {
+			if seed%2 > 0 && r.IntN(8) == 0 {
 				fields = append(fields, more)
 			}
 		}
@@ -56,144 +61,30 @@ func TestEveryRecordTheCutterWritesIsSound(t *testing.T) {
 		for i, field := range fields {
 			fields[i] = space() + field + space()
 		}
-		newline := pick("\n", "\n", "\r\n")
-		body := []string{line}
-		for range r.IntN(3) {
-			body = slices.Insert(body, r.IntN(len(body)+1), pick("- 其他", "", "x", "  "+line, "### 小標題"))
-		}
-		if r.IntN(6) == 0 { // 沒有或有兩行時，只移出標記
-			body = append(body, line)
-		} else if r.IntN(6) == 0 {
-			body = slices.DeleteFunc(body, func(s string) bool { return s == line })
-		}
-		raw := pick("## ", "##\t", "##  ") + pick("甲", "", "很長的標題 <b>") + newline + pick("", "", newline) + "<!-- munin {" + strings.Join(fields, ",") + "} -->"
-		for _, text := range body {
-			raw += newline + text
-		}
-		raw += pick("", newline, newline+newline)
+		before, after := pick("", "手寫"+newline, "手寫"+newline+newline), pick("", "## 後面"+newline+"內容")
+		raw := changed("## ", "##\t", "##  ") + e.Title + changed("", " ", "　") + newline + pick("", newline) + "<!-- munin {" + strings.Join(fields, ",") + "} -->" + newline + e.Body + changed("", "  ", newline+"- 其他") + newline + pick("", newline)
 
-		doc := ParseDocument([]byte(raw))
-		if len(doc.sections) != 1 || doc.sections[0].entry == nil {
-			t.Fatalf("測試的摘要有誤：%q", raw)
-		}
-		read := name
-		if r.IntN(6) == 0 { // 以連結的名稱讀到，紀錄仍是實際位置
-			read, name = "daily/z.md", pick(name, "archive/daily/z.md", "project-overviews/p.md", "history/z.md", "notes/z.md")
-			if r.IntN(3) == 0 {
-				read, name = pick("archive/daily/z.md", "history/z.md"), "daily/z.md"
-			}
-		}
-		e := StoredEntry{judge(markdown{read, name}, *doc.sections[0].entry), name}
-		if e.past { // 與 loadEntries 相同
-			e.Status = "archived"
-		}
-		p, ok := e.split(mark)
-		if !ok || p.left == nil || e.Kind != "daily" { // 不是每日摘要的不會只移出一行
+		doc := ParseDocument([]byte(before + raw + after))
+		name := pick("daily/2026-01-05.md", "private/daily/2026-01-05.md", "archive/daily/2026-01-05.md")
+		x := StoredEntry{judge(markdown{name, name}, doc.Entries()[0]), name}
+		if _, err := x.markdown(); err != nil { // 遺忘以前就拒絕
 			continue
 		}
-		text, err := p.text()
+		item, err := takeOut(x, doc)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("種子 %d：%v", seed, err)
 		}
-		s, err := p.setAside(text, doc)
-		if err != nil {
-			t.Fatal(err)
+		f := forgotten{ID: x.ID, At: time.Unix(0, 0).UTC(), Items: []setAside{item}}
+		if err := f.check(map[string]*Document{name: doc}, map[string]string{name: before + raw + after}); err != nil {
+			t.Fatalf("種子 %d 不應拒絕：%v\n%q", seed, err, before+raw+after)
 		}
-		if !s.sound() {
-			t.Fatalf("種子 %d，合法的摘要被當成損壞：%q\n%+v", seed, raw, s)
-		}
-		field := s.Cuts[len(s.Cuts)-1]
-		if len(s.Cuts) == 1 {
-			stale++
+		if x.automatic() {
+			munins++
 		} else {
-			cutOut++
-			if strings.HasPrefix(s.Cuts[0].Text, newline) {
-				atEnd++
-			}
-			if s.Cuts[0].At == field.At+len(field.Text)+len("} -->") {
-				tight++
-			}
-		}
-
-		if seed%50 > 1 {
-			continue
-		}
-		// 改成切除程式寫不出來的紀錄。拒絕前會試過所有寫法，只抽一部分。
-		for what, change := range map[string]func(x *setAside){
-			"標記在註解以前":  func(x *setAside) { x.Cuts[len(x.Cuts)-1].At = len("##\n<!-- munin {") - 1 },
-			"標記前加換頁字元": func(x *setAside) { x.Cuts[len(x.Cuts)-1].Text = "\f" + field.Text },
-			"標記後加換行":   func(x *setAside) { x.Cuts[len(x.Cuts)-1].Text += "\n" },
-			"標記少了逗號":   func(x *setAside) { x.Cuts[len(x.Cuts)-1].Text = strings.Trim(field.Text, ","+blank) },
-			"標題放不下": func(x *setAside) {
-				x.Text = strings.Replace(x.Text, "## ", "## "+strings.Repeat("長", field.At), 1)
-			},
-			"等級不同": func(x *setAside) { x.Text = strings.Replace(x.Text, `"status"`, `"level":"red","status"`, 1) },
-			"沒有專案": func(x *setAside) { x.Text = strings.ReplaceAll(x.Text, `"project:`, `"user:`) },
-			"正文緊接註解": func(x *setAside) {
-				if len(x.Cuts) == 2 && !strings.HasPrefix(x.Cuts[0].Text, newline) {
-					x.Cuts[0].At = field.At + len(field.Text) + len("} -->")
-				} else {
-					x.Rest = ""
-				}
-			},
-		} {
-			x := s
-			x.Cuts = slices.Clone(s.Cuts)
-			if change(&x); x.sound() {
-				t.Fatalf("種子 %d，%s，應視為損壞：%q\n%+v", seed, what, raw, x)
-			}
+			users++
 		}
 	}
-	if min(cutOut, stale, atEnd) < 300 || tight < 5 {
-		t.Errorf("各種情況應都有足夠的數量：%d、%d、%d、%d", cutOut, stale, atEnd, tight)
-	}
-	t.Logf("移出一行 %d（檔案結尾 %d，間距為零 %d），只移出標記 %d", cutOut, atEnd, tight, stale)
-}
-
-// 沒有任何多餘空間的摘要，前面另有一行很短的文字，移出檔案結尾的一行。
-func TestTheTightestRecordWithAnotherLineIsSound(t *testing.T) {
-	const name, line = "daily/2026-01-05.md", "- 已完成"
-	mark := progressMark("x", line)
-	doc := ParseDocument([]byte(`##
-<!-- munin {"id":"x","scope":["project:p"],"sources":["project:p"],"progress_marks":["` + mark + `"]} -->
-x
-` + line))
-	p, ok := StoredEntry{judge(markdown{name, name}, *doc.sections[0].entry), name}.split(mark)
-	if !ok || p.left == nil {
-		t.Fatalf("應只移出一行：%+v", p)
-	}
-	text, err := p.text()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if s, err := p.setAside(text, doc); err != nil || !s.sound() {
-		t.Errorf("合法的摘要被當成損壞：%+v，%v", s, err)
-	}
-}
-
-// 造出的原文若比使用者能寫的更長，就會誤拒合法的摘要。逐一檢查每個字元，跳脫與大小寫都不能變長。
-func TestShortFieldIsTheShortestSpellingOfEveryCharacter(t *testing.T) {
-	for c := range unicode.MaxRune + 1 {
-		if !utf8.ValidRune(c) {
-			continue
-		}
-		want := utf8.RuneLen(c)
-		switch {
-		case strings.ContainsRune("\"\\\b\f\n\r\t", c):
-			want = 2
-		case c < ' ':
-			want = len(`\u0000`)
-		}
-		if got := len(shortField("", string(c))) - len(`"":""`); got != want {
-			t.Errorf("%U 的寫法為 %d 個位元組，最短是 %d", c, got, want)
-		}
-		if folded := foldTag(string(c)); len(shorter.Replace(folded)) > len(string(c)) {
-			t.Errorf("%U 轉成小寫後變長，沒有換回較短的寫法", c)
-		}
-	}
-	const text = "\\u2028\u2028\\\u2029\\\\u2029"
-	var back map[string]string
-	if err := json.Unmarshal([]byte("{"+shortField("值", text)+"}"), &back); err != nil || back["值"] != text {
-		t.Errorf("還原後內容不同：%q，%v", back, err)
+	if munins < 500 || users < 500 {
+		t.Errorf("樣本不足：屬於 Munin %d 筆，屬於使用者 %d 筆", munins, users)
 	}
 }

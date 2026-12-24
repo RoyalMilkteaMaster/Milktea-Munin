@@ -395,7 +395,7 @@ func (w *writer) byID(id string) (*StoredEntry, error) {
 }
 
 // find 在可同步或本機限定的可讀有效條目裡，找第一筆相符的其他條目。path 是 next 的位置。
-// 自動的每日摘要與使用者的摘要各自獨立，不互為現值。
+// Munin 的每日摘要與使用者的摘要各自獨立，不互為現值。
 func (w *writer) find(next Entry, path string, private bool, match func(existing, next StoredEntry) bool) *StoredEntry {
 	at := StoredEntry{next, path}
 	for i, e := range w.entries {
@@ -508,7 +508,6 @@ func (w *writer) undecided(reason string, next Entry, target *StoredEntry, path 
 	if err := w.checkContent(next, path); err != nil {
 		return nil, err
 	}
-	kept := next.withID(NewID("m-"))
 	next.ID, next.Status, next.Replaces, next.raw = "", "pending", "", ""
 	if target != nil {
 		next.Replaces = target.ID
@@ -518,13 +517,13 @@ func (w *writer) undecided(reason string, next Entry, target *StoredEntry, path 
 		return result, nil
 	}
 	for i, e := range w.entries {
-		if e.Status == "pending" && e.Replaces == next.Replaces && sameTopic(e, StoredEntry{next, path}) && sameContent(e.Entry, next) && sameOwner(e.Entry, kept) &&
+		if e.Status == "pending" && e.Replaces == next.Replaces && sameTopic(e, StoredEntry{next, path}) && sameContent(e.Entry, next) &&
 			len(missing(append(slices.Clone(e.Sources), w.automatic), next.Sources)) == 0 && w.isPrivate(e.Path) == w.isPrivate(path) {
 			result.Proposal = &w.entries[i]
 			return result, nil
 		}
 	}
-	next.ID, next.Progress = kept.ID, kept.Progress
+	next.ID = NewID("m-")
 	stored, err := w.edit(path, func(doc *Document) error { return doc.Put(next) }, next.ID)
 	if err != nil {
 		return nil, err
@@ -553,8 +552,8 @@ func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResul
 		if err := w.checkWrite(path, next, target); err != nil {
 			return nil, err
 		}
-		// 含有進度的一筆可能因為原本是自動的而與同名摘要並存，更正後就是使用者的。封存與恢復不改變內容。
-		if !sameText(target.Title, next.Title) || len(target.Progress) > 0 && target.Status == next.Status {
+		// Munin 的一筆可以與同名摘要並存，更正後就是使用者的。封存與恢復不改變內容。
+		if !sameText(target.Title, next.Title) || target.automatic() && !next.automatic() {
 			for _, private := range []bool{false, true} {
 				if other := w.find(next, path, private, sameTopic); other != nil {
 					return nil, InvalidInput(fmt.Sprintf("標題與另一筆有效內容同主題：%s（%s）。請更正那一筆，或使用不同標題", other.ID, other.Path))
@@ -577,7 +576,7 @@ func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResul
 		return nil
 	}
 	settled := func(e StoredEntry) bool {
-		return e.Status == "pending" && len(e.twice) == 0 && e.ID != next.ID && sameContent(e.Entry, next) && sameOwner(e.Entry, next) && sameTopic(e, StoredEntry{next, e.Path}) &&
+		return e.Status == "pending" && !next.automatic() && len(e.twice) == 0 && e.ID != next.ID && sameContent(e.Entry, next) && sameTopic(e, StoredEntry{next, e.Path}) &&
 			(e.Replaces == "" || e.Replaces == next.ID) && len(missingSources(next.Sources, e.Sources)) == 0 && sameExtra(e.Entry, next)
 	}
 	for _, e := range w.entries { // 候選的日期可能由使用者指定，移除候選前先併入
@@ -803,7 +802,6 @@ func (r *WriteRequest) applyTo(target Entry) (Entry, error) {
 		next.Exceptions = withoutBlank(e.Exceptions) // 只給空白表示清空
 	}
 	next.Sources = mergeSources(target.Sources, e.Sources...)
-	next.Progress = next.ownProgress() // 之後的比較與同主題檢查以更正後的歸屬為準
 	return next, nil
 }
 

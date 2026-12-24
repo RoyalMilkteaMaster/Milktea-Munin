@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -23,7 +22,7 @@ import (
 // 復原紀錄的變異測試。由正常操作產生的紀錄出發，對每一個欄位與陣列元素各施加一種變異並重算鑑別碼，
 // 在原處未變與已變時各執行復原、列出與徹底刪除。分成兩組：
 //   - 不持有金鑰：以另一把金鑰重算。內容改寫過的一批一律拒絕，與變異的種類無關。
-//   - 持有金鑰：這在防護的界線以外（見 docs/memory-lifecycle.md），用來測試第二層的重新切除。結果只能是拒絕，或接受。
+//   - 持有金鑰：這在防護的界線以外（見 docs/memory-lifecycle.md），用來測試第二層：由紀錄重建原文再移出一次。結果只能是拒絕，或接受。
 //     接受時每一項都要能由 memory-forget 再寫出相同的內容（見 rewritten），復原的結果也須與紀錄所寫的完全相同
 //     （見 expected）。原處未變時，復原後再遺忘一次要得到相同的紀錄。
 //
@@ -194,17 +193,18 @@ func mutants(root *jnode) (list []mutant) {
 			if kid.name == "rest" {
 				replace("剩下的內容改為空", quoted(shortSum("")))
 			}
-			if len(kid.all("from")) > 0 { // 換掉自成一筆的識別，標記隨之換算
+			if items := kid.all("text"); len(items) > 0 && strings.Contains(items[0].text, "progress_sum") { // 每日摘要換掉識別。原本相符的 progress_sum 隨之重算
 				renamed := func(id string) *jnode {
 					again := kid.clone()
-					for _, node := range again.all("text") {
-						var text string
-						_ = json.Unmarshal([]byte(node.text), &text)
-						_, body, _ := strings.Cut(text, " -->\n")
-						line, _, _ := strings.Cut(body, "\n")
-						text = markSum.ReplaceAllString(text, `"`+shortSum(id+"\n"+line)+`"`)
-						node.text = quoted(itemID.ReplaceAllString(text, `"id":"`+id+`"`))
+					node := again.all("text")[0]
+					var text string
+					_ = json.Unmarshal([]byte(node.text), &text)
+					old, _ := parseSections("", text)
+					text = itemID.ReplaceAllString(text, `"id":"`+id+`"`)
+					if found, _ := parseSections("", text); old[0].text("progress_sum") == old[0].sum() {
+						text = strings.Replace(text, old[0].sum(), found[0].sum(), 1)
 					}
+					node.text = quoted(text)
 					return again
 				}
 				for _, id := range []string{"x", "m-1", "m-ABCDEF0123456789", "m-1234567890abcdef"} {
@@ -240,7 +240,7 @@ func mutants(root *jnode) (list []mutant) {
 					replace("增刪換行", quoted(edge))
 				}
 				left := 1 // 替換幾個空白
-				if strings.HasSuffix(name, ".cuts[#].text") || os.Getenv("MUNIN_MUTATIONS") == "all" {
+				if os.Getenv("MUNIN_MUTATIONS") == "all" {
 					left = len(runes)
 					for _, c := range blanks {
 						replace("加入空白或控制字元", quoted(string(c)+text))
@@ -255,7 +255,7 @@ func mutants(root *jnode) (list []mutant) {
 					}
 				}
 			case json.Unmarshal([]byte(kid.text), &number) == nil:
-				size := 0 // 片段的長度，加上位置後剛好到上限
+				size := 0 // 內容的長度，加上位置後剛好到上限
 				for _, near := range n.all("text") {
 					_ = json.Unmarshal([]byte(near.text), &text)
 					size = len(text)
@@ -325,6 +325,9 @@ func safely(args ...string) (code int, out string) {
 	return run(args, &text, &text), text.String()
 }
 
+// whyDamaged 是讀不懂的原因，由 TestRemovingOneUnreadableRecord 驗證。
+var whyDamaged = regexp.MustCompile(`(  - 代號 \d+-[0-9a-f]{16}（\d+ 位元組，)(?:較舊版本的格式|與鑑別碼不符，金鑰遺失或換過，或內容已改動|損壞，[^\n]*)）`)
+
 var rangeCode = regexp.MustCompile(`範圍代碼：(\w+)`)
 
 // act 執行一種操作，徹底刪除包含預覽與確認。輸出不含隨時間或內容計算的代碼。
@@ -342,15 +345,20 @@ func act(t *testing.T, home, what, id string) result {
 			code, out = safely("memory-purge", "--id", id, "--confirm", m[1])
 		}
 	}
-	return result{code, rangeCode.ReplaceAllString(out, ""), snapshot(t, home)}
+	return result{code, whyDamaged.ReplaceAllString(rangeCode.ReplaceAllString(out, ""), "$1）"), snapshot(t, home)}
 }
 
 func TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame(t *testing.T) {
 	mixed := func(t *testing.T, f importFixture) string {
 		progress(t, f, "已完成")
 		daily := filepath.Join(f.library, "daily", "2026-01-05.md")
-		write(t, daily, "手寫前言\n\n"+readFile(t, daily)+"- 使用者的記錄\n")
+		write(t, daily, "手寫前言\n\n"+readFile(t, daily))
 		return daily
+	}
+	forget := func(t *testing.T, f importFixture) (importFixture, string) {
+		target := overviewOf(t, f, f.idA)
+		wantContains(t, lifecycle(t, exitOK, "memory-forget", target), "含目前進度的每日摘要")
+		return f, target[1]
 	}
 	for _, c := range []struct {
 		name  string
@@ -364,54 +372,41 @@ func TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame(t *testing.T) {
 			lifecycle(t, exitOK, "memory-forget", target)
 			return f, target[1]
 		}, nil},
-		{"單一片段", func(t *testing.T) (importFixture, string) {
+		{"每日摘要", func(t *testing.T) (importFixture, string) {
 			f := newImport(t)
 			mixed(t, f)
-			target := overviewOf(t, f, f.idA)
-			lifecycle(t, exitOK, "memory-forget", target)
-			return f, target[1]
+			return forget(t, f)
 		}, nil},
-		{"多個片段與整筆", func(t *testing.T) (importFixture, string) {
+		{"多筆每日摘要，含較早的進度與 CRLF", func(t *testing.T) (importFixture, string) {
 			f := newImport(t)
 			onDay(t, "2026-01-04")
 			progress(t, f, "已完成")
 			onDay(t, "2026-01-05")
 			progress(t, f, "進行中")
 			daily := mixed(t, f)
-			for _, e := range dailies(t, f) {
-				if strings.Contains(e.Body, "使用者的記錄") {
-					revise(t, exitNeedsConfirm, e, "0", "--body", "- 補充\n- 已完成")
-				}
-			}
 			write(t, daily, strings.ReplaceAll(readFile(t, daily), "\n", "\r\n"))
-			target := overviewOf(t, f, f.idA)
-			lifecycle(t, exitOK, "memory-forget", target)
-			return f, target[1]
+			return forget(t, f)
 		}, nil},
-		{"只有失效的標記", func(t *testing.T) (importFixture, string) {
+		{"失效的摘要", func(t *testing.T) (importFixture, string) {
 			f := newImport(t)
 			daily := mixed(t, f)
 			write(t, daily, strings.Replace(readFile(t, daily), "- 已完成\n", "  - 已完成\n", 1))
-			target := overviewOf(t, f, f.idA)
-			lifecycle(t, exitOK, "memory-forget", target)
-			return f, target[1]
+			target := dailies(t, f)[0]
+			lifecycle(t, exitOK, "memory-forget", []string{"--id", target.ID, "--seen", target.Version()})
+			return f, target.ID
 		}, nil},
-		{"標記前後有空白", func(t *testing.T) (importFixture, string) {
+		{"註解有空白", func(t *testing.T) (importFixture, string) {
 			f := newImport(t)
 			daily := mixed(t, f)
-			write(t, daily, strings.Replace(readFile(t, daily), `,"progress_marks":[`, ` , "progress_marks" : [ `, 1))
-			target := overviewOf(t, f, f.idA)
-			lifecycle(t, exitOK, "memory-forget", target)
-			return f, target[1]
+			write(t, daily, strings.Replace(readFile(t, daily), `,"progress_sum":`, ` , "progress_sum" : `, 1))
+			return forget(t, f)
 		}, nil},
-		{"檔案結尾的一行，與註解相接", func(t *testing.T) (importFixture, string) {
+		{"檔尾沒有換行，欄名有跳脫", func(t *testing.T) (importFixture, string) {
 			f := newImport(t)
 			progress(t, f, "已完成")
 			daily := filepath.Join(f.library, "daily", "2026-01-05.md")
-			write(t, daily, strings.TrimSpace(strings.Replace(readFile(t, daily), `{"id"`, `{"user":true,"id"`, 1)))
-			target := overviewOf(t, f, f.idA)
-			lifecycle(t, exitOK, "memory-forget", target)
-			return f, target[1]
+			write(t, daily, strings.TrimSpace(strings.Replace(readFile(t, daily), `"progress_sum"`, `"progress\u005fsum"`, 1)))
+			return forget(t, f)
 		}, nil},
 		{"來源、索引與並存的同名內容", func(t *testing.T) (importFixture, string) {
 			f, target := chatDecision(t)
@@ -476,8 +471,6 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 	for _, batch := range stored {
 		for _, item := range batch.Items {
 			name := "agents-memory/" + filepath.ToSlash(item.Path)
-			moved.files[name] = strings.Replace(moved.files[name], "- 使用者的記錄", "- 使用者的新記錄", 1)
-			moved.files[name] = strings.Replace(moved.files[name], "- 補充", "- 新的補充", 1)
 			if !strings.HasPrefix(moved.files[name], "期間的手寫內容") {
 				moved.files[name] = "期間的手寫內容\n\n" + moved.files[name]
 			}
@@ -636,26 +629,21 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 						files := maps.Clone(got.files)
 						delete(files, recordName)
 						fresh, ok := again(files, id)
-						inPlace := func(item recoveryItem) bool { // 紀錄所說的剩下部分仍在原處
-							text := before[libraryDir+item.Path]
-							sections, _ := parseSections(item.Path, text)
-							for _, section := range sections {
-								if section.id == item.From {
-									text = section.raw
-								}
+						moved, now := map[string]bool{}, maps.Clone(before) // 有一項不能放回原處，加在結尾時，同一個檔案的位置本來就不同
+						for _, x := range slices.Backward(old.Items) {
+							text := now[libraryDir+x.Path]
+							if shortSum(text) != x.Rest {
+								moved[x.Path] = true
+							} else {
+								now[libraryDir+x.Path] = text[:x.At] + x.Text + text[x.At:]
 							}
-							return shortSum(text) == item.Rest
 						}
 						for _, item := range fresh.Items {
 							ok = ok && slices.ContainsFunc(old.Items, func(x recoveryItem) bool {
-								if !inPlace(x) { // 整筆放在檔案結尾，位置本來就不同。一行則放回同一筆現在所在的檔案
-									if x.From == "" {
-										x.At, x.Rest = item.At, item.Rest
-									} else {
-										x.Path = item.Path
-									}
+								if moved[x.Path] { // 之後另有內容時，結尾也會補上空行
+									x.At, x.Rest, x.Text = item.At, item.Rest, strings.TrimRight(x.Text, "\r\n")+item.Text[len(strings.TrimRight(item.Text, "\r\n")):]
 								}
-								return sameItem(x, item)
+								return x == item
 							})
 						}
 						if round++; !ok {
@@ -738,25 +726,13 @@ func entryIn(files map[string]string, id string) (memory.Entry, bool) {
 	return memory.Entry{}, false
 }
 
-var (
-	itemID  = regexp.MustCompile(`"id":"[^"]*"`)
-	markSum = regexp.MustCompile(`"[0-9a-f]{16}"`)
-)
+var itemID = regexp.MustCompile(`"id":"[^"]*"`)
 
-var madeID = regexp.MustCompile(`"id":"m-[0-9a-f]{16}"`)
-
-// sameItem 逐一比較兩項的內容。自成一筆的一行每次使用新的識別，標記也隨之不同，因此先確認兩邊的識別都由 Munin 產生，再忽略它們。
-func sameItem(a, b recoveryItem) bool {
-	fixed := func(i recoveryItem) string {
-		if i.From != "" {
-			i.Text = madeID.ReplaceAllString(markSum.ReplaceAllString(i.Text, `"標記"`), `"id":"識別"`)
-		}
-		return quoted(i)
-	}
-	made := func(i recoveryItem) bool {
-		return i.From == "" || madeID.MatchString(i.Text) && !strings.Contains(i.Text, `"id":`+quoted(i.From))
-	}
-	return made(a) && made(b) && fixed(a) == fixed(b)
+// sum 依 docs/memory-format.md 的說明計算 progress_sum。
+func (s lifeSection) sum() string {
+	var scope []string
+	_ = json.Unmarshal(s.fields["scope"], &scope)
+	return shortSum(strings.Join(slices.Concat([]string{s.id}, scope, []string{s.title, strings.Join(textLines(s.body), "\n")}), "\n"))
 }
 
 // rewritten 回傳這一批不可能由程式寫出的原因，沒有時為空字串。每一項都放回一份原文，再以 forget 實際遺忘一次來比較。
@@ -793,28 +769,19 @@ func rewritten(t *testing.T, batch string, key []byte, forget func(files map[str
 		if !hexSum.MatchString(item.Rest) {
 			return "剩下部分的摘要格式不符"
 		}
-		if item.From != "" && item.Rest == shortSum("") {
-			return "原條目應留下，剩下的內容不可能是空的"
+		if item.At < 0 || item.At > maxPlace || item.At > 0 && item.Rest == shortSum("") {
+			return "整筆的位置不可能"
 		}
-		if item.From == "" {
-			if item.At < 0 || item.At > maxPlace || item.At > 0 && item.Rest == shortSum("") {
-				return "整筆的位置不可能"
-			}
-			item.At, item.Rest = min(item.At, 1<<21), "" // 前面只是空行，再多也相同
-			fresh, ok := forget(map[string]string{libraryDir + item.Path: strings.Repeat("\n", item.At) + item.Text}, found[0].id)
-			if ok {
-				fresh.Items[0].Rest = ""
-			}
-			if !ok || !sameItem(item, fresh.Items[0]) {
-				return fmt.Sprintf("整筆重新遺忘後不同：%+v", fresh.Items)
-			}
-			if i > 0 && !follows(item, found[0], own, forget) {
-				return "不會隨另一筆一併移出"
-			}
-			continue
+		item.At, item.Rest = min(item.At, 1<<21), "" // 前面只是空行，再多也相同
+		fresh, ok := forget(map[string]string{libraryDir + item.Path: strings.Repeat("\n", item.At) + item.Text}, found[0].id)
+		if ok {
+			fresh.Items[0].Rest = ""
 		}
-		if why := recut(item, found[0], forget); why != "" {
-			return why
+		if !ok || item != fresh.Items[0] {
+			return fmt.Sprintf("整筆重新遺忘後不同：%+v", fresh.Items)
+		}
+		if i > 0 && !follows(item, found[0], own, forget) {
+			return "不會隨另一筆一併移出"
 		}
 	}
 	for i, id := range r.Excluded {
@@ -825,121 +792,28 @@ func rewritten(t *testing.T, batch string, key []byte, forget func(files map[str
 	return ""
 }
 
-// follows 另造一筆內容並遺忘它，確認整筆的 item 會一併移出。概覽只有一行進度，因此只處理一行的摘要。
+// follows 另造一筆內容並遺忘它，確認 item 會一併移出。每日摘要以其中任一行作為概覽的進度。
 func follows(item recoveryItem, own lifeSection, sources []string, forget func(files map[string]string, id string) (recovery, bool)) bool {
-	id, kind, name, scope, body := "m-0000000000000abc", "decision", "decisions/x.md", `["global"]`, "正文"
+	id, kind, name, scope, bodies := "m-0000000000000abc", "decision", "decisions/x.md", `["global"]`, []string{"正文"}
 	if text := strings.Trim(string(own.fields["replaces"]), `"`); text != "" {
 		id = text
-	} else if own.fields["progress_marks"] != nil {
-		kind, name, scope = "overview", "project-overviews/x.md", string(own.fields["scope"])
-		body = "- 進度：" + strings.TrimPrefix(textLines(own.body)[0], "- ")
-	}
-	seed := "## 另一筆\n<!-- munin {\"id\":" + quoted(id) + ",\"kind\":" + quoted(kind) + ",\"scope\":" + scope + ",\"sources\":" + quoted(append([]string{"user:2026-01-05"}, sources...)) + ",\"status\":\"active\"} -->\n" + body + "\n"
-	fresh, ok := forget(map[string]string{libraryDir + name: seed, libraryDir + item.Path: item.Text}, id)
-	return ok && slices.ContainsFunc(fresh.Items, func(x recoveryItem) bool { return x.From == "" && x.Path == item.Path && x.Text == item.Text })
-}
-
-// recut 由移出的一行拼出原文：補上必要的欄位、JSON 空白與換行，讓兩個片段落在紀錄所寫的位置，再遺忘概覽一次。
-func recut(item recoveryItem, own lifeSection, forget func(files map[string]string, id string) (recovery, bool)) string {
-	if item.At != 0 || len(item.Cuts) == 0 || len(item.Cuts) > 2 || slices.ContainsFunc(item.Cuts, func(c recoveryCut) bool { return c.At < 0 || c.At > maxPlace }) {
-		return "位置或片段數不可能"
-	}
-	mark, line := item.Cuts[len(item.Cuts)-1], ""
-	project := regexp.MustCompile(`"project:([^"]+)"`).FindStringSubmatch(own.comment)
-	value, listed := strings.CutPrefix(textLines(own.body)[0], "- ")
-	if project == nil || len(item.Cuts) == 2 && !listed {
-		return "不是專案的進度"
-	}
-	if len(item.Cuts) == 2 {
-		line = item.Cuts[0].Text
-	} else { // 只剩標記時無從得知原本的一行，換成已知的一行，其他完全相同
-		value = "任意進度"
-		mark.Text = markSum.ReplaceAllString(mark.Text, `"`+shortSum(item.From+"\n- "+value)+`"`)
-	}
-	item.Cuts, item.Rest = slices.Clone(item.Cuts), ""
-	item.Cuts[len(item.Cuts)-1] = mark
-
-	fields := []string{`"id":` + quoted(item.From)}
-	for _, key := range []string{"kind", "scope", "sources", "status", "replaces"} {
-		if text := string(own.fields[key]); text != "" && text != "[]" && (key != "kind" || !strings.HasPrefix(item.Path, "daily/")) {
-			fields = append(fields, quoted(key)+":"+text)
+	} else if own.fields["progress_sum"] != nil {
+		kind, name, scope, bodies = "overview", "project-overviews/x.md", string(own.fields["scope"]), nil
+		for _, line := range textLines(own.body) {
+			bodies = append(bodies, "- 進度："+strings.TrimPrefix(line, "- "))
 		}
 	}
-	overview := "## 概覽\n<!-- munin {\"id\":\"m-0000000000000abc\",\"kind\":\"overview\",\"scope\":[\"project:" + project[1] + "\"],\"sources\":[\"user:2026-01-05\"],\"status\":\"active\"} -->\n- 進度：" + value + "\n"
-	fit, last := 0, ""
-	for _, extra := range []string{"", `"":0`} {
-		all := fields
-		if extra != "" {
-			all = append(slices.Clone(fields), extra)
-		}
-		for before := 1<<len(all) - 1; before >= 0; before-- {
-			var front, back []string
-			for i, field := range all {
-				if before>>i&1 == 1 {
-					front = append(front, field)
-				} else {
-					back = append(back, field)
-				}
-			}
-			for _, list := range [][2]string{{"", ""}, {`"progress_marks":[`, `""]`}, {`"progress_marks":[""`, `]`}} {
-				for _, filler := range []string{"", "\n-"} {
-					start, end := "## "+own.title+"\n<!-- munin {", list[1]
-					head := strings.Join(front, ",")
-					if list[0] != "" && head != "" {
-						head += ","
-					}
-					head += list[0]
-					if len(back) > 0 {
-						if end != "" || strings.HasPrefix(strings.TrimSpace(mark.Text), ",") {
-							end += ","
-						}
-						end += strings.Join(back, ",")
-					}
-					close := "} -->" + filler
-					tail := "\n- 其他\n"
-					if line != "" && !strings.HasPrefix(line, "\n") && !strings.HasPrefix(line, "\r\n") {
-						close, tail = close+"\n", "- 其他\n"
-					} else if line != "" {
-						tail = ""
-					}
-					pad := mark.At - len(start+head)
-					gap := 0
-					if line != "" {
-						gap = item.Cuts[0].At - mark.At - len(mark.Text+end+close)
-					}
-					if pad < 0 || gap < 0 {
-						continue
-					}
-					if fit++; fit > 60 {
-						return "找不到可以寫出這一項的原文：" + last
-					}
-					want := item
-					want.Cuts = slices.Clone(item.Cuts)
-					shift := [2]int{max(0, pad-1<<16), max(0, gap-1<<16)} // 很遠的位置只是更多空白
-					want.Cuts[len(want.Cuts)-1].At -= shift[0]
-					if line != "" {
-						want.Cuts[0].At -= shift[0] + shift[1]
-					}
-					raw := start + strings.Repeat(" ", pad-shift[0]) + head + mark.Text + end + strings.Repeat(" ", gap-shift[1]) + close + line + tail
-					fresh, ok := forget(map[string]string{libraryDir + "project-overviews/x.md": overview, libraryDir + item.Path: raw}, "m-0000000000000abc")
-					if ok && len(fresh.Items) == 2 {
-						fresh.Items[1].Rest = ""
-						if sameItem(want, fresh.Items[1]) {
-							return ""
-						}
-					}
-					last = fmt.Sprintf("%q → %+v", raw, fresh.Items)
-				}
-			}
-		}
-	}
-	return "沒有可以寫出這一項的原文：" + last
+	return slices.ContainsFunc(bodies, func(body string) bool {
+		seed := "## 另一筆\n<!-- munin {\"id\":" + quoted(id) + ",\"kind\":" + quoted(kind) + ",\"scope\":" + scope + ",\"sources\":" + quoted(append([]string{"user:2026-01-05"}, sources...)) + ",\"status\":\"active\"} -->\n" + body + "\n"
+		fresh, ok := forget(map[string]string{libraryDir + name: seed, libraryDir + item.Path: item.Text}, id)
+		return ok && slices.ContainsFunc(fresh.Items, func(x recoveryItem) bool { return x.Path == item.Path && x.Text == item.Text })
+	})
 }
 
 var hexSum = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
 // listing 是列出時應有的完整輸出。good 不為 nil 時，不在其中或重複的批次都已損壞。
-// 有損壞的批次時，含有來源、索引、候選或進度的，以及最近一份已損壞的，都不能復原。
+// 有損壞的批次時，含有來源、索引、候選或 Munin 的摘要的，以及最近一份已損壞的，都不能復原。
 func listing(record string, good map[string]bool) string {
 	type shown struct {
 		id, line string
@@ -948,7 +822,7 @@ func listing(record string, good map[string]bool) string {
 	var intact []shown
 	latest := map[string]bool{} // 同一識別最近的一份是否完好
 	batches := parseNode(json.NewDecoder(strings.NewReader(record))).kids
-	damaged := 0
+	damaged, at, codes := 0, 0, ""
 	for _, batch := range batches {
 		text := batch.String()
 		copies := 0
@@ -963,8 +837,9 @@ func listing(record string, good map[string]bool) string {
 		if !broken && !now().Before(until) {
 			continue // 期滿的會先移除，重複也一樣
 		}
-		if broken || copies > 1 {
+		if at++; broken || copies > 1 {
 			damaged++
+			codes += fmt.Sprintf("  - 代號 %d-%s（%d 位元組，）\n", at, shortSum(text), len(text))
 			var known struct{ ID string }
 			_ = json.Unmarshal([]byte(text), &known)
 			latest[known.ID] = false
@@ -972,7 +847,7 @@ func listing(record string, good map[string]bool) string {
 		}
 		found, _ := parseSections("", one.Items[0].Text)
 		e := found[0]
-		alone := len(one.Items) == 1 && len(one.Excluded) == 0 && e.text("kind") != "history" && e.text("replaces") == "" && len(e.fields["progress_marks"]) == 0
+		alone := len(one.Items) == 1 && len(one.Excluded) == 0 && e.text("kind") != "history" && e.text("replaces") == "" && (e.text("progress_sum") == "" || e.text("progress_sum") != e.sum())
 		latest[one.ID] = true
 		intact = append(intact, shown{one.ID, fmt.Sprintf("  - %s（%s）：--id %s，%s 期滿\n", visible(found[0].title, false), visible(one.Items[0].Path, false), one.ID, until.Local().Format("2006-01-02 15:04")), alone})
 	}
@@ -990,7 +865,7 @@ func listing(record string, good map[string]bool) string {
 		lines += fmt.Sprintf("因為另有損壞的復原紀錄，目前不能復原：%d 筆\n", count[1]) + blocked[1]
 	}
 	if damaged > 0 {
-		lines += fmt.Sprintf("另有 %d 筆的復原紀錄已損壞，不能復原也不會自動移除。%s\n", damaged, memory.DamagedHelp)
+		lines += fmt.Sprintf("另有 %d 筆的復原紀錄已損壞，不能復原也不會自動移除。%s\n", damaged, memory.DamagedHelp) + codes
 	}
 	return lines
 }
@@ -1074,56 +949,18 @@ func expected(before map[string]string, record, id, what string, normal result, 
 		return text[:at] + part + text[at:]
 	}
 	for _, item := range slices.Backward(batch.Items) { // 與移出的順序相反
-		found, _ := parseSections(item.Path, item.Text)
-		own, place, done := item.Text, libraryDir+filepath.ToSlash(item.Path), false
-		if item.From == "" {
-			if text := files[place]; shortSum(text) == item.Rest {
-				files[place], done = splice(text, item.At, item.Text), true
-			}
-		} else {
-			for _, name := range names(files) {
-				sections, _ := parseSections(name, files[name])
-				for _, s := range sections {
-					if s.id != item.From || shortSum(s.raw) != item.Rest || !strings.HasPrefix(name, libraryDir) {
-						continue
-					}
-					whole := s.raw
-					for _, c := range slices.Backward(item.Cuts) {
-						whole = splice(whole, c.At, c.Text)
-					}
-					files[name], done = strings.Replace(files[name], s.raw, whole, 1), true
-				}
-			}
-			if !done && strings.TrimSpace(found[0].body) == "" {
-				continue // 只有失效的標記，沒有要放回的內容
-			}
-			// 自成一筆的一行不能再取代整筆摘要，換行與檔案一致。
-			// 重新寫入時去掉 JSON 的空白，種類與狀態去掉前後空白，不認得的種類依位置判定。
-			var plain bytes.Buffer
-			_ = json.Compact(&plain, []byte(found[0].comment))
-			comment := regexp.MustCompile(`,"replaces":"[^"]*"`).ReplaceAllString(plain.String(), "")
-			status := found[0].text("status")
-			comment = strings.Replace(comment, `"status":`+quoted(status), `"status":`+quoted(strings.TrimSpace(status)), 1)
-			if strings.HasPrefix(item.Path, "daily/") {
-				comment = strings.Replace(comment, `"kind":`+quoted(found[0].text("kind")), `"kind":"daily"`, 1)
-			}
-			own = "## " + found[0].title + "\n<!-- munin " + comment + " -->\n" + strings.Join(textLines(found[0].body), "\n") + "\n"
-			if strings.Contains(files[place], "\r\n") {
-				own = strings.ReplaceAll(own, "\n", "\r\n")
-			}
-		}
-		if item.From != "" && done { // 放在原條目所在的檔案
-			continue
-		}
-		if !done { // 原處已變，以一行空行隔開加在檔案結尾
-			text, newline := files[place], "\n"
+		place := libraryDir + filepath.ToSlash(item.Path)
+		if text := files[place]; shortSum(text) == item.Rest {
+			files[place] = splice(text, item.At, item.Text)
+		} else { // 原處已變，以一行空行隔開加在檔案結尾
+			newline := "\n"
 			if strings.Contains(text, "\r\n") {
 				newline = "\r\n"
 			}
 			for text != "" && !strings.HasSuffix(strings.ReplaceAll(text, "\r\n", "\n"), "\n\n") {
 				text += newline
 			}
-			files[place] = text + own
+			files[place] = text + item.Text
 		}
 		for dir := path.Dir(place); dir != "."; dir = path.Dir(dir) {
 			files[dir+"/"] = ""

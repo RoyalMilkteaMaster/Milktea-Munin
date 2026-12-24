@@ -34,7 +34,7 @@ func TestKnownFieldsHaveOneNameInAnyCase(t *testing.T) {
 		"更新進度": func(t *testing.T, f importFixture, _, _ memory.Entry) { progress(t, f, "進行中") },
 	}
 	custom := []string{`"Owner":"使用者"`, `"":"空"`, `" ":"空白"`, `"` + strings.Repeat("長", 5000) + `":"很長"`} // 不重複時，任何欄名都保留
-	fields := []string{"id", "kind", "scope", "sources", "status", "progress_marks", "replaces"}
+	fields := []string{"id", "kind", "scope", "sources", "status", "progress_sum", "replaces"}
 	for _, command := range slices.Sorted(maps.Keys(commands)) {
 		for _, name := range append(fields, "全部") {
 			for _, where := range []string{"現值", "候選"} {
@@ -54,14 +54,17 @@ func TestKnownFieldsHaveOneNameInAnyCase(t *testing.T) {
 						target = only(t, stored(t, f.library, "pending")).ID
 					}
 					raw := rawOf(t, daily, target)
-					comment := strings.Replace(raw, `{"id"`, `{`+strings.Join(custom, ",")+`,"id"`, 1)
+					mine, comment := command == "更新進度", raw // 有自訂欄位的不再是 Munin 的一筆，不會加入進度
+					if !mine {
+						comment = strings.Replace(raw, `{"id"`, `{`+strings.Join(custom, ",")+`,"id"`, 1)
+					}
 					for _, field := range fields {
 						if name == field || name == "全部" {
 							comment = strings.Replace(comment, `"`+field+`":`, `"`+strings.ToUpper(field)+`":`, 1)
 						}
 					}
 					write(t, daily, strings.Replace(readFile(t, daily), raw, comment, 1))
-					if got := only(t, dailies(t, f)); got.ID != e.ID || !slices.Equal(got.Progress, e.Progress) || !slices.Equal(got.Scope, e.Scope) {
+					if got := only(t, dailies(t, f)); got.ID != e.ID || !slices.Equal(got.Scope, e.Scope) {
 						t.Fatalf("改名後應仍是同一筆：%+v", got)
 					}
 					var proposal memory.Entry
@@ -70,20 +73,24 @@ func TestKnownFieldsHaveOneNameInAnyCase(t *testing.T) {
 					}
 					commands[command](t, f, only(t, dailies(t, f)), proposal)
 					got := only(t, dailies(t, f))
-					if got.ID != e.ID || !slices.Contains(strings.Split(got.Body, "\n"), "- 已完成") || !slices.Contains(got.Progress, e.Progress[0]) {
-						t.Errorf("改寫後應仍是同一筆，歸屬不變：%+v", got)
+					if got.ID != e.ID || !slices.Contains(strings.Split(got.Body, "\n"), "- 已完成") || (got.Sum != "") != mine {
+						t.Errorf("改寫後應仍是同一筆，使用者的不留下摘要：%+v", got)
 					}
 					raw = rawOf(t, daily, got.ID)
 					for _, field := range fields[:6] {
+						if field == "progress_sum" && !mine {
+							continue
+						}
 						if found := regexp.MustCompile(`(?i)"`+field+`":`).FindAllString(raw, -1); !slices.Equal(found, []string{`"` + field + `":`}) {
 							t.Errorf("%s 應只有一個正式名稱的欄位，實際 %q：\n%s", field, found, raw)
 						}
 					}
-					wantContains(t, raw, custom...)
-					target2 := overviewOf(t, f, f.idA) // 仍認得自動寫入的進度
-					lifecycle(t, exitOK, "memory-forget", target2)
-					if line := "- " + map[bool]string{true: "進行中", false: "已完成"}[command == "更新進度"]; strings.Contains(readFile(t, daily), line+"\n") {
-						t.Errorf("遺忘概覽後不應仍有 %q：\n%s", line, readFile(t, daily))
+					if !mine {
+						wantContains(t, raw, custom...)
+					}
+					lifecycle(t, exitOK, "memory-forget", overviewOf(t, f, f.idA))
+					if left := dailies(t, f); (len(left) == 0) != mine {
+						t.Errorf("遺忘概覽時應整筆移出 %v：%+v", mine, left)
 					}
 				})
 			}
@@ -98,7 +105,7 @@ func TestEntriesWithARepeatedFieldAreNotRewritten(t *testing.T) {
 		"已知欄位的名稱相同":  `"kind":"daily",`,
 		"識別":         `"Id":"m-0000000000000001",`,
 		"來源":         `"Sources":["user:2026-01-01"],`,
-		"進度的標記":      `"PROGRESS_MARKS":["0000000000000001"],`,
+		"整筆的摘要":      `"PROGRESS_SUM":"0000000000000001","progress_sum":"0000000000000002",`,
 		"自訂欄位":       `"owner":"甲","owner":"乙",`,
 		// 任何文字都是合法的欄名，後面的欄位也不能取消前面已發現的重複。
 		"空欄名":         `"":1,"":2,`,
@@ -163,8 +170,8 @@ func TestEntriesWithARepeatedFieldAreNotRewritten(t *testing.T) {
 				// 遺忘不改寫欄位，可以逐位元組復原。
 				target, all := overviewOf(t, f, f.idA), snapshot(t, f.library)
 				lifecycle(t, exitOK, "memory-forget", target)
-				if name != "進度的標記" {
-					wantLacks(t, readFile(t, daily), "- 已完成\n")
+				if left := dailies(t, f); (len(left) == 0) != (where == "候選") { // 註解有重複欄位的不再是 Munin 的一筆
+					t.Errorf("遺忘概覽後：%+v", left)
 				}
 				munin(t, exitOK, "memory-restore", "--id", target[1])
 				wantSame(t, all, snapshot(t, f.library))
@@ -289,8 +296,8 @@ func TestUsersSummariesNeverShareATitleInEitherOrder(t *testing.T) {
 
 // 任意欄名、次數與位置：沒有重複時每個值都保留，有任何一個重複時改寫都拒絕，內容相同的候選也不自動結案。
 func TestGeneratedFieldsAreKeptOrRefused(t *testing.T) {
-	known := []string{"id", "kind", "scope", "sources", "status", "progress_marks", "replaces"}
-	pool := []string{"", "", "", " ", "\t", "\u3000", strings.Repeat("長", 3000), strings.Repeat("長", 3000) + "x", "owner", "Owner", "note", "by", "Status", "progress_Marks", "\x00"}
+	known := []string{"id", "kind", "scope", "sources", "status", "progress_sum", "replaces"}
+	pool := []string{"", "", "", " ", "\t", "\u3000", strings.Repeat("長", 3000), strings.Repeat("長", 3000) + "x", "owner", "Owner", "note", "by", "Status", "progress_Sum", "\x00"}
 	repeated := 0
 	for seed := range 200 {
 		r := rand.New(rand.NewPCG(uint64(seed), 8))
@@ -309,12 +316,17 @@ func TestGeneratedFieldsAreKeptOrRefused(t *testing.T) {
 		var values []string
 		for i := range 1 + r.IntN(3) {
 			name := pool[r.IntN(len(pool))]
+			if name == "progress_Sum" && where == "候選" { // 候選沒有這個欄位
+				name = "by"
+			}
 			field := &jnode{name: name, text: fmt.Sprintf(`"值 %d"`, i)}
 			if old := comment.all(strings.ToLower(name)); slices.Contains(known, strings.ToLower(name)) && len(old) > 0 {
 				field = old[0].clone()
 				field.name = name
 			}
-			values = append(values, field.String())
+			if name != "progress_Sum" { // 改寫後是使用者的，摘要隨之清掉
+				values = append(values, field.String())
+			}
 			for range max(1, r.IntN(10)-5) { // 多半一次，有時重複到四次
 				comment.kids = slices.Insert(comment.kids, r.IntN(len(comment.kids)+1), field)
 			}

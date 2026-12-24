@@ -474,7 +474,7 @@ func (s *importScan) considerNote(src ImportSource, item sourceItem, o origin) e
 		return nil
 	}
 	if slices.ContainsFunc(s.entries, func(e StoredEntry) bool {
-		return e.Kind != "history" && gist(e.Body) == gist(item.text) && narrower(o.scope(), e.Scope)
+		return e.Kind != "history" && !e.automatic() && gist(e.Body) == gist(item.text) && narrower(o.scope(), e.Scope) // Munin 的摘要會隨概覽停用，不代表已保存
 	}) {
 		s.changes[item.id] = known
 		s.report.Duplicates++

@@ -22,17 +22,16 @@ import (
 
 // 這份檔案以固定種子產生操作序列，驗證封存、遺忘、復原與徹底刪除在每一步都成立的性質。
 //
-// 預期結果由操作歷史推導：life 自行記錄每一行由誰寫入、在哪一筆、是否隔離中，
-// 只透過命令操作，並自行解析檔案、復原紀錄與計算版本，不使用正式的解析器與歸屬判定。
-//   - P1 遺忘後，Munin 寫入的進度與其衍生內容停止供應。
-//   - P2 使用者寫的行、順序、縮排與次數不變，沒有要處理的條目逐位元組不變。
+// 預期結果由操作歷史推導：life 記下 Munin 每次寫入每日摘要後觀察到的內容，以及每一行的每次出現由誰寫入、
+// 在哪一筆、是否隔離中。一筆現在與記下的內容相同才算 Munin 的，任何命令改寫過不相同的一筆，之後都是使用者的。
+// 只透過命令操作，並自行解析檔案、復原紀錄與計算版本，不使用正式的解析器與歸屬判定，也不計算 progress_sum。
+//   - P1 遺忘後，含目前進度的 Munin 摘要整筆與其衍生內容停止供應，輸出列出每一行，以及仍讀得到進度的其他條目。
+//   - P2 使用者的一筆整筆不變，沒有要處理的條目逐位元組不變。
 //   - P3 期間沒有變動時復原後整個記憶庫逐位元組相同，有變動時雙方內容都在。
-//   - P4 沒有追加的內容不取得歸屬，更正與採用候選後仍維持正確的歸屬。
+//   - P4 進度只追加到 Munin 的一筆，改寫不會讓使用者的一筆變回 Munin 的。
 //   - P5 預覽不變更資料，實際清除與預覽相同，範圍改變後舊代碼無效。
-//   - P7 歸屬資訊不能跨條目比對，內容移除後不留下。
-//
-// 歸屬方式尚待使用者決定，模型依目前的暫行規則：正文恰有一行與寫入時相同才算 Munin 寫的。
-// 手動刪除後又寫回同一行，以及手動改標題，現在無法分辨，不在操作之內。
+//   - P7 歸屬資訊每筆最多一個，不能跨條目比對，改寫後與實際的歸屬一致。
+//   - P8 兩個狀態目錄共用一個記憶庫時，兩邊的判定相同。
 //
 // 單一種子重現：go test ./cmd/munin -run 'TestLifecycleKeepsItsPromises/seed=7$'。
 // 更多種子：MUNIN_LIFE_SEEDS=2000 go test ./cmd/munin -run TestLifecycleKeepsItsPromises。
@@ -53,23 +52,38 @@ func TestLifecycleKeepsItsPromises(t *testing.T) {
 			checkLife(t, lifeOps(rand.New(rand.NewSource(int64(seed)))))
 		})
 	}
+	t.Log("實際發生的次數", lifeSeen)
 }
+
+// lifeSeen 計算各種結果發生的次數，確認操作序列真的走到要驗證的情況。
+var lifeSeen = map[string]int{}
 
 // 任意兩種操作相鄰時也都成立。之前先備妥摘要、候選與隔離中的內容，每種操作才有對象。
 func TestLifecycleKeepsItsPromisesForEveryPair(t *testing.T) {
 	for i, first := range lifeKinds {
 		for j, second := range lifeKinds {
 			t.Run(first.name+"/"+second.name, func(t *testing.T) {
-				spare := lifeKind("封存切換")
-				if first.name == "復原" && second.name == "復原" { // 多備一批
-					spare = lifeKind("遺忘")
+				// 前面的操作，最後的遺忘留在隔離中。相鄰的兩種操作需要特定的對象時，換掉其中幾項。
+				before, tries := []string{"更新進度", "更新進度", "保存摘要", "建立候選", "封存切換", "更新進度", "遺忘"}, 40
+				undo := 0
+				for _, name := range []string{first.name, second.name} {
+					if name == "改回原樣" { // 每次都要有一筆改過的摘要
+						before[4-2*undo], tries = "手動修改", 200*(undo+1)
+						undo++
+					}
 				}
-				for try := range 40 { // 選到沒有適用對象的參數時換一組，兩種操作都須實際執行
+				switch {
+				case first.name == "復原" && second.name == "復原": // 多備一批
+					before[4] = "遺忘"
+				case first.name == "切換狀態目錄" && second.name == "復原": // 兩邊各有一批
+					before[2], before[3] = "遺忘", "切換狀態目錄"
+				}
+				for try := range tries { // 選到沒有適用對象的參數時換一組，兩種操作都須實際執行
 					r := rand.New(rand.NewSource(int64(try*1000 + i*len(lifeKinds) + j)))
 					var ops []lifeOp
-					for _, kind := range []int{0, 0, lifeKind("保存摘要"), lifeKind("建立候選"), spare, 0, lifeKind("遺忘"), i, j,
-						lifeKind("遺忘概覽"), lifeKind("復原"), lifeKind("徹底刪除概覽")} {
-						ops = append(ops, lifeOp{kind, r.Intn(1 << 16), r.Intn(1 << 16), r.Intn(1<<15)*2 + 1}) // 遺忘後留在隔離中
+					for _, name := range slices.Concat(before, []string{first.name, second.name, "遺忘概覽", "復原", "徹底刪除概覽"}) {
+						kind := lifeKind(name)
+						ops = append(ops, lifeOp{kind, r.Intn(1 << 16), r.Intn(1 << 16), r.Intn(1<<15)*2 + 1})
 					}
 					trail := checkLife(t, ops)
 					if t.Failed() || strings.HasPrefix(trail[7]+" ", first.name+" ") && strings.HasPrefix(trail[8]+" ", second.name+" ") {
@@ -117,7 +131,11 @@ var lifeKinds = []struct {
 	{"更正", 5, (*life).correct},
 	{"建立候選", 3, (*life).propose},
 	{"決定候選", 3, (*life).decide},
-	{"手動修改", 9, (*life).hand},
+	{"手動修改", 11, (*life).hand},
+	{"改回原樣", 3, (*life).undo},
+	{"匯入", 1, (*life).imports},
+	{"保存同名同文", 2, (*life).again},
+	{"切換狀態目錄", 2, (*life).another},
 	{"封存切換", 2, (*life).archive},
 	{"遺忘", 5, (*life).forget},
 	{"遺忘概覽", 5, (*life).forgetOverview},
@@ -194,12 +212,12 @@ func playLife(t *testing.T, ops []lifeOp) (w *life, failed *lifeFailure) {
 	return w, nil
 }
 
-// lifeLine 是正文的一行。own 是由實際追加觀察到的 Munin 進度，unsure 是手動修改後已分不出是誰寫的。
+// lifeLine 是正文的一行。own 是由實際追加觀察到的 Munin 進度。
 // seq 是這一行每次出現的識別，文字相同的另一行與另一次寫入都不同。
 type lifeLine struct {
-	text        string
-	own, unsure bool
-	seq         int
+	text string
+	own  bool
+	seq  int
 }
 
 var lifeSeq int
@@ -217,25 +235,50 @@ func number(lines []lifeLine) []lifeLine {
 
 type lifeEntry struct {
 	id, path, kind, project, status, replaces, title string
-	raw                                              string
+	raw, source                                      string // source 是匯入來源的項目，沒有時為空字串
 	lines                                            []lifeLine
-	lost                                             map[string]bool // 手動改掉、Munin 還沒有再寫入這一筆以前的進度行
-	source                                           bool            // 來自唯一的匯入來源
-	fields                                           bool            // 註解有 project-update 不會寫入的來源或欄位
+	wrote                                            *lifeWrote // Munin 寫入整筆後，還沒有任何命令改寫過不相同的內容
+	last                                             *lifeWrote // Munin 最後一次寫入整筆的內容，只用來手動改回
+	marked                                           bool       // 註解中應有歸屬資訊
+	copied                                           bool       // 手動複製而來，歸屬資訊與原本的一筆相同
+}
+
+// lifeWrote 是 Munin 寫入整筆每日摘要後，由檔案觀察到的內容。
+type lifeWrote struct {
+	id, project, heading string
+	lines                []string
 }
 
 func (e *lifeEntry) clone() *lifeEntry {
 	c := *e
-	c.lines, c.lost = slices.Clone(e.lines), maps.Clone(e.lost)
+	c.lines = slices.Clone(e.lines)
 	return &c
 }
 
-type lifeCut struct {
-	from string
-	line string
-	seq  int
-	home *lifeEntry // 移出以前的條目
-	left string     // 移出以後的原文
+func headingOf(raw string) string {
+	line, _, _ := strings.Cut(raw, "\n")
+	return strings.TrimSuffix(line, "\r")
+}
+
+// mine 表示這一筆現在仍與 Munin 寫入時相同，註解也沒有它不會寫入的欄位。
+func (e *lifeEntry) mine() bool {
+	if e.wrote == nil || !e.marked || e.kind != "daily" || e.id != e.wrote.id || headingOf(e.raw) != e.wrote.heading || !slices.Equal(e.texts(), e.wrote.lines) {
+		return false
+	}
+	found, _ := parseSections(e.path, e.raw)
+	for name := range found[0].fields {
+		if !slices.Contains([]string{"id", "kind", "scope", "sources", "status", "progress_sum"}, name) {
+			return false
+		}
+	}
+	for _, name := range []string{"scope", "sources"} {
+		var tags []string
+		_ = json.Unmarshal(found[0].fields[name], &tags)
+		if !slices.Equal(tags, []string{"project:" + e.wrote.project}) {
+			return false
+		}
+	}
+	return e.status == "active" || e.status == "archived"
 }
 
 // lifeBatch 是一次遺忘。entries 的第一筆是遺忘的對象。
@@ -243,11 +286,17 @@ type lifeBatch struct {
 	id            string
 	at            time.Time
 	entries       []*lifeEntry
-	cuts          []lifeCut
-	unsure        bool // 有分不出歸屬的行，實作可以保留或移出
 	before, after map[string]string
 	model         []*lifeEntry // 遺忘前的條目，之後的清除影響到這一批時為 nil
 	beside        []string     // 曾與遺忘的對象同時使用的同名條目
+}
+
+// lifeState 是一個狀態目錄。兩個狀態目錄共用一個記憶庫，隔離中的內容與來源排除各自分開。
+type lifeState struct {
+	root    string
+	batches []*lifeBatch
+	barred  map[string]bool // 內容已徹底刪除或期滿的來源，之後一直排除
+	expired string          // 最近一次期滿的遺忘
 }
 
 type life struct {
@@ -255,29 +304,31 @@ type life struct {
 	f       importFixture
 	at      time.Time
 	entries []*lifeEntry
-	batches []*lifeBatch
+	lifeState
+	other   lifeState         // 另一個狀態目錄
 	written map[string]string // 各檔案的手寫段落
 	serial  int
 	trail   []string
 	before  map[string]string // 這一步以前的檔案
 	shared  string            // 違反 P7，留到最後才回報，不遮住其他失敗
-	barred  bool              // 來源的內容已徹底刪除或期滿，之後一直排除
-	expired string            // 最近一次期滿的遺忘
 }
 
 func newLife(t *testing.T) *life {
-	f, target := chatDecision(t)
+	f, _ := chatDecision(t)
 	w := &life{t: t, f: f, at: time.Date(2026, 3, 2, 9, 0, 0, 0, time.Local), written: map[string]string{}}
 	now = func() time.Time { return w.at }
 	t.Cleanup(func() { now = time.Now })
 	sections, hand := w.sections()
 	w.written = hand
 	for _, id := range slices.Sorted(maps.Keys(sections)) {
-		e := w.adopt(sections[id])
-		e.source = id == target[1] || e.kind == "history"
-		w.entries = append(w.entries, e)
+		w.entries = append(w.entries, w.adopt(sections[id]))
 	}
 	slices.SortStableFunc(w.entries, func(a, b *lifeEntry) int { return strings.Compare(a.kind+a.path, b.kind+b.path) })
+	w.lifeState = lifeState{root: f.path(".munin"), barred: map[string]bool{}}
+	w.other = lifeState{root: f.path("other", ".munin"), barred: map[string]bool{}}
+	if err := os.CopyFS(w.other.root, os.DirFS(w.root)); err != nil {
+		t.Fatal(err)
+	}
 	return w
 }
 
@@ -310,7 +361,7 @@ func (w *life) files() map[string]string {
 }
 
 func (w *life) quarantine() string {
-	data, _ := os.ReadFile(forgottenFile(w.f.library))
+	data, _ := os.ReadFile(filepath.Join(w.root, "forgotten.json"))
 	return string(data)
 }
 
@@ -410,7 +461,7 @@ func (s lifeSection) marks() (found []string) {
 var lifeCustom = []string{"custom", "note", "", " ", strings.Repeat("長", 300)}
 
 // lifeName 是註解中的已知欄位。
-var lifeName = regexp.MustCompile(`"(?:id|kind|scope|sources|status|level|reason|time|exceptions|replaces|progress_marks)"\s*:`)
+var lifeName = regexp.MustCompile(`"(?:id|kind|scope|sources|status|level|reason|time|exceptions|replaces|progress_sum)"\s*:`)
 
 func parseSections(path, text string) (entries []lifeSection, hand string) {
 	text = strings.TrimPrefix(text, "\ufeff")
@@ -479,14 +530,7 @@ func (w *life) sections() (entries map[string]lifeSection, hand map[string]strin
 }
 
 func (w *life) adopt(s lifeSection) *lifeEntry {
-	e := &lifeEntry{id: s.id, kind: strings.ToLower(s.text("kind")), replaces: s.text("replaces"), lost: map[string]bool{}}
-	var scope []string
-	_ = json.Unmarshal(s.fields["scope"], &scope)
-	for _, tag := range scope {
-		if id, ok := strings.CutPrefix(tag, "project:"); ok {
-			e.project = id
-		}
-	}
+	e := &lifeEntry{id: s.id, kind: strings.ToLower(s.text("kind")), replaces: s.text("replaces")}
 	for _, line := range textLines(s.body) {
 		e.lines = append(e.lines, lifeLine{text: line})
 	}
@@ -495,8 +539,23 @@ func (w *life) adopt(s lifeSection) *lifeEntry {
 	return e
 }
 
+var lifeSource = regexp.MustCompile(`^(?:document|[a-z]+-chat):[^@]+`)
+
 func (e *lifeEntry) see(s lifeSection) {
-	e.path, e.raw, e.status, e.title = s.path, s.raw, s.text("status"), s.title
+	e.path, e.raw, e.status, e.title, e.project, e.source = s.path, s.raw, s.text("status"), s.title, "", ""
+	var scope, sources []string
+	_ = json.Unmarshal(s.fields["scope"], &scope)
+	for _, tag := range scope {
+		if id, ok := strings.CutPrefix(tag, "project:"); ok {
+			e.project = id
+		}
+	}
+	_ = json.Unmarshal(s.fields["sources"], &sources)
+	for _, source := range sources {
+		if id := lifeSource.FindString(source); id != "" {
+			e.source = id
+		}
+	}
 }
 
 func (e *lifeEntry) texts() (lines []string) {
@@ -506,13 +565,13 @@ func (e *lifeEntry) texts() (lines []string) {
 	return lines
 }
 
-func (e *lifeEntry) count(text string) (n int, own, unsure bool) {
+func (e *lifeEntry) count(text string) (n int) {
 	for _, l := range e.lines {
 		if l.text == text {
-			n, own, unsure = n+1, own || l.own, unsure || l.unsure
+			n++
 		}
 	}
-	return n, own, unsure
+	return n
 }
 
 func (e *lifeEntry) version() string {
@@ -526,60 +585,34 @@ func (e *lifeEntry) version() string {
 
 func (e *lifeEntry) name() string { return e.kind + "「" + e.title + "」" }
 
-// rewritten 是 Munin 以 texts 改寫正文之後各行的歸屬。原本由 Munin 追加的一行仍恰有一行時維持，其餘是使用者寫的。
+// rewritten 是以 texts 改寫正文之後的各行，依出現的順序對應原本的每一次出現，其餘是使用者寫的。
 func (e *lifeEntry) rewritten(texts []string) (lines []lifeLine) {
 	old := slices.Clone(e.lines)
 	for _, text := range texts {
-		had, own, unsure := e.count(text)
-		now := len(slices.DeleteFunc(slices.Clone(texts), func(s string) bool { return s != text }))
-		l := lifeLine{text: text, own: own}
-		if i := slices.IndexFunc(old, func(l lifeLine) bool { return l.text == text }); i >= 0 { // 依出現的順序對應
-			l.seq = old[i].seq
+		l := lifeLine{text: text}
+		if i := slices.IndexFunc(old, func(l lifeLine) bool { return l.text == text }); i >= 0 {
+			l = old[i]
 			old = slices.Delete(old, i, i+1)
-		}
-		if own && (had > 1 || now > 1) || unsure || e.lost[text] {
-			l.own, l.unsure = false, true
 		}
 		lines = append(lines, l)
 	}
 	return number(lines)
 }
 
-// automatic 表示 e 仍是自動的摘要：每一行都由 Munin 寫入，也沒有它不會寫入的來源或欄位。
-// sure 為否時，手動修改使目前的規則可能有不同的結果。
-func (e *lifeEntry) automatic() (automatic, sure bool) {
-	if e.fields || slices.ContainsFunc(e.lines, func(l lifeLine) bool { return !l.own && !l.unsure }) {
-		return false, true
-	}
-	return true, len(e.lost) == 0 && !slices.ContainsFunc(e.lines, func(l lifeLine) bool { return l.unsure })
-}
-
 // clashes 表示更正 e 以後，同一天有兩份使用者的同名摘要，須另取標題。更正過的都是使用者的。
-// 標題沒有改變，原本也不含 Munin 的行時，兩份早就並存，仍可以更正。
-func (w *life) clashes(e *lifeEntry, title string) (clash, sure bool) {
-	own := slices.ContainsFunc(e.lines, func(l lifeLine) bool { return l.own })
-	doubt := len(e.lost) > 0 || slices.ContainsFunc(e.lines, func(l lifeLine) bool { return l.unsure })
-	sure = true
-	for _, x := range w.entries {
-		if x == e || !usable(x) || x.title != title || filepath.Base(x.path) != filepath.Base(e.path) {
-			continue
-		}
-		automatic, known := x.automatic()
-		if !known || title == e.title && !own && doubt {
-			sure = false
-		} else if !automatic && (title != e.title || own) {
-			return true, true
-		}
-	}
-	return false, sure
+// 標題沒有改變，原本也是使用者的時，兩份早就並存，仍可以更正。
+func (w *life) clashes(e *lifeEntry, title string) bool {
+	return (title != e.title || e.mine()) && slices.ContainsFunc(w.entries, func(x *lifeEntry) bool {
+		return x != e && usable(x) && !x.mine() && x.title == title && x.project == e.project && filepath.Base(x.path) == filepath.Base(e.path)
+	})
 }
 
 // amend 執行一次更正或採用。應拒絕時確認沒有變更並回傳否。
 func (w *life) amend(e *lifeEntry, title string, args ...string) bool {
-	clash, sure := w.clashes(e, title)
+	clash := w.clashes(e, title)
 	code, out := w.run(args...)
-	if code != exitOK && code != exitUsage || sure && clash != (code == exitUsage) {
-		w.fail("既有行為", "munin %q 結束碼 %d，應拒絕 %v（確定 %v）\n%s", args, code, clash, sure, out)
+	if code != exitOK && code != exitUsage || clash != (code == exitUsage) {
+		w.fail("既有行為", "munin %q 結束碼 %d，應拒絕 %v\n%s", args, code, clash, out)
 	}
 	if code == exitOK {
 		return true
@@ -642,8 +675,17 @@ func (w *life) settle(gone []string, changed map[string]func(e *lifeEntry, s lif
 		case !ok:
 			w.fail("P2", "%s 不應消失，原文：\n%s", e.name(), e.raw)
 		case check != nil:
+			was, before := e.mine(), e.raw
+			if s.title == e.title && headingOf(s.raw) != headingOf(e.raw) {
+				w.fail("P2", "%s 沒有要修改標題，標題行應不變：%q → %q", e.name(), headingOf(e.raw), headingOf(s.raw))
+			}
 			check(e, s)
-			e.see(s)
+			if e.see(s); strings.TrimRight(before, "\r\n") != strings.TrimRight(e.raw, "\r\n") { // 改寫過，不相同的從此是使用者的
+				if !was || !e.mine() {
+					e.wrote = nil
+				}
+				e.marked = e.wrote != nil
+			}
 		case strings.TrimRight(s.raw, "\r\n") != strings.TrimRight(e.raw, "\r\n") || s.path != e.path:
 			w.fail("P2", "%s 不應改變：\n前 %s\n%s\n後 %s\n%s", e.name(), e.path, e.raw, s.path, s.raw)
 		default:
@@ -676,46 +718,20 @@ func (w *life) lines(rule string, e *lifeEntry, s lifeSection, want []string) {
 	}
 }
 
-// onlyCut 要求 s 與 e 的原文只差移除的一行與歸屬資訊，其他位元組都相同。
-func (w *life) onlyCut(e *lifeEntry, s lifeSection, line string) {
+// onlySum 要求 s 與 e 的原文只差註解中的歸屬資訊，其他位元組都相同。
+func (w *life) onlySum(e *lifeEntry, s lifeSection) {
 	old, _ := parseSections(e.path, e.raw)
 	was := old[0]
-	bare := func(s lifeSection) map[string]string {
-		known := map[string]string{}
-		for _, key := range []string{"id", "kind", "scope", "sources", "status", "level", "reason", "time", "exceptions", "replaces", "custom", "note"} {
-			if value, ok := s.fields[key]; ok {
-				known[key] = string(value)
-			}
-		}
-		return known
-	}
-	if !maps.Equal(bare(was), bare(s)) {
+	delete(was.fields, "progress_sum")
+	if !maps.EqualFunc(was.fields, s.fields, func(a, b json.RawMessage) bool { return bytes.Equal(a, b) }) {
 		w.fail("P4", "%s 的其他欄位改變：\n前 %s\n後 %s", e.name(), was.comment, s.comment)
 	}
 	head := 0
 	for head < len(s.comment) && head < len(was.comment) && s.comment[head] == was.comment[head] {
 		head++
 	}
-	if !strings.HasSuffix(was.comment, s.comment[head:]) || len(s.comment) > len(was.comment) {
-		w.fail("P2", "%s 的註解不只移除一段：\n前 %s\n後 %s", e.name(), was.comment, s.comment)
-	}
-	want := []string{was.body}
-	if line != "" {
-		want = nil
-		at := 0
-		for part := range strings.SplitAfterSeq(was.body, "\n") {
-			if strings.TrimRight(part, "\r\n") == line {
-				rest := was.body[:at] + was.body[at+len(part):]
-				want = append(want, strings.TrimRight(rest, "\r\n"))
-			}
-			at += len(part)
-		}
-	}
-	if line != "" && strings.TrimRight(s.body, "\r\n") == strings.TrimRight(was.body, "\r\n") {
-		w.fail("P1", "%s 的 %q 確定來自 Munin，應停止供應：\n%s", e.name(), line, s.raw)
-	}
-	if !slices.ContainsFunc(want, func(body string) bool { return strings.TrimRight(body, "\r\n") == strings.TrimRight(s.body, "\r\n") }) {
-		w.fail("P2", "%s 除了移除的一行，正文應逐位元組不變：\n前 %q\n後 %q", e.name(), was.body, s.body)
+	if !strings.HasSuffix(was.comment, s.comment[head:]) || strings.Replace(e.raw, was.comment, s.comment, 1) != s.raw {
+		w.fail("P2", "%s 不只移除一段註解：\n前 %q\n後 %q", e.name(), e.raw, s.raw)
 	}
 }
 
@@ -724,19 +740,13 @@ func (w *life) always() {
 	sections, _ := w.sections()
 	owners := map[string]string{}
 	for _, e := range w.entries {
-		own := 0
-		for _, l := range e.lines {
-			if l.own || l.unsure {
-				own++
-			}
-		}
 		marks := sections[e.id].marks()
-		if len(marks) > own+len(e.lost) && w.shared == "" {
-			w.shared = fmt.Sprintf("%s 有 %d 個歸屬標記，但只有 %d 行來自 Munin：\n%s", e.name(), len(marks), own, e.raw)
+		if len(marks) != map[bool]int{true: 1}[e.marked] && w.shared == "" {
+			w.shared = fmt.Sprintf("%s 有 %d 個歸屬資訊，應有 %v：\n%s", e.name(), len(marks), e.marked, e.raw)
 		}
 		for _, mark := range marks {
-			if other, ok := owners[mark]; ok && other != e.id && w.shared == "" {
-				w.shared = fmt.Sprintf("歸屬標記 %s 同時出現在 %s 與 %s，可以跨條目比對內容", mark, other, e.id)
+			if other, ok := owners[mark]; ok && !e.copied && !w.byID(other).copied && w.shared == "" {
+				w.shared = fmt.Sprintf("歸屬資訊 %s 同時出現在 %s 與 %s，可以跨條目比對內容", mark, other, e.id)
 			}
 			owners[mark] = e.id
 		}
@@ -757,13 +767,19 @@ func (w *life) always() {
 	}
 
 	// 只要還有一筆來自這個來源的內容在遺忘中，就維持排除，全部復原後才解除。
-	barred := w.barred
+	barred := maps.Clone(w.barred)
 	for _, b := range w.batches {
-		barred = barred || slices.ContainsFunc(b.entries, func(e *lifeEntry) bool { return e.source })
+		for _, e := range b.entries {
+			barred[e.source] = true
+		}
 	}
-	record, _ := os.ReadFile(w.f.path(".munin", "import-record.json"))
-	if strings.Contains(string(record), `"excluded":true`) != barred {
-		w.fail("P3", "來源排除應為 %v：\n%s", barred, record)
+	delete(barred, "")
+	var record map[string]struct{ Excluded bool }
+	data, _ := os.ReadFile(filepath.Join(w.root, "import-record.json"))
+	_ = json.Unmarshal(data, &record)
+	maps.DeleteFunc(record, func(_ string, item struct{ Excluded bool }) bool { return !item.Excluded })
+	if !slices.Equal(slices.Sorted(maps.Keys(record)), slices.Sorted(maps.Keys(barred))) {
+		w.fail("P3", "來源排除應為 %v：\n%s", barred, data)
 	}
 
 	// 每一行的每次出現只在一個地方，不同時存在於記憶庫與隔離中。
@@ -781,51 +797,12 @@ func (w *life) always() {
 	}
 
 	// 隔離中的內容與紀錄一致，不多也不少。
-	stored := w.quarantined()
-	for _, b := range w.batches {
+	for _, b := range slices.Concat(w.batches, w.other.batches) {
 		for _, e := range b.entries {
 			place("隔離中的"+e.name(), e.lines)
 		}
-		for _, c := range b.cuts {
-			place("由 "+c.from+" 移出的一行", []lifeLine{{text: c.line, seq: c.seq}})
-		}
 	}
-	w.checkBatches(stored)
-	for _, text := range lifeTexts {
-		line, got, least, most := "- "+text, 0, 0, 0
-		for _, f := range stored {
-			for _, item := range f.Items {
-				found, _ := parseSections("", item.Text)
-				for _, s := range found {
-					for _, l := range textLines(s.body) {
-						if l == line {
-							got++
-						}
-					}
-				}
-			}
-		}
-		for _, b := range w.batches {
-			for _, e := range b.entries {
-				n, _, unsure := e.count(line)
-				most += n
-				if !unsure {
-					least += n
-				}
-			}
-			for _, c := range b.cuts {
-				if c.line == line {
-					least, most = least+1, most+1
-				}
-			}
-			if b.unsure {
-				most += len(b.model) + 1
-			}
-		}
-		if got < least || got > most {
-			w.fail("P5", "隔離中的 %q 應有 %d 至 %d 行，實際 %d", line, least, most, got)
-		}
-	}
+	w.checkBatches(w.quarantined())
 }
 
 // lifeStored 是復原紀錄中的一次遺忘。
@@ -834,15 +811,9 @@ type lifeStored struct {
 	At       time.Time
 	Excluded []string
 	Items    []struct {
-		Path, Text, From, Rest string
-		At                     int
-		Cuts                   []lifeStoredCut
+		Path, Text, Rest string
+		At               int
 	}
-}
-
-type lifeStoredCut struct {
-	At   int
-	Text string
 }
 
 func (w *life) quarantined() (stored []lifeStored) {
@@ -855,7 +826,7 @@ func (w *life) quarantined() (stored []lifeStored) {
 }
 
 // checkBatches 逐批核對復原紀錄的對象、時間、內容與順序。之後沒有再變動的一批，
-// 另以紀錄中的位置與片段由移出後的檔案自行重建，須與遺忘前逐位元組相同。
+// 另以紀錄中的位置由移出後的檔案自行重建，須與遺忘前逐位元組相同。
 func (w *life) checkBatches(stored []lifeStored) {
 	if len(stored) != len(w.batches) {
 		w.fail("P5", "應有 %d 批復原內容，實際 %d 批", len(w.batches), len(stored))
@@ -865,54 +836,28 @@ func (w *life) checkBatches(stored []lifeStored) {
 		if f.ID != b.id || !f.At.Equal(b.at) {
 			w.fail("P5", "第 %d 批應為 %s（%v），實際 %s（%v）", i+1, b.id, b.at, f.ID, f.At)
 		}
-		if len(f.Items) == 0 || f.Items[0].From != "" && len(b.entries) > 0 {
-			w.fail("P5", "第 %d 批沒有遺忘的對象：%+v", i+1, f)
-		}
-		var whole, lines, wantWhole, wantLines []string
+		var got, want []string
 		for _, item := range f.Items {
-			found, _ := parseSections(item.Path, item.Text)
-			if len(found) != 1 {
-				w.fail("P5", "復原紀錄的一項應恰為一筆：%q", item.Text)
-			}
-			if body := textLines(found[0].body); item.From == "" {
-				whole = append(whole, item.Path+" "+found[0].id+" "+strings.Join(body, "\n"))
-			} else if body[0] != "" { // 只有失效的標記時沒有內容
-				lines = append(lines, item.Path+" "+item.From+" "+body[0])
-			}
+			got = append(got, item.Path+" "+strings.TrimRight(item.Text, "\r\n"))
 		}
 		for _, e := range b.entries {
-			wantWhole = append(wantWhole, e.path+" "+e.id+" "+strings.Join(e.texts(), "\n"))
+			want = append(want, e.path+" "+strings.TrimRight(e.raw, "\r\n"))
 		}
-		for _, c := range b.cuts {
-			wantLines = append(wantLines, c.home.path+" "+c.from+" "+c.line)
+		if len(got) == 0 {
+			w.fail("P5", "第 %d 批沒有遺忘的對象", i+1)
 		}
-		for _, items := range [][]string{whole[1:], lines, wantWhole[1:], wantLines} { // 對象在最前，其他的順序由下面的重建核對
-			slices.Sort(items)
-		}
-		if !slices.Equal(whole, wantWhole) || !b.unsure && !slices.Equal(lines, wantLines) {
-			w.fail("P5", "第 %d 批的內容應為\n%q\n%q\n實際\n%q\n%q", i+1, wantWhole, wantLines, whole, lines)
+		slices.Sort(got[1:]) // 對象在最前，其他的順序由下面的重建核對
+		slices.Sort(want[1:])
+		if !slices.EqualFunc(got, want, func(a, b string) bool { return strings.ReplaceAll(a, "\ufeff", "") == b }) {
+			w.fail("P5", "第 %d 批的內容應為\n%q\n實際\n%q", i+1, want, got)
 		}
 		if b.model == nil {
 			continue
 		}
 		files := maps.Clone(b.after)
 		for _, item := range slices.Backward(f.Items) {
-			text, cuts := files[item.Path], item.Cuts
-			at := 0
-			if item.From == "" {
-				text = text[:item.At] + item.Text + text[item.At:]
-			} else {
-				found, _ := parseSections(item.Path, text)
-				for _, s := range found {
-					if s.id == item.From {
-						at = strings.Index(text, s.raw)
-					}
-				}
-			}
-			for _, c := range slices.Backward(cuts) {
-				text = text[:at+c.At] + c.Text + text[at+c.At:]
-			}
-			files[item.Path] = text
+			text := files[item.Path]
+			files[item.Path] = text[:item.At] + item.Text + text[item.At:]
 		}
 		if !maps.Equal(files, b.before) {
 			w.fail("P5", "第 %d 批的紀錄不能重建遺忘前的檔案：\n%q\n應為\n%q", i+1, files, b.before)
@@ -936,7 +881,7 @@ func (w *life) reads(text string) {
 		}
 	}
 	for _, e := range w.entries {
-		if n, _, _ := e.count("- " + text); n > 0 && (e.project == w.f.idA || e.kind == "preference") && !shown[e.id] {
+		if e.count("- "+text) > 0 && (e.project == w.f.idA || e.kind == "preference") && !shown[e.id] {
 			w.fail("既有行為", "查找不到%s：\n%s\n%s", e.name(), e.raw, out)
 		}
 	}
@@ -1003,38 +948,38 @@ func (w *life) progress(a, b, _ int) bool {
 		args = append(args, "--seen", overview.version())
 	}
 	same, today := overview != nil && overview.progressLine() == line, w.today(project)
-	already := slices.ContainsFunc(w.entries, func(e *lifeEntry) bool {
-		n, _, _ := e.count(line)
-		return e.kind == "daily" && e.project == project && e.status == "active" && e.path == today && n > 0
-	})
+	already := false
+	var target *lifeEntry // 檔案中第一筆 Munin 的
+	for _, e := range w.entries {
+		if e.kind != "daily" || e.project != project || e.status != "active" || e.path != today {
+			continue
+		}
+		already = already || e.count(line) > 0
+		if e.mine() && (target == nil || strings.Index(w.before[today], e.raw) < strings.Index(w.before[today], target.raw)) {
+			target = e
+		}
+	}
 	w.must(exitOK, args...)
 
-	added := 0
+	added := func(e *lifeEntry, s lifeSection) {
+		w.lines("P4", e, s, append(e.texts(), line))
+		e.lines = number(append(e.lines, lifeLine{text: line, own: true}))
+		e.wrote = &lifeWrote{e.id, project, headingOf(s.raw), e.texts()}
+		e.last, e.marked = e.wrote, true
+	}
+	fresh := !same && !already && target == nil
 	changed := map[string]func(e *lifeEntry, s lifeSection){}
-	for _, e := range w.entries {
-		if e == overview {
-			changed[e.id] = func(e *lifeEntry, s lifeSection) { e.lines = w.adopt(s).lines }
-		} else if e.kind == "daily" && e.project == project && e.status == "active" && e.path == today {
-			changed[e.id] = func(e *lifeEntry, s lifeSection) {
-				if slices.Equal(textLines(s.body), e.texts()) {
-					w.onlyCut(e, s, "")
-					return
-				}
-				w.lines("P2", e, s, append(e.texts(), line))
-				added++
-				e.lines, e.lost = number(append(e.rewritten(e.texts()), lifeLine{text: line, own: true})), map[string]bool{}
-				if n, _, _ := e.count(line); n > 1 {
-					w.fail("P4", "%s 已有相同的一行，不應再追加", e.name())
-				}
-			}
-		}
+	if overview != nil {
+		changed[overview.id] = func(e *lifeEntry, s lifeSection) { e.lines = w.adopt(s).lines }
+	}
+	if target != nil && !same && !already {
+		changed[target.id] = added
 	}
 	w.settle(nil, changed, func(s lifeSection) *lifeEntry {
 		e := w.adopt(s)
-		if e.kind == "daily" && e.project == project && s.path == today {
-			w.lines("P2", e, s, []string{line})
-			added++
-			e.lines[0].own = true
+		if e.kind == "daily" && e.project == project && s.path == today && fresh {
+			fresh, e.lines = false, nil
+			added(e, s)
 			return e
 		}
 		if e.kind == "overview" && overview == nil {
@@ -1042,10 +987,10 @@ func (w *life) progress(a, b, _ int) bool {
 		}
 		return nil
 	})
-	if added > 1 || added == 0 && !same && !already || added == 1 && (same || already) {
-		w.fail("P4", "進度 %q 追加了 %d 行。原本相同 %v，當日已有 %v", line, added, same, already)
+	if fresh {
+		w.fail("P4", "進度 %q 沒有寫入當日摘要", line)
 	}
-	if _, out := w.run("memory-search", "--project", project, text); !strings.Contains(out, line) && !same {
+	if _, out := w.run("memory-search", "--project", project, text); !strings.Contains(out, line) && !strings.Contains(out, "未顯示") && !same { // 超過讀取額度的由 reads 核對
 		w.fail("既有行為", "更新進度後讀取不到 %q：\n%s", line, out)
 	}
 	return true
@@ -1107,7 +1052,7 @@ func (w *life) revised(e *lifeEntry, b, c int) []string {
 		texts = append(e.texts(), fmt.Sprintf("- 補充%d", w.serial))
 	case 1, 2:
 		for _, l := range e.lines {
-			if !l.own && !l.unsure {
+			if !l.own {
 				texts = append(texts, l.text)
 			}
 		}
@@ -1145,7 +1090,7 @@ func (w *life) correct(a, b, c int) bool {
 	}
 	w.settle(nil, map[string]func(e *lifeEntry, s lifeSection){e.id: func(e *lifeEntry, s lifeSection) {
 		w.lines("P2", e, s, texts)
-		e.lines, e.lost, e.fields = e.rewritten(texts), map[string]bool{}, true // 更正加入日期來源
+		e.lines = e.rewritten(texts)
 	}}, nil)
 	return true
 }
@@ -1172,7 +1117,7 @@ func (w *life) propose(a, b, c int) bool {
 		for i := range copied.lines { // 候選是另一份副本
 			copied.lines[i].seq = 0
 		}
-		e.lines, e.fields = copied.rewritten(texts), true
+		e.lines = copied.rewritten(texts)
 		return e
 	})
 	return true
@@ -1185,15 +1130,6 @@ func (w *life) decide(a, b, _ int) bool {
 	}
 	target := w.byID(p.replaces)
 	args := []string{"memory-pending", "--id", p.id, "--seen", p.version()}
-	if p.replaces == "" && b%4 != 0 { // 復原時另成一筆的候選，沒有要更新的條目
-		w.did("另存一筆")
-		w.must(exitOK, append(args, "--accept")...)
-		w.settle(nil, map[string]func(e *lifeEntry, s lifeSection){p.id: func(e *lifeEntry, s lifeSection) {
-			w.lines("P2", e, s, e.texts())
-			e.lines, e.lost, e.fields = e.rewritten(e.texts()), map[string]bool{}, true
-		}}, nil)
-		return true
-	}
 	if b%4 == 0 {
 		w.did("捨棄")
 		w.must(exitOK, append(args, "--discard")...)
@@ -1208,9 +1144,11 @@ func (w *life) decide(a, b, _ int) bool {
 	}
 	w.did("採用到%s", target.name())
 	args = append(args, "--current", target.version(), "--accept")
-	from := p // 正文整份換成候選的
-	if p.texts()[0] == "" {
-		from = target // 候選的正文已隨進度停用，只更正其他欄位
+	if target.project != p.project { // 手動換了專案，候選不再適用
+		w.did("（專案不同）")
+		w.must(exitNeedsConfirm, args...)
+		w.unchanged("P2", "專案不同時")
+		return true
 	}
 	extra, clash := p.extra(), false
 	for key, value := range target.extra() {
@@ -1226,13 +1164,12 @@ func (w *life) decide(a, b, _ int) bool {
 		w.unchanged("P2", "自訂欄位衝突時")
 		return true
 	}
-	after := from.rewritten(from.texts())
 	if !w.amend(target, p.title, args...) {
 		return true
 	}
-	w.settle(append(w.twins(target, p), p.id), map[string]func(e *lifeEntry, s lifeSection){target.id: func(e *lifeEntry, s lifeSection) {
-		w.lines("P2", e, s, from.texts())
-		e.lines, e.lost, e.fields = after, map[string]bool{}, true
+	w.settle(append(w.twins(target, p, extra), p.id), map[string]func(e *lifeEntry, s lifeSection){target.id: func(e *lifeEntry, s lifeSection) {
+		w.lines("P2", e, s, p.texts())
+		e.lines = p.lines
 		if e.see(s); !maps.Equal(e.extra(), extra) {
 			w.fail("P2", "採用後的自訂欄位應為 %v，實際 %v", extra, e.extra())
 		}
@@ -1260,8 +1197,7 @@ func (w *life) hand(a, b, c int) bool {
 	if e == nil {
 		return false
 	}
-	path := filepath.Join(w.f.library, filepath.FromSlash(e.path))
-	file := readFile(w.t, path)
+	file := readFile(w.t, w.place(e))
 	section, _ := parseSections(e.path, e.raw)
 	s := section[0]
 	newline := "\n"
@@ -1270,101 +1206,117 @@ func (w *life) hand(a, b, c int) bool {
 	}
 	own := slices.IndexFunc(e.lines, func(l lifeLine) bool { return l.own })
 	x := lifeLine{text: w.current(e.project, c)}
-	comment, lines := s.comment, slices.Clone(e.lines)
-	if len(lines) == 1 && lines[0].text == "" { // 空的正文沒有任何一行
-		lines = nil
-	}
+	lines := slices.Clone(e.lines)
 	w.serial++
 	mine := lifeLine{text: fmt.Sprintf("- 手寫%d", w.serial)}
-	kind := b % 19
-	what := []string{"結尾加一行", "結尾加兩個小標題與相同的行", "開頭加一行", "刪除 Munin 的行", "縮排 Munin 的行", "移動 Munin 的行",
-		"註解加空白", "註解換欄位順序並加自訂欄位", "換行格式", "檔案開頭手寫", "改寫 Munin 的行", "複製 Munin 的行到另一筆", "格式化註解並加自訂欄位",
-		"檔案開頭加 BOM", "檔案結尾去掉換行", "標題後加空行", "混合換行", "Munin 的行尾加空白", "註解欄名改大小寫"}[kind]
-	w.did("%s：%s", e.name(), what)
-	lose := func() { e.lost[e.lines[own].text] = true }
+	kinds := []string{"結尾加一行", "結尾加兩個小標題與相同的行", "開頭加一行", "刪除 Munin 的行", "縮排 Munin 的行", "移動 Munin 的行",
+		"改寫 Munin 的行", "Munin 的行尾加空白", "複製 Munin 的行到另一筆",
+		"註解加空白", "註解換欄位順序並加自訂欄位", "格式化註解並加自訂欄位", "註解欄名改大小寫", "範圍與來源換成另一個專案",
+		"標題行尾加全形空白", "標題前多一個空白", "只改標題", "標題後加空行", "混合換行",
+		"換行格式", "檔案開頭手寫", "檔案開頭加 BOM", "檔案結尾去掉換行", "複製整筆並換識別"}
+	kind := kinds[b%len(kinds)]
+	w.did("%s：%s", e.name(), kind)
+	heading, rest, _ := strings.Cut(e.raw, "\n")
+	heading = strings.TrimSuffix(heading, "\r")
+	end := e.raw[len(heading) : len(e.raw)-len(rest)]
+	raw, comment, copied := e.raw, s.comment, (*lifeEntry)(nil)
 	switch kind {
-	case 0:
+	case "結尾加一行":
 		lines = append(lines, mine)
-	case 1:
+	case "結尾加兩個小標題與相同的行":
 		lines = append(lines, lifeLine{text: "### API"}, x, lifeLine{text: "### UI"}, x, mine)
-	case 2:
+	case "開頭加一行":
 		lines = append([]lifeLine{mine}, lines...)
-	case 3, 4, 5, 10, 17:
-		if own < 0 || kind == 3 && len(lines) == 1 {
+	case "刪除 Munin 的行", "縮排 Munin 的行", "移動 Munin 的行", "改寫 Munin 的行", "Munin 的行尾加空白":
+		if own < 0 || kind == "刪除 Munin 的行" && len(lines) == 1 {
 			return false
 		}
 		moved := lines[own]
 		switch kind {
-		case 3:
-			lose()
+		case "刪除 Munin 的行":
 			lines = slices.Delete(lines, own, own+1)
-		case 4:
-			lose()
+		case "縮排 Munin 的行":
 			lines = append([]lifeLine{mine}, lines...)
 			lines[own+1] = lifeLine{text: "  " + moved.text}
-		case 17:
-			lose()
-			lines[own] = lifeLine{text: moved.text + "  "}
-		case 5:
+		case "移動 Munin 的行":
 			lines = append([]lifeLine{moved, mine}, slices.Delete(lines, own, own+1)...)
-		case 10:
+		case "改寫 Munin 的行":
 			lines[own] = lifeLine{text: w.line(slices.Index(lifeTexts, moved.text[2:]) + 1)}
-			if e.lost[lines[own].text] { // 同上
-				return false
-			}
-			lose()
+		case "Munin 的行尾加空白":
+			lines[own] = lifeLine{text: moved.text + "  "}
 		}
-	case 6:
+	case "複製 Munin 的行到另一筆":
+		other := w.pick(c, func(x *lifeEntry) bool { return x.kind == "daily" && x != e && x.path == e.path })
+		if own < 0 || other == nil {
+			return false
+		}
+		text := strings.TrimRight(other.raw, "\r\n")
+		file = strings.Replace(file, other.raw, text+newline+e.lines[own].text+other.raw[len(text):], 1)
+		other.lines = number(append(other.lines, lifeLine{text: e.lines[own].text}))
+	case "註解加空白":
 		comment = spaced(comment)
-	case 7:
+	case "註解換欄位順序並加自訂欄位":
 		comment = shuffled(s)
-	case 12:
+	case "格式化註解並加自訂欄位":
 		comment = spaced(shuffled(s))
-	case 18:
+	case "註解欄名改大小寫":
 		comment = lifeName.ReplaceAllStringFunc(comment, strings.ToUpper)
-	case 8:
+	case "範圍與來源換成另一個專案":
+		other := w.f.idA
+		if e.project == other {
+			other = w.f.idB
+		}
+		comment = strings.ReplaceAll(comment, "project:"+e.project, "project:"+other)
+	case "標題行尾加全形空白":
+		raw = heading + "\u3000" + end + rest
+	case "標題前多一個空白":
+		raw = "## " + heading[2:] + end + rest
+	case "只改標題":
+		raw = heading + "改" + end + rest
+	case "標題後加空行":
+		raw = heading + end + newline + rest
+	case "混合換行":
+		raw = heading + "\r\n" + rest
+	case "換行格式":
 		file = strings.ReplaceAll(file, "\r\n", "\n")
 		if newline == "\n" {
 			file = strings.ReplaceAll(file, "\n", "\r\n")
 		}
-	case 9:
+	case "檔案開頭手寫":
 		file = "手寫前言" + newline + newline + strings.TrimPrefix(file, "\ufeff")
-	case 13:
+	case "檔案開頭加 BOM":
 		file = "\ufeff" + strings.TrimPrefix(file, "\ufeff")
-	case 14:
+	case "檔案結尾去掉換行":
 		file = strings.TrimRight(file, "\r\n")
-	case 15:
-		title, rest, _ := strings.Cut(e.raw, "\n")
-		file = strings.Replace(file, e.raw, title+"\n"+newline+rest, 1)
-	case 16:
-		title, rest, _ := strings.Cut(e.raw, "\n")
-		file = strings.Replace(file, e.raw, strings.TrimSuffix(title, "\r")+"\r\n"+rest, 1)
-	case 11:
-		other := w.pick(c, func(x *lifeEntry) bool { return x.kind == "daily" && x != e && x.path == e.path })
-		if own < 0 || other == nil || other.lost[e.lines[own].text] { // 已知限制，見 TestALineWrittenBackByHandCannotBeToldApart
-			return false
+	case "複製整筆並換識別":
+		copied = e.clone()
+		copied.id, copied.copied = fmt.Sprintf("m-%016x", 0xc0000+w.serial), true
+		for i := range copied.lines {
+			copied.lines[i].seq = 0
 		}
-		raw := strings.TrimRight(other.raw, "\r\n") + newline + e.lines[own].text
-		file = strings.Replace(file, other.raw, raw+other.raw[len(strings.TrimRight(other.raw, "\r\n")):], 1)
-		other.lines = number(append(other.lines, lifeLine{text: e.lines[own].text}))
-		doubt(other)
+		number(copied.lines)
+		file = strings.TrimRight(file, "\r\n") + newline + newline + strings.Replace(e.raw, e.id, copied.id, 1)
 	}
-	e.fields = e.fields || kind == 7 || kind == 12
-	if kind < 8 || kind == 10 || kind == 12 || kind >= 17 {
-		if len(lines) == 0 {
-			lines = []lifeLine{{}}
-		}
+	if !slices.Equal(lines, e.lines) {
 		e.lines = number(lines)
-		if doubt(e); kind == 6 || kind == 7 || kind == 12 || kind == 18 { // 只改註解，正文逐位元組不變
-			file = strings.Replace(file, s.comment, comment, 1)
-		} else {
-			tail := e.raw[len(strings.TrimRight(e.raw, "\r\n")):]
-			front := e.raw[:strings.Index(e.raw, s.comment)]
-			raw := front + comment + " -->" + newline + strings.Join(e.texts(), newline) + tail
-			file = strings.Replace(file, e.raw, raw, 1)
-		}
+		raw = e.raw[:strings.Index(e.raw, s.comment)] + comment + " -->" + newline + strings.Join(e.texts(), newline) + e.raw[len(strings.TrimRight(e.raw, "\r\n")):]
+	} else if comment != s.comment { // 正文逐位元組不變
+		raw = strings.Replace(raw, s.comment, comment, 1)
 	}
-	write(w.t, path, file)
+	if copied != nil {
+		w.entries = append(w.entries, copied)
+	}
+	w.edited(e, strings.Replace(file, e.raw, raw, 1))
+	return true
+}
+
+func (w *life) place(e *lifeEntry) string {
+	return filepath.Join(w.f.library, filepath.FromSlash(e.path))
+}
+
+// edited 是使用者把 e 所在的檔案存成 file 之後的狀態。手動修改不改變歸屬的紀錄，有沒有歸屬只看內容是否相同。
+func (w *life) edited(e *lifeEntry, file string) {
+	write(w.t, w.place(e), file)
 	found, hand := w.sections()
 	w.written = hand
 	for _, e := range w.entries {
@@ -1377,18 +1329,170 @@ func (w *life) hand(a, b, c int) bool {
 			e.lines[i].text = text
 		}
 	}
+}
+
+// undo 是使用者把改過的一筆改回與 Munin 寫入時完全相同。之前若有命令改寫過，註解已沒有歸屬資訊，仍是使用者的。
+func (w *life) undo(a, _, _ int) bool {
+	e := w.pick(a, func(e *lifeEntry) bool { return e.last != nil && e.last.id == e.id && !e.mine() && e.kind == "daily" })
+	if e == nil {
+		return false
+	}
+	w.did("%s（命令改寫過 %v）", e.name(), !e.marked)
+	section, _ := parseSections(e.path, e.raw)
+	fields := section[0].fields
+	for _, name := range lifeCustom {
+		delete(fields, name)
+	}
+	project := json.RawMessage(quoted([]string{"project:" + e.last.project}))
+	fields["scope"], fields["sources"] = project, project
+	comment, _ := json.Marshal(fields)
+	raw := e.last.heading + "\n<!-- munin " + string(comment) + " -->\n" + strings.Join(e.last.lines, "\n") + "\n\n"
+	e.lines = nil // 每一行都是重新寫的
+	for _, line := range e.last.lines {
+		e.lines = append(e.lines, lifeLine{text: line})
+	}
+	number(e.lines)
+	w.edited(e, strings.Replace(readFile(w.t, w.place(e)), e.raw, raw, 1))
+	if e.mine() != e.marked {
+		w.t.Fatalf("測試的改回有誤：%s\n%s", e.name(), e.raw)
+	}
 	return true
 }
 
-// doubt 把手動修改後與 Munin 的行相同的其他行標為分不出歸屬。
-func doubt(e *lifeEntry) {
-	for i, l := range e.lines {
-		n, own, unsure := e.count(l.text)
-		if own && n > 1 || unsure || e.lost[l.text] {
-			for j := i; j < len(e.lines); j++ {
-				if e.lines[j].text == l.text {
-					e.lines[j].own, e.lines[j].unsure = false, true
-				}
+// imports 匯入一份新的文件。內容不是自動的摘要，來源各自分開。
+func (w *life) imports(a, b, _ int) bool {
+	if w.other.excludes() { // 另一個狀態目錄排除的來源，這裡會重建索引，與這項無關
+		return false
+	}
+	body := w.userBody(a, w.line(b))
+	title := fmt.Sprintf("匯入%d", w.serial)
+	w.did("%s %q", title, body)
+	w.f.document(w.t, fmt.Sprintf("%d.md", w.serial), w.at.Format(time.DateOnly), fmt.Sprintf("- 匯入來源%d\n", w.serial))
+	items := itemRefs.FindStringSubmatch(w.must(exitOK, "memory-import"))
+	if items == nil {
+		w.fail("既有行為", "應有一項待分類")
+	}
+	w.must(exitOK, "memory-import-apply", "--item", strings.Fields(items[1])[0], "--kind", "preference", "--scope", "global", "--title", title, "--body", body)
+	w.settle(nil, nil, func(s lifeSection) *lifeEntry {
+		e := w.adopt(s)
+		w.lines("P2", e, s, textLines(body))
+		if e.source == "" {
+			w.fail("既有行為", "應記下匯入的來源：\n%s", s.raw)
+		}
+		return e
+	})
+	return true
+}
+
+// again 是使用者在今天保存與一筆摘要同名同文的內容。今天已有的是 Munin 的時另存一筆，是使用者的時沒有變更。
+func (w *life) again(a, _, _ int) bool {
+	today := "daily/" + w.at.Format(time.DateOnly) + ".md"
+	e := w.pick(a, func(e *lifeEntry) bool { return usable(e) })
+	if e == nil {
+		return false
+	}
+	var same *lifeEntry // 使用者在可同步位置的同名內容。本機限定的另一份可以並存，不代替它
+	for _, x := range w.entries {
+		if usable(x) && !strings.HasPrefix(x.path, "private/") && filepath.Base(x.path) == filepath.Base(today) && x.project == e.project && x.title == e.title && !x.mine() {
+			if same = x; !slices.Equal(x.texts(), e.texts()) {
+				return false // 同名不同文的處理與歸屬無關
+			}
+		}
+	}
+	w.did("%s（使用者已有 %v）", e.name(), same != nil)
+	out := w.must(exitOK, "memory-write", "--basis", "requested", "--confirm", "--kind", "daily", "--scope", "project:"+e.project, "--title", e.title, "--body", strings.Join(e.texts(), "\n"))
+	w.settle(nil, nil, func(s lifeSection) *lifeEntry {
+		if same != nil {
+			return nil
+		}
+		same = w.adopt(s)
+		w.lines("P2", same, s, e.texts())
+		return same
+	})
+	if same == nil {
+		w.fail("P4", "Munin 的一筆不能代替使用者的內容：\n%s", out)
+	}
+	return true
+}
+
+func (s lifeState) excludes() bool {
+	return len(s.barred) > 0 || slices.ContainsFunc(s.batches, func(b *lifeBatch) bool {
+		return slices.ContainsFunc(b.entries, func(e *lifeEntry) bool { return e.source != "" })
+	})
+}
+
+// another 換到共用同一個記憶庫的另一個狀態目錄。對每一份概覽，兩邊預覽的記憶庫範圍都要相同。
+func (w *life) another(_, _, _ int) bool {
+	w.did("")
+	view := func() (seen []string) {
+		for _, e := range w.entries {
+			if e.kind != "overview" {
+				continue
+			}
+			out := w.must(exitNeedsConfirm, "memory-purge", "--id", e.id)
+			for _, m := range clearedID.FindAllString(out, -1) {
+				seen = append(seen, m)
+			}
+			seen = append(seen, readableIn(out)...)
+		}
+		return seen
+	}
+	here := view()
+	w.lifeState, w.other = w.other, w.lifeState
+	w.t.Setenv("MUNIN_RUNTIME_ROOT", w.root)
+	if there := view(); !slices.Equal(here, there) {
+		w.fail("P8", "兩個狀態目錄的判定不同：\n%q\n%q", here, there)
+	}
+	w.unchanged("P5", "切換狀態目錄與預覽")
+	return true
+}
+
+var (
+	readableBlock = regexp.MustCompile(`(?m)^仍讀得到這份進度.*\n((?:  - .*\n)*)`)
+	readableID    = regexp.MustCompile(`--id (m-[0-9a-f]{16}) `)
+)
+
+// readableIn 是輸出中列為仍讀得到進度的條目。
+func readableIn(out string) (ids []string) {
+	if block := readableBlock.FindStringSubmatch(out); block != nil {
+		for _, m := range readableID.FindAllStringSubmatch(block[1], -1) {
+			ids = append(ids, m[1])
+		}
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+// told 確認輸出列出隨概覽停用的每一筆摘要的每一行，以及留下來仍讀得到進度的條目，不多也不少。
+func (w *life) told(out string, targets, gone []*lifeEntry) {
+	var want []string
+	for _, e := range w.entries {
+		if slices.Contains(gone, e) {
+			if e.kind == "daily" && !slices.Contains(targets, e) && e.status != "pending" && !strings.Contains(out, "\n      "+strings.Join(e.texts(), "\n      ")+"\n") {
+				w.fail("P1", "%s 整筆移出，應列出每一行 %q：\n%s", e.name(), e.texts(), out)
+			}
+			continue
+		}
+		shown := strings.ToLower(strings.Join(strings.Fields(e.title+" "+strings.Join(e.texts(), " ")), " "))
+		if slices.ContainsFunc(targets, func(t *lifeEntry) bool {
+			return t.kind == "overview" && e.kind == "daily" && e.project == t.project && t.progressLine() != "" && strings.Contains(shown, strings.ToLower(t.progressLine()[2:]))
+		}) {
+			want = append(want, e.id)
+		}
+	}
+	slices.Sort(want)
+	if got := readableIn(out); !slices.Equal(got, want) {
+		w.fail("P1", "仍讀得到進度的條目應列出 %v，實際 %v：\n%s", want, got, out)
+	}
+	lifeSeen["使用者的一筆保留並列出"] += len(want)
+	for _, e := range gone {
+		if e.kind == "daily" && !slices.Contains(targets, e) && e.status != "pending" {
+			lifeSeen["Munin 的摘要整筆移出"]++
+			if len(e.lines) > 1 {
+				lifeSeen["其中含較早的進度"]++
+			}
+			if slices.ContainsFunc(e.lines, func(l lifeLine) bool { return !l.own }) {
+				lifeSeen["其中曾由使用者改回原樣"]++
 			}
 		}
 	}
@@ -1406,7 +1510,7 @@ func spaced(comment string) string {
 // shuffled 反轉欄位順序，並加上內容與歸屬資訊相同的自訂欄位。
 func shuffled(s lifeSection) string {
 	fields := maps.Clone(s.fields)
-	decoy, _ := json.Marshal(map[string]any{"b": []any{1, "x"}, "a": s.marks(), "progress_marks": s.marks(), "appended": s.marks()})
+	decoy, _ := json.Marshal(map[string]any{"b": []any{1, "x"}, "a": s.marks(), "progress_sum": s.marks(), "appended": s.marks()})
 	fields["custom"] = decoy
 	for i, name := range lifeCustom[2:] {
 		fields[name] = json.RawMessage(fmt.Sprintf(`"特殊欄名 %d"`, i))
@@ -1439,103 +1543,42 @@ func (w *life) archive(a, _, _ int) bool {
 	if code != exitOK {
 		w.fail("既有行為", "封存或解除封存失敗：%s", out)
 	}
-	w.settle(w.twins(e, e), map[string]func(e *lifeEntry, s lifeSection){e.id: func(e *lifeEntry, s lifeSection) {
+	w.settle(nil, map[string]func(e *lifeEntry, s lifeSection){e.id: func(e *lifeEntry, s lifeSection) {
 		w.lines("P2", e, s, e.texts())
-		e.lines, e.lost = e.rewritten(e.texts()), map[string]bool{}
 	}}, nil)
 	return true
 }
 
-// twins 是保存 e 時一併結案的待確認內容：沒有要更新的條目，內容與保存的 saved 完全相同，不會遺失資訊。
-func (w *life) twins(e, saved *lifeEntry) (ids []string) {
-	for _, p := range w.entries {
-		if p != saved && p.status == "pending" && p.replaces == "" && p.kind == e.kind && p.title == saved.title &&
-			strings.Replace(e.path, "archive/", "", 1) == p.path && slices.Equal(p.texts(), saved.texts()) && len(p.extra()) == 0 &&
-			slices.EqualFunc(p.lines, saved.lines, func(a, b lifeLine) bool { return a.own == b.own }) {
-			ids = append(ids, p.id)
+// twins 是採用 p 時一併結案的候選：更正同一筆，內容與 p 完全相同，自訂欄位都已保留，不會遺失資訊。
+func (w *life) twins(target, p *lifeEntry, extra map[string]string) (ids []string) {
+	for _, x := range w.entries {
+		if x != p && x.status == "pending" && x.replaces == target.id && x.path == target.path && x.project == target.project && x.title == p.title && slices.Equal(x.texts(), p.texts()) {
+			own := x.extra()
+			maps.DeleteFunc(own, func(key, value string) bool { return extra[key] == value })
+			if len(own) == 0 {
+				ids = append(ids, x.id)
+			}
 		}
 	}
 	return ids
 }
 
-// stopped 由操作歷史推導 target 停用後，pool 中的條目應整筆移出、移出一行，或不變。
-type stopped struct {
-	gone   []*lifeEntry
-	cuts   []lifeCut
-	unsure []*lifeEntry // 含有分不出歸屬的同一行，可以保留或只移出那一行
-}
-
-func stop(target *lifeEntry, pool []*lifeEntry) (r stopped) {
+// stop 由操作歷史推導 target 停用後，pool 中應一併整筆移出的條目。
+func stop(target *lifeEntry, pool []*lifeEntry) (gone []*lifeEntry) {
 	for _, e := range pool {
-		switch {
-		case e == target:
-			r.gone = append(r.gone, e)
-		case e.status == "pending" && e.replaces == target.id, e.kind == "history" && e.source && target.source:
-			r.gone = append(r.gone, e)
-		case target.kind == "overview" && e.kind == "daily" && e.project == target.project:
-			line := target.progressLine()
-			n, own, unsure := e.count(line)
-			switch {
-			case unsure || e.lost[line]:
-				r.unsure = append(r.unsure, e)
-			case own && len(e.lines) == 1 && !e.fields:
-				r.gone = append(r.gone, e)
-			case own && n == 1:
-				at := slices.IndexFunc(e.lines, func(l lifeLine) bool { return l.text == line })
-				r.cuts = append(r.cuts, lifeCut{from: e.id, line: line, seq: e.lines[at].seq, home: e.clone()})
-			}
+		if e == target || e.status == "pending" && e.replaces == target.id || e.kind == "history" && e.source != "" && e.source == target.source ||
+			target.kind == "overview" && e.project == target.project && e.mine() && e.count(target.progressLine()) > 0 {
+			gone = append(gone, e)
 		}
 	}
-	return r
+	return gone
 }
 
-// without 拿掉一行，沒有其他內容時正文是空的。
-func (e *lifeEntry) without(seqs ...int) {
-	e.lines = slices.DeleteFunc(e.lines, func(l lifeLine) bool { return slices.Contains(seqs, l.seq) })
-	if len(e.lines) == 0 {
-		e.lines = number([]lifeLine{{}})
+func idsOf(entries []*lifeEntry) (ids []string) {
+	for _, e := range entries {
+		ids = append(ids, e.id)
 	}
-}
-
-// apply 核對記憶庫符合 stop 的推導，回傳實際改變的條目。
-func (w *life) apply(target *lifeEntry, r stopped) (touched []string) {
-	var gone []string
-	for _, e := range r.gone {
-		gone = append(gone, e.id)
-	}
-	touched = slices.Clone(gone)
-	changed := map[string]func(e *lifeEntry, s lifeSection){}
-	for _, c := range r.cuts {
-		changed[c.from] = func(e *lifeEntry, s lifeSection) {
-			w.onlyCut(e, s, c.line)
-			e.without(c.seq)
-			e.lines = e.lines[:len(textLines(s.body))]
-			touched = append(touched, e.id)
-		}
-	}
-	for _, u := range r.unsure {
-		changed[u.id] = func(e *lifeEntry, s lifeSection) {
-			if s.raw == e.raw {
-				return
-			}
-			touched = append(touched, e.id)
-			line := target.progressLine()
-			if len(textLines(s.body)) == len(e.lines) {
-				line = ""
-			}
-			w.onlyCut(e, s, line)
-			if delete(e.lost, target.progressLine()); line != "" {
-				w.fail("P2", "%s 有多行相同或歸屬不明，不應移除其中一行", e.name())
-			}
-			for i := range e.lines {
-				if e.lines[i].text == target.progressLine() {
-					e.lines[i].own, e.lines[i].unsure = false, false // 已放棄歸屬，之後都視為使用者的
-				}
-			}
-		}
-	}
-	w.settle(gone, changed, nil)
-	return touched
+	return ids
 }
 
 func (w *life) forget(a, _, c int) bool {
@@ -1565,10 +1608,9 @@ func (w *life) stopUsing(e *lifeEntry, c int) bool {
 			b.beside = append(b.beside, other.id)
 		}
 	}
-	r := stop(e, w.entries)
-	b.cuts, b.unsure = r.cuts, len(r.unsure) > 0
+	gone := stop(e, w.entries)
 	b.entries = append(b.entries, e.clone())
-	for _, x := range r.gone {
+	for _, x := range gone {
 		if x != e {
 			b.entries = append(b.entries, x.clone())
 		}
@@ -1577,10 +1619,8 @@ func (w *life) stopUsing(e *lifeEntry, c int) bool {
 		return cmp.Or(cmp.Compare(x.path, y.path), cmp.Compare(strings.Index(b.before[x.path], x.raw), strings.Index(b.before[y.path], y.raw)))
 	})
 	out := w.must(exitOK, "memory-forget", "--id", e.id, "--seen", e.version())
-	w.apply(e, r)
-	for i, c := range b.cuts {
-		b.cuts[i].left = w.byID(c.from).raw
-	}
+	w.told(out, []*lifeEntry{e}, gone)
+	w.settle(idsOf(gone), nil, nil)
 	if counted := regexp.MustCompile(`每日摘要 (\d+) 筆`).FindStringSubmatch(out); counted != nil {
 		dailies := 0
 		for _, x := range b.entries[1:] {
@@ -1588,7 +1628,7 @@ func (w *life) stopUsing(e *lifeEntry, c int) bool {
 				dailies++
 			}
 		}
-		if dailies += len(r.cuts); counted[1] != fmt.Sprint(dailies) {
+		if counted[1] != fmt.Sprint(dailies) {
 			w.fail("P1", "應回報停用 %d 筆每日摘要，實際 %s：\n%s", dailies, counted[1], out)
 		}
 	}
@@ -1627,23 +1667,15 @@ func (w *life) restore(a, _, _ int) bool {
 }
 
 // waits 找出 e 所依據、仍在其他批次中的內容。它復原以前 e 不能重新生效。
-func (w *life) waits(b *lifeBatch, e *lifeEntry) (holder *lifeBatch, sure bool) {
+func (w *life) waits(b *lifeBatch, e *lifeEntry) *lifeBatch {
 	for _, other := range w.batches {
-		if other.id == b.id {
-			continue
-		}
-		for _, from := range other.entries {
-			if from.id == e.id || from.kind == "history" {
-				continue
-			}
-			if r := stop(from, []*lifeEntry{e}); len(r.gone)+len(r.cuts) > 0 {
-				return other, true
-			} else if len(r.unsure) > 0 {
-				holder = other
-			}
+		if other.id != b.id && slices.ContainsFunc(other.entries, func(from *lifeEntry) bool {
+			return from.id != e.id && from.kind != "history" && len(stop(from, []*lifeEntry{e})) > 0
+		}) {
+			return other
 		}
 	}
-	return holder, false
+	return nil
 }
 
 // namesake 表示兩筆是同一個檔案中同名且使用中的內容。
@@ -1656,42 +1688,30 @@ func (w *life) bringBack(b *lifeBatch) bool {
 	w.before = w.files()
 	record := w.quarantine()
 	target := b.entries[0]
-	blocked, sure := w.waits(b, target)
+	blocked := w.waits(b, target) != nil
 	second := target.kind == "overview" && w.overview(target.project) != nil
 	twin := slices.ContainsFunc(w.entries, func(e *lifeEntry) bool { // 期間另建或恢復的同名內容，須由使用者決定
-		return namesake(e, target) && !slices.Contains(b.beside, e.id)
+		return namesake(e, target) && e.path == target.path && !e.mine() && !target.mine() && !slices.Contains(b.beside, e.id)
 	})
 	code, out := w.run("memory-restore", "--id", b.id)
+	if refuse := blocked || second || twin; code != map[bool]int{true: exitUsage}[refuse] {
+		w.fail("P3", "是否拒絕復原應為 %v（依據遺忘中的內容 %v、另一份概覽 %v、同名 %v）：結束碼 %d\n%s", refuse, blocked, second, twin, code, out)
+	}
 	if code != exitOK {
-		if code != exitUsage || blocked == nil && !second && !twin {
-			w.fail("P3", "不應拒絕復原：結束碼 %d\n%s", code, out)
-		}
 		w.unchanged("P6", "拒絕復原時")
 		if w.quarantine() != record {
 			w.fail("P6", "拒絕復原時不應變更復原內容")
 		}
 		return false
 	}
-	if sure || second {
-		w.fail("P3", "這筆仍依據遺忘中的內容，或專案已有另一份概覽，不應放回：\n%s", out)
-	}
 	w.batches = slices.DeleteFunc(w.batches, func(x *lifeBatch) bool { return x == b })
 
 	var waiting []*lifeEntry
 	for _, e := range b.entries[1:] {
-		if holder, sure := w.waits(b, e); sure {
+		if holder := w.waits(b, e); holder != nil {
 			waiting = append(waiting, e)
 			holder.entries, holder.model = append(holder.entries, e), nil
 		}
-	}
-	var cuts []lifeCut
-	for _, c := range b.cuts {
-		if holder, sure := w.waits(b, &lifeEntry{kind: "daily", project: c.home.project, status: c.home.status, replaces: c.home.replaces, lines: []lifeLine{{text: c.line, own: true}, {text: "其他"}}}); sure {
-			holder.cuts, holder.model = append(holder.cuts, c), nil
-			waiting = append(waiting, c.home)
-			continue
-		}
-		cuts = append(cuts, c)
 	}
 	if b.model != nil && len(waiting) == 0 && maps.Equal(b.after, w.before) { // 期間沒有變動
 		w.sameFiles("P3", "立即復原", b.before)
@@ -1700,103 +1720,33 @@ func (w *life) bringBack(b *lifeBatch) bool {
 		return true
 	}
 
-	// 期間另有變動。整筆的內容以原本的識別放回，移出的一行可以回到原處或自成一筆。
+	// 期間另有變動。每一筆都以原本的識別與原文放回，沒有變動的檔案逐位元組還原。
 	expected := map[string]*lifeEntry{}
 	for _, e := range b.entries {
 		if !slices.Contains(waiting, e) {
 			expected[e.id] = e
 		}
 	}
-	changed := map[string]func(e *lifeEntry, s lifeSection){}
-	need := map[string]int{}
-	seqs := map[string][]int{}
-	for _, c := range cuts {
-		need[c.line]++
-		seqs[c.line] = append(seqs[c.line], c.seq)
-	}
-	take := func(line string) lifeLine { // 放回的是移出的那一次出現
-		need[line]--
-		l := lifeLine{text: line, own: true}
-		if len(seqs[line]) > 0 {
-			l.seq, seqs[line] = seqs[line][0], seqs[line][1:]
+	w.settle(nil, nil, func(s lifeSection) *lifeEntry {
+		e := expected[s.id]
+		if e == nil {
+			return nil
 		}
-		return number([]lifeLine{l})[0]
-	}
-	for _, e := range w.entries {
-		if e.kind != "daily" || e.project != target.project {
-			continue
+		delete(expected, s.id)
+		w.lines("P3", e, s, e.texts())
+		if strings.TrimRight(s.raw, "\r\n") != strings.TrimRight(e.raw, "\r\n") {
+			w.fail("P3", "%s 應以原文放回：\n前 %s\n後 %s", e.name(), e.raw, s.raw)
 		}
-		changed[e.id] = func(e *lifeEntry, s lifeSection) {
-			got := textLines(s.body)
-			for _, c := range cuts { // 原處沒有變動時，回到原本的位置
-				if c.from == e.id && c.left == e.raw && strings.TrimRight(s.raw, "\r\n") != strings.TrimRight(c.home.raw, "\r\n") {
-					w.fail("P3", "%s 應逐位元組放回：\n應為 %q\n實際 %q", e.name(), c.home.raw, s.raw)
-				}
-			}
-			if slices.Equal(got, e.texts()) {
-				if strings.TrimRight(s.raw, "\r\n") != strings.TrimRight(e.raw, "\r\n") {
-					if !b.unsure {
-						w.fail("P2", "%s 不應改變：\n前 %s\n後 %s", e.name(), e.raw, s.raw)
-					}
-					e.lost[target.progressLine()] = true // 失效的標記隨原文放回
-					doubt(e)
-				}
-				return
-			}
-			for line, n := range need {
-				for i, text := range got {
-					if text == line && n > 0 && strings.Join(slices.Delete(slices.Clone(got), i, i+1), "\n") == strings.Join(e.texts(), "\n") {
-						if len(got) == 1 { // 原本是空的正文
-							e.lines = nil
-						}
-						e.lines = slices.Insert(e.lines, i, take(line))
-						doubt(e)
-						return
-					}
-				}
-			}
-			for id, back := range expected { // 併入同一天的另一筆時，使用者的行仍須完整相連
-				var mine []string
-				for _, l := range back.lines {
-					if !l.own {
-						mine = append(mine, l.text)
-					}
-				}
-				if strings.Contains("\n"+strings.Join(got, "\n")+"\n", "\n"+strings.Join(mine, "\n")+"\n") {
-					delete(expected, id)
-					e.lines = w.adopt(s).lines
-					for i := range e.lines {
-						e.lines[i].unsure = strings.HasPrefix(e.lines[i].text, "- ")
-					}
-					return
-				}
-			}
-			w.fail("P3", "復原後使用者的內容不完整：\n期間 %s\n復原後 %s\n隔離中 %s", e.raw, s.raw, target.raw)
-		}
-	}
-	w.settle(nil, changed, func(s lifeSection) *lifeEntry {
-		if e := expected[s.id]; e != nil {
-			delete(expected, s.id)
-			w.lines("P3", e, s, e.texts())
-			if strings.TrimRight(s.raw, "\r\n") != strings.TrimRight(e.raw, "\r\n") && b.model != nil {
-				w.fail("P3", "%s 應以原文放回：\n前 %s\n後 %s", e.name(), e.raw, s.raw)
-			}
-			e.see(s)
-			return e
-		}
-		e := w.adopt(s)
-		if line := e.texts()[0]; len(e.lines) == 1 && (need[line] > 0 || b.unsure) && e.project == target.project {
-			e.lines[0] = take(line)
-			return e
-		}
-		return nil
+		e.see(s)
+		return e
 	})
 	for _, e := range expected {
 		w.fail("P3", "%s 沒有放回：\n%s", e.name(), e.raw)
 	}
-	for line, n := range need {
-		if n > 0 && !slices.ContainsFunc(w.entries, func(e *lifeEntry) bool { _, own, _ := e.count(line); return own }) {
-			w.fail("P3", "進度 %q 沒有放回", line)
+	for name, text := range w.files() {
+		if b.model != nil && w.before[name] == b.after[name] && text != b.before[name] &&
+			!slices.ContainsFunc(waiting, func(e *lifeEntry) bool { return e.path == name }) {
+			w.fail("P3", "%s 在期間沒有變動，應逐位元組還原：\n應為 %q\n實際 %q", name, b.before[name], text)
 		}
 	}
 	return true
@@ -1851,8 +1801,8 @@ func (w *life) remove(id string, b, c int) bool {
 	code := field(w.t, out, "範圍代碼：")
 	if b%3 == 0 { // 預覽之後使用者又改了其中一筆
 		if e := w.byID(id); e != nil && e.kind != "history" {
-			path := filepath.Join(w.f.library, filepath.FromSlash(e.path))
-			write(w.t, path, strings.Replace(readFile(w.t, path), e.raw, strings.Replace(e.raw, "## "+e.title, "## "+e.title+"改", 1), 1))
+			path := w.place(e)
+			write(w.t, path, strings.Replace(readFile(w.t, path), e.raw, strings.Replace(e.raw, e.title, e.title+"改", 1), 1))
 			found, _ := w.sections()
 			e.see(found[id])
 			w.before = w.files()
@@ -1873,150 +1823,90 @@ func (w *life) remove(id string, b, c int) bool {
 	for _, m := range clearedID.FindAllStringSubmatch(clear, -1) {
 		listed = append(listed, m[1])
 	}
-	all := stopped{}
-	add := func(r stopped) {
-		for _, e := range r.gone {
-			if !slices.Contains(all.gone, e) {
-				all.gone = append(all.gone, e)
-			}
-		}
-		for _, c := range r.cuts {
-			if !slices.ContainsFunc(all.cuts, func(x lifeCut) bool { return x.from == c.from && x.line == c.line }) {
-				all.cuts = append(all.cuts, c)
-			}
-		}
-		all.unsure = append(all.unsure, r.unsure...)
-	}
+	var gone, stale []*lifeEntry
 	for _, target := range targets {
-		add(stop(target, w.entries))
+		for _, e := range stop(target, w.entries) {
+			if !slices.Contains(gone, e) {
+				gone = append(gone, e)
+			}
+		}
 	}
-	for _, e := range append(slices.Clone(targets), all.gone...) {
-		w.barred = w.barred || e.source
+	// 使用者改過的摘要整筆保留，只清掉失效的歸屬資訊，它可以用來猜出改動以前的內容。
+	left := func(e *lifeEntry) bool {
+		return targets[0].kind == "overview" && e.kind == "daily" && e.project == targets[0].project && e.marked && !e.mine()
 	}
-	touched := w.purged(targets, all)
+	changed := map[string]func(e *lifeEntry, s lifeSection){}
+	for _, e := range w.entries {
+		if !slices.Contains(gone, e) && left(e) {
+			stale = append(stale, e)
+			changed[e.id] = w.onlySum
+		}
+	}
+	w.told(out, targets, gone)
+	lifeSeen["徹底刪除時清掉失效的歸屬資訊"] += len(stale)
+	touched := idsOf(append(slices.Clone(gone), stale...))
+	bar := func(e *lifeEntry) {
+		if e.source != "" {
+			w.barred[e.source] = true
+		}
+	}
+	for _, e := range gone {
+		bar(e)
+	}
+	w.settle(idsOf(gone), changed, nil)
 	slices.Sort(listed)
 	slices.Sort(touched)
-	if touched = slices.Compact(touched); !slices.Equal(listed, touched) {
-		w.fail("P5", "預覽列出 %v，實際移除 %v\n%s", listed, touched, out)
+	if !slices.Equal(listed, touched) {
+		w.fail("P5", "預覽列出 %v，實際變更 %v\n%s", listed, touched, out)
 	}
 
 	// 隔離中的同一內容也已清除，其他內容留著。
 	var kept []*lifeBatch
 	for _, x := range w.batches {
-		if x.id == id {
-			continue
-		}
-		if x.unsure { // 失效的標記也是那一筆的一部分，可能一併清除
-			x.model = nil
-		}
 		var entries []*lifeEntry
 		for _, e := range x.entries {
-			whole := false
-			for _, target := range targets {
-				r := stop(target, []*lifeEntry{e})
-				whole = whole || len(r.gone) > 0
-				if len(r.cuts) > 0 {
-					e.without(r.cuts[0].seq)
-					x.model = nil
-				}
-				if len(r.unsure) > 0 {
-					x.unsure, x.model = true, nil
-				}
-			}
-			if whole {
+			if x.id == id || e.id == id || slices.ContainsFunc(targets, func(t *lifeEntry) bool { return len(stop(t, []*lifeEntry{e})) > 0 }) {
+				bar(e)
 				x.model = nil
 				continue
 			}
+			if left(e) {
+				x.model = nil
+			}
 			entries = append(entries, e)
 		}
-		cuts := slices.DeleteFunc(slices.Clone(x.cuts), func(c lifeCut) bool {
-			return slices.ContainsFunc(targets, func(t *lifeEntry) bool {
-				return t.kind == "overview" && t.project == c.home.project && t.progressLine() == c.line || c.from == t.id || c.home.replaces == t.id
-			})
-		})
-		if len(cuts) != len(x.cuts) {
-			x.model = nil
-		}
-		if len(entries) > 0 && entries[0] != x.entries[0] {
-			x.id = entries[0].id
-		}
-		x.entries, x.cuts = entries, cuts
 		if len(entries) > 0 {
+			if entries[0] != x.entries[0] {
+				x.id = entries[0].id
+			}
+			x.entries = entries
 			kept = append(kept, x)
 		}
 	}
 	w.batches = kept
+	for _, f := range w.quarantined() { // 隔離中的失效資訊也只移除那一段
+		for _, item := range f.Items {
+			found, _ := parseSections(item.Path, item.Text)
+			for _, b := range w.batches {
+				for _, e := range b.entries {
+					if e.id == found[0].id && left(e) {
+						w.onlySum(e, found[0])
+						e.raw, e.marked, e.wrote = found[0].raw, false, nil
+					}
+				}
+			}
+		}
+	}
 	if _, out := w.run("memory-restore", "--id", id); !strings.Contains(out, "沒有可復原的") {
 		w.fail("P3", "徹底刪除後不應能復原：\n%s", out)
 	}
 	return true
 }
 
-// purged 與 apply 相同，但一筆摘要可能同時移出幾個版本的進度。
-func (w *life) purged(targets []*lifeEntry, r stopped) (touched []string) {
-	cuts := map[string][]int{}
-	for _, c := range r.cuts {
-		cuts[c.from] = append(cuts[c.from], c.seq)
-	}
-	var single []lifeCut
-	changed := map[string]func(e *lifeEntry, s lifeSection){}
-	for _, c := range r.cuts {
-		if len(cuts[c.from]) == 1 {
-			single = append(single, c)
-		}
-	}
-	r.cuts = single
-	for id, seqs := range cuts {
-		if len(seqs) == 1 {
-			continue
-		}
-		e := w.byID(id)
-		if len(seqs) == len(e.lines) && !e.fields {
-			r.gone = append(r.gone, e)
-			continue
-		}
-		changed[id] = func(e *lifeEntry, s lifeSection) {
-			e.without(seqs...)
-			w.lines("P2", e, s, e.texts())
-			touched = append(touched, id)
-		}
-	}
-	for _, target := range targets {
-		if target.kind != "overview" || len(targets) == 1 {
-			continue
-		}
-		for _, e := range r.unsure {
-			if changed[e.id] == nil {
-				changed[e.id] = func(e *lifeEntry, s lifeSection) {
-					if s.raw != e.raw {
-						touched = append(touched, e.id)
-						e.lines = w.adopt(s).lines
-					}
-				}
-			}
-		}
-	}
-	if len(changed) == 0 {
-		return w.apply(targets[0], r)
-	}
-	var gone []string
-	for _, e := range r.gone {
-		gone = append(gone, e.id)
-	}
-	for _, c := range single {
-		if changed[c.from] == nil {
-			changed[c.from] = func(e *lifeEntry, s lifeSection) {
-				w.onlyCut(e, s, c.line)
-				e.without(c.seq)
-				touched = append(touched, e.id)
-			}
-		}
-	}
-	w.settle(gone, changed, nil)
-	return append(touched, gone...)
-}
-
 func (w *life) reimport(_, _, _ int) bool {
+	if w.other.excludes() { // 另一個狀態目錄排除的來源，這裡會重建索引
+		return false
+	}
 	w.did("")
 	if out := w.must(exitOK, "memory-import"); !strings.Contains(out, "待分類：0 項") {
 		w.fail("P1", "遺忘或已保存的來源項目再次等待匯入：\n%s", out)
@@ -2060,18 +1950,24 @@ func (w *life) nextDay(_, _, _ int) bool {
 
 func (w *life) expire(_, _, _ int) bool {
 	w.at = w.at.AddDate(0, 0, 31)
-	w.did("%d 批", len(w.batches))
-	for _, b := range w.batches {
-		w.barred = w.barred || slices.ContainsFunc(b.entries, func(e *lifeEntry) bool { return e.source })
+	w.did("%d 批", len(w.batches)+len(w.other.batches))
+	for range 2 {
+		for _, b := range w.batches {
+			for _, e := range b.entries {
+				if e.source != "" {
+					w.barred[e.source] = true
+				}
+			}
+			w.expired = b.id
+		}
+		w.batches = nil
+		w.must(exitOK, "memory-restore")
+		if w.quarantine() != "" {
+			w.fail("P1", "期滿後不應留下復原內容")
+		}
+		w.lifeState, w.other = w.other, w.lifeState
+		w.t.Setenv("MUNIN_RUNTIME_ROOT", w.root)
 	}
-	if len(w.batches) > 0 {
-		w.expired = w.batches[0].id
-	}
-	w.batches = nil
-	w.must(exitOK, "memory-restore")
 	w.unchanged("P2", "期滿")
-	if w.quarantine() != "" {
-		w.fail("P1", "期滿後不應留下復原內容")
-	}
 	return true
 }

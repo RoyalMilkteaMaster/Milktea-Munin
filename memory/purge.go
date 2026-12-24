@@ -19,10 +19,11 @@ type PurgeReport struct {
 	Target  StoredEntry
 	Library string // 記憶庫實際的位置
 	Done    bool
-	Code    string   // 代表這個範圍，範圍改變時不同
-	Changed bool     // 提供了代碼，但範圍已改變
-	Clear   []string // Munin 能清除，或已經清除的副本
-	Keep    []string // Munin 無法清除或無法確認的副本
+	Code    string        // 代表這個範圍，範圍改變時不同
+	Changed bool          // 提供了代碼，但範圍已改變
+	Clear   []string      // Munin 能清除，或已經清除的副本
+	Dailies []StoredEntry // Clear 中隨概覽清除的每日摘要，由 Munin 寫入，可能含同一天較早的進度
+	Keep    []string      // Munin 無法清除或無法確認的副本
 	Remaining
 	Remote RemoteState
 }
@@ -53,10 +54,12 @@ type purgePlan struct {
 	report  *PurgeReport
 	list    []forgotten
 	expired bool // 紀錄檔中還有期滿的內容，已不在 list
-	found   map[int]piece
+	found   map[int]bool
 	start   int // found 中隔離內容的起點
-	pieces  []piece
-	current []piece // pieces 中位於記憶庫的部分
+	pieces  []StoredEntry
+	current []StoredEntry // pieces 中位於記憶庫的部分
+	stale   map[int]bool  // 留下來、但註解中有失效摘要的每日摘要，位置與 found 相同
+	changes []rewriting   // 記憶庫的全部改寫
 	sources []string
 }
 
@@ -91,12 +94,12 @@ func Purge(r LifecycleRequest, code string) (*PurgeReport, error) {
 		return p.report, nil
 	}
 
-	rest := without(p.list, p.found, p.start, p.sources)
+	rest := p.without()
 	added, err := exclude(r.RuntimeRoot, p.sources, true)
 	if err != nil {
 		return nil, err
 	}
-	undo, err := w.rewrite(takeOuts(p.current))
+	undo, err := w.rewrite(p.changes)
 	if err != nil {
 		_, undone := exclude(r.RuntimeRoot, added, false)
 		return nil, errors.Join(err, undone)
@@ -108,7 +111,7 @@ func Purge(r LifecycleRequest, code string) (*PurgeReport, error) {
 		_, undone := exclude(r.RuntimeRoot, added, false)
 		return nil, errors.Join(err, undone, undo())
 	}
-	p.report.Done, p.report.Remote = true, w.remote(p.report.Target.Path, len(p.current) > 0)
+	p.report.Done, p.report.Remote = true, w.remote(p.report.Target.Path, len(p.changes) > 0)
 	w.reload()
 	p.report.Remaining = w.remaining(p.pieces, p.current)
 	return p.report, nil
@@ -131,14 +134,13 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 	}
 	pool := slices.Clone(w.entries)
 	var batches []forgotten // 隔離內容所屬的遺忘，順序與 pool 相同
-	var from []string       // 隔離內容原本所在的條目，整筆移出時為空字串
 	for _, f := range list {
 		for i, s := range f.Items {
 			e := s.entry()
 			if f.ID == r.ID && (i == 0 || !progressOf(f.Items[0].entry(), e)) { // 摘要的更正是使用者另寫的內容，不隨進度清除
 				seeds = append(seeds, e)
 			}
-			pool, batches, from = append(pool, e), append(batches, f), append(from, s.From)
+			pool, batches = append(pool, e), append(batches, f)
 		}
 	}
 	if len(seeds) == 0 { // 只剩損壞的紀錄，不能確認範圍
@@ -162,14 +164,18 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 		return false
 	}
 	found := related(seeds, pool, allow)
-	for i, e := range pool { // 先前隨概覽由這一筆移出的進度也是它的一部分
-		if f := batch(i); (f == nil && e.ID == r.ID || f != nil && (f.ID == r.ID || from[i-len(w.entries)] == r.ID)) && allow(i) {
-			found[i] = whole(e)
-		}
-	}
-	for i, p := range found { // 拆出的一行只有那一行，其中一部分要清除就整項清除
-		if batch(i) != nil && from[i-len(w.entries)] != "" && p.left != nil {
-			found[i] = whole(pool[i])
+	stale := map[int]bool{}
+	for i, e := range pool {
+		switch f := batch(i); {
+		case found[i]:
+		case e.ID == r.ID || f != nil && f.ID == r.ID: // 這一筆的所有版本，包含由其他遺忘持有的
+			if allow(i) {
+				found[i] = true
+			}
+		case progressOf(seeds[0], e) && withoutSum(e.raw) != e.raw && !e.automatic(): // 失效的摘要仍可用來猜出改動前的內容
+			if allow(i) {
+				stale[i] = true
+			}
 		}
 	}
 	report := &PurgeReport{Target: seeds[0], Library: scope.Library}
@@ -180,20 +186,34 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 		return nil, &Restricted{"隔離中的復原內容有部分不允許這項操作，未變更任何資料"}
 	}
 
-	p := &purgePlan{report: report, list: list, expired: expired, found: found, start: len(w.entries)}
-	for _, i := range slices.Sorted(maps.Keys(found)) {
-		x, where := found[i], "記憶庫目前的內容"
-		item := purgeItem{Path: x.Path, Real: realPath(filepath.Join(w.dataRoot, x.Path)), ID: x.ID, Version: x.whole.Version(), Body: x.Body}
+	p := &purgePlan{report: report, list: list, expired: expired, found: found, start: len(w.entries), stale: stale}
+	for i, x := range pool {
+		if !found[i] && !stale[i] {
+			continue
+		}
+		where, what, body := "記憶庫目前的內容", x.label(), x.Body
+		if stale[i] {
+			what, body = "使用者改過的每日摘要中失效的 progress_sum 欄位，其他內容不變", ""
+		}
+		item := purgeItem{Path: x.Path, Real: realPath(filepath.Join(w.dataRoot, x.Path)), ID: x.ID, Version: x.Version(), Body: body}
 		if f := batch(i); f != nil {
 			where = "隔離中的復原內容"
 			item.Batch, item.At = f.ID, f.At.String()
+		} else if stale[i] {
+			p.changes = append(p.changes, rewriting{x.Path, func(doc *Document) error { return dropSum(doc, x) }})
 		} else {
 			p.current = append(p.current, x)
 		}
-		p.pieces = append(p.pieces, x)
+		if found[i] {
+			p.pieces = append(p.pieces, x)
+			if x.automatic() && x.ID != r.ID {
+				report.Dailies = append(report.Dailies, x)
+			}
+		}
 		scope.Clear = append(scope.Clear, item)
-		report.Clear = append(report.Clear, fmt.Sprintf("%s：%s，%s（識別 %s，版本 %.8s）", where, x.label(), x.Path, x.ID, x.whole.Version()))
+		report.Clear = append(report.Clear, fmt.Sprintf("%s：%s，%s（識別 %s，版本 %.8s）", where, what, x.Path, x.ID, x.Version()))
 	}
+	p.changes = append(p.changes, removals(p.current)...)
 	if err := w.unique(p.current); err != nil {
 		return nil, err
 	}
@@ -208,7 +228,7 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 	}
 	like := alikeTo(p.pieces)
 	for i, e := range pool[p.start:] {
-		if _, cleared := found[i+p.start]; !cleared && like.entry(e) {
+		if !found[i+p.start] && like.entry(e) {
 			scope.Others = append(scope.Others, e.ID+" "+e.Version()+" "+batch(i+p.start).At.String())
 			name := "有一筆因授權限制不能顯示"
 			if w.canRead(e) {
@@ -218,14 +238,14 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 		}
 	}
 	report.Remaining = w.remaining(p.pieces, p.current)
-	for _, e := range report.Entries {
+	for _, e := range slices.Concat(report.Readable, report.Entries) {
 		scope.Others = append(scope.Others, e.Path+" "+e.ID+" "+e.Version())
 	}
 	scope.Others = append(scope.Others, report.fileVersions...)
 	var copies, devices string
-	copies, scope.Commits = history.copies(contents(p.pieces))
+	copies, scope.Commits = history.copies(p.pieces)
 	devices, scope.Devices = w.deviceCopies()
-	p.sources = itemsOf(contents(p.pieces))
+	p.sources = itemsOf(p.pieces)
 	origins, err := originalCopies(r.RuntimeRoot, p.sources)
 	if err != nil {
 		return nil, err
@@ -240,27 +260,25 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 	return p, nil
 }
 
-// without 是清除 found 之後的隔離內容，found 的鍵由 start 起依序對應 list 的內容。
-// sources 不再由其他遺忘持有，之後的復原就不會解除排除。
-func without(list []forgotten, found map[int]piece, start int, sources []string) (rest []forgotten) {
-	for _, f := range list {
+// without 是清除之後的隔離內容。sources 不再由其他遺忘持有，之後的復原就不會解除排除。
+func (p *purgePlan) without() (rest []forgotten) {
+	at := p.start
+	for _, f := range p.list {
 		var items []setAside
 		for _, s := range f.Items {
-			p, cleared := found[start]
-			start++
-			if cleared && p.left == nil {
-				continue
+			if p.stale[at] {
+				s.Text = withoutSum(s.Text)
 			}
-			if cleared {
-				s.Text = p.left.raw
+			if !p.found[at] {
+				items = append(items, s)
 			}
-			items = append(items, s)
+			at++
 		}
 		if len(items) > 0 && items[0].entry().ID != f.Items[0].entry().ID { // 遺忘的對象已清除，留下的內容仍要能復原
 			f.ID = items[0].entry().ID
 		}
 		f.Items = items
-		f.Excluded = slices.DeleteFunc(slices.Clone(f.Excluded), func(id string) bool { return slices.Contains(sources, id) })
+		f.Excluded = slices.DeleteFunc(slices.Clone(f.Excluded), func(id string) bool { return slices.Contains(p.sources, id) })
 		if len(items) > 0 || f.damaged != nil {
 			rest = append(rest, f)
 		}
@@ -268,13 +286,20 @@ func without(list []forgotten, found map[int]piece, start int, sources []string)
 	return rest
 }
 
+// dropSum 移除 e 註解中失效的摘要，讀取後又有改動時不變更。
+func dropSum(doc *Document, e StoredEntry) error {
+	for i, s := range doc.sections {
+		if s.entry != nil && s.raw == e.raw {
+			doc.sections[i] = ParseDocument([]byte(withoutSum(s.raw))).sections[0]
+			return nil
+		}
+	}
+	return ErrVersionChanged
+}
+
 // label 說明清除的是什麼，不含標題與正文。
-func (p piece) label() string {
+func (p StoredEntry) label() string {
 	switch {
-	case p.left != nil && p.Body == "":
-		return "每日摘要中失效的進度標記，正文不變"
-	case p.left != nil:
-		return "每日摘要中由 project-update 追加的一行"
 	case p.Kind == "history":
 		return "歷史索引"
 	case p.Status == "pending":
@@ -283,6 +308,8 @@ func (p piece) label() string {
 		return "重大禁止（紅燈），清除後不再生效"
 	case !p.deep() && p.unclear == unclearLevel:
 		return "等級無法辨識的條目，可能是重大禁止（紅燈），清除後不再生效"
+	case p.automatic():
+		return "Munin 寫入的每日摘要，整筆清除"
 	case p.Kind == "daily":
 		return "每日摘要"
 	case p.Kind == "overview":

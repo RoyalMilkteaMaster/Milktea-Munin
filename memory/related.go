@@ -6,69 +6,18 @@ import (
 	"strings"
 )
 
-// piece 是一筆條目中要一併處理的部分。
-type piece struct {
-	StoredEntry // 要移出的內容
-	whole       StoredEntry
-	left        *Entry // 移出後留下的內容，整筆移出時為 nil
-	cuts        []cut  // 由 whole 的原文依序切除後就是 left
-}
-
-// cut 是由原文切除的一段。只切除、不改寫其他部分，反向接回後逐位元組相同。
-type cut struct {
-	At   int    `json:"at"`
-	Text string `json:"text"`
-}
-
-func (c cut) from(text string) string { return text[:c.At] + text[c.At+len(c.Text):] }
-func (c cut) into(text string) string { return text[:c.At] + c.Text + text[c.At:] }
-
-func whole(e StoredEntry) piece { return piece{StoredEntry: e, whole: e} }
-
-// text 是要移出的內容自成一筆的文字，無法由共用寫入處放回時回傳錯誤。
-// 只移出一行時用新的識別，不能放回原處時才能直接加入檔案，不與留下的部分混淆。
-func (p piece) text() (string, error) {
-	if p.left != nil {
-		return p.alone(NewID("m-"))
-	}
-	_, err := p.markdown()
-	return p.raw, err
-}
-
-// alone 是移出的一行以識別 id 自成一筆的文字。
-func (p piece) alone(id string) (string, error) {
-	e := Entry{ID: p.ID, Title: p.Title, Kind: p.Kind, Scope: p.Scope, Sources: p.Sources, Status: p.Status, Replaces: p.Replaces, Body: p.Body, Progress: p.Progress}
-	text, err := e.withID(id).markdown()
-	return text + "\n", err
-}
-
-// takeOut 將要移出的部分移出檔案，讀取後又有改動時不變更。
-func (p piece) takeOut(doc *Document) error {
-	if p.left == nil {
-		return removeSeen(doc, p.whole)
-	}
-	for i, s := range doc.sections {
-		if s.entry != nil && s.raw == p.whole.raw {
-			doc.sections[i] = ParseDocument([]byte(p.left.raw)).sections[0]
-			return nil
-		}
-	}
-	return ErrVersionChanged
-}
-
 // derived 判斷 other 是否由 e 衍生，衍生的內容不能在 e 停用後繼續供應。這是唯一的判定處：
 //   - 要更新 e 的待確認內容。
 //   - 與 e 來自同一對話的歷史索引，標題可能取自對話開頭。
-//   - 專案概覽的進度，project-update 會同時寫入每日摘要。只取它寫入的那一行，其他進度不是現值。
-func derived(e, other StoredEntry) (p piece, ok bool) {
+//   - 專案概覽目前的進度，project-update 會同時寫入每日摘要。只取仍屬 Munin 的一筆，連同其中較早的進度，見 automatic。
+func derived(e, other StoredEntry) bool {
 	switch {
 	case other.ID == e.ID:
+		return false
 	case other.Status == "pending" && other.Replaces == e.ID, other.Kind == "history" && overlaps(sourceItems(e), sourceItems(other)):
-		return whole(other), true
-	case progressOf(e, other):
-		return other.split(progressMark(other.ID, "- "+fieldOf(e.Body, "進度")))
+		return true
 	}
-	return p, false
+	return progressOf(e, other) && other.automatic() && slices.Contains(strings.Split(other.Body, "\n"), "- "+fieldOf(e.Body, "進度"))
 }
 
 // progressOf 表示 other 是可能含有概覽 e 進度的每日摘要。
@@ -76,79 +25,24 @@ func progressOf(e, other StoredEntry) bool {
 	return e.Kind == "overview" && other.isDailyOf(projectOf(e.Entry))
 }
 
-// split 移出標記 mark 與它所指的一行，其他部分逐位元組不變，沒有這個標記時為否。
-// 沒有任何一行，或有多行與標記相符時，分不出哪一行來自 Munin，只移出標記，正文不變。
-func (e StoredEntry) split(mark string) (p piece, ok bool) {
-	field, ok := markCut(e.raw, mark)
-	if !ok {
-		return p, false
-	}
-	var cuts []cut
-	at, before, line := 0, "", ""
-	for text := range strings.SplitAfterSeq(e.raw, "\n") {
-		if content, end := splitEnd(text); progressMark(e.ID, content) == mark {
-			c := cut{at, text}
-			if _, newline := splitEnd(before); end == "" { // 檔案結尾沒有換行，改為移出前面的換行
-				c = cut{at - len(newline), newline + text}
-			}
-			cuts, line = append(cuts, c), content
-		}
-		at, before = at+len(text), text
-	}
-	if len(cuts) != 1 {
-		cuts, line = nil, ""
-	}
-	raw := e.raw
-	for _, c := range append(cuts, field) { // 標記在正文之前，先移出正文不影響它的位置
-		raw = c.from(raw)
-	}
-	doc := ParseDocument([]byte(raw))
-	if len(doc.sections) != 1 || doc.sections[0].entry == nil {
-		return p, false
-	}
-	left := *doc.sections[0].entry
-	left.past, left.unclear = e.past, e.unclear
-	if p = whole(e); line != "" && left.Body == "" && e.bare() { // 沒有其他內容
-		return p, true
-	}
-	p.Body, p.left, p.cuts = line, &left, append(cuts, field)
-	p.Sources = slices.DeleteFunc(slices.Clone(e.Sources), func(s string) bool { return !strings.HasPrefix(s, scopeProject) }) // 其他來源屬於留下的內容
-	return p, true
-}
-
-// markCut 是由註解移出一個進度標記的切除。只在解析後的 progress_marks 欄位內定位，不搜尋其他欄位、標題或正文。
-func markCut(raw, mark string) (c cut, ok bool) {
+// withoutSum 移除註解中的 progress_sum，其他部分逐位元組不變。只在解析後的欄位內定位，不搜尋其他欄位、標題或正文。
+func withoutSum(raw string) string {
 	comment := commentAfter(strings.SplitAfter(raw, "\n"), 0)
 	start := strings.Index(raw, comment) + len(commentStart)
-	fields := jsonItems(raw, start)
-	for i, field := range slices.Backward(fields) { // 欄位重複時以最後一個為準，與解析相同
-		if field.name != "progress_marks" {
-			continue
+	for {
+		fields := jsonItems(raw, start)
+		i := slices.IndexFunc(fields, func(f jsonItem) bool { return f.name == "progress_sum" })
+		if i < 0 {
+			return raw
 		}
-		marks := jsonItems(raw, field.value)
-		for j, item := range marks {
-			var value string
-			if json.Unmarshal([]byte(raw[item.value:item.end]), &value) != nil || value != mark {
-				continue
-			}
-			if len(marks) == 1 { // 不留下空欄位
-				return cutItem(raw, fields, i), true
-			}
-			return cutItem(raw, marks, j), true
+		from, to := fields[i].start, fields[i].end // 連同一個相鄰的逗號
+		if i > 0 {
+			from = fields[i-1].end
+		} else if len(fields) > 1 {
+			to = fields[1].start
 		}
+		raw = raw[:from] + raw[to:]
 	}
-	return c, false
-}
-
-// cutMark 是切除片段中的標記，不是一個標記時為空字串。片段的寫法是否正確由重新切除確認，見 setAside.sound。
-func cutMark(text string) (mark string) {
-	text = strings.Trim(text, ","+blank)
-	var field Entry
-	if json.Unmarshal([]byte("{"+text+"}"), &field) == nil && len(field.Progress) == 1 {
-		return field.Progress[0]
-	}
-	_ = json.Unmarshal([]byte(text), &mark)
-	return mark
 }
 
 // jsonItem 是 JSON 物件或陣列中的一項在原文中的位置。
@@ -180,17 +74,6 @@ func jsonItems(raw string, at int) (items []jsonItem) {
 	return items
 }
 
-// cutItem 移出第 i 項與一個相鄰的逗號。
-func cutItem(raw string, items []jsonItem, i int) cut {
-	from, to := items[i].start, items[i].end
-	if i > 0 {
-		from = items[i-1].end
-	} else if len(items) > 1 {
-		to = items[1].start
-	}
-	return cut{from, raw[from:to]}
-}
-
 // isDailyOf 表示專案的每日摘要，適用範圍或來源任一含有專案就算。
 func (e StoredEntry) isDailyOf(project string) bool {
 	return e.Kind == "daily" && project != "" && (slices.Contains(e.Scope, scopeProject+project) || slices.Contains(e.Sources, scopeProject+project))
@@ -207,31 +90,17 @@ func fieldOf(body, label string) string {
 
 // related 由 seeds 逐層找出 pool 中的衍生內容，以 pool 的位置為鍵。allow 為否的內容不處理，也不再往下找。
 // 遺忘與徹底刪除以此決定範圍，復原以 derived 決定哪些內容還不能放回。
-func related(seeds, pool []StoredEntry, allow func(i int) bool) map[int]piece {
-	found := map[int]piece{}
+func related(seeds, pool []StoredEntry, allow func(i int) bool) map[int]bool {
+	found := map[int]bool{}
 	for queue := slices.Clone(seeds); len(queue) > 0; queue = queue[1:] {
 		for i, other := range pool {
-			old, seen := found[i]
-			if seen && old.left == nil {
+			if found[i] || !derived(queue[0], other) || !allow(i) {
 				continue
 			}
-			if seen {
-				other.Entry = *old.left
+			found[i] = true
+			if !progressOf(queue[0], other) { // 摘要的更正是使用者另寫的內容，不隨進度停用
+				queue = append(queue, other)
 			}
-			p, ok := derived(queue[0], other)
-			if !ok || !allow(i) {
-				continue
-			}
-			if p.left == nil {
-				p = whole(pool[i])
-				if !progressOf(queue[0], pool[i]) { // 摘要的更正是使用者另寫的內容，不隨進度停用
-					queue = append(queue, pool[i])
-				}
-			} else if seen {
-				p.Body, p.whole = strings.Trim(old.Body+"\n"+p.Body, "\n"), pool[i]
-				p.cuts = append(old.cuts, p.cuts...)
-			}
-			found[i] = p
 		}
 	}
 	return found
@@ -254,11 +123,4 @@ func itemsOf(entries []StoredEntry) (items []string) {
 		items = mergeSources(items, sourceItems(e)...)
 	}
 	return items
-}
-
-func contents(pieces []piece) (entries []StoredEntry) {
-	for _, p := range pieces {
-		entries = append(entries, p.StoredEntry)
-	}
-	return entries
 }

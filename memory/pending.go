@@ -101,10 +101,6 @@ func Decide(d Decision) (*WriteResult, error) {
 	next.Title, next.Body, next.Level, next.Reason = proposal.Title, proposal.Body, proposal.Level, proposal.Reason
 	next.Time, next.Exceptions, next.unclear = proposal.Time, proposal.Exceptions, proposal.unclear
 	next.Sources = mergeSources(mergeSources(next.Sources, proposal.Sources...), "user:"+d.Now.Format(time.DateOnly))
-	next.Progress = proposal.withID(next.ID).Progress // 正文整份換成候選的，歸屬也是
-	if proposal.Body == "" {                          // 正文已隨進度停用，只更正其他欄位
-		next.Body, next.Progress = current.Body, current.Progress
-	}
 	if len(proposal.extra) > 0 { // 候選隨後移除，它的自訂欄位一併保留
 		next.extra = map[string]json.RawMessage{}
 		maps.Copy(next.extra, current.extra)
