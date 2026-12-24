@@ -177,7 +177,7 @@ func runMemoryPolicy(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return writeFailure(err, stdout, stderr)
 	}
-	fmt.Fprintf(stdout, "目前生效的寫入策略：%s（%s）\n目前生效的保存密度：%s（%s）\n", policy.Strategy, policy.StrategyLayer, policy.Density, policy.DensityLayer)
+	fmt.Fprintf(stdout, "%s\n目前生效的寫入策略：%s（%s）\n目前生效的保存密度：%s（%s）\n", access.ProjectNote(), policy.Strategy, policy.StrategyLayer, policy.Density, policy.DensityLayer)
 	return exitOK
 }
 

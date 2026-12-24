@@ -164,7 +164,7 @@ func runMemoryAccess(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "失敗：", err)
 		return exitFailed
 	}
-	fmt.Fprintf(stdout, "目前授權：%s\n", access.Level)
+	fmt.Fprintf(stdout, "%s\n目前授權：%s\n", access.ProjectNote(), access.Level)
 	for _, gap := range access.Gaps {
 		fmt.Fprintf(stdout, "  - %s\n", gap)
 	}

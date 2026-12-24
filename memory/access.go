@@ -60,6 +60,8 @@ type Context struct {
 	// Via 是由環境偵測到的 AI 平台，包含啟動這個對話的其他 AI，只需平台、帳號、環境與對話識別。
 	// 結果會回到啟動者，因此它們的限制一併套用，宣告的識別只能收緊、不能放寬。
 	Via []Context
+
+	owners [][]string // 工作目錄歸屬不明時，每個可能專案的適用範圍，由 projectOf 填寫
 }
 
 func (c Context) unconnected() bool {
@@ -117,6 +119,8 @@ type Access struct {
 	runtimeRoot string
 	dataRoot    string
 	config      map[string]json.RawMessage // 授權、記憶庫位置與專案的對照都取自這一份
+	here        *Project                   // 工作目錄的辨識結果，沒有辨識時為 nil
+	declined    bool                       // 宣告的專案與採用的不同
 }
 
 // OpenAccess 依目前設定核對存取情境。
@@ -139,7 +143,9 @@ func openAccess(runtimeRoot string, config map[string]json.RawMessage, c Context
 		return nil, err
 	}
 	a := &Access{settings: settings, runtimeRoot: runtimeRoot, dataRoot: dataRoot, config: config}
-	c.Project = a.projectOf(c)
+	declared := c.Project
+	c.Project, c.owners = a.projectOf(c)
+	a.declined = declared != "" && foldTag(declared) != foldTag(c.Project)
 	a.context = c
 	a.Level = a.contextLevel(c, settings.Ephemeral)
 	ephemeral, known, unidentified := a.isEphemeral(c), false, false
@@ -165,7 +171,11 @@ func openAccess(runtimeRoot string, config map[string]json.RawMessage, c Context
 		a.Gaps = append(a.Gaps, "這個 AI 帳號或啟動它的 AI 帳號尚未接入，不能讀寫共同記憶")
 	}
 	for _, d := range c.dimensions() {
-		if d.id == "" && settings.limitOf(d.kind, "") < ReadWrite {
+		switch {
+		case d.id != "" || a.limitIn(c, d) == ReadWrite:
+		case d.kind == "project" && len(c.owners) > 0:
+			a.Gaps = append(a.Gaps, "工作目錄歸屬不明，"+maybeRestricted+"，已套用可能的專案中最嚴的限制")
+		default:
 			a.Gaps = append(a.Gaps, "無法辨識"+d.name+"，已套用這類限制中最嚴的一項")
 		}
 	}
@@ -173,21 +183,59 @@ func openAccess(runtimeRoot string, config map[string]json.RawMessage, c Context
 }
 
 // projectOf 決定對話所屬的專案。工作目錄屬於已登記的專案時以它為準，否則宣告其他專案或 none 就能避開限制。
-// 歸屬不明或無法辨識時為空字串，套用最嚴的限制，不以宣告代替使用者的決定。
+// 歸屬不明或無法辨識時為空字串，不以宣告代替使用者的決定。歸屬不明時另外回傳可能的專案，套用其中最嚴的限制，
+// 與從其他目錄指定同一位置的結果相同，見 checkProject。無法辨識時套用所有專案中最嚴的限制。
 // 確定不屬於任何已登記的專案，或沒有記憶庫、沒有工作目錄而無從辨識時，宣告才生效。
-func (a *Access) projectOf(c Context) string {
+func (a *Access) projectOf(c Context) (id string, owners [][]string) {
 	if a.dataRoot == "" || c.Dir == "" {
-		return c.Project
+		return c.Project, nil
 	}
 	if info, err := os.Stat(a.dataRoot); err != nil || !info.IsDir() || !filepath.IsAbs(a.dataRoot) {
-		return ""
+		return "", nil
 	}
 	p, err := identifyIn(a.config, a.dataRoot, c.Dir)
-	if err != nil || p.ID == "" && len(p.Candidates) > 0 {
-		return ""
+	if err != nil {
+		return "", nil
 	}
-	return cmp.Or(p.ID, c.Project)
+	a.here = p
+	if p.ID == "" && len(p.Candidates) > 0 {
+		return "", p.owners
+	}
+	return cmp.Or(p.ID, c.Project), nil
 }
+
+const (
+	maybeRestricted = "它可能屬於授權受限的專案"
+	decideOwner     = "。須由使用者本人以 munin memory-access 調整授權，再以 munin project-update 加上 --project 或 --new 決定歸屬，之後可恢復限制"
+)
+
+// nextStep 說明對話因專案無法確定而被拒時的下一步，其他原因時為空字串。只有固定文字，不含候選、識別或路徑。
+func (a *Access) nextStep(need Level) string {
+	project := dimension{kind: "project"}
+	switch {
+	case a.context.Project != "" || a.limitIn(a.context, project) >= need:
+		return ""
+	case len(a.context.owners) > 0:
+		return "。工作目錄歸屬不明，" + maybeRestricted + decideOwner
+	}
+	return "。無法辨識這次對話的專案。請改從專案的目錄執行，確定不屬於任何專案時加上 --project none。" +
+		"要查明或決定一個目錄的歸屬，從其他目錄執行 munin project-show 或 project-update，以 --dir 指定它"
+}
+
+// ProjectNote 說明實際採用的專案，以對話的專案為寫入或查詢對象的命令都要顯示。
+// 不能讀取記憶的對話得到固定文字，不透露識別，也不透露宣告的是否正確。
+func (a *Access) ProjectNote() string {
+	if a.Check(Read, Resource{}) != nil {
+		return "專案：這次對話不能讀取記憶，不顯示。已登記或歸屬不明的工作目錄以辨識的結果為準，不採用宣告的專案"
+	}
+	name := cmp.Or(map[string]string{"": "未指定或無法辨識", None: "無"}[a.context.Project], a.context.Project)
+	if a.declined {
+		name += "。宣告的專案沒有採用，這裡的結果不屬於它。" + otherProject
+	}
+	return "專案：" + name
+}
+
+const otherProject = "請到該專案的目錄執行，或從不屬於任何已登記專案的目錄以 --project 指定"
 
 type dimension struct{ kind, name, id string }
 
@@ -205,7 +253,7 @@ func (c Context) dimensions() []dimension {
 func (c Context) chain() []Context {
 	chats := []Context{c}
 	for _, via := range c.Via {
-		via.Project, via.Dir, via.Ephemeral = c.Project, c.Dir, c.Ephemeral
+		via.Project, via.owners, via.Dir, via.Ephemeral = c.Project, c.owners, c.Dir, c.Ephemeral
 		chats = append(chats, via)
 	}
 	return chats
@@ -218,8 +266,7 @@ func (a *Access) contextLevel(c Context, unrecorded Level) Level {
 		level = min(level, a.contextLevel(via, unrecorded))
 	}
 	for _, d := range c.dimensions() {
-		_, id := splitTag(d.kind + ":" + d.id)
-		level = min(level, a.settings.limitOf(d.kind, id))
+		level = min(level, a.limitIn(c, d))
 	}
 	recorded, found := a.recordedLevel(c.Conversation)
 	if found {
@@ -227,6 +274,18 @@ func (a *Access) contextLevel(c Context, unrecorded Level) Level {
 	}
 	if a.isEphemeral(c) {
 		return min(level, unrecorded, a.settings.Ephemeral)
+	}
+	return level
+}
+
+// limitIn 是 c 的一類識別適用的等級。
+func (a *Access) limitIn(c Context, d dimension) Level {
+	if d.kind != "project" || len(c.owners) == 0 {
+		return a.settings.limitOf(splitTag(d.kind + ":" + d.id))
+	}
+	level := ReadWrite
+	for _, owner := range c.owners {
+		level = min(level, a.scopeLevel(owner))
 	}
 	return level
 }
@@ -295,7 +354,7 @@ func (a *Access) Check(op Operation, r Resource) error {
 		return &Restricted{"這個 AI 帳號或啟動它的 AI 帳號尚未接入 Munin，須由使用者本人接入"}
 	}
 	if a.Level < need {
-		return &Restricted{"目前對話的授權不允許這項操作"}
+		return &Restricted{"目前對話的授權不允許這項操作" + a.nextStep(need)}
 	}
 	// 同步只搬移已核准的內容，唯讀專案的既有內容仍可同步。
 	scopeNeed := need

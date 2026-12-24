@@ -96,7 +96,7 @@ func init() {
 type settingsCenter struct {
 	home, runtimeRoot string
 	context           memory.Context
-	reading           *memory.Access // 讀取偏好時共用，每次取得都會辨識專案。變更時另外重新取得
+	access            *memory.Access // 讀取設定時共用，套用每一項以前重新取得
 	layer             memory.PreferenceLayer
 	stdout, stderr    io.Writer
 }
@@ -136,13 +136,14 @@ func runSettings(args []string, stdout, stderr io.Writer) int {
 	if len(changes) > 0 {
 		op = memory.Write
 	}
-	if err := checkLocalState(s.runtimeRoot, s.context, op); err != nil {
+	if s.access, err = openLocalState(s.runtimeRoot, s.context, op); err != nil {
 		fmt.Fprintf(stderr, "未提供也未變更任何設定：%v\n", err)
 		if !errors.Is(err, errAccessUnknown) {
 			fmt.Fprintln(stderr, "未提供帳號、專案、AI 或環境識別時，套用該類最嚴的限制。授權由使用者本人以 munin memory-access 調整。")
 		}
 		return exitFailed
 	}
+	fmt.Fprintln(s.stdout, s.access.ProjectNote())
 	if len(changes) == 0 {
 		return s.show()
 	}
@@ -222,9 +223,19 @@ func (s *settingsCenter) change(changes map[string]string, confirmed bool) int {
 		}
 	}
 	for _, p := range preferences {
-		if _, ok := changes[p.key]; ok && p.shared && s.layer == memory.ProjectPreference {
+		_, ok := changes[p.key]
+		if ok && p.shared && s.layer == memory.ProjectPreference {
 			fmt.Fprintf(s.stderr, "%s 作用於整個記憶庫，不能只套用到一個專案\n", p.key)
 			return exitUsage
+		}
+		if ok && s.layer == memory.ProjectPreference {
+			if err := s.access.CheckProjectPreference(); err != nil {
+				fmt.Fprintln(s.stderr, "未變更設定：", err)
+				if invalid := memory.InvalidInput(""); errors.As(err, &invalid) {
+					return exitUsage
+				}
+				return exitFailed
+			}
 		}
 	}
 	if !confirmed {
@@ -277,8 +288,7 @@ func (s *settingsCenter) change(changes map[string]string, confirmed bool) int {
 			before[key], _ = s.moduleSetting(key)
 		}
 		// 取得鎖或套用前一項的期間，授權可能已收緊。
-		err := checkLocalState(s.runtimeRoot, s.context, memory.Write)
-		if err == nil {
+		if s.access, err = openLocalState(s.runtimeRoot, s.context, memory.Write); err == nil {
 			err = step.apply(changes)
 		}
 		if err == nil {
@@ -347,20 +357,11 @@ func (s *settingsCenter) verify(key, value string) error {
 }
 
 func (s *settingsCenter) preference(p preferenceSetting) (value string, layer memory.PreferenceLayer, err error) {
-	if s.reading == nil {
-		if s.reading, err = memory.OpenAccess(s.runtimeRoot, s.context); err != nil {
-			return "", "", err
-		}
-	}
-	return s.reading.Preference(p.key, p.choices[0].value)
+	return s.access.Preference(p.key, p.choices[0].value)
 }
 
 func (s *settingsCenter) changePreference(p preferenceSetting, value string) error {
-	access, err := memory.OpenAccess(s.runtimeRoot, s.context)
-	if err != nil {
-		return err
-	}
-	return access.SetPreference(s.layer, p.key, value)
+	return s.access.SetPreference(s.layer, p.key, value)
 }
 
 func (s *settingsCenter) changeEnvironment(changes map[string]string) error {

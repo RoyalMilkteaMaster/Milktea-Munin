@@ -59,6 +59,7 @@ type Project struct {
 	Overview   *Overview // 尚無概覽時為 nil
 	Candidates []string  // ID 為空時可能相符的既有專案與原因，須由使用者決定
 
+	next   string     // 不能就地決定歸屬時的下一步，見 Question
 	owners [][]string // 與 Candidates 對應的適用範圍，供核對授權
 	at     location   // 目前位置，尚未寫入設定
 	mapped bool       // ID 來自本機對照
@@ -78,13 +79,20 @@ func ShowProject(runtimeRoot string, c Context, dir, id string) (p *Project, err
 		}
 		p, err = findIn(access.config, access.dataRoot, id)
 	} else {
-		p, err = identifyEntered(access.config, access.dataRoot, dir)
+		p, err = access.identify(dir)
 	}
 	if err == nil {
 		err = access.checkProject(Read, p)
 	}
 	if err != nil {
 		return nil, err
+	}
+	switch {
+	case len(p.owners) == 0: // 已確定歸屬，或沒有可能的專案
+	case access.limitIn(Context{owners: p.owners}, dimension{kind: "project"}) < ReadWrite:
+		p.next = "這個位置可能屬於唯讀的專案，不能直接決定" + decideOwner
+	case access.checkScope(Write, nil) != nil:
+		p.next = "這次對話只能讀取。使用者決定後，在可以寫入的對話" + updateOwner
 	}
 	return p, nil
 }
@@ -128,7 +136,7 @@ func (a *Access) checkProject(op Operation, p *Project) error {
 	}
 	for _, owner := range p.owners {
 		if a.checkScope(op, owner) != nil {
-			return &Restricted{"這個位置可能屬於授權受限的專案"}
+			return &Restricted{"這個位置歸屬不明，" + maybeRestricted + decideOwner}
 		}
 	}
 	return nil
@@ -195,12 +203,26 @@ func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
 }
 
 func identifyEntered(config map[string]json.RawMessage, dataRoot, dir string) (*Project, error) {
+	return enterProject(dir, func(dir string) (*Project, error) { return identifyIn(config, dataRoot, dir) })
+}
+
+// identify 與 identifyEntered 相同。dir 就是對話的工作目錄時沿用取得授權時的結果，不再走訪一次 Git 歷史。
+func (a *Access) identify(dir string) (*Project, error) {
+	return enterProject(dir, func(dir string) (*Project, error) {
+		if a.here != nil && dir == a.context.Dir {
+			return a.here, nil
+		}
+		return identifyIn(a.config, a.dataRoot, dir)
+	})
+}
+
+func enterProject(dir string, identify func(dir string) (*Project, error)) (*Project, error) {
 	const next = "它在專案目錄的路徑中，請使用者更改目錄名稱後再執行"
 	entered, err := EnteredPath("", dir, next)
 	if err != nil {
 		return nil, err
 	}
-	p, err := identifyIn(config, dataRoot, entered)
+	p, err := identify(entered)
 	if err != nil {
 		return nil, err
 	}

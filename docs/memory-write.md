@@ -9,7 +9,7 @@ munin memory-pending                      列出待確認內容與採用、捨�
 munin memory-policy --strategy manual     調整寫入策略，--density 調整保存密度
 ```
 
-程式呼叫 `memory.Remember`、`memory.Pending`、`memory.Decide` 與 `Access.WritePolicy`。對話的 `--ai`、`--account`、`--project` 等存取情境與其他命令相同，專案由工作目錄辨識。
+程式呼叫 `memory.Remember`、`memory.Pending`、`memory.Decide` 與 `Access.WritePolicy`。對話的 `--ai`、`--account`、`--project` 等存取情境與其他命令相同，專案由工作目錄辨識。`memory-policy --layer project` 只設定目前的專案，以 `--project` 指定其他專案而沒有採用時拒絕，見[存取範圍](access-scope.md)。
 
 ## 依據、策略與密度
 

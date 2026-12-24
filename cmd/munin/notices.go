@@ -57,6 +57,10 @@ func noticeMode(runtimeRoot string, c memory.Context) string {
 	if err != nil {
 		return noticeImportant
 	}
+	return noticeModeOf(access)
+}
+
+func noticeModeOf(access *memory.Access) string {
 	mode, _, err := access.Preference(keyNotifyMode, noticeImportant)
 	if err != nil || mode != noticeQuiet && mode != noticeInstant {
 		return noticeImportant
@@ -80,13 +84,14 @@ func printSavedNotice(w io.Writer, runtimeRoot string, c memory.Context, request
 
 var errAccessUnknown = errors.New("無法確認記憶授權，已停止存取。執行 munin memory-access 可查看原因")
 
-// checkLocalState 核對目前對話能否讀寫本機的設定與狀態。錯誤不含受限對象、路徑或設定內容。
-func checkLocalState(runtimeRoot string, c memory.Context, op memory.Operation) error {
+// openLocalState 取得授權，並核對目前對話能否讀寫本機的設定與狀態。錯誤不含受限對象、路徑或設定內容。
+// 同一次操作接著要讀取偏好時沿用這份授權。每次取得都會辨識專案，在未登記的大型 Git 儲存庫較慢。
+func openLocalState(runtimeRoot string, c memory.Context, op memory.Operation) (*memory.Access, error) {
 	access, err := memory.OpenAccess(runtimeRoot, c)
 	if err != nil {
-		return errAccessUnknown
+		return nil, errAccessUnknown
 	}
-	return access.Check(op, memory.Resource{Path: memory.LocalState})
+	return access, access.Check(op, memory.Resource{Path: memory.LocalState})
 }
 
 // health 是各模組目前的實際狀態，設定入口與通知共用。
@@ -215,13 +220,14 @@ func runNotices(args []string, stdout, stderr io.Writer) int {
 	if _, err := os.Stat(runtimeRoot); errors.Is(err, fs.ErrNotExist) {
 		return exitOK // 尚未使用任何功能，不建立檔案
 	}
-	if err := checkLocalState(runtimeRoot, *context, memory.Read); errors.Is(err, errAccessUnknown) {
+	access, err := openLocalState(runtimeRoot, *context, memory.Read)
+	if errors.Is(err, errAccessUnknown) {
 		fmt.Fprintf(stdout, "需要告知使用者：\n  - 本機：%v\n", err)
 		return exitFailed
 	} else if err != nil {
 		return exitOK // 隔離的對話不取得任何 Munin 狀態，留給其他對話告知
 	}
-	mode, notices := noticeMode(runtimeRoot, *context), inspect(home, runtimeRoot).notices()
+	mode, notices := noticeModeOf(access), inspect(home, runtimeRoot).notices()
 	if err := tellOnce(filepath.Join(runtimeRoot, "notices.json"), mode, notices, stdout); err != nil {
 		fmt.Fprintln(stderr, "未能記錄已告知的事項，下次會再列出：", err)
 		return exitFailed

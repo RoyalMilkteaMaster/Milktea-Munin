@@ -181,7 +181,7 @@ func (u *ProjectUpdate) open() (*Access, *Project, error) {
 			return nil, nil, err
 		}
 	}
-	p, err := identifyEntered(access.config, access.dataRoot, u.Dir)
+	p, err := access.identify(u.Dir)
 	if err == nil {
 		err = access.checkProject(Write, p)
 	}
@@ -412,10 +412,11 @@ func (u *ProjectUpdate) resolveProject(p *Project) error {
 
 // Question 說明歸屬不明的原因與可能的專案。
 func (p *Project) Question() string {
-	return fmt.Sprintf("無法確定屬於哪個專案，不按資料夾名稱自行合併：%s\n可能是：\n  - %s\n"+
-		"使用者決定後執行 munin project-update，加上 --project <專案識別>（同一專案）或 --new（另一個專案）。",
-		p.Root, strings.Join(p.Candidates, "\n  - "))
+	return fmt.Sprintf("無法確定屬於哪個專案，不按資料夾名稱自行合併：%s\n可能是：\n  - %s\n%s。",
+		p.Root, strings.Join(p.Candidates, "\n  - "), cmp.Or(p.next, "使用者決定後"+updateOwner))
 }
+
+const updateOwner = "執行 munin project-update，加上 --project <專案識別>（同一專案）或 --new（另一個專案）"
 
 // apply 將更新套用到條目，保留使用者手寫的其他行。progressed 表示進度與先前不同。
 func (u *ProjectUpdate) apply(p *Project, e *Entry) (progressed bool) {
