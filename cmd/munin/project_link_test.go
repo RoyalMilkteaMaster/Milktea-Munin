@@ -159,3 +159,27 @@ func TestMovedProjectWithLinkLeftBehindStaysItself(t *testing.T) {
 		}
 	}
 }
+
+// 兩個專案登記的路徑都連到同一個未登記的目錄時，看不出它屬於誰：歸屬不明，由使用者決定，不依登記的先後挑一個。
+func TestSeveralLinkedRegistrationsAtOnePlaceAreUnclear(t *testing.T) {
+	home := filepath.Dir(newMemory(t))
+	free := filepath.Join(home, "free", "sub")
+	if err := os.MkdirAll(free, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]string{}
+	for _, name := range []string{"甲", "乙"} {
+		dir := newProject(t, filepath.Join(home, "work", name), name)
+		ids[name] = idIn(t, munin(t, exitOK, "project-update", "--dir", dir, "--name", name))
+		if err := os.Rename(dir, dir+"-former"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Dir(free), dir); err != nil {
+			t.Skip("無法建立連結")
+		}
+	}
+	for _, dir := range []string{filepath.Dir(free), free, filepath.Join(home, "work", "甲"), filepath.Join(home, "work", "乙", "sub")} {
+		out := munin(t, exitNeedsConfirm, "project-show", "--dir", dir)
+		wantContains(t, out, ids["甲"], ids["乙"])
+	}
+}

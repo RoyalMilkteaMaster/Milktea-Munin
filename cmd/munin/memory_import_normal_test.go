@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"cmp"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -150,15 +152,29 @@ func TestNormalImportFlowsAreNotBlocked(t *testing.T) {
 			prefer(t, "history_import=full")
 			fmt.Fprintf(&n.log, "==== %s\n", flow.name)
 			flow.run(n)
+			ids := stableIDs{}
+			head := ids.apply(n.log.String())
 			var files []string // 檔名含隨機識別，因此依去掉識別後的內容排序
 			for name, text := range snapshot(t, n.f.home) {
-				if (strings.HasPrefix(name, "agents-memory/") && !strings.Contains(name, "/.git/") || name == ".munin/import-record.json") && !strings.HasSuffix(name, "/") {
+				switch {
+				case strings.HasSuffix(name, "/"), strings.Contains(name, "/.git/"):
+				case name == ".munin/import-record.json": // 項目的識別含隨機的摘要，逐項列出並依已知的代號排序
+					record := map[string]json.RawMessage{}
+					if err := json.Unmarshal([]byte(text), &record); err != nil {
+						t.Fatal(err)
+					}
+					var lines []string
+					for id, item := range record {
+						lines = append(lines, n.normal(id+" "+string(item)))
+					}
+					slices.SortFunc(lines, func(a, b string) int { return strings.Compare(ids.peek(a), ids.peek(b)) })
+					files = append(files, fmt.Sprintf("---- %s\n%s\n", name, strings.Join(lines, "\n")))
+				case strings.HasPrefix(name, "agents-memory/"):
 					files = append(files, fmt.Sprintf("---- %s\n%s\n", n.normal(name), n.normal(text)))
 				}
 			}
-			slices.Sort(files)
-			n.log.WriteString(strings.Join(files, ""))
-			got.WriteString(n.log.String())
+			slices.SortFunc(files, func(a, b string) int { return strings.Compare(ids.peek(a), ids.peek(b)) })
+			got.WriteString(head + ids.apply(strings.Join(files, "")))
 		})
 	}
 	if os.Getenv("MUNIN_UPDATE_GOLDEN") != "" {
@@ -189,14 +205,36 @@ type normalFlow struct {
 var (
 	normalTime = regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[0-9.:+Z-]*`)
 	normalID   = regexp.MustCompile(`\b[0-9a-f]{8,64}\b`)
-	normalSpan = regexp.MustCompile(`@\d+-\d+|"(indexed|seen)":"[0-9,-]*"`) // 來源檔中的位置，隨路徑的長度改變
+	normalSpan = regexp.MustCompile(`@\d+-\d+|"(?:indexed|seen)":"[0-9,-]*"`) // 來源檔中的位置，隨路徑的長度改變
+	normalMark = regexp.MustCompile(`\x00[0-9a-f]+\x00`)
 )
 
-// normal 去掉每次執行都不同的部分：暫存路徑、隨機識別、摘要、來源檔中的位置與環境名稱。
+// normal 去掉每次執行都不同的部分：暫存路徑、來源檔中的位置與環境名稱，並標出隨機的識別與摘要，由 stableIDs 換成穩定的代號。
 func (n *normalFlow) normal(text string) string {
 	text = strings.ReplaceAll(text, n.f.home, "HOME")
 	text = strings.ReplaceAll(text, `"environment":"`+environment.Current()+`"`, `"environment":"HERE"`)
-	return normalID.ReplaceAllString(normalSpan.ReplaceAllString(normalTime.ReplaceAllString(text, "TIME"), "@N"), "X")
+	text = normalSpan.ReplaceAllStringFunc(normalTime.ReplaceAllString(text, "TIME"), func(span string) string {
+		return regexp.MustCompile(`\d+`).ReplaceAllString(span, "N") // 保留欄名與段數，只去掉位置
+	})
+	return normalID.ReplaceAllStringFunc(text, func(id string) string { return "\x00" + id + "\x00" })
+}
+
+// stableIDs 把一種流程中的每個識別與摘要依第一次出現的順序換成 ID1、ID2……，同一個值始終是同一個代號，
+// 才看得出兩處指的是不是同一筆。
+type stableIDs map[string]string
+
+func (ids stableIDs) apply(log string) string {
+	return normalMark.ReplaceAllStringFunc(log, func(id string) string {
+		if ids[id] == "" {
+			ids[id] = fmt.Sprint("ID", len(ids)+1)
+		}
+		return ids[id]
+	})
+}
+
+// peek 只換掉已經有代號的，其餘一律是 X，供排序使用。
+func (ids stableIDs) peek(text string) string {
+	return normalMark.ReplaceAllStringFunc(text, func(id string) string { return cmp.Or(ids[id], "X") })
 }
 
 func (n *normalFlow) step(args ...string) string {

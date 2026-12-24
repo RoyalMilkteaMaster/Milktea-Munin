@@ -297,7 +297,7 @@ func (s *importScan) unreadIndexes() (places []string) {
 			e := p.judged
 			e.Scope = topics.scope(e)
 			if s.access.Check(Read, Resource{Path: filepath.FromSlash(f.name), Scope: e.Scope}) == nil &&
-				serve(e, f.name, s.fits(e.Scope, s.Context), topics, s.access).barred != "" {
+				serve(e, f.name, s.fits(e.Scope, s.access.viewer()), topics, s.access).barred != "" {
 				add(f.name)
 			}
 		}

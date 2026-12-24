@@ -212,7 +212,6 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 	if err != nil {
 		return nil, err
 	}
-	r.Context.Project = foldTag(r.Context.Project)
 	r.Context = r.Context.outside()
 	s := &importScan{ImportRequest: r, dataRoot: dataRoot, report: &ImportReport{}, projects: map[string]place{}, accounts: map[string]string{}, chats: map[string]bool{}, relied: map[string]*basis{},
 		seen: map[string]bool{}, files: map[string]*hiddenFile{}, changes: map[string]importedItem{}, groups: map[string]int{},
@@ -720,7 +719,7 @@ func (i importedItem) dirs() (dirs []string) {
 
 // current 表示這是目前的對話，或啟動它的對話。它仍在進行中，不匯入。
 func (s *importScan) current(conversation string) bool {
-	return slices.ContainsFunc(s.Context.chain(), func(c Context) bool { return c.Conversation != "" && c.Conversation == conversation })
+	return slices.ContainsFunc(s.access.viewer().chain(), func(c Context) bool { return c.Conversation != "" && c.Conversation == conversation })
 }
 
 // copyStamp 含檔案的位置，因此互換兩份副本的內容時也會重新核對。
@@ -1384,7 +1383,7 @@ func (s *importScan) offered(e StoredEntry, about origin) bool {
 	if s.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) != nil || unrecognized(e.Scope) {
 		return false
 	}
-	return !s.access.settings.isolates() || slices.ContainsFunc(append([]Context{s.Context}, about.contexts...), func(c Context) bool {
+	return !s.access.settings.isolates() || slices.ContainsFunc(append([]Context{s.access.viewer()}, about.contexts...), func(c Context) bool {
 		return s.fits(e.Scope, c) >= matchUnknown
 	})
 }

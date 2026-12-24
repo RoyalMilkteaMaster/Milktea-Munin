@@ -77,6 +77,10 @@ func (c Context) outside() Context {
 	return c
 }
 
+// viewer 是核定後、用來判斷內容是否適用的情境。匯入與讀取決定能看到什麼、能寫到哪裡時只能用它，
+// 請求中宣告的 Context 只能交給 OpenAccess、openWriter 等核定的函式，見 TestOnlyApprovalReadsTheDeclaredContext。
+func (a *Access) viewer() Context { return a.context.viewer() }
+
 // viewer 是判斷內容是否適用時的情境。自稱的平台不在偵測到的平台中時，仍以偵測到的為準，否則會帶出其他平台限定的內容。
 func (c Context) viewer() Context {
 	if len(c.Via) > 0 && !slices.ContainsFunc(c.Via, func(v Context) bool { return v.AI == c.AI && v.Account == c.Account }) {
@@ -167,6 +171,7 @@ func openAccess(runtimeRoot string, config map[string]json.RawMessage, c Context
 		return nil, err
 	}
 	a := &Access{settings: settings, runtimeRoot: runtimeRoot, dataRoot: dataRoot, config: config}
+	c.Project = foldTag(c.Project) // 宣告的寫法在核定時統一，其他地方不再讀取宣告
 	declared := c.Project
 	c.Project, c.owners = a.projectOf(c)
 	a.declined = declared != "" && foldTag(declared) != foldTag(c.Project)
@@ -192,7 +197,7 @@ func openAccess(runtimeRoot string, config map[string]json.RawMessage, c Context
 		a.Gaps = append(a.Gaps, "環境未提供隨拋標識，無法確認是否為隨拋聊天，依一般對話處理")
 	}
 	if c.Project != "" && len(c.owners) > 0 {
-		a.Gaps = append(a.Gaps, "另一個專案登記的路徑現在是連到這個工作目錄的連結，已一併套用它的限制")
+		a.Gaps = append(a.Gaps, "另一個專案登記的路徑現在是連到這個工作目錄的連結，已一併套用它的限制。要解除請移除那個連結，或由使用者調整那個專案的授權")
 	}
 	if c.unconnected() {
 		a.Gaps = append(a.Gaps, "這個 AI 帳號或啟動它的 AI 帳號尚未接入，不能讀寫共同記憶")
@@ -249,7 +254,8 @@ func (a *Access) nextStep(need Level) string {
 		return "。工作目錄歸屬不明，" + maybeRestricted + decideOwner
 	}
 	return "。無法辨識這次對話的專案。請改從專案的目錄執行，確定不屬於任何專案時加上 --project none。" +
-		"要查明或決定一個目錄的歸屬，從其他目錄執行 munin project-show 或 project-update，以 --dir 指定它"
+		"要查明或決定一個目錄的歸屬，從其他目錄執行 munin project-show 或 project-update，以 --dir 指定它。" +
+		"所有目錄都無法辨識時，請使用者檢查記憶庫 project-overviews 內檔案的讀取權限"
 }
 
 // ProjectNote 說明實際採用的專案，以對話的專案為寫入或查詢對象的命令都要顯示。

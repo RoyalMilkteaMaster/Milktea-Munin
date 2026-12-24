@@ -1037,27 +1037,32 @@ func TestProjectUpdateChecksAccessAfterWaiting(t *testing.T) {
 type reach struct {
 	level       memory.Level
 	read, write map[string]bool
+	shown       map[string]bool // 匯入的輸出：相關候選的範圍、待分類的項目與讀不出來的索引
 }
 
 func (r reach) within(wide reach) bool {
 	inside := func(a, b map[string]bool) bool {
 		return !slices.ContainsFunc(slices.Collect(maps.Keys(a)), func(k string) bool { return !b[k] })
 	}
-	return r.level <= wide.level && inside(r.read, wide.read) && inside(r.write, wide.write)
+	return r.level <= wide.level && inside(r.read, wide.read) && inside(r.write, wide.write) && inside(r.shown, wide.shown)
 }
 
 func (r reach) add(o reach) reach {
 	r.level = max(r.level, o.level)
 	maps.Copy(r.read, o.read)
 	maps.Copy(r.write, o.write)
+	maps.Copy(r.shown, o.shown)
 	return r
 }
 
 func (r reach) String() string {
-	return fmt.Sprintf("%s 可讀 %v 可寫 %v", r.level, slices.Sorted(maps.Keys(r.read)), slices.Sorted(maps.Keys(r.write)))
+	return fmt.Sprintf("%s 可讀 %v 可寫 %v 匯入列出 %v", r.level, slices.Sorted(maps.Keys(r.read)), slices.Sorted(maps.Keys(r.write)), slices.Sorted(maps.Keys(r.shown)))
 }
 
-// 逐一產生（偵測到的情境）×（宣告的情境）×（限制），宣告後可讀與可寫的範圍都不超出偵測的結果。
+// unique 是只與第 i 筆條目相近的文字，各筆之間沒有相同的相鄰字組。
+func unique(i int) string { return strings.Repeat(string(rune('甲'+i)), 8) }
+
+// 逐一產生（偵測到的情境）×（宣告的情境）×（限制），宣告後可讀與可寫的範圍、匯入列出的內容都不超出偵測的結果。
 // 沒有偵測到平台或專案時宣告才生效，因此比較的基準保留偵測不到的那幾項宣告。
 // 歸屬不明的目錄另外與未登記的目錄比較，也不更寬。
 // 環境與對話識別的宣告由每個身分與專案的組合輪流加上，設定 MUNIN_TEST_FULL=1 時全部列舉。
@@ -1079,9 +1084,20 @@ func TestDeclaredContextNeverWidensDetectedContext(t *testing.T) {
 		"account:codex/work", "account:codex/other", "environment:" + here, "environment:elsewhere"}
 	var text strings.Builder
 	for i, scope := range scopes {
-		text.WriteString(item(100+i, "標記"+fmt.Sprint(i), "decision", fmt.Sprintf("%q", scope), "active", "", "標記內容"))
+		text.WriteString(item(100+i, "標記"+fmt.Sprint(i), "decision", fmt.Sprintf("%q", scope), "active", "", "標記內容 "+unique(i)))
 	}
 	write(t, filepath.Join(library, "decisions", "all.md"), text.String())
+	// 匯入的來源：每一則筆記只與其中一筆條目相近，相關候選因此逐一對應到範圍。另有一份讀不出來的歷史索引。
+	var notes strings.Builder
+	for i := range scopes {
+		fmt.Fprintf(&notes, "- %s\n", unique(i))
+	}
+	source := filepath.Join(home, "notes.md")
+	write(t, source, notes.String())
+	if err := memory.AllowImportSource(runtimeRoot, memory.ImportSource{Format: "document", Path: source}, true); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(library, "history", "手寫.md"), "## 手寫的索引\n沒有條目註解\n")
 
 	limits := map[string]func(*memory.AccessSettings){"沒有限制": func(*memory.AccessSettings) {}}
 	for _, scope := range scopes[1:] {
@@ -1106,7 +1122,7 @@ func TestDeclaredContextNeverWidensDetectedContext(t *testing.T) {
 		if err := flags.Parse(args); err != nil {
 			t.Fatal(err)
 		}
-		r.read, r.write = map[string]bool{}, map[string]bool{}
+		r.read, r.write, r.shown = map[string]bool{}, map[string]bool{}, map[string]bool{}
 		access, err := memory.OpenAccess(runtimeRoot, *context)
 		if err != nil {
 			t.Fatal(err)
@@ -1125,6 +1141,23 @@ func TestDeclaredContextNeverWidensDetectedContext(t *testing.T) {
 			if found.Kind == "decision" {
 				r.read[strings.Join(found.Scope, "+")] = true
 			}
+		}
+		// 匯入的每一種輸出也不能因宣告而變多。只預覽，不寫入。
+		report, err := memory.Import(memory.ImportRequest{RuntimeRoot: runtimeRoot, Context: *context, Here: here, DryRun: true})
+		if err != nil {
+			return r
+		}
+		for _, c := range report.Candidates {
+			r.shown["待分類:"+c.Text] = true
+			for _, e := range c.Related {
+				r.shown["相關:"+strings.Join(e.Scope, "+")] = true
+			}
+		}
+		for _, place := range report.Unread {
+			r.shown["未讀索引:"+place] = true
+		}
+		for _, n := range report.Notices {
+			r.shown["範圍通知:"+n.Entry] = true
 		}
 		return r
 	}
@@ -1226,5 +1259,27 @@ func TestUnknownWorkingDirectoryIgnoresDeclaredProject(t *testing.T) {
 	}
 	for _, args := range [][]string{{"memory-read"}, {"memory-read", "--project", "none"}, {"memory-read", "--project", f.idB}, {"project-show", "--project", f.idB}} {
 		wantContains(t, munin(t, exitFailed, args...), "受限")
+	}
+}
+
+// 只有一份概覽而且讀不到時，這次對話的專案無法辨識。不說出檔案與識別，但仍要計入筆數並警告必要規則不完整：不說不等於不算。
+func TestUnreadableOnlyOverviewIsCountedWithoutBeingNamed(t *testing.T) {
+	home := newUser(t)
+	memoryInit(t, exitOK)
+	dir := newProject(t, filepath.Join(home, "甲"), "甲")
+	id := idIn(t, munin(t, exitOK, "project-update", "--dir", dir, "--summary", "甲"))
+	path := filepath.Join(home, "agents-memory", "project-overviews", id+".md")
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(path, 0o600) })
+	if _, err := os.ReadFile(path); err == nil {
+		t.Skip("這個環境的權限設定擋不住讀取")
+	}
+	t.Chdir(dir)
+	for _, args := range [][]string{{"memory-read"}, {"memory-check", "合成"}, {"memory-search", "合成"}} {
+		out := munin(t, exitOK, args...)
+		wantContains(t, out, "必要規則不完整", "另有 1 筆因專案或適用範圍無法辨識而未提供")
+		wantLacks(t, out, id, "project-overviews")
 	}
 }
