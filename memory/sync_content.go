@@ -42,7 +42,7 @@ const (
 )
 
 var (
-	neverFiles = regexp.MustCompile(`(?i)(^|/)(\.munin|\.git)(/|$)|\.(sqlite3?|db)(-[a-z]+)?$|\.(log|jsonl|key|pem|p12|pfx)$|(^|/)(\.env(\.[^/]*)?|\.?credentials(\.json|\.ya?ml)?|auth\.json|id_(rsa|dsa|ecdsa|ed25519)[^/]*|\.munin-write-check-[^/]*)$|^(config|device|notices|sync)\.json$`)
+	neverFiles = regexp.MustCompile(`(?i)(^|/)(\.munin|\.git)(/|$)|\.(sqlite3?|db)(-[a-z]+)?$|\.(log|jsonl|key|pem|p12|pfx)$|(^|/)(\.env(\.[^/]*)?|\.?credentials(\.json|\.ya?ml)?|auth\.json|id_(rsa|dsa|ecdsa|ed25519)[^/]*|\.munin-write-check-[^/]*)$|^(config|device|notices|sync|sync-limits)\.json$`)
 	// portableFiles 是 Requirement、Keeper 與一般偏好的固定位置。
 	portableFiles = regexp.MustCompile(`^(settings\.json|keeper\.json|keeper-devices/d-[0-9a-f]{16}\.json|environment/common/requirements\.yaml|environment/profiles/[a-z0-9][a-z0-9_-]*\.yaml)$`)
 )
@@ -95,7 +95,12 @@ type syncPolicy struct {
 
 	privateData map[string][]byte // 記憶檔案的內容
 	links       map[string]string // 經連結到達的記憶檔案與實際位置
-	origins     origins           // 受限的來源，由 syncRun.trace 計算
+
+	// 由 syncRun.trace 計算。
+	origins      origins         // 受限的來源
+	present      origins         // 同上，不含已經找不到的
+	gonePrivate  []string        // 已經找不到的本機限定識別與檔案
+	goneProjects map[string]bool // 本機限定的概覽已經找不到的專案
 }
 
 func newSyncPolicy(access *Access) *syncPolicy {
@@ -174,7 +179,7 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 			}
 			rel = filepath.ToSlash(rel)
 			p.privateFiles[rel] = true
-			p.private = append(p.private, plainReference("private/"+rel))
+			p.private = append(p.private, plainSource("private/"+rel))
 			if !d.Type().IsRegular() {
 				return nil
 			}
@@ -227,7 +232,7 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 			if s.entry != nil {
 				e = judge(f, *s.entry)
 				p.privateIDs[e.ID] = true
-				p.private = append(p.private, plainReference(e.ID))
+				p.private = append(p.private, plainSource(e.ID))
 			}
 			if id := projectOf(e); e.Kind == "overview" && id != "" {
 				p.privateProjects[id] = true
@@ -287,6 +292,7 @@ func plainReference(text string) string {
 type heldReason struct {
 	text       string
 	restricted bool // 授權限制，不列出檔名
+	gone       bool // 來源已經找不到，依先前確定的限制
 	outside    bool // 使用者沒有選擇同步這類內容，不逐檔回報
 }
 
@@ -351,44 +357,38 @@ func (p *syncPolicy) change(name string, data []byte, before ...[]byte) *heldRea
 	return nil
 }
 
-// piece 是檔案中的一段。text 是正文，full 是解碼後的全部文字。
+// piece 是檔案中的一段。text 是正文，full 是解碼後的全部文字，已由 searchable 整理。
 type piece struct {
 	Entry
 	path, text, full string
+	place            string // 見 anywhere
 }
 
 // piecesOf 列出一個檔案的每一段，起始標記之後的也在內。無法解析的註解、設定與需求檔以其中出現的專案識別為範圍。
 func piecesOf(name string, data []byte) (list []piece) {
 	text := string(data)
-	switch class := classify(name); {
-	case class.markdown(), namedPrivate(name):
+	switch {
+	case strings.EqualFold(path.Ext(name), ".md"), name == "":
 		doc := parseSections(text) // 起始標記之後的範圍也決定能不能說出檔名
 		for _, s := range doc.sections {
 			e := sectionOf(name, s)
 			full, _ := e.allText()
-			list = append(list, piece{e, name, sectionText(s), name + "\n" + s.raw + "\n" + full})
+			list = append(list, piece{e, name, sectionText(s), searchable(name + "\n" + s.raw + "\n" + full), ""})
 		}
 		if stray := strayComments(doc, text); stray != nil {
 			list = append(list, piece{Entry: Entry{Scope: mentionedProjects(strings.Join(stray, "\n"))}, path: name})
 		}
-	case class.syncable():
+	default:
+		whole := plainText(text)
 		if file, err := decodePortable(data); err == nil { // 識別可能以跳脫字元寫成
 			text += "\n" + strings.Join(valueLines("", file), "\n")
 		}
-		list = append(list, piece{Entry{Scope: mentionedProjects(text)}, name, "", name + "\n" + text})
+		list = append(list, piece{Entry{Scope: mentionedProjects(text)}, name, whole, searchable(name + "\n" + text), ""})
+	}
+	if len(list) == 0 {
+		list = []piece{{path: name}}
 	}
 	return list
-}
-
-// own 是一段內容自己的限制，尚未加上來源的。
-func (p *syncPolicy) own(c piece) limit {
-	switch {
-	case p.access.ownLimit(Sync, c.Entry) == forbidden:
-		return forbidden
-	case namedPrivate(c.path), p.privateText[c.text], p.fromPrivateProject(c.Entry), p.mentionsPrivate(c.full):
-		return localOnly
-	}
-	return unlimited
 }
 
 // restricted 核對授權，任何一段或它的來源受限就算。
@@ -400,8 +400,8 @@ func (p *syncPolicy) restricted(name string, data []byte) *heldReason {
 		return &heldReason{text: err.Error(), restricted: true}
 	}
 	for _, c := range piecesOf(name, data) {
-		if max(p.access.ownLimit(Sync, c.Entry), p.origins.of(c.Sources)) == forbidden {
-			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true}
+		if own := len(p.access.owners(Sync, c.Entry)) > 0; own || p.origins.of(c.Sources) == forbidden {
+			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true, gone: !own && p.present.of(c.Sources) != forbidden}
 		}
 	}
 	return nil
@@ -436,22 +436,36 @@ func (p *syncPolicy) unsafeText(text string) *heldReason {
 		return held("疑似含憑證")
 	case HasMachinePath(text, p.local...):
 		return held("含這台電腦或使用者目錄的路徑")
-	case p.mentionsPrivate(text):
-		return held("引用本機限定的內容")
 	}
-	return nil
+	if len(p.private)+len(p.gonePrivate) == 0 {
+		return nil
+	}
+	if text = searchable(text); !p.mentionsPrivate(text) {
+		return nil
+	}
+	return &heldReason{text: "引用本機限定的內容", gone: !mentionsAny(text, p.private)}
 }
 
+// mentionsPrivate 的 text 須已由 searchable 整理。
 func (p *syncPolicy) mentionsPrivate(text string) bool {
-	plain := plainReference(text)
-	return slices.ContainsFunc(p.private, func(ref string) bool { return strings.Contains(plain, ref) })
+	return mentionsAny(text, p.private) || mentionsAny(text, p.gonePrivate)
+}
+
+func mentionsAny(text string, refs []string) bool {
+	return slices.ContainsFunc(refs, func(ref string) bool { return strings.Contains(text, ref) })
 }
 
 // fromPrivateProject 表示內容來自概覽為本機限定的專案。
 func (p *syncPolicy) fromPrivateProject(e Entry) bool {
-	return e.Kind == "daily" && p.privateProjects[projectOf(e)] || slices.ContainsFunc(e.Sources, func(source string) bool {
-		id, ok := strings.CutPrefix(foldTag(source), scopeProject)
-		return ok && p.privateProjects[id]
+	return fromProject(e, p.privateProjects) || fromProject(e, p.goneProjects)
+}
+
+func fromProject(e Entry, projects map[string]bool) bool {
+	return e.Kind == "daily" && projects[projectOf(e)] || slices.ContainsFunc(e.Sources, func(source string) bool {
+		return slices.ContainsFunc(sourceForms(source), func(text string) bool {
+			kind, id := splitTag(text)
+			return kind+":" == scopeProject && projects[id]
+		})
 	})
 }
 
@@ -489,7 +503,7 @@ func (p *syncPolicy) document(name, text string) *heldReason {
 		case e.unresolved() != "":
 			return held("條目的種類、等級或狀態無法辨識")
 		case p.fromPrivateProject(e):
-			return held("衍生自本機限定的專案概覽")
+			return &heldReason{text: "衍生自本機限定的專案概覽", gone: !fromProject(e, p.privateProjects)}
 		}
 		all, ok := e.allText()
 		if !ok {
@@ -502,7 +516,7 @@ func (p *syncPolicy) document(name, text string) *heldReason {
 			return reason
 		}
 		if p.origins.of(e.Sources) != unlimited {
-			return held("來源衍生自本機限定的內容")
+			return &heldReason{text: "來源衍生自本機限定的內容", gone: p.present.of(e.Sources) == unlimited}
 		}
 	}
 	return nil

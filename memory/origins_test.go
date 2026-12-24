@@ -19,11 +19,11 @@ func TestOriginsNeedNoRepository(t *testing.T) {
 	} {
 		var seen []origin
 		for _, e := range entries {
-			seen = append(seen, origin{e.raw, e.ID, e.Sources, access.ownLimit(op, e)})
+			seen = append(seen, origin{path: e.raw, id: e.ID, sources: e.Sources, owners: access.owners(op, e)})
 		}
 		found := traceOrigins(seen)
 		for i, e := range entries {
-			if got := max(seen[i].own, found.of(e.Sources)); got != want[e.ID] {
+			if got := max(seen[i].own(), found.of(e.Sources)); got != want[e.ID] {
 				t.Errorf("操作 %v 的 %s：%v，應為 %v", op, e.ID, got, want[e.ID])
 			}
 		}

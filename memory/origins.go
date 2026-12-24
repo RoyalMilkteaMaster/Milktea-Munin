@@ -20,11 +20,34 @@ const (
 	forbidden       // 授權不允許，也不能說出位置
 )
 
-// origin 是可以被引用的一筆內容。own 是它自己的限制，尚未加上來源的。
+// origin 是可以被引用的一筆內容，以及它自己的限制，尚未加上來源的。
 type origin struct {
 	path, id string
+	place    string // 在哪裡看到，只用來記錄
 	sources  []string
-	own      limit
+	owners   []string // 授權不允許的範圍，由 owners 取得
+	local    bool     // 只能留在這台電腦
+	project  string   // 它是這個專案的本機限定概覽
+}
+
+func (o origin) own() limit {
+	switch {
+	case len(o.owners) > 0:
+		return forbidden
+	case o.local:
+		return localOnly
+	}
+	return unlimited
+}
+
+// names 是引用它的識別與檔案，已由 plainSource 整理。
+func (o origin) names() (list []string) {
+	for _, name := range []string{plainSource(o.path), plainSource(o.id)} {
+		if name != "" {
+			list = append(list, name)
+		}
+	}
+	return list
 }
 
 // origins 是受限的識別與檔案，都已由 plainSource 整理。零值表示沒有任何限制。
@@ -33,20 +56,30 @@ type origins struct {
 	longest int
 }
 
-// ownLimit 是條目自己的範圍，以及來源直接寫出的專案、帳號、AI 與環境的限制。Sync 與 Read 只需要可讀，Write 需要可寫。
-func (a *Access) ownLimit(op Operation, e Entry) limit {
-	need := ReadOnly
-	if op == Write {
-		need = ReadWrite
+// owners 是條目自己的範圍，以及來源直接寫出的專案、帳號、AI 與環境中，授權不允許的。
+func (a *Access) owners(op Operation, e Entry) []string {
+	if len(a.settings.Limits) == 0 {
+		return nil
 	}
 	scope := slices.Clone(e.Scope)
 	for _, source := range e.Sources {
 		scope = append(scope, sourceOwners(source)...)
 	}
-	if a.scopeLevel(scope) < need {
-		return forbidden
+	return a.limited(op, scope)
+}
+
+// limited 留下授權不允許的範圍。Sync 與 Read 只需要可讀，Write 需要可寫。
+func (a *Access) limited(op Operation, scope []string) (list []string) {
+	need := ReadOnly
+	if op == Write {
+		need = ReadWrite
 	}
-	return unlimited
+	for _, tag := range scope {
+		if a.scopeLevel([]string{tag}) < need {
+			list = append(list, foldTag(tag))
+		}
+	}
+	return list
 }
 
 // traceOrigins 沿著來源把限制傳到底，不限層數，互相引用也會結束。seen 須包含這台看得到的全部內容，含 private/。
@@ -54,10 +87,9 @@ func traceOrigins(seen []origin) origins {
 	known, longest := map[string]bool{}, 0
 	names := make([][]string, len(seen))
 	for i, one := range seen {
-		for _, name := range []string{one.path, one.id} {
-			if name = plainSource(name); name != "" {
-				names[i], known[name], longest = append(names[i], name), true, max(longest, len(name))
-			}
+		names[i] = one.names()
+		for _, name := range names[i] {
+			known[name], longest = true, max(longest, len(name))
 		}
 	}
 	found := map[string]limit{}
@@ -74,7 +106,7 @@ func traceOrigins(seen []origin) origins {
 	for again := true; again; { // 限制只會變嚴，因此一定會停
 		again = false
 		for i, one := range seen {
-			level := one.own
+			level := one.own()
 			for _, name := range cited[i] {
 				level = max(level, found[name])
 			}
@@ -104,6 +136,25 @@ func (o origins) of(sources []string) (level limit) {
 // plainSource 讓同一個識別或位置的不同寫法相同：全形、大小寫、反斜線與重複的斜線。
 func plainSource(text string) string {
 	return plainReference(strings.TrimSpace(normalizeWidth(text)))
+}
+
+var parentStep = regexp.MustCompile(`[^/\s:]+/\.\./`)
+
+// searchable 整理一段正文，其中的路徑另有一份解開 ./ 與 ../，供尋找識別與檔案。
+func searchable(text string) string {
+	text = plainSource(text)
+	if !strings.Contains(text, "/.") {
+		return text
+	}
+	tidy := text
+	for before := ""; before != tidy; {
+		before = tidy
+		tidy = parentStep.ReplaceAllString(strings.ReplaceAll(tidy, "/./", "/"), "")
+	}
+	if tidy != text {
+		text += "\n" + tidy
+	}
+	return text
 }
 
 // sourceForms 是一個來源整理後的文字。另有一份解開 ./、../ 與結尾的斜線，原本的也保留，因為無法得知路徑到哪裡為止。

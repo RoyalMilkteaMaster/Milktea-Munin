@@ -60,6 +60,7 @@ type Held struct {
 	Path, Reason string
 	Incoming     bool // 其他設備的變更，沒有寫進這台電腦
 	name         string
+	gone         bool // 來源已經找不到
 }
 
 // SyncResult 分開描述本機與遠端實際發生的事。
@@ -141,6 +142,8 @@ type syncRun struct {
 	parsed   map[string][]piece     // 見 pieces
 	past     []piece                // 見 pastPieces
 	pastRefs string
+	disk     map[string]*diskFile
+	gone     bool // 尚未送出的歷史有內容引用已經找不到的來源
 }
 
 const remoteMeaning = "接入同一遠端的設備會取得全部已同步內容與歷史，已送出的內容無法收回。"
@@ -193,6 +196,9 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (*SyncResult, error) {
 	}
 	if outside > 0 {
 		s.note(fmt.Sprintf("%d 個其他設備的變更不在目前選擇的同步內容內，沒有寫進這台電腦", outside))
+	}
+	if s.gone || slices.ContainsFunc(s.result.Held, func(h Held) bool { return h.gone }) {
+		s.note("有內容的來源已不在這台電腦，但先前確認過受到限制，因此仍不同步。這些來源列在本機狀態目錄的 " + limitsFile + "，標有 gone，可用來找出引用它們的條目。下一步：請使用者確認內容可以離開這台電腦後，直接開啟檔案，把來源改為可以同步的依據，再執行 munin memory-sync；不能離開時，移到 private/ 或標上所屬專案的範圍")
 	}
 	var question *NeedsConfirmation
 	if errors.As(err, &question) {
@@ -512,12 +518,12 @@ func (s *syncRun) renew() error {
 
 // sameRemote 確認遠端仍是這次開始連線時的位址。還沒有連線時不核對。
 func (s *syncRun) sameRemote() error {
-	address := s.address
+	name, address := s.repo.remote, s.address
 	if address == "" {
 		return nil
 	}
-	if _, err := s.confirmedRemote(); err != nil || s.address != address {
-		return cmp.Or(err, errors.New("遠端在同步期間已改變，請重新執行"))
+	if now, err := s.confirmedRemote(); err != nil || now != name || s.address != address {
+		return cmp.Or(err, errors.New("遠端在同步期間已改變或移除，請重新執行"))
 	}
 	return nil
 }
@@ -528,141 +534,9 @@ func (s *syncRun) reload() error {
 		s.policy, err = openSyncPolicy(s.RuntimeRoot, s.dataRoot, access)
 	}
 	if err == nil {
-		s.policy.origins, err = s.trace()
+		err = s.trace()
 	}
 	return err
-}
-
-// trace 以這台看得到的全部內容計算來源的限制：工作檔、private/、各分支目前的版本與本機 Git 的全部歷史。
-// 歷史中的條目現在仍看得到時，以現在的範圍為準，但當時所在的檔案仍視為含有它。
-// shortcut: 有授權限制或本機限定的內容時，每次同步都重讀全部歷史，提交達數千個而變慢時改為保存結果，只讀新的提交。
-func (s *syncRun) trace() (origins, error) {
-	p := s.policy
-	if len(p.access.settings.Limits)+len(p.privateFiles) == 0 {
-		return origins{}, nil
-	}
-	var seen []origin
-	current := map[string]bool{} // 現在看得到的條目識別
-	add := func(list []piece) {
-		for _, c := range list {
-			seen = append(seen, origin{c.path, c.ID, c.Sources, p.own(c)})
-			current[plainSource(c.ID)] = true
-		}
-	}
-	for name, data := range p.privateData {
-		add(piecesOf(name, data))
-	}
-	for name, target := range p.links {
-		seen = append(seen, origin{path: name, sources: []string{target}})
-	}
-	work, _, err := readWork(s.repo.root, nil)
-	if err != nil {
-		return origins{}, err
-	}
-	for name, file := range work {
-		if list := piecesOf(name, file.data); p.fromPrivate(name, file.data) {
-			seen = append(seen, origin{path: name, own: localOnly})
-			for _, c := range list {
-				seen = append(seen, origin{id: c.ID, own: localOnly})
-			}
-		} else {
-			add(list)
-		}
-	}
-	if !HasRepository(s.dataRoot) {
-		return traceOrigins(seen), nil
-	}
-	refs, err := s.repo.line("for-each-ref", "--format=%(objectname)", "refs/remotes/", receivedRef)
-	if err != nil {
-		return origins{}, err
-	}
-	read := map[string]bool{}
-	for _, tip := range append(strings.Fields(refs), s.repo.commit("HEAD")) {
-		tree, err := s.repo.tree(tip)
-		if err == nil {
-			err = s.repo.load(tree)
-		}
-		if err != nil {
-			return origins{}, err
-		}
-		for name, file := range tree {
-			if key := name + "\x00" + file.id; !read[key] {
-				read[key] = true
-				add(s.pieces(name, file))
-			}
-		}
-	}
-	past, err := s.pastPieces()
-	if err != nil {
-		return origins{}, err
-	}
-	for _, c := range past {
-		if id := plainSource(c.ID); id != "" && current[id] {
-			seen = append(seen, origin{path: c.path, sources: []string{id}})
-		} else {
-			seen = append(seen, origin{c.path, c.ID, c.Sources, p.own(c)})
-		}
-	}
-	return traceOrigins(seen), nil
-}
-
-// pastPieces 是本機 Git 全部歷史中的每一段，相同檔案中沒有改過的段落只列一次。分支沒有移動時沿用上次的結果。
-// 為了不重複解析，每個版本先依標題切開再解析，程式碼區塊中的標題也會切開，只會多列。
-func (s *syncRun) pastPieces() ([]piece, error) {
-	refs, err := s.repo.line("for-each-ref", "--format=%(objectname)")
-	if err != nil {
-		return nil, err
-	}
-	if refs += " " + s.repo.commit("HEAD"); refs == s.pastRefs {
-		return s.past, nil
-	}
-	files, err := s.repo.introduced([]string{"--all"}, "")
-	if err != nil {
-		return nil, err
-	}
-	files = slices.DeleteFunc(files, func(f introducedFile) bool { return !f.regular() || !classify(f.path).syncable() })
-	all := gitTree{}
-	for _, file := range files {
-		all[file.id] = file.gitFile
-	}
-	if err := s.repo.load(all); err != nil {
-		return nil, err
-	}
-	s.past, s.pastRefs = nil, refs
-	known := map[[2]string]bool{}
-	for _, file := range files {
-		parts := []string{string(s.repo.contents[file.id])}
-		if classify(file.path).markdown() {
-			parts = strings.Split(parts[0], "\n## ")
-		}
-		for i, part := range parts {
-			if i > 0 {
-				part = "## " + part
-			}
-			if key := [2]string{file.path, strings.TrimRight(part, blank)}; !known[key] {
-				known[key] = true
-				s.past = append(s.past, piecesOf(file.path, []byte(part))...)
-			}
-		}
-	}
-	return s.past, nil
-}
-
-// pieces 是一個已載入版本的各段，內容不會改變，因此只解析一次。
-func (s *syncRun) pieces(name string, file gitFile) []piece {
-	if !file.regular() || !classify(name).syncable() {
-		return nil
-	}
-	key := name + "\x00" + file.id
-	list, ok := s.parsed[key]
-	if !ok {
-		list = piecesOf(name, s.repo.contents[file.id])
-		if s.parsed == nil {
-			s.parsed = map[string][]piece{}
-		}
-		s.parsed[key] = list
-	}
-	return list
 }
 
 // remoteKey 記下使用者確認過的遠端位址。使用者自行加入或改過的遠端可能不是私人的。
@@ -835,7 +709,7 @@ type localPlan struct {
 }
 
 func heldFile(name, prefix string, reason *heldReason) Held {
-	h := Held{Path: name, Reason: prefix + reason.text, name: name}
+	h := Held{Path: name, Reason: prefix + reason.text, name: name, gone: reason.gone}
 	if reason.restricted {
 		h.Path, h.Reason = "", reason.text // 檔名可能透露隔離的對象
 	}
@@ -1661,6 +1535,7 @@ func (s *syncRun) unsafe(head, theirs string) (found []string, err error) {
 		if reason == nil {
 			continue
 		}
+		s.gone = s.gone || reason.gone
 		text := file.path + "（" + reason.text + "）"
 		if reason.restricted {
 			text = "授權受限的內容"

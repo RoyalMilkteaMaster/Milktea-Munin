@@ -565,7 +565,7 @@ func TestOnlyTheSharedWriterChangesMemory(t *testing.T) {
 			"writeFiles",                                                                                             // 共用的寫入處
 			"writeTemp", "WriteFileAtomic", "UpdateConfig", "Access.writePreference", "Access.recordChat", "TryLock", // 本機設定、設定值與鎖
 			"createIfMissing", "excludePrivate", "checkAccess", // memory-init 只建立缺少的檔案與補上 .gitignore
-			"claimExecutor", "repository.commitTree", "SyncState.save", // Git 目錄內的執行者與暫存索引，以及 Runtime Root 的同步狀態
+			"claimExecutor", "repository.commitTree", "SyncState.save", "keepLimits", // Git 目錄內的執行者與暫存索引，以及 Runtime Root 的同步狀態與限制的紀錄
 			"syncRun.removeEmptyFolders", // 只移除空目錄
 		},
 		"cmd/munin": {"tellOnce"}, // 通知的紀錄，由主線的 notices.go 提供
