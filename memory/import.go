@@ -921,8 +921,8 @@ func (a *Access) placeOf(dir string) place {
 		return place{missing: true}
 	}
 	p, err := identifyIn(a.config, a.dataRoot, dir)
-	if err != nil || p.ID == "" && len(p.Candidates) > 0 {
-		return place{}
+	if err != nil || p.ID == "" && len(p.Candidates) > 0 || p.unsettled {
+		return place{} // 來源的專案不明時套用所有專案中最嚴的限制，連結的登記不能讓它變成確定
 	}
 	return place{project: foldTag(cmp.Or(p.ID, None)), also: foldTag(strings.Join(p.also, "\n"))}
 }

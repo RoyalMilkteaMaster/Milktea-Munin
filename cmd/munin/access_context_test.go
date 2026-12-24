@@ -1283,3 +1283,44 @@ func TestUnreadableOnlyOverviewIsCountedWithoutBeingNamed(t *testing.T) {
 		wantLacks(t, out, id, "project-overviews")
 	}
 }
+
+// 以真的會產生範圍通知、未讀索引與搜尋主題的資料確認：在已登記的目錄宣告任何專案，匯入與深入搜尋的輸出都與沒有宣告時相同。
+func TestDeclaredProjectNeverChangesImportOutputs(t *testing.T) {
+	f := newImport(t)
+	other := idIn(t, munin(t, exitOK, "project-update", "--dir", newProject(t, f.path("work", "c"), "丙"), "--name", "丙"))
+	munin(t, exitOK, "memory-access", "--limit", "project:"+f.idB+"=isolated")
+	t.Chdir(f.a)
+	const topic = "合成的甲對話主題"
+	claudeChat(t, f.path("chats"), 1, f.a, said{"user", "2026-02-02", topic})
+	allow(t, "claude-sessions", f.path("chats"))
+	prefer(t, "history_import=full")
+	munin(t, exitOK, "memory-import")
+	index, _ := filepath.Glob(filepath.Join(f.library, "history", "2026-*.md"))
+	if len(index) != 1 {
+		t.Fatalf("索引：%q", index)
+	}
+	widened := strings.Replace(readFile(t, index[0]), `"scope":["project:`+f.idA+`"]`, `"scope":["global"]`, 1)
+	write(t, filepath.Join(f.library, "history", "寫壞.md"), "## 合成\n<!-- munin {\"id\": -->\n")
+	record := readFile(t, f.path(".munin", "import-record.json"))
+	var base, deep string
+	for i, project := range []string{"", f.idA, f.idB, other, "none"} {
+		write(t, index[0], widened) // 每一種宣告都從相同的狀態開始
+		write(t, f.path(".munin", "import-record.json"), record)
+		var declared []string
+		if project != "" {
+			declared = []string{"--project", project}
+		}
+		out := munin(t, exitOK, append([]string{"memory-import"}, declared...)...)
+		found := munin(t, exitOK, append(append([]string{"memory-search", "--deep"}, declared...), topic)...)
+		if i == 0 {
+			base, deep = out, found
+			wantContains(t, base, "限制已失效", "查不到也不更新")
+			wantContains(t, deep, topic)
+			continue
+		}
+		normal := func(text string) string { return anyEntryID.ReplaceAllString(text, "m-X") }
+		if normal(out) != normal(base) || normal(found) != normal(deep) {
+			t.Errorf("宣告 %s 之後輸出不同：\n%s\n---- 沒有宣告\n%s", project, out, base)
+		}
+	}
+}

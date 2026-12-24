@@ -59,11 +59,12 @@ type Project struct {
 	Overview   *Overview // 尚無概覽時為 nil
 	Candidates []string  // ID 為空時可能相符的既有專案與原因，須由使用者決定
 
-	next   string     // 不能就地決定歸屬時的下一步，見 Question
-	owners [][]string // 與 Candidates 對應的適用範圍，供核對授權
-	also   []string   // 另外適用限制的專案：它們登記的路徑現在是連結，指到這個目錄或它在本專案內的上層
-	at     location   // 目前位置，尚未寫入設定
-	mapped bool       // ID 來自本機對照
+	next      string     // 不能就地決定歸屬時的下一步，見 Question
+	owners    [][]string // 與 Candidates 對應的適用範圍，供核對授權
+	unsettled bool       // 不看連結的登記時歸屬不明，只因連結的登記才確定是 ID。供匯入判斷來源的專案
+	also      []string   // 另外適用限制的專案：它們登記的路徑現在是連結，指到這個目錄或它在本專案內的上層
+	at        location   // 目前位置，尚未寫入設定
+	mapped    bool       // ID 來自本機對照
 
 	settings AccessSettings // 只供決定怎麼說出位置
 	dataRoot string
@@ -291,29 +292,37 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 		}
 		return p
 	}
-	// 這是哪個專案：實際的邊界優先。只影響顯示與寫入歸給誰，限制由下面的 applies 決定。
+	// 一、完全不看連結的登記時，這個位置是誰的：直接登記、Git 紀錄與其他證據。這一步與沒有任何連結時相同，
+	// 得到的專案與每一個可能的專案都原樣保留，之後只會再加上限制，不會因為有連結的登記而少一項或略過。
 	var p *Project
-	owners := s.direct
-	if len(owners) == 0 {
-		owners = s.atRoot
-	}
 	switch {
 	case s.root == "":
 		p = identifyAt(settings, locations, overviews, broken, dataRoot, dir, location{Root: dir}, "")
 	case len(s.direct) > 1:
 		p = unclear(s.root, s.direct)
-	case len(owners) == 1:
-		p = identifyAt(settings, locations, overviews, broken, dataRoot, s.root, s.at, owners[0])
-	default: // 沒有登記，或只有多個連結的登記指到這裡，先依 Git 紀錄辨識
+	case len(s.direct) == 1:
+		p = identifyAt(settings, locations, overviews, broken, dataRoot, s.root, s.at, s.direct[0])
+	default: // 沒有直接登記的 Git 工作樹，依 Git 紀錄辨識
 		p = identifyAt(settings, locations, overviews, broken, dataRoot, s.root, s.at, "")
 	}
-	// 實際的位置不屬於任何已登記的專案時，以最近一層的連結登記為準，例如專案搬移後在原處留下連結。同一層有多個時歸屬不明。
-	if p.ID == "" && len(p.Candidates) == 0 && len(s.nearest) == 1 {
-		p = identifyAt(settings, locations, overviews, broken, dataRoot, s.near, location{Root: s.near}, s.nearest[0])
-	} else if p.ID == "" && len(p.Candidates) == 0 && len(s.nearest) > 1 {
+	// 二、這是哪個專案。第一步沒有結果，或唯一可能的專案就是最近一層唯一的連結登記時，才以那個登記為準，
+	// 例如專案搬移後在原處留下連結。限制仍是兩步的聯集，這裡只決定顯示與寫入歸給誰。
+	sole := func(id string) bool {
+		return !slices.ContainsFunc(p.owners, func(owner []string) bool { return !slices.Equal(owner, []string{scopeProject + id}) })
+	}
+	if p.ID == "" && len(s.nearest) == 1 && sole(s.nearest[0]) {
+		at := location{Root: s.near}
+		if s.near == s.root {
+			at = s.at
+		}
+		if q := identifyAt(settings, locations, overviews, broken, dataRoot, s.near, at, s.nearest[0]); q.ID != "" {
+			q.unsettled = len(p.owners) > 0 // 沒有連結時這裡歸屬不明，匯入其中的對話仍照歸屬不明處理
+			p = q
+		}
+	} else if p.ID == "" && len(p.owners) == 0 && len(s.nearest) > 1 {
 		p = unclear(s.near, s.nearest)
 	}
-	// 適用的專案是途中每一個登記，不論它的路徑是實際目錄還是連結，也不論登記的先後。辨識結果以外的也一併套用限制。
+	// 三、連結的登記帶來的限制一律加上，不論它的路徑指到哪一層，也不論登記的先後。
 	applies := slices.Compact(slices.Sorted(slices.Values(slices.Concat(s.direct, s.linked))))
 	for _, id := range applies {
 		switch {
@@ -502,10 +511,12 @@ func (l location) matches(other location) bool {
 	return l.Git != "" && other.Git != "" && samePath(l.Git, other.Git) || samePath(l.Root, other.Root)
 }
 
+// hasLocalRoot 表示專案在這台電腦有實際的位置。登記的路徑現在是連結時不算：連結的登記只能加上限制，
+// 不能讓其他目錄少一個可能的專案，結果才與沒有那個連結時相同。
 func hasLocalRoot(locations []location, id string) bool {
 	return slices.ContainsFunc(locations, func(l location) bool {
 		_, err := os.Stat(l.Root)
-		return l.Project == id && err == nil
+		return l.Project == id && err == nil && linkFree(l.Root)
 	})
 }
 
@@ -520,7 +531,6 @@ type standing struct {
 	root   string   // 實際的邊界：最近的 Git 工作樹，或直接登記的目錄。沒有時為空字串
 	at     location // 邊界的位置
 	direct []string // 直接登記在邊界上的專案，登記的路徑本身沒有經過連結
-	atRoot []string // 登記的路徑經過連結而指到邊界本身的專案
 	linked []string // 登記的路徑經過連結，而指到目前目錄與邊界之間任何一層的專案。沒有邊界時一路到檔案系統的根
 	// nearest 是 linked 中最靠近目前目錄的一層，near 是那一層的目錄。
 	nearest []string
@@ -567,9 +577,8 @@ func findRoot(dir string, locations []location) (s standing, err error) {
 			if !git {
 				at = location{Root: now}
 			}
-			s.root, s.at, s.direct, s.atRoot = now, at, direct, via
+			s.root, s.at, s.direct = now, at, direct
 			slices.Sort(s.direct)
-			slices.Sort(s.atRoot)
 			slices.Sort(s.nearest)
 			return s, nil
 		}

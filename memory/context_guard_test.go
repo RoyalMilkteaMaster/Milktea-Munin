@@ -19,10 +19,21 @@ var approvers = []string{"OpenAccess", "openAccess", "openWriter", "openProjects
 // 交給 approvers、原樣放進另一個請求的 Context 欄位、對它指派，以及先經 outside 再做前兩件事。
 func declaredUses(t *testing.T, files *token.FileSet, trees []*ast.File) (bad []string, checked int) {
 	t.Helper()
-	info := &types.Info{Uses: map[*ast.Ident]types.Object{}, Selections: map[*ast.SelectorExpr]*types.Selection{}}
+	info := &types.Info{Uses: map[*ast.Ident]types.Object{}, Selections: map[*ast.SelectorExpr]*types.Selection{}, Types: map[ast.Expr]types.TypeAndValue{}}
 	config := types.Config{Importer: importer.ForCompiler(files, "source", nil)}
-	if _, err := config.Check("memory", files, trees, info); err != nil {
+	pkg, err := config.Check("memory", files, trees, info)
+	if err != nil {
 		t.Fatal(err)
+	}
+	// request 表示 n 是具名請求型別中、沒有嵌入的 Context 欄位。嵌入的欄位可以不經 .Context 讀到其中的宣告，因此不能當成傳遞的目的地。
+	request := func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		at := info.Selections[sel]
+		if !ok || sel.Sel.Name != "Context" || at == nil || at.Kind() != types.FieldVal || at.Obj().(*types.Var).Embedded() {
+			return false
+		}
+		_, named := types.Unalias(deref(at.Recv())).(*types.Named)
+		return named && len(at.Index()) == 1
 	}
 	declared := func(n ast.Node) bool { // 請求的 Context 欄位。核定後的在 Access.context，名稱不同
 		sel, ok := n.(*ast.SelectorExpr)
@@ -35,16 +46,33 @@ func declaredUses(t *testing.T, files *token.FileSet, trees []*ast.File) (bad []
 			return false
 		}
 		name, _ := call.Fun.(*ast.Ident)
-		return name != nil && slices.Contains(approvers, name.Name)
+		if name == nil || !slices.Contains(approvers, name.Name) {
+			return false
+		}
+		used := info.Uses[name] // 同名的區域函式不是核定的函式
+		return used != nil && used.Parent() == pkg.Scope()
 	}
-	passes := func(n ast.Node, value ast.Node) bool { // 原樣交給另一個請求，或指派給它的 Context
+	passes := func(n ast.Node, value ast.Node, lit *ast.CompositeLit) bool { // 原樣交給另一個請求，或指派給它的 Context
 		switch at := n.(type) {
 		case *ast.KeyValueExpr:
 			key, _ := at.Key.(*ast.Ident)
-			return key != nil && key.Name == "Context" && at.Value == value
+			if key == nil || key.Name != "Context" || at.Value != value || lit == nil {
+				return false
+			}
+			named, _ := types.Unalias(deref(info.Types[lit].Type)).(*types.Named)
+			if named == nil { // 匿名結構
+				return false
+			}
+			fields, _ := named.Underlying().(*types.Struct)
+			for i := 0; fields != nil && i < fields.NumFields(); i++ {
+				if field := fields.Field(i); field.Name() == "Context" {
+					return !field.Embedded()
+				}
+			}
+			return false
 		case *ast.AssignStmt:
 			i := slices.Index(at.Rhs, ast.Expr(value.(ast.Expr)))
-			return slices.Contains(at.Lhs, ast.Expr(value.(ast.Expr))) || i >= 0 && len(at.Lhs) == len(at.Rhs) && declared(at.Lhs[i])
+			return slices.Contains(at.Lhs, ast.Expr(value.(ast.Expr))) && request(value) || i >= 0 && len(at.Lhs) == len(at.Rhs) && request(at.Lhs[i])
 		}
 		return false
 	}
@@ -66,10 +94,14 @@ func declaredUses(t *testing.T, files *token.FileSet, trees []*ast.File) (bad []
 				}
 				return nil
 			}
-			ok := approves(up(1), n) || passes(up(1), n)
+			lit := func(k int) *ast.CompositeLit {
+				found, _ := up(k).(*ast.CompositeLit)
+				return found
+			}
+			ok := approves(up(1), n) || passes(up(1), n, lit(2))
 			if method, is := up(1).(*ast.SelectorExpr); !ok && is && method.Sel.Name == "outside" && method.X == n {
 				if call, is := up(2).(*ast.CallExpr); is && call.Fun == method {
-					ok = approves(up(3), call) || passes(up(3), call)
+					ok = approves(up(3), call) || passes(up(3), call, lit(4))
 				}
 			}
 			if !ok {
@@ -80,6 +112,13 @@ func declaredUses(t *testing.T, files *token.FileSet, trees []*ast.File) (bad []
 		})
 	}
 	return bad, checked
+}
+
+func deref(t types.Type) types.Type {
+	if pointer, ok := types.Unalias(t).(*types.Pointer); ok {
+		return pointer.Elem()
+	}
+	return t
 }
 
 func itoa(n int) string {
@@ -116,10 +155,13 @@ func TestOnlyApprovalReadsTheDeclaredContext(t *testing.T) {
 	// 守門本身：把宣告的情境拿來判斷、取出欄位或放進清單，都要被認出來。
 	for name, body := range map[string]string{
 		"判斷範圍": `match(nil, r.Context, nil)`, "取出欄位": `_ = r.Context.Project`, "放進清單": `_ = []Context{r.Context}`, "呼叫方法": `_ = r.Context.chain()`,
+		"同名的區域函式":   `openAccess := func(string, any, Context) {}; openAccess("", nil, r.Context)`,
+		"匿名結構的嵌入欄位": `x := struct{ Context }{Context: r.Context}; _ = x.Project`,
+		"指派給嵌入欄位":   `var x struct{ Context }; x.Context = r.Context; _ = x.Project`,
 	} {
 		source := "package memory\nfunc guardProbe(r ImportRequest) { " + body + " }\n"
 		more := append(slices.Clone(trees), parse(t, files, "injected_"+name+".go", source))
-		if found, _ := declaredUses(t, files, more); len(found) != len(bad)+1 {
+		if found, _ := declaredUses(t, files, more); len(found) <= len(bad) {
 			t.Errorf("沒有認出「%s」：%s", name, body)
 		}
 	}

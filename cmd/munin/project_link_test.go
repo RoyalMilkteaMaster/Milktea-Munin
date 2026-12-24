@@ -168,9 +168,11 @@ func TestSeveralLinkedRegistrationsAtOnePlaceAreUnclear(t *testing.T) {
 		t.Fatal(err)
 	}
 	ids := map[string]string{}
+	for _, name := range []string{"甲", "乙"} { // 先都登記。專案的位置成為連結後，新的目錄可能就是它搬去的地方，須由使用者決定
+		ids[name] = idIn(t, munin(t, exitOK, "project-update", "--dir", newProject(t, filepath.Join(home, "work", name), name), "--name", name))
+	}
 	for _, name := range []string{"甲", "乙"} {
-		dir := newProject(t, filepath.Join(home, "work", name), name)
-		ids[name] = idIn(t, munin(t, exitOK, "project-update", "--dir", dir, "--name", name))
+		dir := filepath.Join(home, "work", name)
 		if err := os.Rename(dir, dir+"-former"); err != nil {
 			t.Fatal(err)
 		}
@@ -181,5 +183,65 @@ func TestSeveralLinkedRegistrationsAtOnePlaceAreUnclear(t *testing.T) {
 	for _, dir := range []string{filepath.Dir(free), free, filepath.Join(home, "work", "甲"), filepath.Join(home, "work", "乙", "sub")} {
 		out := munin(t, exitNeedsConfirm, "project-show", "--dir", dir)
 		wantContains(t, out, ids["甲"], ids["乙"])
+	}
+}
+
+// Reviewer 的三個案例：隔離的 Git 專案被複製或搬到沒有登記的新位置時，由 Git 紀錄辨識而受限。
+// 另一個專案登記的路徑改成連到那裡之後，讀取、查詢歸屬與匯入其中的對話都仍然被拒絕。
+func TestLinkToACopiedOrMovedGitProjectKeepsItsIsolation(t *testing.T) {
+	for _, how := range []string{"複製", "搬移"} {
+		t.Run(how, func(t *testing.T) {
+			home := filepath.Dir(newMemory(t))
+			t.Chdir(home)
+			a := newProject(t, filepath.Join(home, "work", "a"), "甲")
+			munin(t, exitOK, "project-update", "--dir", a, "--name", "甲")
+			b := newRepo(t, filepath.Join(home, "work", "b"), "乙", "")
+			idB := idIn(t, munin(t, exitOK, "project-update", "--dir", b, "--name", "乙"))
+			munin(t, exitOK, "memory-access", "--limit", "project:"+idB+"=isolated")
+			target := filepath.Join(home, "elsewhere")
+			var err error
+			if how == "搬移" {
+				err = os.Rename(b, target)
+			} else {
+				err = os.CopyFS(target, os.DirFS(b))
+			}
+			if err == nil {
+				err = os.MkdirAll(filepath.Join(target, "sub"), 0o700)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			const topic = "乙新位置的合成主題"
+			claudeChat(t, filepath.Join(home, "chats"), 1, filepath.Join(target, "sub"), said{"user", "2026-02-02", topic})
+			none := []string{"--ai", "none", "--account", "none", "--project", "none"}
+			munin(t, exitOK, append([]string{"memory-import-source", "--allow", "claude-sessions", "--path", filepath.Join(home, "chats"), "--confirm"}, none...)...)
+			munin(t, exitOK, append([]string{"settings", "--set", "history_import=full", "--confirm"}, none...)...)
+			refused := func(when string, entrances ...string) {
+				t.Helper()
+				for _, dir := range entrances {
+					t.Chdir(dir)
+					for _, args := range [][]string{{"memory-read", "--ai", "none", "--account", "none"}, {"project-show"}} {
+						var out bytes.Buffer
+						if code := run(args, &out, &out); code == exitOK {
+							t.Errorf("%s，在 %s 執行 %v 應被拒絕：\n%s", when, dir[len(home):], args, out.String())
+						}
+					}
+				}
+				t.Chdir(home)
+				wantLacks(t, munin(t, exitOK, append([]string{"memory-import"}, none...)...), topic)
+			}
+			refused("建立連結前", target, filepath.Join(target, "sub"))
+			if err := os.Rename(a, filepath.Join(home, "former-a")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, a); err != nil {
+				t.Skip("無法建立連結")
+			}
+			refused("建立連結後", target, filepath.Join(target, "sub"), a, filepath.Join(a, "sub"))
+			if err := os.Remove(a); err != nil {
+				t.Fatal(err)
+			}
+			refused("移除連結後", target, filepath.Join(target, "sub"))
+		})
 	}
 }

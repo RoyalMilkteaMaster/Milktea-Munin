@@ -177,15 +177,16 @@ func TestNormalImportFlowsAreNotBlocked(t *testing.T) {
 			got.WriteString(head + ids.apply(strings.Join(files, "")))
 		})
 	}
+	result := strings.TrimRight(got.String(), "\n") + "\n" // 不以空行結尾
 	if os.Getenv("MUNIN_UPDATE_GOLDEN") != "" {
-		write(t, golden, got.String())
+		write(t, golden, result)
 		return
 	}
 	want := readFile(t, golden)
-	if got.String() == want {
+	if result == want {
 		return
 	}
-	a, b := strings.Split(want, "\n"), strings.Split(got.String(), "\n")
+	a, b := strings.Split(want, "\n"), strings.Split(result, "\n")
 	for i := range min(len(a), len(b)) {
 		if a[i] != b[i] {
 			t.Fatalf("第 %d 行與基準不同（之前：%s）\n基準：%s\n目前：%s", i+1, strings.Join(a[max(0, i-3):i], " ⏎ "), a[i], b[i])
