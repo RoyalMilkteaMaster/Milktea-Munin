@@ -259,7 +259,11 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 	p.Name = filepath.Base(p.at.Root)
 
 	previous := ""
-	if i := slices.IndexFunc(locations, p.at.matches); i >= 0 {
+	i := slices.IndexFunc(locations, func(l location) bool { return l.Root == p.at.Root })
+	if i < 0 { // 其他專案登記的位置可能已換成連到這裡的連結，因此先採用路徑相同的登記
+		i = slices.IndexFunc(locations, p.at.matches)
+	}
+	if i >= 0 {
 		previous = locations[i].Project
 		if o := overviewOf(overviews, previous); o == nil || p.agreesWith(o.Sources) {
 			p.ID, p.Overview, p.mapped = previous, o, true

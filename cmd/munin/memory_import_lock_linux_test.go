@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -48,10 +49,12 @@ func heldLock(t *testing.T, path string) (wait func(done <-chan struct{}) bool, 
 }
 
 // 匯入的命令等待鎖的期間，來源不再能寫入或讀取時都要停止，記憶庫、索引與匯入紀錄逐位元組不變。
-// 逐一列舉每個寫入的呼叫、兩把鎖，以及來源的授權、帳號、專案與隨拋辨識的每一種變更。只讀取的呼叫不取得記憶庫的鎖。
+// 逐一列舉項目的來歷、每個寫入的呼叫、兩把鎖，以及來源的授權、帳號、專案、工作目錄的歸屬與隨拋辨識的每一種變更。
+// 只讀取的呼叫不取得記憶庫的鎖。
 func TestImportRechecksSourcesAfterWaiting(t *testing.T) {
 	const topic, note = "合成的對話主題", "合成的筆記"
 	f := newImport(t)
+	idC := idIn(t, munin(t, exitOK, "project-update", "--dir", newProject(t, f.path("work", "c"), "丙"), "--name", "丙"))
 	useTerminal(t, true)
 	chats, notes := f.path("place", "chats"), f.path("place", "notes")
 	marker := f.path("place", "CLAUDE.md")
@@ -143,7 +146,24 @@ func TestImportRechecksSourcesAfterWaiting(t *testing.T) {
 			}
 		}
 	}
+	former := f.path("work", "former")
+	relink := func(target string) func() {
+		return func() {
+			if err := errors.Join(os.Rename(f.a, former), os.Symlink(f.path("work", target), f.a)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	changes := map[string]func(){
+		"目錄改為指向隔離專案的連結": relink("b"), "目錄改為指向唯讀專案的連結": relink("c"),
+		"目錄移走": func() {
+			if err := os.Rename(f.a, former); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"目錄改登記到另一個專案": edit(func(c setting) {
+			c["project_locations"] = json.RawMessage(strings.ReplaceAll(string(c["project_locations"]), f.idA, idC))
+		}),
 		"帳號限制改為隔離": limits("account:claude/free", "isolated"), "帳號限制改為唯讀": limits("account:claude/free", "read-only"),
 		"改屬隔離的帳號": account("claude/locked"), "改屬唯讀的帳號": account("claude/viewer"), "帳號解除接入": account(""),
 		"接入標記移除": func() {
@@ -167,7 +187,7 @@ func TestImportRechecksSourcesAfterWaiting(t *testing.T) {
 	calls := map[string]struct {
 		args  []string // nil 是 Keeper 的工作
 		reads bool
-		note  bool // 處理的是筆記，與對話的隨拋紀錄無關
+		note  bool // 處理的是筆記，與對話的隨拋紀錄及工作目錄無關
 	}{
 		"一般匯入":      {args: as("memory-import")},
 		"Keeper":    {},
@@ -191,6 +211,12 @@ func TestImportRechecksSourcesAfterWaiting(t *testing.T) {
 		return files
 	}
 	restore := func() {
+		if _, err := os.Lstat(former); err == nil {
+			os.Remove(f.a) // 只可能是連結
+			if err := os.Rename(former, f.a); err != nil {
+				t.Fatal(err)
+			}
+		}
 		for name := range snapshot(t, f.home) {
 			if _, ok := initial[name]; !ok && !strings.HasSuffix(name, "/") {
 				os.Remove(f.path(filepath.FromSlash(name)))
@@ -223,44 +249,101 @@ func TestImportRechecksSourcesAfterWaiting(t *testing.T) {
 		<-done
 		return code, out, ok
 	}
+	// 來歷：這次新讀到的、沿用完成紀錄的，以及來源已不存在、只憑匯入紀錄的。後兩者的索引少了限制，因此匯入時會補回。
+	// 另有隔離與唯讀的專案時，歸屬不明的筆記不匯入，因此筆記只在第一種檢查。
+	base := initial
+	indexes := func() string {
+		paths, _ := filepath.Glob(filepath.Join(f.library, "history", "*.md"))
+		if len(paths) != 1 {
+			t.Fatalf("索引：%q", paths)
+		}
+		return paths[0]
+	}
+	others := func() {
+		limits("project:"+f.idB, "isolated")()
+		limits("project:"+idC, "read-only")()
+		if err := os.RemoveAll(f.path("place", "notes", "m")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	finished := func() {
+		others()
+		if err := os.Remove(f.path("place", "chats", "synthetic", conversation(2)+".jsonl")); err != nil {
+			t.Fatal(err)
+		}
+		munin(t, exitOK, as("memory-import-apply", "--item", chat, "--skip")...)
+		munin(t, exitOK, as("memory-import")...)
+		if record := readFile(t, f.path(".munin", "import-record.json")); !strings.Contains(record, `"done":true`) {
+			t.Fatalf("對話應已處理完畢：%s", record)
+		}
+		index := readFile(t, indexes())
+		wantContains(t, index, `"scope":["project:`+f.idA+`"]`)
+		write(t, indexes(), strings.Replace(index, `"scope":["project:`+f.idA+`"]`, `"scope":["global"]`, 1))
+	}
+	origins := []struct {
+		name  string
+		setup func()
+		calls []string // nil 是全部
+	}{
+		{"新讀到", func() {}, nil},
+		{"新讀到，另有受限的專案", others, []string{"一般匯入", "Keeper", "保存對話", "--into", "--skip", "--exclude", "--scope", "讀取原文", "--hidden"}},
+		{"沿用完成紀錄", finished, []string{"一般匯入", "Keeper", "--exclude", "--scope", "讀取原文", "--hidden"}},
+		{"只憑匯入紀錄", func() {
+			finished()
+			if err := os.Remove(f.path("place", "chats", "synthetic", conversation(1)+".jsonl")); err != nil {
+				t.Fatal(err)
+			}
+		}, []string{"一般匯入", "Keeper", "--exclude", "--scope", "--hidden"}},
+	}
 	cells, failed := 0, map[string]int{}
-	for _, name := range slices.Sorted(maps.Keys(calls)) {
-		c := calls[name]
-		for _, lock := range []string{"library.lock", "config.json.lock"} {
-			if c.reads && lock == "library.lock" {
+	for _, origin := range origins {
+		initial = base
+		restore()
+		origin.setup()
+		edit(func(setting) {})()
+		initial = snapshot(t, f.home)
+		for _, name := range slices.Sorted(maps.Keys(calls)) {
+			if origin.calls != nil && !slices.Contains(origin.calls, name) {
 				continue
 			}
-			restore()
-			before := kept()
-			if code, out, ok := waited(c.args, lock, nil); !ok || code != exitOK && code != exitNeedsConfirm {
-				t.Fatalf("%s 等待 %s 而沒有變更時應完成，結束碼 %d，等待 %v：\n%s", name, lock, code, ok, out)
-			} else if !c.reads && sameFiles(before, kept()) {
-				t.Fatalf("%s 沒有寫入，不能用來檢查：\n%s", name, out)
-			}
-			for _, change := range slices.Sorted(maps.Keys(changes)) {
-				if c.note && strings.HasPrefix(change, "對話") {
+			c := calls[name]
+			for _, lock := range []string{"library.lock", "config.json.lock"} {
+				if c.reads && lock == "library.lock" {
 					continue
 				}
-				cells++
-				code, out, ok := waited(c.args, lock, changes[change])
-				problem := ""
-				switch {
-				case !ok:
-					problem = "沒有等待鎖"
-				case code == exitOK || code == exitNeedsConfirm:
-					problem = "沒有停止"
-				case !sameFiles(before, kept()):
-					problem = "停止但改變了記憶庫或匯入紀錄"
-				case strings.Contains(out, topic) || strings.Contains(out, note) || strings.Contains(out, "合成.md"):
-					problem = "停止但輸出了來源"
+				restore()
+				before := kept()
+				if code, out, ok := waited(c.args, lock, nil); !ok || code != exitOK && code != exitNeedsConfirm {
+					t.Fatalf("%s：%s 等待 %s 而沒有變更時應完成，結束碼 %d，等待 %v：\n%s", origin.name, name, lock, code, ok, out)
+				} else if !c.reads && sameFiles(before, kept()) {
+					t.Fatalf("%s：%s 沒有寫入，不能用來檢查：\n%s", origin.name, name, out)
 				}
-				if problem != "" {
-					failed[name]++
-					t.Errorf("%s，等待 %s 時%s：%s，結束碼 %d", name, lock, change, problem, code)
+				for _, change := range slices.Sorted(maps.Keys(changes)) {
+					if c.note && (strings.HasPrefix(change, "對話") || strings.HasPrefix(change, "目錄")) {
+						continue
+					}
+					cells++
+					code, out, ok := waited(c.args, lock, changes[change])
+					problem := ""
+					switch {
+					case !ok:
+						problem = "沒有等待鎖"
+					case code == exitOK || code == exitNeedsConfirm:
+						problem = "沒有停止"
+					case !sameFiles(before, kept()):
+						problem = "停止但改變了記憶庫或匯入紀錄"
+					case strings.Contains(out, topic) || strings.Contains(out, note) || strings.Contains(out, "合成.md"):
+						problem = "停止但輸出了來源"
+					}
+					if problem != "" {
+						failed[origin.name+"："+name]++
+						t.Errorf("%s：%s，等待 %s 時%s：%s，結束碼 %d", origin.name, name, lock, change, problem, code)
+					}
 				}
 			}
 		}
 	}
+	restore()
 	sum := 0
 	for _, n := range failed {
 		sum += n

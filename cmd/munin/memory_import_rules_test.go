@@ -921,10 +921,19 @@ func TestTopicsFollowTheCurrentAuthorization(t *testing.T) {
 			allow(c.T, "claude-sessions", c.path("one"), "--source-account", "synthetic-a", "--since", "2026-03-01")
 		},
 		"撤回來源": func(c *chats) { c.revoke("claude-sessions") },
+		"目錄改為連到隔離的專案": func(c *chats) {
+			munin(c.T, exitOK, "memory-access", "--limit", "project:"+c.idB+"=isolated")
+			if err := errors.Join(os.Rename(c.path("scratch"), c.path("former")), os.Symlink(c.b, c.path("scratch"))); err != nil {
+				c.Fatal(err)
+			}
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := newChats(t, false)
 			allow(t, "claude-sessions", c.path("one"), "--source-account", "synthetic-a")
+			if err := os.Mkdir(c.path("scratch"), 0o700); err != nil {
+				t.Fatal(err)
+			}
 			c.put("one", claudeLines(c.path("scratch"), said{"user", "2026-02-01", echo}))
 			c.update()
 			find := func(term string) string {
@@ -1159,6 +1168,118 @@ func TestMaskedScopeNoticeIsToldAgain(t *testing.T) {
 	write(t, config, settings)
 	wantContains(t, munin(t, exitOK, "memory-import"), "同時符合", "project:"+c.idA)
 	wantLacks(t, munin(t, exitOK, "memory-import"), "同時符合")
+}
+
+// 排除不讀取來源，仍依目前的歸屬與隨拋紀錄核對。目錄已不存在時無法重新辨識，沿用紀錄，否則毀損的來源沒有辦法結束。
+func TestExcludingFollowsTheCurrentOrigin(t *testing.T) {
+	none := []string{"--ai", "none", "--account", "none", "--project", "none"}
+	for name, c := range map[string]struct {
+		change func(c *chats)
+		want   int
+	}{
+		"沒有改變": {func(*chats) {}, exitOK},
+		"目錄移走": {func(c *chats) {
+			if err := os.Rename(c.path("scratch"), c.path("former")); err != nil {
+				t.Fatal(err)
+			}
+		}, exitOK},
+		"目錄改為連到隔離的專案": {func(c *chats) {
+			if err := errors.Join(os.Rename(c.path("scratch"), c.path("former")), os.Symlink(c.b, c.path("scratch"))); err != nil {
+				t.Fatal(err)
+			}
+		}, exitFailed},
+		"對話記為唯讀的隨拋": {func(c *chats) {
+			sum := sha256.Sum256([]byte(conversation(1)))
+			write(t, c.path(".munin", "ephemeral-chats", hex.EncodeToString(sum[:])+".read-only"), "")
+		}, exitFailed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newChats(t, false)
+			if err := os.Mkdir(f.path("scratch"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			f.put("one", claudeLines(f.path("scratch"), said{"user", "2026-02-01", echo}))
+			f.update()
+			munin(t, exitOK, "memory-access", "--limit", "project:"+f.idB+"=isolated")
+			c.change(f)
+			before := readFile(t, f.path(".munin", "import-record.json"))
+			munin(t, c.want, append(append([]string{"memory-import-apply"}, none...), "--item", f.item, "--exclude")...)
+			if same := readFile(t, f.path(".munin", "import-record.json")) == before; same != (c.want != exitOK) {
+				t.Errorf("匯入紀錄是否不變：%v", same)
+			}
+		})
+	}
+}
+
+// slowWriter 在第一次寫入時先執行 meanwhile，重現輸出被擋住的期間另一個命令已完成。
+type slowWriter struct {
+	got       strings.Builder
+	meanwhile func()
+}
+
+func (w *slowWriter) Write(p []byte) (int, error) {
+	if run := w.meanwhile; run != nil {
+		w.meanwhile = nil
+		run()
+	}
+	return w.got.Write(p)
+}
+
+// 較早的命令送出的是當時的限制。輸出期間另一個命令又加上限制或索引，而使用者還沒有看到時，須保留到下次告知。
+func TestOlderOutputKeepsNewerScopeNotice(t *testing.T) {
+	const day = "2026-02-01"
+	for name, second := range map[string]func(c *chats) (left string){
+		"沒有其他變更": func(*chats) string { return "" },
+		"新的限制被遮蔽": func(c *chats) string {
+			c.put("one", claudeLines(c.a, said{"user", day, echo})+claudeLines(c.b, said{"user", day, "乙的合成內容"}))
+			broken := c.path("-----BEGIN-SYNTHETIC")
+			write(t, filepath.Join(broken, "x", conversation(2)+".jsonl"), claudeLines(c.a, said{"user", day, "合成"})+"{毀損\n")
+			config := c.path(".munin", "config.json")
+			settings := readFile(t, config)
+			write(t, config, strings.Replace(settings, `"import_sources": [`, `"import_sources": [{"format":"claude-sessions","path":`+strings.TrimSpace(jsonLine(broken))+`},`, 1))
+			out := munin(t, exitOK, "memory-import")
+			wantContains(t, out, memory.Hidden)
+			wantLacks(t, out, "同時符合")
+			write(t, config, settings)
+			return "project:" + c.idB
+		},
+		"新的限制寫不出去": func(c *chats) string {
+			c.put("one", claudeLines(c.a, said{"user", day, echo})+claudeLines(c.b, said{"user", day, "乙的合成內容"}))
+			if code := run([]string{"memory-import"}, &cutWriter{}, io.Discard); code != exitFailed {
+				t.Errorf("輸出寫不出去時結束碼 %d", code)
+			}
+			return "project:" + c.idB
+		},
+		"新的索引寫不出去": func(c *chats) string { // 例如由其他設備同步而來
+			index := strings.Replace(readFile(t, c.indexFile()), `"scope":["project:`+c.idA+`"]`, `"scope":["global"]`, 1)
+			write(t, filepath.Join(c.library, "history", "synced.md"), regexp.MustCompile(`m-[0-9a-f]{16}`).ReplaceAllString(index, "m-00000000000000aa"))
+			if code := run([]string{"memory-import"}, &cutWriter{}, io.Discard); code != exitFailed {
+				t.Errorf("輸出寫不出去時結束碼 %d", code)
+			}
+			return "m-00000000000000aa"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newChats(t, false)
+			c.put("one", claudeLines(c.a, said{"user", day, echo}))
+			c.update()
+			write(t, c.indexFile(), strings.Replace(readFile(t, c.indexFile()), `"scope":["project:`+c.idA+`"]`, `"scope":["global"]`, 1))
+			left := ""
+			first := &slowWriter{meanwhile: func() { left = second(c) }}
+			if code := run([]string{"memory-import"}, first, io.Discard); code != exitOK {
+				t.Fatalf("結束碼 %d", code)
+			}
+			if first.meanwhile != nil {
+				t.Fatal("沒有在輸出時執行另一個命令")
+			}
+			wantContains(t, first.got.String(), "同時符合", "project:"+c.idA)
+			if left != "" {
+				wantLacks(t, first.got.String(), left)
+				wantContains(t, munin(t, exitOK, "memory-import"), "同時符合", left)
+			}
+			wantLacks(t, munin(t, exitOK, "memory-import"), "同時符合")
+		})
+	}
 }
 
 // B-4：移除限制時當場重新核對來源，仍有效的不能移除。

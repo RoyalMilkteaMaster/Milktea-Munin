@@ -563,3 +563,22 @@ func TestSourceOnlyUpdateChecksSeenVersion(t *testing.T) {
 	wantSame(t, before, snapshot(t, home))
 	munin(t, exitOK, "project-update", "--dir", repo, "--doc", "other.md", "--seen", seen(t, repo))
 }
+
+// 專案的目錄換成連到另一個專案的連結時，兩個路徑都屬於實際所在的專案，受限的專案不能藉此脫離限制。
+func TestRelinkedProjectDirectoryBelongsToItsTarget(t *testing.T) {
+	home := filepath.Dir(newMemory(t))
+	a, b := newProject(t, filepath.Join(home, "work", "a"), "甲"), newProject(t, filepath.Join(home, "work", "b"), "乙")
+	munin(t, exitOK, "project-update", "--dir", a, "--name", "甲")
+	idB := idIn(t, munin(t, exitOK, "project-update", "--dir", b, "--name", "乙"))
+	if err := os.Rename(a, a+"-former"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(b, a); err != nil {
+		t.Skip("無法建立連結")
+	}
+	for _, dir := range []string{a, b} {
+		if id := idIn(t, munin(t, exitOK, "project-show", "--dir", dir)); id != idB {
+			t.Errorf("%s 應屬於 %s，得到 %s", dir, idB, id)
+		}
+	}
+}

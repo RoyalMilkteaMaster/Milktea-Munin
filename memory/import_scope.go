@@ -36,6 +36,12 @@ func SetChatScope(d ImportDecision) error {
 		return &NeedsConfirmation{"是否由你本人將這個對話的適用範圍改為 " + strings.Join(wanted.Scope, "、") + "？移除限制後，其他專案的對話也能查到它的索引。"}
 	}
 
+	for _, e := range indexesOf(s.entries)[id] { // 同一筆索引可能還包含其他對話
+		for _, other := range chatsOf(e.Entry) {
+			s.recall(other)
+		}
+	}
+
 	// 沒有副本而相關的來源都完整時，才確定限制已沒有依據。
 	var copies []chatCopy
 	err = s.find([]string{id}, Read, func(found []chatCopy, _ *chatCopy) error { copies = found; return nil })
@@ -68,6 +74,13 @@ func SetChatScope(d ImportDecision) error {
 		return errRaced
 	}
 	entries := indexesOf(w.entries)[id]
+	chats := []string{id}
+	for _, e := range entries {
+		chats = append(chats, chatsOf(e.Entry)...)
+	}
+	if err := s.confirmIndexes(record, chats...); err != nil {
+		return err
+	}
 	removed := slices.Clone(known.Scope)
 	for _, e := range entries {
 		for _, other := range chatsOf(e.Entry) {
@@ -85,7 +98,7 @@ func SetChatScope(d ImportDecision) error {
 	known.Lifted = scopeTags(slices.DeleteFunc(append(removed, known.Lifted...), func(tag string) bool { return narrower(wanted.Scope, []string{tag}) }))
 	known.Scope, known.Source, known.Done, known.Notice = scopeTags(wanted.Scope), "", false, false
 	save := func() error {
-		return updateImportRecord(d.RuntimeRoot, func(record importRecord) { record[id] = known })
+		return s.update(func(record importRecord) { record[id] = known })
 	}
 	if len(entries) == 0 {
 		return save()

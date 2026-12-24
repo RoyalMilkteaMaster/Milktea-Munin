@@ -2,7 +2,6 @@ package memory
 
 import (
 	"cmp"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -332,7 +331,7 @@ func (a *Access) isEphemeral(c Context) bool {
 // chatFile 是隨拋對話在某等級下的紀錄。只建立空檔、不改寫，並行的對話不會互相覆蓋。
 // shortcut: 紀錄不會自動清除，每個隨拋對話一個空檔，數量造成負擔時再依平台保留期限清理。
 func (a *Access) chatFile(conversation string, level Level) string {
-	return filepath.Join(a.runtimeRoot, "ephemeral-chats", fmt.Sprintf("%x.%s", sha256.Sum256([]byte(conversation)), level))
+	return filepath.Join(a.runtimeRoot, "ephemeral-chats", chatHash(conversation)+"."+level.String())
 }
 
 // recordChat 記下對話實際生效的等級，已包含帳號、專案等限制。
@@ -356,8 +355,21 @@ func (a *Access) recordedLevel(conversation string) (level Level, found bool) {
 	if conversation == "" {
 		return ReadWrite, false
 	}
+	return a.recordedAs(chatHash(conversation))
+}
+
+// chatLevel 是只知道對話識別的摘要時，隨拋紀錄允許的等級。
+func (a *Access) chatLevel(hash string) Level {
+	level, found := a.recordedAs(hash)
+	if !found {
+		return ReadWrite
+	}
+	return min(level, a.settings.Ephemeral)
+}
+
+func (a *Access) recordedAs(hash string) (level Level, found bool) {
 	for level := Isolated; level <= ReadWrite; level++ {
-		if _, err := os.Stat(a.chatFile(conversation, level)); err == nil {
+		if _, err := os.Stat(filepath.Join(a.runtimeRoot, "ephemeral-chats", hash+"."+level.String())); err == nil {
 			return level, true
 		} else if !errors.Is(err, fs.ErrNotExist) {
 			return Isolated, true

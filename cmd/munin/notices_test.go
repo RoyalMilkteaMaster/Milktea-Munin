@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"milktea-munin/keeper"
 	"milktea-munin/memory"
 )
 
@@ -189,6 +190,39 @@ func TestOnlyVisibleNoticesAreRecorded(t *testing.T) {
 		if !maps.Equal(next, c.want) {
 			t.Errorf("%s：記為已告知 %v，預期 %v\n%s", name, next, c.want, shown.String())
 		}
+	}
+}
+
+// 一般通知在同一把鎖內比對、輸出與記錄，記下的是送出的那一份。較早讀到狀態的命令較晚輸出時，不能讓較新的事項視為已告知。
+func TestOlderNoticesDoNotHideNewerOnes(t *testing.T) {
+	home, _ := settingsUser(t)
+	memoryInit(t, exitOK)
+	root := filepath.Join(home, ".munin")
+	access, err := memory.OpenAccess(root, memory.Context{AI: "none", Account: memory.None, Project: memory.None})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := func(decisions int) health {
+		h := health{library: &memory.InitReport{}, keeper: &keeper.Status{Tasks: []keeper.TaskStatus{{Name: "history-index"}}}}
+		h.keeper.Tasks[0].Decisions = decisions
+		return h
+	}
+	tell := func(h health, w io.Writer) string {
+		var out strings.Builder
+		if w == nil {
+			w = &out
+		}
+		if err := tellOnce(root, access, h, w); err != nil && w == &out {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	wantContains(t, tell(state(1), nil), "1 項")
+	tell(state(3), &cutWriter{}) // 較新的一份沒有送出
+	tell(state(1), nil)          // 較早的一份此時才輸出
+	wantContains(t, tell(state(3), nil), "3 項")
+	if again := tell(state(3), nil); again != "" {
+		t.Errorf("不應重複告知：%s", again)
 	}
 }
 
