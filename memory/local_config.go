@@ -88,6 +88,28 @@ func UpdateConfig(runtimeRoot string, update func(config map[string]json.RawMess
 	return editConfig(runtimeRoot, update)
 }
 
+// RestoreConfig 供寫入之後的步驟失敗時還原，restore 只改回仍是自己寫入的值。
+// 期間授權被調整時仍須還原，因此不核對授權。已改接其他記憶庫時與 UpdateConfig 相同，不寫入。
+func RestoreConfig(runtimeRoot string, restore func(config map[string]json.RawMessage) error) error {
+	unlock, err := lockConfig(runtimeRoot)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	mine, err := readConfig(runtimeRoot)
+	if err != nil {
+		return err
+	}
+	config, _, err := loadConfig(runtimeRoot)
+	if err != nil {
+		return err
+	}
+	if sameKeys(mine, config, keyDataRoot, keyMemoryEnabled) {
+		keepConfig(runtimeRoot, config)
+	}
+	return editConfig(runtimeRoot, restore)
+}
+
 // editConfig 與 UpdateConfig 相同，呼叫端須持有 lockConfig 的鎖。
 func editConfig(runtimeRoot string, update func(config map[string]json.RawMessage) error) error {
 	config, raw, err := loadConfig(runtimeRoot)

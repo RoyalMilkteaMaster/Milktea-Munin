@@ -270,6 +270,7 @@ func (l lists) effective(mode string) []Requirement {
 type document struct {
 	path    string
 	raw     []byte // nil 表示檔案不存在
+	written []byte // save 實際寫出的內容
 	root    yaml.Node
 	base    string
 	items   []Requirement
@@ -432,15 +433,64 @@ func (d *document) save() error {
 	if !bytes.Equal(current, d.raw) {
 		return fmt.Errorf("%s 在盤點期間已被修改，未覆寫，請重新執行", d.path)
 	}
-	return writeFile(d.path, out.Bytes())
+	d.written = out.Bytes()
+	return writeFile(d.path, d.written)
 }
 
-// restore 還原 save 改寫的檔案。
+// restore 還原 save 改寫的檔案。檔案已不是 save 寫出的內容時，可能是使用者剛保存的，保留現況。
+// 核對後直接覆寫，仍可能蓋掉這段期間的新內容，因此先把檔案移開再核對，放回時也不覆寫已出現的檔案。
 func (d *document) restore() error {
-	if d.raw == nil {
-		return os.Remove(d.path)
+	changed := fmt.Errorf("檔案已被其他修改或刪除，保留現況，請使用者檢查：%s", shown(d.path))
+	if current, err := os.ReadFile(d.path); errors.Is(err, fs.ErrNotExist) || err == nil && !bytes.Equal(current, d.written) {
+		return changed
+	} else if err != nil {
+		return err
 	}
-	return memory.WriteFileAtomic(d.path, d.raw)
+	temp, err := os.CreateTemp(filepath.Dir(d.path), filepath.Base(d.path)+".*")
+	if err != nil {
+		return err
+	}
+	temp.Close()
+	aside := temp.Name()
+	if err := os.Rename(d.path, aside); err != nil {
+		os.Remove(aside)
+		if errors.Is(err, fs.ErrNotExist) {
+			return changed
+		}
+		return err
+	}
+	current, err := os.ReadFile(aside)
+	if err != nil {
+		return fmt.Errorf("目前的內容在 %s：%w", shown(aside), err)
+	}
+	content, mine := d.raw, bytes.Equal(current, d.written)
+	if !mine {
+		content = current // 移開以前剛好被替換，原樣放回
+	}
+	if content != nil {
+		if err := createNew(d.path, content); errors.Is(err, fs.ErrExist) {
+			mine = false // 其他程式又保存了一份，以它為準
+		} else if err != nil {
+			return errors.Join(err, os.Rename(aside, d.path))
+		}
+	}
+	if err := os.Remove(aside); err != nil {
+		return err
+	}
+	if !mine {
+		return changed
+	}
+	return nil
+}
+
+// createNew 建立檔案，已存在時不覆寫並回傳 fs.ErrExist。
+func createNew(path string, data []byte) error {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, err = file.Write(data)
+	return errors.Join(err, file.Close())
 }
 
 // writeFile 建立所需目錄後，以不中斷原檔的方式寫入。

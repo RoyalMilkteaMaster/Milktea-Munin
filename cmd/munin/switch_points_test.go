@@ -403,7 +403,7 @@ func difference(want, got map[string]string) string {
 
 // wrong 說明切換後的結果為何不成立，成立時為空字串。whole 是全程使用甲庫的結果，next 是換上的設定。
 // 成立的結果只有以下幾種，每一種都逐位元組比較。乙庫與換上的設定在任何一種都不變。
-//   - 與全程使用甲庫相同。
+//   - 與全程使用甲庫相同，切換當時的設定也已是它的最後結果。只收緊授權時另有一種，見 merging。
 //   - 以非 0 停止，甲庫、切換當時的設定與通知紀錄都與執行前相同。
 //   - states 中的一種，見 stages。
 //
@@ -422,6 +422,9 @@ func (r pointResult) wrong(before, whole pointResult, states []pointResult, next
 	}
 	sameA := difference(whole.a, r.a)
 	if r.code == whole.code && r.out == whole.out && sameA == "" && r.told == whole.told {
+		if r.left != whole.config {
+			return "結果與全程使用甲庫相同，但切換當時的甲庫設定不同", false
+		}
 		return "", false
 	}
 	for _, s := range states {
@@ -443,6 +446,10 @@ func (r pointResult) wrong(before, whole pointResult, states []pointResult, next
 	}
 	return "", false
 }
+
+// merging 是改寫與對話無關的設定、並在鎖內依最新的一份合併的命令。收緊落在改寫以前時，
+// 結果與全程使用甲庫相同，切換當時的設定仍是執行前的一份，最後的設定須逐位元組等於一開始就已收緊時的結果。
+var merging = []string{"claude-install", "codex-install", "requirement-backup", "requirement-setup"}
 
 // temporary 是改寫記憶以前先寫好的暫存檔。
 var temporary = regexp.MustCompile(`\.md\.\d+$`)
@@ -519,6 +526,23 @@ func (h *pointHome) stages(t *testing.T, args []string, before, whole pointResul
 //   - add 以 FindProject 重新讀取設定。命令沿用同一份設定時不受影響，所以指定乙庫專案的 memory-write 在這裡同樣要求成立，
 //     直接呼叫 memory.Remember 的程式仍有這個窗口。
 const knownWindows = "已知項目，由 Ticket 04 在 memory/write.go 處理"
+
+// 判準本身：切換當時的甲庫設定不是預期的一份時，完整成功、部分完成與停止都不能接受。
+func TestPointResultComparesConfig(t *testing.T) {
+	const next = "乙庫的設定"
+	before, whole := pointResult{config: "執行前"}, pointResult{config: "執行後", out: "完成"}
+	stage := pointResult{code: exitFailed, out: "部分完成", left: "前一項"}
+	for name, r := range map[string]pointResult{
+		"執行後": {out: whole.out}, "前一項": {code: exitFailed, out: stage.out}, "執行前": {code: exitFailed, out: "停止"},
+	} {
+		for _, left := range []string{"執行前", "前一項", "執行後", "其他內容"} {
+			r.left, r.config = left, next
+			if problem, _ := r.wrong(before, whole, []pointResult{stage}, next); (problem == "") != (left == name || left == before.config && r.code != exitOK) {
+				t.Errorf("預期 %s，實際 %s：%q", name, left, problem)
+			}
+		}
+	}
+}
 
 // 每個命令在讀取設定、開啟記憶庫內的檔案或呼叫 git 的每一個時點都可能遇到改接記憶庫。
 // 逐一在第 k 個時點換成乙庫的設定，再逐一換成只收緊授權的設定，k 由 1 到命令實際經過的次數，結果都要符合 wrong 的說明。
@@ -614,15 +638,14 @@ func TestSwitchAtEveryPoint(t *testing.T) {
 					}
 				}
 				// 只收緊授權時，同樣要沿用取得授權時的一份，或停止且沒有變更。
-				// 與對話無關的設定在鎖內依最新的一份合併，因此另可接受甲庫與輸出不變、設定等於全程收緊時的結果。
 				tight := h.run(t, args, f.tightA, f.tightA, 0)
 				for k, point := range whole.points {
 					r := h.run(t, args, f.configA, f.tightA, k+1)
 					same := r.code == tight.code && r.out == tight.out && r.config == tight.config && r.told == tight.told && difference(tight.a, r.a) == ""
 					problem, stage := r.wrong(before, whole, states, tightA)
-					if problem != "" && !slices.Contains(args, "codex") && r.config == tight.config {
+					if slices.Contains(merging, args[0]) && r.left == before.config && r.config == tight.config && tight.config != tightA {
 						merged := r
-						merged.config = tightA
+						merged.left, merged.config = whole.config, tightA
 						problem, stage = merged.wrong(before, whole, states, tightA)
 					}
 					if !slices.Contains(whole.points[:k], config) {

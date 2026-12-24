@@ -176,13 +176,10 @@ func Backup(o Options) (*Report, error) {
 	return report, nil
 }
 
-// saveLists 記錄記憶庫位置與清單選擇，並改寫有變更的可攜需求，回傳改寫的檔案。任何一步失敗時全部還原。
-// 已有私人資料時先記錄設定，被拒絕時還沒有改寫可攜需求。呼叫端以 HoldConfig 持有設定的鎖，期間才不會夾入其他變更。
+// saveLists 記錄記憶庫位置與清單選擇，並改寫有變更的可攜需求，回傳改寫的檔案。任何一步失敗時還原已寫入的部分。
+// 使用者或其他程式可以不經過鎖改寫這些檔案，因此只還原仍是這次寫入的內容，其他的保留並回報。
+// 已有私人資料時先記錄設定，被拒絕時還沒有改寫可攜需求。呼叫端以 HoldConfig 持有設定的鎖。
 func saveLists(runtimeRoot, dataRoot string, saved, settings Settings, l lists) (written []string, err error) {
-	restore, err := keepSettings(runtimeRoot)
-	if err != nil {
-		return nil, err
-	}
 	documents := []*document{l.common, l.profile}
 	var undo []func() error
 	for _, d := range documents {
@@ -199,19 +196,17 @@ func saveLists(runtimeRoot, dataRoot string, saved, settings Settings, l lists) 
 		}
 		written = nil
 		for _, step := range slices.Backward(undo) {
-			if failed := step(); failed != nil && failed.Error() != err.Error() {
-				err = errors.Join(err, fmt.Errorf("未能還原，請使用者檢查：%w", failed))
+			if failed := step(); failed != nil {
+				err = errors.Join(err, fmt.Errorf("未能還原，%w", failed))
 			}
 		}
 	}()
 	record := func(attach bool) error {
-		if attach {
-			if err := memory.AttachDataRoot(runtimeRoot, dataRoot); err != nil {
-				return err
-			}
+		restore, err := recordSettings(runtimeRoot, dataRoot, saved, settings, attach)
+		if err == nil {
+			undo = append(undo, restore)
 		}
-		undo = append(undo, restore)
-		return saveSettings(runtimeRoot, saved, settings)
+		return err
 	}
 	_, missing := os.Stat(dataRoot)
 	if missing == nil {
@@ -237,28 +232,61 @@ func saveLists(runtimeRoot, dataRoot string, saved, settings Settings, l lists) 
 	return written, nil
 }
 
-// keepSettings 記下目前的記憶庫位置與清單選擇，restore 只放回這兩項，原本沒有的鍵會移除。
-func keepSettings(runtimeRoot string) (restore func() error, err error) {
-	before := map[string]json.RawMessage{"data_root": nil, settingsKey: nil}
-	for key := range before {
-		var raw json.RawMessage
-		if err := memory.ReadConfigKey(runtimeRoot, key, &raw); err != nil {
+// recordSettings 一次寫入清單選擇與記憶庫位置，attach 為 false 時不接入。restore 逐項還原仍是這次寫入的值，原本沒有的鍵會移除。
+func recordSettings(runtimeRoot, dataRoot string, saved, settings Settings, attach bool) (restore func() error, err error) {
+	before, after := map[string]json.RawMessage{}, map[string]json.RawMessage{}
+	if attach {
+		if after["data_root"], err = json.Marshal(dataRoot); err != nil {
 			return nil, err
 		}
-		before[key] = raw
+	}
+	if saved != settings {
+		if after[settingsKey], err = json.Marshal(settings); err != nil {
+			return nil, err
+		}
+	}
+	if err := memory.UpdateConfig(runtimeRoot, func(config map[string]json.RawMessage) error {
+		for key, value := range after {
+			before[key] = config[key]
+			if !sameJSON(config[key], value) {
+				config[key] = value
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	return func() error {
-		return memory.UpdateConfig(runtimeRoot, func(config map[string]json.RawMessage) error {
-			for key, raw := range before {
-				if raw == nil {
+		var kept []string
+		if err := memory.RestoreConfig(runtimeRoot, func(config map[string]json.RawMessage) error {
+			for key, value := range after {
+				switch {
+				case sameJSON(before[key], value): // 這次沒有改寫
+				case !sameJSON(config[key], value):
+					kept = append(kept, key)
+				case before[key] == nil:
 					delete(config, key)
-				} else {
-					config[key] = raw
+				default:
+					config[key] = before[key]
 				}
 			}
 			return nil
-		})
+		}); err != nil {
+			return fmt.Errorf("本機設定的記憶庫位置與清單選擇保留現況，請使用者檢查：%w", err)
+		}
+		if len(kept) > 0 {
+			return fmt.Errorf("本機設定已被其他修改，保留現況，請使用者檢查：%s", strings.Join(slices.Sorted(slices.Values(kept)), "、"))
+		}
+		return nil
 	}, nil
+}
+
+// sameJSON 不計縮排，nil 表示沒有這個鍵。
+func sameJSON(a, b json.RawMessage) bool {
+	var x, y bytes.Buffer
+	json.Compact(&x, a)
+	json.Compact(&y, b)
+	return x.String() == y.String()
 }
 
 func saveSettings(runtimeRoot string, saved, settings Settings) error {
