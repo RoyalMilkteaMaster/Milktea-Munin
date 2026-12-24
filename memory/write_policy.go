@@ -28,6 +28,8 @@ var densityLimits = map[string]int{DensityMinimal: 300, DensityBalanced: 1000, D
 type WritePolicy struct {
 	Strategy, Density           string
 	StrategyLayer, DensityLayer PreferenceLayer
+
+	importOnly bool // 記憶來源設為只用匯入
 }
 
 // WritePolicy 取得目前對話適用的設定。設定值無效時回報錯誤，不改用預設。
@@ -41,6 +43,11 @@ func (a *Access) WritePolicy() (p WritePolicy, err error) {
 	if p.Density, p.DensityLayer, err = a.Preference(keyWriteDensity, DensityMinimal); err != nil {
 		return p, err
 	}
+	sources, err := a.choice(keyMemorySources, SourcesBoth, SourcesDaily, SourcesImport)
+	if err != nil {
+		return p, err
+	}
+	p.importOnly = sources == SourcesImport
 	return p, validPolicy(p.Strategy, p.Density)
 }
 
@@ -88,6 +95,10 @@ func (p WritePolicy) question(r WriteRequest, old *StoredEntry, next Entry) stri
 		return ""
 	case p.Strategy == StrategyManual:
 		return "目前為手動寫入，只保存使用者明確要求的內容"
+	case r.imported != nil:
+		return r.imported.question(old, next)
+	case p.importOnly && r.Basis != Confirmed:
+		return "記憶來源設為只用匯入，日常對話只保存使用者明確要求或確認的內容"
 	case r.Basis == Handoff && !routine:
 		return "交接只能直接保存每日摘要或新的決策摘要，其他內容須由使用者確認"
 	case r.Basis == Inferred && p.Strategy == StrategyMixed:

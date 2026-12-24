@@ -32,11 +32,11 @@ munin settings --set write_density=balanced --layer local # 可重複 --set，�
 
 | 鍵 | 值 | 採用者 |
 |---|---|---|
-| `memory_sources` | `both`、`daily`、`import` | `native-memory-import` 工作 |
+| `memory_sources` | `both`、`daily`、`import` | [匯入](memory-import.md#設定)、`memory-write` 命令、`native-memory-import` 工作 |
 | `write_strategy` | `mixed`、`manual`、`auto` | `memory-write` 命令 |
 | `write_density` | `minimal`、`balanced`、`full` | `memory-write` 命令 |
-| `history_import` | `index`、`off`、`full`† | `history-index` 工作 |
-| `conflict_handling` | `evidence`、`ask`、`newest` | `native-memory-import` 工作 |
+| `history_import` | `index`、`off`、`full`† | [匯入](memory-import.md#設定)、`history-index` 工作 |
+| `conflict_handling` | `evidence`、`ask`、`newest` | [匯入](memory-import.md#設定) |
 | `forget_action` | `forget`、`archive` | `memory-forget` 命令 |
 | `sync_storage`‡ | `git`†、`local` | `git-sync` 工作 |
 | `sync_content`‡ | `standard`†、`memory-only`、`with-history`† | `git-sync` 工作 |

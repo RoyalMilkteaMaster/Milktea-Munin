@@ -186,6 +186,7 @@ type pointFixture struct {
 	idA, idB               string
 	accept                 []string     // 採用甲庫待確認內容的參數
 	active                 memory.Entry // 甲庫的一筆有效內容
+	chat                   importedChat // 甲庫授權的對話，另有一個還沒有建立索引
 }
 
 func newPointFixture(t *testing.T) pointFixture {
@@ -212,6 +213,7 @@ func newPointFixture(t *testing.T) pointFixture {
 	gitIn(t, work, "init", "-q")
 
 	config := filepath.Join(home, ".munin", "config.json")
+	chats, imported := t.TempDir(), 0 // 放在家目錄以外，各次執行讀取同一份，識別與代號才會相同
 	library := func(name, mark string) (id string) {
 		os.Remove(config) // 已接入時不能直接改接，這裡代表使用者另行處理
 		root := filepath.Join(home, name)
@@ -223,6 +225,12 @@ func newPointFixture(t *testing.T) pointFixture {
 		write(t, filepath.Join(root, "environment", "common", "requirements.yaml"), "version: 1\nitems: []\n")
 		write(t, filepath.Join(root, "environment", "profiles", "pc.yaml"), "version: 1\nbase: common\nitems: []\n")
 		write(t, filepath.Join(root, "environment", "profiles", "other.yaml"), "version: 1\nbase: common\nitems: []\n")
+		imported += 2
+		chat := importChat(t, filepath.Join(chats, name), imported, chats, mark+" 對話")
+		claudeChat(t, filepath.Join(chats, name, "對話"), imported+1, chats, said{"user", "2026-01-03", mark + " 新對話"}) // 還沒有匯入
+		if f.chat.id == "" {
+			f.chat = chat
+		}
 		os.Remove(filepath.Join(root, "USER.md")) // 讓 memory-init 有缺項可補
 		return id
 	}
@@ -305,8 +313,16 @@ func pointCommands(f pointFixture) map[string][][]string {
 			{"--ai", "codex", "--project", f.idA}, {"--project", f.idB}, {"--ai", "codex", "--new", "--summary", "新的專案"}, {"--new", "--progress", "新進度"},
 			{"--ai", "codex", "--dir", filepath.Join(f.home, "原處", "記憶庫甲", "work")},
 		},
-		"notices":       {chat},
-		"memory-access": {chat, {"--list"}, {"--limit", "account:codex/synthetic=isolated"}, {"--ephemeral", "read-write", "--confirm"}},
+		"memory-import": {chat, with("--hidden")},
+		"memory-import-apply": {
+			with(append([]string{"--item", f.chat.ref}, asPreference("global", "匯入的偏好", "匯入的正文。")...)...),
+			with("--item", f.chat.ref, "--into", f.active.ID, "--seen", f.active.Version(), "--body", "更正後的正文。", "--correction"),
+			with("--item", f.chat.ref, "--skip"), with("--item", f.chat.id, "--exclude"), with("--item", f.chat.id, "--scope", "domain:synthetic", "--confirm"),
+		},
+		"memory-import-source": {chat, with("--allow", "claude-sessions", "--path", f.chat.more, "--confirm"), with("--remove", f.chat.source)},
+		"memory-history":       {with(f.chat.id)},
+		"notices":              {chat},
+		"memory-access":        {chat, {"--list"}, {"--limit", "account:codex/synthetic=isolated"}, {"--ephemeral", "read-write", "--confirm"}},
 
 		"claude-session-start":  {nil},
 		"claude-install":        {nil, {"--connect", "synthetic"}},
@@ -332,7 +348,7 @@ type pointResult struct {
 	a, b       map[string]string
 	config     string
 	left       string   // 切換當時的甲庫設定，沒有切換時為空字串
-	told       string   // 已告知的通知紀錄
+	told       string   // 已告知的通知與匯入紀錄
 	points     []string // 依序經過的時點
 	notReached bool     // 執行期間沒有切換
 	held       []string // 依序取得設定的鎖與寫入設定、環境清單，見 guarded
@@ -453,7 +469,7 @@ func (h *pointHome) run(t *testing.T, args []string, start, next string, at int)
 		}
 		return string(data)
 	}
-	r.config, r.left, r.told = read(config), read(left), read(filepath.Join(h.home, ".munin", "notices.json"))
+	r.config, r.left, r.told = read(config), read(left), read(filepath.Join(h.home, ".munin", "notices.json"))+read(filepath.Join(h.home, ".munin", "import-record.json"))
 	r.points = strings.Split(strings.TrimSuffix(read(log), "\n"), "\n")
 	if r.points[0] == "" {
 		r.points = nil
@@ -527,7 +543,7 @@ func (r pointResult) wrong(before, whole pointResult, states []pointResult, next
 		return fmt.Sprintf("以 %d 停止，但已改變甲庫的設定", r.code), false
 	}
 	if r.told != before.told {
-		return "停止後仍留下通知紀錄", false
+		return "停止後通知或匯入紀錄已改變", false
 	}
 	return "", false
 }
@@ -551,6 +567,10 @@ var stopReasons = []string{
 //     結束碼仍為 0，Hook 才不會讓對話失去背景，通知下次會再列出。
 //   - settings 一次設定多項時，第 1 到 j 項已套用，其餘沒有，並以 1 結束說明停在哪一項與原因。
 //     甲庫與設定須等於只設定前 j 項的結果，因此由實際執行取得，j 由 1 到總數減 1。都沒有套用時屬於 wrong 的停止。
+//   - memory-import-apply 先保存條目，再另外取得記憶庫的鎖更新這台電腦的匯入紀錄。兩者之間改接時，條目已完整保存，
+//     匯入紀錄不變，輸出說明下次可能再列出這一項。
+//   - keeper-run 先更新這台設備的啟用紀錄，再逐項執行維護工作，每一項各自取得授權。匯入中途改變時整項不寫入，
+//     以 1 結束並記為失敗，下次喚醒重做。
 func (h *pointHome) stages(t *testing.T, args []string, before, whole pointResult) (states []pointResult) {
 	switch args[0] {
 	case "claude-session-start":
@@ -559,6 +579,17 @@ func (h *pointHome) stages(t *testing.T, args []string, before, whole pointResul
 			t.Errorf("啟動訊息沒有通知：\n%s", whole.out)
 		}
 		return []pointResult{{code: exitOK, out: background, a: before.a, left: before.config, told: before.told}}
+	case "memory-import-apply":
+		out := regexp.MustCompile(`(?m)^遠端：.*\n`).ReplaceAllString(whole.out, "${0}注意：內容已處理，但匯入紀錄未能更新，下次可能再列出這一項\n")
+		return []pointResult{{code: whole.code, out: out, a: whole.a, left: whole.config, told: before.told}}
+	case "keeper-run":
+		recorded := maps.Clone(before.a)
+		for name, text := range whole.a {
+			if strings.HasPrefix(name, "keeper-devices/") {
+				recorded[name] = text
+			}
+		}
+		return []pointResult{{code: exitFailed, out: "部分維護工作未完成（history-index：auth），請執行 munin keeper-status 查看\n", a: recorded, left: whole.config, told: before.told}}
 	case "settings":
 		first := slices.Index(args, "--set")
 		if first < 0 {
@@ -664,7 +695,7 @@ func TestSwitchAtEveryPoint(t *testing.T) {
 					}
 				}
 				config := filepath.Join(h.home, ".munin", "config.json")
-				before.config = h.local(f.enabled(args, f.configA))
+				before.config, before.told = h.local(f.enabled(args, f.configA)), h.local(initial[".munin/import-record.json"])
 				tightA := h.local(f.enabled(args, f.tightA))
 				whole, other := h.run(t, args, f.configA, f.configB, 0), h.run(t, args, f.configB, f.configB, 0)
 				if d := difference(before.b, whole.b); d != "" || strings.Contains(whole.out, onlyInB) {
@@ -701,6 +732,11 @@ func TestSwitchAtEveryPoint(t *testing.T) {
 				}
 				// 只收緊授權時，同樣要沿用取得授權時的一份，或停止且沒有變更。
 				tight := h.run(t, args, f.tightA, f.tightA, 0)
+				if args[0] == "keeper-run" { // 收緊落在更新啟用紀錄之後、匯入開始以前時，匯入完全依收緊後的授權執行
+					started := tight
+					started.left = before.config
+					states = append(states, started)
+				}
 				for k, point := range whole.points {
 					r := h.run(t, args, f.configA, f.tightA, k+1)
 					same := r.code == tight.code && r.out == tight.out && r.config == tight.config && r.told == tight.told && difference(tight.a, r.a) == ""

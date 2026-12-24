@@ -14,7 +14,7 @@ import (
 
 // 改寫 config.json 或環境清單的命令。新增命令改寫其中之一時須列入。
 var (
-	configWriters = []string{"claude-install", "codex-install", "memory-access", "memory-init", "memory-policy", "project-update", "requirement-backup", "requirement-setup", "settings"}
+	configWriters = []string{"claude-install", "codex-install", "memory-access", "memory-import-source", "memory-init", "memory-policy", "project-update", "requirement-backup", "requirement-setup", "settings"}
 	listWriters   = []string{"requirement-backup", "settings"}
 )
 

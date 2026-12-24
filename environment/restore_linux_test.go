@@ -81,6 +81,60 @@ func TestRestoreWriteFailureKeepsOtherSave(t *testing.T) {
 	}
 }
 
+// 準備原本的內容時，其他程式已在試連結的名稱保存了檔案。結束時只移除這次確實建立的暫存檔。
+func TestRestoreKeepsFileAtLinkName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "requirements.yaml")
+	replace(t, path, mineText)
+	watch, err := syscall.InotifyInit1(syscall.IN_CLOEXEC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(watch)
+	if _, err := syscall.InotifyAddWatch(watch, filepath.Dir(path), syscall.IN_CREATE); err != nil {
+		t.Fatal(err)
+	}
+	other := make(chan string)
+	go func() { // 暫存檔一出現就保存同名的檔案。原本的內容有 64 MiB，這時還沒有寫完
+		buffer := make([]byte, 4096)
+		n, _ := syscall.Read(watch, buffer)
+		if n < syscall.SizeofInotifyEvent {
+			other <- ""
+			return
+		}
+		name, _, _ := strings.Cut(string(buffer[syscall.SizeofInotifyEvent:n]), "\x00")
+		aside := filepath.Join(filepath.Dir(path), name+".aside")
+		if err := os.WriteFile(aside, []byte(otherText), 0o600); err != nil {
+			t.Error(err)
+		}
+		other <- aside
+	}()
+	err = (&document{path: path, written: []byte(mineText), raw: bytes.Repeat([]byte("x"), 64<<20)}).restore()
+	aside := <-other
+	if !errors.Is(err, fs.ErrExist) {
+		t.Errorf("應回報不能建立連結：%v", err)
+	}
+	if data, err := os.ReadFile(aside); string(data) != otherText {
+		t.Errorf("其他程式保存的檔案為 %.40q：%v", data, err)
+	}
+	if data, err := os.ReadFile(path); string(data) != mineText {
+		t.Errorf("清單為 %.40q：%v", data, err)
+	}
+	if names := listNames(t, filepath.Dir(path)); len(names) != 2 {
+		t.Errorf("應只剩清單與其他程式的檔案：%q", names)
+	}
+	// 放回時目的地已有檔案，兩份都留在原處。
+	from := filepath.Join(filepath.Dir(path), "from")
+	replace(t, from, "放回的內容")
+	if err := placeNew(from, aside); !errors.Is(err, fs.ErrExist) {
+		t.Errorf("目的地已有檔案時不能取代：%v", err)
+	}
+	for file, want := range map[string]string{from: "放回的內容", aside: otherText} {
+		if data, err := os.ReadFile(file); string(data) != want {
+			t.Errorf("%s 為 %.40q：%v", file, data, err)
+		}
+	}
+}
+
 // 移開檔案以後、放回以前的其他變動。清單是具名管道，讀取移開的那一份時會停住，時機因此固定。
 func TestRestoreAfterMovingAside(t *testing.T) {
 	const old = "原本"

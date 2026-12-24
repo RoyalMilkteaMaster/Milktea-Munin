@@ -69,13 +69,13 @@ func limit(target string, level memory.Level) func(*memory.AccessSettings) {
 // entryPoint 說明一個命令如何取得記憶內容。新增的命令沒有列入時測試失敗。
 type entryPoint struct {
 	read, write [][]string // 經過存取情境的呼叫，隔離時全部須被拒絕，唯讀時只有 write 被拒絕
-	local       bool       // 只用到本機狀態與一般偏好，帳號未接入時仍可使用
+	local       bool       // 只用到本機狀態、來源授權與一般偏好，帳號未接入時仍可使用
 	exempt      string     // 不經過存取情境的原因
 	probe       [][]string // 不經過存取情境的命令，隔離時執行也不應出現記憶內容
 }
 
 // entryPoints 對照命令登記表。f 的甲是受限的專案，other 沒有登記，clone 可能是甲。
-func entryPoints(f readFixture, version, other, clone string) map[string]entryPoint {
+func entryPoints(f readFixture, version, other, clone string, chat importedChat) map[string]entryPoint {
 	body := []string{"--basis", "requested", "--kind", "preference", "--scope", "global", "--title", "新偏好", "--body", "內容"}
 	return map[string]entryPoint{
 		"memory-read":    {read: [][]string{nil}},
@@ -91,8 +91,12 @@ func entryPoints(f readFixture, version, other, clone string) map[string]entryPo
 			{"--dir", f.a, "--summary", "新"}, {"--dir", f.a, "--project", f.idB}, {"--dir", other, "--project", f.idA},
 			{"--dir", clone, "--new"}, {"--dir", clone, "--project", f.idB}, {"--dir", clone, "--project", f.idA}, {"--doc", "沒有.md"}, {"--doc", "沒有.md", "--dir", other},
 		}},
-		"notices":       {exempt: "經過存取情境，並列出待確認記憶的筆數，但受限時以結束碼 0 不輸出，留給其他對話告知。沒有輸出另外檢查", probe: [][]string{nil, {"--project", "none"}}},
-		"memory-access": {exempt: "經過存取情境，只顯示等級。--list 與變更是使用者調整授權的入口，見 docs/access-scope.md", probe: [][]string{nil, {"--project", "none"}}},
+		"memory-import":        {read: [][]string{{"--hidden"}}, write: [][]string{nil}},
+		"memory-import-apply":  {write: [][]string{append([]string{"--item", chat.ref}, asPreference("global", "新偏好", "內容")...), {"--item", chat.ref, "--skip"}, {"--item", chat.id, "--exclude"}, {"--item", chat.id, "--scope", "global", "--confirm"}}},
+		"memory-import-source": {read: [][]string{nil}, write: [][]string{{"--allow", "claude-sessions", "--path", chat.more, "--confirm"}, {"--remove", chat.source}}, local: true},
+		"memory-history":       {read: [][]string{{chat.id}, {chat.id, "單檔"}}},
+		"notices":              {exempt: "經過存取情境，並列出待確認記憶的筆數，但受限時以結束碼 0 不輸出，留給其他對話告知。沒有輸出另外檢查", probe: [][]string{nil, {"--project", "none"}}},
+		"memory-access":        {exempt: "經過存取情境，只顯示等級。--list 與變更是使用者調整授權的入口，見 docs/access-scope.md", probe: [][]string{nil, {"--project", "none"}}},
 
 		"claude-session-start":  {exempt: "沒有參數，內容由 memory-read 與 notices 取得", probe: [][]string{nil}},
 		"claude-install":        {exempt: "只安裝平台入口與登記帳號", probe: [][]string{{"--connect", "a b"}}},
@@ -111,6 +115,32 @@ func entryPoints(f readFixture, version, other, clone string) map[string]entryPo
 	}
 }
 
+// importedChat 是已授權來源中的一個對話，索引已建立，內容待分類。
+type importedChat struct {
+	source, id, ref string // 來源、對話與待分類項目的代號
+	more            string // 尚未授權的另一個來源
+}
+
+// importChat 在 root 建立第 n 個對話，授權並匯入一次。
+func importChat(t *testing.T, root string, n int, dir, text string) importedChat {
+	t.Helper()
+	c := importedChat{id: chatItem("claude", conversation(n)), more: filepath.Join(root, "另一個來源")}
+	if err := os.MkdirAll(c.more, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "對話")
+	claudeChat(t, path, n, dir, said{"user", "2026-01-02", text}, said{"assistant", "2026-01-02", "好"})
+	allow(t, "claude-sessions", path)
+	prefer(t, "history_import=full")
+	_, list, _ := strings.Cut(munin(t, exitOK, "memory-import-source"), "已授權的來源：")
+	_, refs, found := strings.Cut(munin(t, exitOK, "memory-import"), c.id+"@")
+	if !found {
+		t.Fatal("沒有列出待分類的對話")
+	}
+	c.source, c.ref = strings.Fields(list)[0], c.id+"@"+strings.Fields(refs)[0]
+	return c
+}
+
 func call(args ...string) (int, string) {
 	var out bytes.Buffer
 	code := run(args, &out, &out)
@@ -122,7 +152,7 @@ func libraryState(t *testing.T, home string) map[string]string {
 	t.Helper()
 	files := snapshot(t, home)
 	maps.DeleteFunc(files, func(name, _ string) bool {
-		return !strings.HasPrefix(name, "agents-memory/") && name != ".munin/config.json"
+		return !strings.HasPrefix(name, "agents-memory/") && name != ".munin/config.json" && name != ".munin/import-record.json"
 	})
 	return files
 }
@@ -139,7 +169,8 @@ func TestEveryCommandGoesThroughAccessContext(t *testing.T) {
 	other := filepath.Join(f.home, "其他")
 	clone := newProject(t, filepath.Join(f.home, "別處", "甲"), "同名")
 	write(t, filepath.Join(other, "README.md"), "x\n")
-	points := entryPoints(f, version, other, clone)
+	chat := importChat(t, t.TempDir(), 1, f.a, "甲選用單檔資料庫")
+	points := entryPoints(f, version, other, clone, chat)
 	for _, name := range slices.Sorted(maps.Keys(commands)) {
 		if _, ok := points[name]; !ok {
 			t.Errorf("命令 %s 沒有說明是否經過存取情境，請列入 entryPoints", name)
@@ -375,7 +406,7 @@ func TestAmbiguousDirectoryShowsNoMoreThanUnregistered(t *testing.T) {
 
 	// 專案不明時才有，而且只有固定文字與筆數的部分。整行相符才移除，其他缺口都留著比較。
 	expected := regexp.MustCompile(`(?m)^(- 缺口：無法辨識目前專案，未載入專案限定的記憶。可執行 munin project-show 確認歸屬|` +
-		`- 缺口：另有 \d+ 筆因專案或適用範圍無法辨識而未提供|另有 \d+ 筆在封存、待確認或歷史索引中相符，需要追溯時加上 --deep)\n`)
+		`- 缺口：另有 \d+ 筆因專案或適用範圍無法辨識而未提供|另有 \d+ 筆在封存、待確認或歷史索引中相符(?:或不能提供)?，需要追溯時加上 --deep)\n`)
 	header := strings.NewReplacer("（本專案：無法辨識）", "（本專案：無）", "專案：未指定或無法辨識\n", "專案：無\n")
 	random := regexp.MustCompile(`m-[0-9a-f]{16}|[0-9a-f]{64}`)
 	seenMarks := regexp.MustCompile(`記號[^.：，、\s]*|p-[0-9a-f]{16}|m-[0-9a-f]{16}`)
@@ -826,7 +857,7 @@ func TestProjectCommandsRespectTheTarget(t *testing.T) {
 	clone := newProject(t, filepath.Join(f.home, "別處", "甲"), "同名")
 	other := newProject(t, filepath.Join(f.home, "丙"), "丙")
 	t.Chdir(f.b)
-	points := entryPoints(f, version, other, clone)
+	points := entryPoints(f, version, other, clone, importedChat{})
 	hidden := append([]string{f.idA}, secretWords...)
 	named := func(args []string) bool { return len(args) > 0 && args[0] == "--dir" || slices.Contains(args, f.idA) }
 	refuse := func(name string, list [][]string) {

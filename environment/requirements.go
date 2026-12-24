@@ -453,7 +453,7 @@ func (d *document) restore() (err error) {
 		return err
 	}
 	original, aside := temp.Name(), temp.Name()+".aside"
-	mine := []string{original, aside} // 結束時移除，只能放這次寫出的內容
+	mine := []string{original} // 結束時移除，只能放確定由這次建立、內容也是這次寫出的檔案
 	defer func() {
 		for _, path := range mine {
 			if failed := os.Remove(path); !errors.Is(failed, fs.ErrNotExist) {
@@ -468,6 +468,7 @@ func (d *document) restore() (err error) {
 	if err != nil {
 		return fmt.Errorf("無法準備原本的內容，檔案保留現況，請使用者檢查：%s：%w", shown(d.path), err)
 	}
+	mine = append(mine, aside)
 	if err := os.Rename(d.path, aside); errors.Is(err, fs.ErrNotExist) { // 只取代上面試連結的檔案
 		return changed
 	} else if err != nil {

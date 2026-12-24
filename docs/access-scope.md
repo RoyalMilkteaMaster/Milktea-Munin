@@ -41,7 +41,7 @@ Munin 只管理經由 Munin 的存取，無法阻止有檔案權限的程式直�
 
 要處理另一個專案時，到它的目錄執行，或從不屬於任何已登記專案的目錄以 `--project` 指定。
 
-`memory-read`、`memory-check`、`memory-search` 與 `project-*` 在省略宣告且確定不屬於任何專案時視為 `none`，其他命令須明確宣告 `none`，否則視為無法辨識。
+`memory-read`、`memory-check`、`memory-search`、`memory-import`、`memory-history` 與 `project-*`，以及 `memory-import-apply` 保存內容時，在省略宣告且確定不屬於任何專案時視為 `none`，其他命令須明確宣告 `none`，否則視為無法辨識。
 
 命令由 `detectPlatforms` 依環境變數偵測所在的平台，目前可偵測 Claude Code（`CLAUDECODE`，帳號依 `CLAUDE_CONFIG_DIR`）與 Codex（`CODEX_THREAD_ID`，帳號依 `CODEX_HOME`）。偵測到時，平台、帳號、環境與對話識別以偵測結果為準，參數不能改寫。以 `--ai` 指明其他平台時，該平台的限制一併套用，偵測到的平台仍列入 `Via`，因此只能收緊、不能放寬。例如未接入的 Claude Code 啟動 Codex 時，後者也不能取得記憶，因為結果會回到啟動者。兩個平台都偵測到時無法分辨誰啟動誰，一律取較嚴的一方。環境變數本身可由有權執行命令的程式改寫，這與直接讀檔相同，Munin 無法阻止。
 

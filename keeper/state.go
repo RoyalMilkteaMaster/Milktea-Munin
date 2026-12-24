@@ -42,8 +42,9 @@ func ResultText(result string) string { return resultText[result] }
 type TaskState struct {
 	LastRun     time.Time `json:"last_run,omitzero"` // 最近一次處理完畢，失敗時不更新
 	Result      string    `json:"result,omitempty"`
-	Error       string    `json:"error,omitempty"`     // 錯誤類別，不含錯誤原文
-	Decisions   int       `json:"decisions,omitempty"` // 待使用者決定的數量
+	Error       string    `json:"error,omitempty"`      // 錯誤類別，不含錯誤原文
+	Decisions   int       `json:"decisions,omitempty"`  // 待使用者決定的數量
+	Unfinished  int       `json:"unfinished,omitempty"` // 沒有完成的安全核對
 	AIRequested time.Time `json:"ai_requested,omitzero"`
 }
 

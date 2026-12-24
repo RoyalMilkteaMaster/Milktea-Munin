@@ -29,6 +29,7 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 		failure = "錯誤訊息"
 		flags   = "參數錯誤"
 	)
+	sources := t.TempDir() // 位置含憑證的來源會被擋下
 	clean := t.TempDir()
 	for i, secret := range []string{"ghp_abcdefghijklmnop", "password=synthetic-value"} {
 		value := strings.TrimPrefix(secret, "password=")
@@ -200,6 +201,43 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 			check(result, exitOK, "Munin 啟動訊息|未提供", "claude-session-start")
 			check(flags, exitUsage, badWants, "claude-session-start", bad)
 
+			note, chats := filepath.Join(sources, fmt.Sprint(len(secret)), "匯入.md"), filepath.Join(sources, fmt.Sprint(len(secret)), "對話")
+			write(t, note, "- 樣本筆記\n- 樣本 "+secret+"\n")
+			claudeChat(t, chats, 1, f.a, said{"user", "2026-01-02", "樣本對話"}, said{"user", "2026-01-02", "樣本 " + secret})
+			allowNote := []string{"memory-import-source", "--allow", "document", "--path", note}
+			check(next, exitNeedsConfirm, "由你本人授權", allowNote...)
+			check(result, exitOK, "已授權", append(allowNote, "--confirm")...)
+			check(where, exitUsage, "任何參數都不能放行", "memory-import-source", "--allow", "document", "--path", filepath.Join(home, "匯入.md"), "--confirm")
+			check(id, exitUsage, "任何參數都不能放行", append(allowNote, "--source-account", secret, "--confirm")...)
+			// 命令不接受含憑證的位置，設定中仍可能有手動加入的。
+			if err := memory.UpdateConfig(filepath.Join(home, ".munin"), func(config map[string]json.RawMessage) (err error) {
+				var all []memory.ImportSource
+				if err = json.Unmarshal(config["import_sources"], &all); err == nil {
+					config["import_sources"], err = json.Marshal(append(all, memory.ImportSource{Format: "document", Path: filepath.Join(home, "匯入.md"), Account: secret}))
+				}
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			check(where, exitOK, hidden, "memory-import-source")
+			check(failure, exitUsage, "輸入不符", "memory-import-source", "--remove", secret)
+			check(flags, exitUsage, "未顯示", "memory-import-source", bad)
+			allow(t, "claude-sessions", chats)
+			check(result, exitOK, "樣本筆記|全部疑似含憑證 1 項|新增或更新 1 個對話|"+hidden, "memory-import")
+			check(result, exitOK, "未提供：2 處|匯入.md\n  第 2 行，|.jsonl\n  第 2 行（2026-01-02，使用者），", "memory-import", "--hidden")
+			check(failure, exitUsage, "輸入不符", "memory-import", "--from", secret)
+			check(flags, exitUsage, "未顯示", "memory-import", bad)
+			_, items := waiting(t)
+			applyNote := []string{"memory-import-apply", "--item", items[0][0]}
+			check(failure, exitUsage, "任何參數都不能放行", append(applyNote, asPreference("global", "樣本", secret)...)...)
+			check(id, exitUsage, "輸入不符", "memory-import-apply", "--item", secret, "--skip")
+			check(result, exitOK, "已保存", append(applyNote, asPreference("global", "匯入樣本", "匯入內容")...)...)
+			check(flags, exitUsage, "未顯示", "memory-import-apply", bad)
+			chat := regexp.MustCompile(`claude-chat:[0-9a-f]{16}`).FindString(readFile(t, filepath.Join(f.library, "history", "2026-01.md")))
+			check(result, exitOK, "樣本對話|1 段疑似含憑證", "memory-history", chat)
+			check(failure, exitUsage, "輸入不符", "memory-history", secret)
+			check(flags, exitUsage, "未顯示", "memory-history", bad)
+
 			// 記憶庫不見時，錯誤訊息帶有完整路徑。
 			if err := os.Rename(f.library, f.library+"-moved"); err != nil {
 				t.Fatal(err)
@@ -209,6 +247,7 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 				append([]string{"memory-write"}, preference("甲", "乙")...),
 				{"memory-write", "--basis", "requested", "--id", cleanID, "--seen", cleanVersion, "--body", "乙"},
 				{"project-show"}, {"project-update"},
+				{"memory-import"}, append(allowNote, "--confirm"), append(applyNote, "--skip"), {"memory-history", chat},
 			} {
 				check(failure, exitFailed, hidden, args...)
 			}

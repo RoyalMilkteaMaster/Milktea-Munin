@@ -69,6 +69,11 @@ func runKeeperRun(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "失敗：", err)
 		return exitFailed
 	}
+	// 各工作以 localRoots 取得位置，須與排程項目指定的相同。
+	if err := os.Setenv("MUNIN_RUNTIME_ROOT", k.RuntimeRoot); err != nil {
+		fmt.Fprintln(stderr, "失敗：", err)
+		return exitFailed
+	}
 	report, err := k.Run(context.Background(), *scheduler)
 	if err != nil {
 		fmt.Fprintf(stderr, "部分維護工作未完成（%v），請執行 munin keeper-status 查看\n", err)
@@ -158,6 +163,9 @@ func printKeeperStatus(w io.Writer, s *keeper.Status) {
 		result := keeper.ResultText(t.Result)
 		if t.Decisions > 0 {
 			result += fmt.Sprintf("（%d 項）", t.Decisions)
+		}
+		if t.Unfinished > 0 {
+			result += fmt.Sprintf("（未完成安全核對 %d 項）", t.Unfinished)
 		}
 		if t.Error != "" {
 			result += "（" + t.Error + "）"

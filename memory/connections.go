@@ -16,7 +16,9 @@ import (
 // 平台安裝程式只更新自己的區段，初始化以此判斷是否已接入。
 const GuidanceMarker = "<!-- munin:begin"
 
-var platforms = []struct{ name, homeVar, folder, guidance string }{
+type platform struct{ name, homeVar, folder, guidance string }
+
+var platforms = []platform{
 	{"Codex", "CODEX_HOME", ".codex", "AGENTS.md"},
 	{"Claude Code", "CLAUDE_CONFIG_DIR", ".claude", "CLAUDE.md"},
 }

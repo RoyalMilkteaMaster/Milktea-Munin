@@ -8,7 +8,7 @@
 |---|---|
 | Runtime Root | 預設為家目錄下的 `.munin/`，可用環境變數 `MUNIN_RUNTIME_ROOT` 指定完整路徑 |
 | Data Root | 記在 `.munin/config.json` 的 `data_root`，必須是完整路徑。首次使用預設為家目錄下的 `agents-memory/`，程式以 `memory.ConnectedDataRoot` 取得 |
-| `config.json` | 各模組共用的 JSON 物件，各用自己的鍵，改寫時保留不認得的鍵。`memory_enabled` 表示已啟用 Memory，`keeper` 見 [Keeper](keeper.md)，`environment` 見[可攜需求格式](environment-format.md)，`connected_accounts` 是已接入的平台設定目錄與帳號識別的對照。只有 `data_root` 時，表示其他功能使用同一位置，Memory 尚未啟用。改寫一律經過 `memory.UpdateConfig`，它會取得跨程序鎖 |
+| `config.json` | 各模組共用的 JSON 物件，各用自己的鍵，改寫時保留不認得的鍵。`memory_enabled` 表示已啟用 Memory，`keeper` 見 [Keeper](keeper.md)，`environment` 見[可攜需求格式](environment-format.md)，`connected_accounts` 是已接入的平台設定目錄與帳號識別的對照，`import_sources` 是使用者授權的匯入來源，見[匯入](memory-import.md)。只有 `data_root` 時，表示其他功能使用同一位置，Memory 尚未啟用。改寫一律經過 `memory.UpdateConfig`，它會取得跨程序鎖 |
 | 可攜工作環境需求 | Data Root 的 `environment/`，格式見[可攜需求格式](environment-format.md) |
 
 初始化只建立 `MEMORY.md`、`USER.md`、`PREFERENCES.md`、`RULES.md` 與排除 `/private/` 的 `.gitignore`。其他分類在有內容時才建立。檔案為 UTF-8，須容許使用者手動編輯及 CRLF 換行。
@@ -34,13 +34,15 @@
 | `id` | 穩定識別，`m-` 加 16 位隨機十六進位字元。改標題、正文或搬移檔案都不變 |
 | `kind` | `profile`、`preference`、`rule`、`decision`、`lesson`、`overview`、`daily`、`history` |
 | `scope` | 適用範圍陣列，須全部符合才適用。`global` 或 `project:`、`domain:`、`environment:`、`ai:` 加識別值。不寫入本機路徑 |
-| `sources` | 來源陣列，格式為 `類型:識別`，例如 `user:日期` |
+| `sources` | 來源陣列，格式為 `類型:識別`，例如 `user:日期`。匯入的來源為 `類型:雜湊@版本`，見[增量紀錄](memory-import.md#增量紀錄) |
 | `status` | `active`、`pending`（待確認）、`archived` |
 | `level`、`reason`、`time`、`exceptions` | 教訓專用。`level` 為 `red`、`orange` 或 `yellow` |
+| `index` | 只用於匯入的 `history` 條目，值為數字 `2`，表示標題不是程式由對話取得的。其他值與沒有這個欄位的都是舊版。見[舊版索引](memory-import.md#舊版索引) |
 | `replaces` | 只用於 `pending`。採用後要更新的條目識別，沒有時表示採用後成為新條目。見 [記憶寫入](memory-write.md) |
 
 - **版本不寫進檔案。** 讀取時對整筆條目（標題、註解與正文，換行統一為 LF，去除結尾空白）計算 SHA-256。寫入前重算並與所見版本比對，手動修改也會被發現。
 - JSON 由 Go `encoding/json` 產生，會跳脫 `>`，內容不會提早結束註解。讀取時忽略不認得的欄位，改寫時保留。
+- 匯入的 `history` 條目可以手動修改標題與加上範圍限制。**手動刪除的範圍限制會在下次匯入時加回並告知**，須以命令確認移除，見[範圍只會變窄](memory-import.md#範圍只會變窄)。
 - 沒有註解的二級標題與其他文字是使用者手寫內容。讀取時可用，沒有穩定識別，任何模組都不得覆寫或刪除。
 - 本機限定由位置決定，放在 `private/` 下。
 
