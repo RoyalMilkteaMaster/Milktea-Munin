@@ -26,7 +26,7 @@ const (
 type merged struct {
 	files  map[string][]byte
 	joined int        // 兩邊都有新增、已並列保留的手寫內容
-	linked [][]string // 另一方的同一項變更涉及的檔案，須一起採用
+	linked [][]string // 同一筆條目涉及的檔案，不論哪一方搬移，須一起採用
 }
 
 // mergeLibrary 以條目為單位合併三份內容，不使用 Git 的文字合併。三者都是「路徑 → 內容」。
@@ -60,6 +60,57 @@ func mergeLibrary(base, ours, theirs map[string][]byte) (*merged, error) {
 		}
 	}
 	return result, result.mergeDocuments(documents, base, ours, theirs)
+}
+
+var halfMoved = held("有條目與未納入的檔案相同，需一併處理")
+
+// splitMoves 找出只送出一部分就會讓同一筆條目出現在兩個檔案，或從全部檔案消失的變更，須與未納入的檔案一起保留原有的版本。
+// next 是將送出的內容，old 是原有的，wanted 是全部納入時的，不含使用者選擇不同步的檔案。原本就重複的識別不處理。
+func splitMoves(next, old, wanted map[string][]byte) (back []string) {
+	if maps.EqualFunc(next, wanted, same) {
+		return nil
+	}
+	where := func(files map[string][]byte) map[string][]string {
+		found := map[string][]string{}
+		for name, data := range files {
+			if !classify(name).markdown() {
+				continue
+			}
+			for _, s := range parseSections(toLF(string(data))).sections {
+				if s.entry != nil && s.entry.ID != "" && !slices.Contains(found[s.entry.ID], name) {
+					found[s.entry.ID] = append(found[s.entry.ID], name)
+				}
+			}
+		}
+		return found
+	}
+	next = maps.Clone(next)
+	before, after := where(old), where(wanted)
+	for again := true; again; { // 每次至少還原一個檔案，因此一定會停
+		again = false
+		split := map[string][]string{}
+		now := where(next)
+		for id, names := range now {
+			if len(names) > 1 {
+				split[id] = names
+			}
+		}
+		for id, names := range before {
+			if len(now[id]) == 0 && len(after[id]) > 0 {
+				split[id] = names
+			}
+		}
+		for id, names := range split {
+			for _, name := range names {
+				if len(before[id]) < 2 && len(after[id]) < 2 && !same(next[name], old[name]) {
+					next[name], again = old[name], true
+					back = append(back, name)
+				}
+			}
+		}
+	}
+	slices.Sort(back)
+	return back
 }
 
 func joinKeys(sides ...map[string][]byte) map[string]bool {
@@ -136,16 +187,14 @@ func (m *merged) mergeDocuments(names []string, base, ours, theirs map[string][]
 			return err
 		}
 		final[key] = blocks
-		if !sameBlock(b.blocks[key], t.blocks[key]) {
-			paths := map[string]bool{}
-			for _, item := range append(blocks, b.blocks[key], o.blocks[key], t.blocks[key]) {
-				if item != nil {
-					paths[item.path] = true
-				}
+		paths := map[string]bool{}
+		for _, item := range append(blocks, b.blocks[key], o.blocks[key], t.blocks[key]) {
+			if item != nil {
+				paths[item.path] = true
 			}
-			if len(paths) > 1 {
-				m.linked = append(m.linked, slices.Sorted(maps.Keys(paths)))
-			}
+		}
+		if len(paths) > 1 { // 任一方搬移過
+			m.linked = append(m.linked, slices.Sorted(maps.Keys(paths)))
 		}
 	}
 	if err := m.settleTopics(final); err != nil {

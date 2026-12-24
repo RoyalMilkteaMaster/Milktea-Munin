@@ -162,8 +162,8 @@ type gitState struct {
 	tree          gitTree
 }
 
-// inProgress 是每個工作樹各自的 HEAD 與進行中的操作，合併另外讀取 MERGE_HEAD，因為可能有多行。
-var inProgress = []string{"HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "BISECT_HEAD", "AUTO_MERGE", "MERGE_AUTOSTASH"}
+// inProgress 是每個工作樹各自的 HEAD 與進行中的操作。合併與暫存的修改另外讀取。
+var inProgress = []string{"HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "BISECT_HEAD", "AUTO_MERGE"}
 
 // states 列出 Git 中每一處現在的內容：全部 ref、每一筆 stash，以及每一個工作樹的 HEAD、索引與進行中的操作。
 // 其他只在操作紀錄中的提交，例如 ORIG_HEAD、FETCH_HEAD 與 reflog，是先前的內容，不列出。
@@ -213,13 +213,22 @@ func (r *repository) statesIn(dir, prefix string) (list []gitState, err error) {
 	for _, one := range inProgress {
 		names = append(names, name{prefix + one, one})
 	}
-	for _, file := range []string{"MERGE_HEAD", "rebase-merge/autostash", "rebase-apply/autostash"} { // 一次合併多個分支，以及 rebase 暫存的修改
+	// stash 形式的提交都由這裡加入：它自己是工作檔，第二、第三個 parent 是索引與未追蹤的檔案。第一個是暫存前的提交，屬於歷史。
+	stash := func(place, object string) {
+		names = append(names, name{place, object}, name{place, object + "^2"}, name{place, object + "^3"})
+	}
+	stash(prefix+"MERGE_AUTOSTASH", "MERGE_AUTOSTASH")
+	for _, file := range []string{"MERGE_HEAD", "rebase-merge/autostash", "rebase-apply/autostash"} {
 		ids, err := readFile(filepath.Join(dir, filepath.FromSlash(file)))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
 		}
 		for _, id := range strings.Fields(string(ids)) {
-			names = append(names, name{prefix + file, id}, name{prefix + file, id + "^2"})
+			if file == "MERGE_HEAD" { // 一次合併多個分支時有多行
+				names = append(names, name{prefix + file, id})
+			} else {
+				stash(prefix+file, id)
+			}
 		}
 	}
 	args := []string{"for-each-ref", "--format=%(refname)"}
@@ -239,8 +248,8 @@ func (r *repository) statesIn(dir, prefix string) (list []gitState, err error) {
 		if err != nil {
 			return nil, err
 		}
-		for _, id := range strings.Fields(all) { // 另有索引與未追蹤的檔案
-			names = append(names, name{"stash " + id, id}, name{"stash " + id, id + "^2"}, name{"stash " + id, id + "^3"})
+		for _, id := range strings.Fields(all) {
+			stash("stash "+id, id)
 		}
 	}
 	var wanted strings.Builder

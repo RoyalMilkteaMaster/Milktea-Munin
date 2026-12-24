@@ -33,7 +33,7 @@ type origin struct {
 
 func (o origin) own() limit {
 	switch {
-	case len(o.owners) > 0, o.place == lost && !o.local:
+	case len(o.owners) > 0, o.place == lost, o.place == guard: // 原本的限制不明，以最嚴的為準
 		return forbidden
 	case o.local:
 		return localOnly

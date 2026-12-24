@@ -135,6 +135,7 @@ type syncRun struct {
 	result     *SyncResult
 	copies     int
 	withheld   map[string]*heldReason // 沒有寫進這台電腦的變更
+	left       map[string]gitFile     // withheld 中其他設備有改動的
 	unsent     bool                   // 本機有遠端沒有的提交
 	local      bool                   // 已設為純本機
 	retried    bool                   // 剛才無法連線，這次沒有再試
@@ -192,7 +193,7 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (*SyncResult, error) {
 			continue
 		}
 		held := heldFile(name, "", s.withheld[name])
-		held.Incoming = true
+		_, held.Incoming = s.left[name] // 只有這台改過的，其他設備沒有版本可以查看
 		s.report(held)
 	}
 	if outside > 0 {
@@ -201,7 +202,7 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (*SyncResult, error) {
 	if s.gone || slices.ContainsFunc(s.result.Held, func(h Held) bool { return h.gone }) {
 		s.note("有內容的來源已不在這台電腦，但先前確認過受到限制，因此仍不同步。這些來源列在本機狀態目錄的 " + limitsFile + "，標有 gone，可用來找出引用它們的條目。下一步：請使用者確認內容可以離開這台電腦後，直接開啟檔案，把來源改為可以同步的依據，再執行 munin memory-sync；不能離開時，移到 private/ 或標上所屬專案的範圍")
 		if s.policy != nil && s.policy.lost {
-			s.note(limitsFile + " 缺少部分來源的紀錄，無法得知它們原本的限制，因此視為受限")
+			s.note(limitsFile + " 缺少部分來源的紀錄，無法得知它們原本的限制，因此視為受限。剩下的紀錄指出的條目本身也不同步，把它的來源改為可以同步的依據後恢復")
 		}
 	}
 	var question *NeedsConfirmation
@@ -746,11 +747,13 @@ func (s *syncRun) plan() (*localPlan, error) {
 	if err != nil {
 		return nil, err
 	}
+	var refused map[string]*heldReason
 	if len(p.waiting) > 0 {
 		a, err := s.arrive(seen, p.tree)
 		if err != nil {
 			return nil, err
 		}
+		refused = a.refused
 		for name := range p.waiting {
 			p.receives = p.receives || a.refused[name] == nil
 		}
@@ -763,6 +766,12 @@ func (s *syncRun) plan() (*localPlan, error) {
 		names[name] = true
 	}
 	eligible, deleted, outside := 0, 0, 0
+	kept, wanted := map[string][]byte{}, map[string][]byte{}
+	for name := range names {
+		if classify(name).markdown() {
+			kept[name], wanted[name] = s.repo.content(p.tree, name), work[name].data
+		}
+	}
 	for _, name := range slices.Sorted(maps.Keys(names)) {
 		if _, waits := p.waiting[name]; waits {
 			continue
@@ -784,6 +793,14 @@ func (s *syncRun) plan() (*localPlan, error) {
 			p.hold(name, "", current.held)
 			continue
 		}
+		if reason := refused[name]; reason != nil && !same(old, current.data) { // 與等待中的檔案一起處理
+			if reason.outside {
+				delete(wanted, name)
+			} else {
+				p.hold(name, "", reason)
+			}
+			continue
+		}
 		if exists && same(old, current.data) {
 			if reason := s.policy.verdict(name, old); reason != nil && !reason.outside {
 				p.hold(name, "已提交的版本", reason)
@@ -792,6 +809,7 @@ func (s *syncRun) plan() (*localPlan, error) {
 		}
 		if reason := s.policy.change(name, current.data, old); reason != nil {
 			if reason.outside {
+				delete(wanted, name)
 				outside++
 			} else {
 				p.hold(name, "", reason)
@@ -802,6 +820,14 @@ func (s *syncRun) plan() (*localPlan, error) {
 			deleted++
 		}
 		p.put[name] = current.data
+	}
+	next := maps.Clone(kept)
+	for name, data := range p.put {
+		next[name] = data
+	}
+	for _, name := range splitMoves(next, kept, wanted) {
+		delete(p.put, name)
+		p.hold(name, "", halfMoved)
 	}
 	if deleted >= 3 && deleted*2 > eligible && !(s.Confirmed && s.Remote == "" && !s.CleanHistory) {
 		return nil, &NeedsConfirmation{fmt.Sprintf("記憶庫少了 %d 個已追蹤的檔案，超過一半，尚未提交或同步。若是誤刪或尚未掛載，請先復原。確定要刪除時，使用者確認後執行 munin memory-sync --confirm", deleted)}
@@ -1050,7 +1076,7 @@ func (s *syncRun) merge(theirs string) error {
 	if err := s.repo.load(trees[:]...); err != nil {
 		return err
 	}
-	next := maps.Clone(trees[2])
+	next := maps.Clone(trees[2]) // 提交的內容，被拒絕的檔案都採用遠端的版本
 	var files [3]map[string][]byte
 	for i, tree := range trees {
 		files[i] = map[string][]byte{}
@@ -1099,8 +1125,10 @@ func (s *syncRun) merge(theirs string) error {
 	commit := theirs
 	if !s.ReceiveOnly {
 		// 合併結果同樣須通過判定。通不過的只留在工作檔，提交中採用遠端的版本。
+		sent, wanted := maps.Clone(files[2]), maps.Clone(files[2])
+		maps.Copy(wanted, m.files)
 		for name, data := range m.files {
-			_, waits := left[name]
+			waits := s.withheld[name] != nil // 不只 left，另一方沒有改動的檔案也可能因為有相同的條目而未套用
 			if !waits && next[name] == trees[1][name] {
 				continue
 			}
@@ -1108,12 +1136,26 @@ func (s *syncRun) merge(theirs string) error {
 			if reason == nil && !waits {
 				continue
 			}
+			if reason != nil && reason.outside {
+				delete(wanted, name)
+			}
 			if delete(next, name); trees[2][name].id != "" {
 				next[name] = trees[2][name]
 			}
 			if !waits && !reason.outside {
 				s.report(heldFile(name, "合併後", reason))
 			}
+		}
+		for name, data := range m.files {
+			if next[name] != trees[2][name] {
+				sent[name] = data
+			}
+		}
+		for _, name := range splitMoves(sent, files[2], wanted) {
+			if delete(next, name); trees[2][name].id != "" {
+				next[name] = trees[2][name]
+			}
+			s.report(heldFile(name, "", halfMoved))
 		}
 		if !maps.Equal(next, trees[2]) {
 			if commit, err = s.repo.commitTree(next, "munin: 合併其他設備的變更", head, theirs); err != nil {
@@ -1272,7 +1314,7 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 				reason = held("與未套用的 " + group[i] + " 有相同的條目，需一併處理")
 			}
 			for _, name := range group {
-				if _, ready := a.files[name]; a.refused[name] == nil && (ready || !same(base[name], theirs[name])) {
+				if _, ready := a.files[name]; a.refused[name] == nil && (ready || !same(base[name], theirs[name]) || !same(base[name], ours[name])) {
 					delete(a.files, name)
 					a.refused[name], again = reason, true
 				}
@@ -1319,6 +1361,7 @@ func (s *syncRun) apply(from, to gitTree) (left map[string]gitFile, err error) {
 				left[name] = from[name]
 			}
 		}
+		s.left = left
 		return left, nil
 	}
 }
@@ -1456,13 +1499,36 @@ func (s *syncRun) publishable(head, theirs string) (string, error) {
 	if err := s.repo.load(tree, remote); err != nil {
 		return "", err
 	}
+	contents := func(tree gitTree) map[string][]byte {
+		files := map[string][]byte{}
+		for name, file := range tree {
+			if classify(name).markdown() && file.regular() {
+				files[name] = s.repo.content(tree, name)
+			}
+		}
+		return files
+	}
+	wanted := contents(tree)
 	for name := range joinTrees(tree, remote) {
-		if tree[name] == remote[name] || s.judge(introducedFile{name, tree[name], []gitFile{remote[name]}}) == nil {
+		if tree[name] == remote[name] {
 			continue
+		}
+		reason := s.judge(introducedFile{name, tree[name], []gitFile{remote[name]}})
+		if reason == nil {
+			continue
+		}
+		if reason.outside {
+			delete(wanted, name)
 		}
 		if delete(tree, name); remote[name].id != "" {
 			tree[name] = remote[name]
 		}
+	}
+	for _, name := range splitMoves(contents(tree), contents(remote), wanted) {
+		if delete(tree, name); remote[name].id != "" {
+			tree[name] = remote[name]
+		}
+		s.report(heldFile(name, "", halfMoved))
 	}
 	clean := theirs
 	if !maps.Equal(tree, remote) {

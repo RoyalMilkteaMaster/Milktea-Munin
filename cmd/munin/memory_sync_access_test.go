@@ -104,7 +104,7 @@ func lock(t *testing.T, d device, name string) {
 	}
 }
 
-// loseLimits 隨機刪除限制紀錄中的幾筆，回傳剩下的紀錄仍看得出引用或提到其他內容的條目。
+// loseLimits 隨機刪除限制紀錄中的幾筆，回傳剩下的紀錄仍看得出受限的識別與檔案：引用或提到其他內容的，以及被引用或提到的。
 func loseLimits(t *testing.T, r *rand.Rand, d device) (proven map[string]bool) {
 	t.Helper()
 	name := filepath.Join(d.home, ".munin", "sync-limits.json")
@@ -124,6 +124,12 @@ func loseLimits(t *testing.T, r *rand.Rand, d device) (proven map[string]bool) {
 		kept = append(kept, one)
 		if id, _ := one["id"].(string); one["place"] == nil && (one["cites"] != nil || one["mentions"] != nil) {
 			proven[id] = true
+		}
+		for _, key := range []string{"cites", "mentions"} {
+			names, _ := one[key].([]any)
+			for _, name := range names {
+				proven[name.(string)] = true
+			}
 		}
 	}
 	data, _ = json.Marshal(kept)
@@ -373,7 +379,7 @@ func TestPropertyRestrictedOriginsNeverSync(t *testing.T) {
 			if i > 0 {
 				proven := loseLimits(t, r, held)
 				for _, e := range left {
-					unproven[e.id] = unproven[e.id] || !proven[e.id]
+					unproven[e.id] = unproven[e.id] || !proven[e.id] && !proven[strings.ToLower(e.name)]
 				}
 			}
 			out := munin(t, exitOK, append(command, self...)...)
@@ -508,6 +514,7 @@ func beside(t *testing.T, d device, where string, then ...string) {
 
 // 其他工作樹中每一處現在的內容都算，不只是分支。
 func TestEveryCurrentVersionCounts(t *testing.T) {
+	stashedVersions(t)
 	for _, where := range []string{"HEAD", "index", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "BISECT_HEAD", "AUTO_MERGE", "MERGE_AUTOSTASH", "rebase-merge/autostash", "rebase-apply/autostash", "refs/bisect/bad", "refs/worktree/x", "refs/rewritten/x"} {
 		t.Run(where, func(t *testing.T) {
 			d := newDevice(t, "agents-memory")
@@ -522,6 +529,93 @@ func TestEveryCurrentVersionCounts(t *testing.T) {
 			wantContains(t, syncNow(t, exitOK, "--project", "none"), "2 個檔案受授權限制")
 			wantMissing(t, d.git(t, "log", "-p", "--all", "--", "decisions"), "SYNTHETIC")
 		})
+	}
+}
+
+// stashedVersions：stash 形式的提交有三處內容：工作檔、索引與未追蹤的檔案。每一種都由實際的 Git 操作建立，受限的版本只在其中一處。
+func stashedVersions(t *testing.T) {
+	const public, blocked = "topics/origin.md", "topics/other.md"
+	author := []string{"-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid"}
+	for form, stop := range map[string][]string{
+		"stash 最近一筆": nil, "stash 較早一筆": nil, "其他工作樹的 stash": nil,
+		"merge":          {"merge", "--autostash", "theirs"},
+		"rebase --merge": {"rebase", "--merge", "--autostash", "theirs"},
+		"rebase --apply": {"rebase", "--apply", "--autostash", "theirs"},
+	} {
+		for _, part := range []string{"工作檔", "索引", "未追蹤的檔案"} {
+			t.Run(form+"/"+part, func(t *testing.T) {
+				d := newDevice(t, "agents-memory")
+				put(t, d, map[string]string{"notes.txt": "one\n", public: sourcedEntry("m-0c00", "SYNTHETIC_ORIGIN", []string{"global"}, []string{"user:2026-01-05"})})
+				syncNow(t, exitOK)
+				folder := filepath.Join(t.TempDir(), "beside")
+				d.git(t, "worktree", "add", "-q", "--detach", folder)
+				if form == "stash 最近一筆" || form == "stash 較早一筆" {
+					folder = d.library
+				}
+				git := func(args ...string) string { return gitIn(t, folder, append(slices.Clone(author), args...)...) }
+				if stop != nil { // 雙方各改同一個無關的檔案，操作必定停在衝突中
+					write(t, filepath.Join(folder, "notes.txt"), "theirs\n")
+					git("add", "-f", "notes.txt")
+					git("commit", "-qm", "theirs")
+					git("branch", "theirs")
+					git("reset", "-q", "--hard", "HEAD~1")
+					write(t, filepath.Join(folder, "notes.txt"), "ours\n")
+					git("add", "-f", "notes.txt")
+					git("commit", "-qm", "ours")
+				}
+				secret, before := filepath.Join(folder, blocked), readFile(t, filepath.Join(folder, public))
+				limited := scopedEntry("m-0c00", "SYNTHETIC_ORIGIN")
+				switch part {
+				case "工作檔": // 索引中仍是公開的版本
+					write(t, secret, before)
+					git("add", "-f", blocked)
+					write(t, secret, limited)
+				case "索引": // 工作檔再改回公開的版本
+					write(t, secret, limited)
+					git("add", "-f", blocked)
+					write(t, secret, before)
+				case "未追蹤的檔案":
+					write(t, secret, limited)
+				}
+				if stop == nil || part == "未追蹤的檔案" { // Git 的 autostash 不收未追蹤的檔案，因此以一般 stash 的提交代替，見下方
+					git("stash", "push", "-q", "-u")
+				}
+				if form == "stash 較早一筆" {
+					write(t, filepath.Join(folder, "later.txt"), "later\n")
+					git("stash", "push", "-q", "-u")
+				}
+				if stop != nil {
+					id := ""
+					if part == "未追蹤的檔案" {
+						id = strings.TrimSpace(git("rev-parse", "stash@{0}"))
+						git("stash", "drop", "-q")
+						write(t, filepath.Join(folder, public), before+"\n改寫\n") // 讓操作有內容可以暫存
+					}
+					cmd := exec.Command("git", append(append([]string{"-C", folder}, author...), stop...)...)
+					if out, err := cmd.CombinedOutput(); err == nil {
+						t.Fatalf("操作沒有停在衝突中：\n%s", out)
+					}
+					dir := strings.TrimSpace(git("rev-parse", "--absolute-git-dir"))
+					file := filepath.Join(dir, map[string]string{"merge": "MERGE_AUTOSTASH", "rebase --merge": "rebase-merge/autostash", "rebase --apply": "rebase-apply/autostash"}[form])
+					if readFile(t, file) == "" {
+						t.Fatal("沒有暫存的修改")
+					}
+					if id != "" {
+						write(t, file, id+"\n")
+					}
+				}
+				if _, err := os.Stat(secret); err == nil {
+					t.Fatal("受限的版本仍在工作檔")
+				}
+				memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+				put(t, d, map[string]string{
+					"decisions/derived.md": sourcedEntry("m-0c01", "SYNTHETIC_DERIVED", []string{"global"}, []string{"memory:m-0c00"}),
+					"decisions/further.md": sourcedEntry("m-0c02", "SYNTHETIC_FURTHER", []string{"global"}, []string{"file:" + blocked}),
+				})
+				wantContains(t, syncNow(t, exitOK, "--project", "none"), "2 個檔案受授權限制")
+				wantMissing(t, d.git(t, "log", "-p", "--branches", "--", "decisions"), "SYNTHETIC")
+			})
+		}
 	}
 }
 
@@ -879,15 +973,14 @@ func TestPartlyLostLimitsStillHold(t *testing.T) {
 	for name, c := range map[string]struct {
 		source, place, text string
 		lose                func(one map[string]any) bool
-		derived             bool // 只剩第二層看得出時為 false
 		mention             string
 	}{
-		"隔離的起點":          {"memory:m-0c00", origin, scopedEntry("m-0c00", "SYNTHETIC_ORIGIN"), func(one map[string]any) bool { return one["path"] == origin }, true, ""},
-		"本機限定的起點":        {"memory:m-0c00", "private/origin.md", sourcedEntry("m-0c00", "SYNTHETIC_ORIGIN", []string{"global"}, []string{"user:2026-01-05"}), func(one map[string]any) bool { return one["path"] == "private/origin.md" }, true, ""},
-		"本機限定的概覽":        {"project:" + isolatedProject, "private/overview.md", strings.Replace(scopedEntry("m-0c00", "SYNTHETIC_ORIGIN"), `"decision"`, `"overview"`, 1), func(one map[string]any) bool { return one["path"] == "private/overview.md" }, true, ""},
-		"本機限定的起點，只在正文提到": {"user:2026-01-05", "private/origin.md", sourcedEntry("m-0c00", "SYNTHETIC_ORIGIN", []string{"global"}, []string{"user:2026-01-05"}), func(one map[string]any) bool { return one["path"] == "private/origin.md" }, true, "依據 m-0c00"},
-		"只剩檔案的紀錄":        {"memory:m-0c00", origin, scopedEntry("m-0c00", "SYNTHETIC_ORIGIN"), func(one map[string]any) bool { return one["path"] == origin || one["id"] == "m-0c01" }, false, ""},
-		"只剩第二層的紀錄":       {"memory:m-0c00", origin, scopedEntry("m-0c00", "SYNTHETIC_ORIGIN"), func(one map[string]any) bool { return one["path"] != "decisions/further.md" }, false, ""},
+		"隔離的起點":          {"memory:m-0c00", origin, scopedEntry("m-0c00", "SYNTHETIC_ORIGIN"), func(one map[string]any) bool { return one["path"] == origin }, ""},
+		"本機限定的起點":        {"memory:m-0c00", "private/origin.md", sourcedEntry("m-0c00", "SYNTHETIC_ORIGIN", []string{"global"}, []string{"user:2026-01-05"}), func(one map[string]any) bool { return one["path"] == "private/origin.md" }, ""},
+		"本機限定的概覽":        {"project:" + isolatedProject, "private/overview.md", strings.Replace(scopedEntry("m-0c00", "SYNTHETIC_ORIGIN"), `"decision"`, `"overview"`, 1), func(one map[string]any) bool { return one["path"] == "private/overview.md" }, ""},
+		"本機限定的起點，只在正文提到": {"user:2026-01-05", "private/origin.md", sourcedEntry("m-0c00", "SYNTHETIC_ORIGIN", []string{"global"}, []string{"user:2026-01-05"}), func(one map[string]any) bool { return one["path"] == "private/origin.md" }, "依據 m-0c00"},
+		"只剩檔案的紀錄":        {"memory:m-0c00", origin, scopedEntry("m-0c00", "SYNTHETIC_ORIGIN"), func(one map[string]any) bool { return one["path"] == origin || one["id"] == "m-0c01" }, ""},
+		"只剩第二層的紀錄":       {"memory:m-0c00", origin, scopedEntry("m-0c00", "SYNTHETIC_ORIGIN"), func(one map[string]any) bool { return one["path"] != "decisions/further.md" }, ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			remote := bareRemote(t)
@@ -900,7 +993,7 @@ func TestPartlyLostLimitsStillHold(t *testing.T) {
 			}
 			put(t, d, map[string]string{
 				c.place:                c.text,
-				"decisions/derived.md": sourcedEntry("m-0c01", "SYNTHETIC_DERIVED"+c.mention, []string{"global"}, []string{c.source}),
+				"decisions/derived.md": sourcedEntry("m-0c01", "SYNTHETIC_DERIVED"+c.mention, []string{"global"}, []string{"user:2026-01-04", c.source}),
 				"decisions/further.md": sourcedEntry("m-0c02", "SYNTHETIC_FURTHER", []string{"global"}, []string{"file:decisions/derived.md"}),
 			})
 			syncNow(t, exitOK, "--project", "none")
@@ -918,18 +1011,68 @@ func TestPartlyLostLimitsStillHold(t *testing.T) {
 				if c.place == origin { // 原本的限制不明，不能說出位置
 					wantMissing(t, out, "further.md", "m-0c0", isolatedProject)
 				}
-				wantMissing(t, published(t, remote), "SYNTHETIC_FURTHER")
-				if c.derived {
-					wantMissing(t, published(t, remote), "SYNTHETIC_DERIVED")
-				}
+				wantMissing(t, published(t, remote), "SYNTHETIC_FURTHER", "SYNTHETIC_DERIVED")
 			}
+			// 改文字、換檔案、多加來源，或只移除無關的來源，都不是處理。
+			remove(t, d, "decisions/derived.md")
+			for _, sources := range [][]string{{"user:2026-01-04", "user:2026-01-06", c.source}, {"user:2026-01-06", c.source}} {
+				put(t, d, map[string]string{"decisions/moved.md": sourcedEntry("m-0c01", "SYNTHETIC_DERIVED 改寫"+c.mention, []string{"global"}, sources)})
+				syncNow(t, exitOK, "--project", "none")
+				wantMissing(t, published(t, remote), "SYNTHETIC_FURTHER", "SYNTHETIC_DERIVED")
+			}
+			remove(t, d, "decisions/moved.md")
 			put(t, d, map[string]string{
-				"decisions/derived.md": sourcedEntry("m-0c01", "SYNTHETIC_DERIVED", []string{"global"}, []string{"user:2026-01-05"}),
+				"decisions/derived.md": sourcedEntry("m-0c01", "SYNTHETIC_DERIVED", []string{"global"}, []string{"user:2026-01-07"}),
 				"decisions/further.md": sourcedEntry("m-0c02", "SYNTHETIC_FURTHER", []string{"global"}, []string{"memory:m-0c01"}),
 			})
 			syncNow(t, exitOK, "--project", "none")
 			wantMissing(t, syncNow(t, exitOK, "--project", "none"), "先前確認過受到限制")
 			wantContains(t, published(t, remote), "SYNTHETIC_DERIVED", "SYNTHETIC_FURTHER")
+		})
+	}
+}
+
+// 紀錄遺失後看起來只剩本機限定，或剩下的紀錄只引用自己時，原因仍然不明：都要擋下，也不能說出檔名。
+func TestLostReasonsStayHidden(t *testing.T) {
+	entry := func(id, body string, sources ...string) string {
+		return sourcedEntry(id, body, []string{"global"}, sources)
+	}
+	for name, c := range map[string]struct {
+		derived, extra string
+		keep           func(one map[string]any) bool
+	}{
+		"只剩本機限定": {entry("m-0c01", "SYNTHETIC_DERIVED", "memory:m-0c00", "file:topics/run.log"), "topics/run.log",
+			func(one map[string]any) bool { return one["path"] == "decisions/further.md" }},
+		"只引用自己": {entry("m-0c01", "SYNTHETIC_DERIVED", "memory:m-0c00", "file:decisions/derived.md"), "topics/base.md",
+			func(one map[string]any) bool { return one["path"] == "decisions/derived.md" }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newDevice(t, "agents-memory")
+			memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+			put(t, d, map[string]string{
+				c.extra:                "# 一般\n",
+				"topics/origin.md":     scopedEntry("m-0c00", "SYNTHETIC_ORIGIN"),
+				"decisions/derived.md": c.derived,
+				"decisions/further.md": entry("m-0c02", "SYNTHETIC_FURTHER", "memory:m-0c01"),
+			})
+			syncNow(t, exitOK, "--project", "none")
+			remove(t, d, "topics/origin.md")
+			file := filepath.Join(d.home, ".munin", "sync-limits.json")
+			var records []map[string]any
+			if err := json.Unmarshal([]byte(readFile(t, file)), &records); err != nil {
+				t.Fatal(err)
+			}
+			for _, one := range records { // 只留下引用，起點 m-0c00 的線索也一併遺失
+				if cites, _ := one["cites"].([]any); one["path"] == "decisions/derived.md" {
+					one["cites"] = slices.DeleteFunc(cites, func(name any) bool { return name == "m-0c00" })
+				}
+			}
+			data, _ := json.Marshal(slices.DeleteFunc(records, func(one map[string]any) bool { return !c.keep(one) }))
+			write(t, file, string(data))
+			for range 2 {
+				wantMissing(t, syncNow(t, exitOK, "--project", "none"), "derived.md", "further.md", "m-0c0")
+				wantMissing(t, d.git(t, "log", "-p", "--all"), "SYNTHETIC_DERIVED", "SYNTHETIC_FURTHER")
+			}
 		})
 	}
 }

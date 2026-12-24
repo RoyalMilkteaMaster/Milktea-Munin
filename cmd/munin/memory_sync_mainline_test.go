@@ -57,7 +57,7 @@ func TestMaskedHistoryIsStillRecognized(t *testing.T) {
 	wantContains(t, syncNow(t, exitOK), "1 項已改為本機限定", "2 個檔案的修改不在目前選擇的同步內容內") // 另一個是設定
 }
 
-// 其他設備在檔案中加入起始標記，不代表標記之後的條目已刪除。這台搬到別處的同一筆維持原狀。
+// 其他設備在檔案中加入起始標記，不代表標記之後的條目已刪除。這台搬到別處的同一筆維持原狀，等標記移除後才送出，否則遠端會有兩筆。
 func TestIncomingMarkDoesNotDeleteEntries(t *testing.T) {
 	entry := entryText("m-0a06", "decision", "搬移", "合成內容", active)
 	_, b, remote := twoDevices(t, func(a device) { put(t, a, map[string]string{"topics/x.md": "# 一般\n\n" + entry}) })
@@ -70,8 +70,19 @@ func TestIncomingMarkDoesNotDeleteEntries(t *testing.T) {
 	put(t, b, map[string]string{"topics/x.md": "# 一般\n", "topics/y.md": entry})
 	out := syncNow(t, exitOK)
 	wantContains(t, out, untouched+"topics/x.md")
-	wantMissing(t, out, "topics/y.md", "待確認")
+	wantContains(t, out, "未納入同步：topics/y.md，與未套用的 topics/x.md 有相同的條目")
+	wantMissing(t, out, untouched+"topics/y.md", "待確認")
 	wantText(t, b.read(t, "topics/x.md"), "# 一般\n")
+	wantText(t, b.read(t, "topics/y.md"), entry)
+	wantOnce(t, remote)
+	write(t, filepath.Join(clone, "topics", "x.md"), "# 一般\n\n"+entry)
+	gitIn(t, clone, "commit", "-qam", "移除標記")
+	gitIn(t, clone, "pull", "-q", "--no-rebase", "origin", "main")
+	gitIn(t, clone, "push", "-q", "origin", "HEAD:main")
+	for range 2 { // 先取得，再送出原本等待的修改
+		syncNow(t, exitOK)
+		wantOnce(t, remote)
+	}
 	wantText(t, b.read(t, "topics/y.md"), entry)
 	wantText(t, gitIn(t, remote, "show", "main:topics/y.md"), entry)
 }

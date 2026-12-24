@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -29,6 +30,7 @@ type limitRecord struct {
 	Local    bool     `json:"local,omitempty"`    // 本機限定
 	Project  string   `json:"project,omitempty"`  // 它是這個專案的本機限定概覽
 	Gone     bool     `json:"gone,omitempty"`     // 已經找不到
+	Seen     []string `json:"seen,omitempty"`     // guard 當時的來源，見 evidence
 }
 
 func readLimits(runtimeRoot string) (list []limitRecord, err error) {
@@ -58,7 +60,61 @@ func keepLimits(runtimeRoot string, before, now []limitRecord) error {
 }
 
 // anywhere 是歷史的位置，lost 是紀錄缺少的來源，不保存。其他位置是 gitState 的 place，或表示工作檔與 private/ 的空字串。
-const anywhere, lost = "past", "lost"
+// guard 保護仍看得到、自己的紀錄卻遺失的內容：其他紀錄指出它受限，原因卻不明，因此使用者改掉它的來源以前都受限。
+const anywhere, lost, guard = "past", "lost", "guard"
+
+// evidence 是一段內容目前來源的雜湊，沒有來源時是文字的。
+func evidence(c piece) (list []string) {
+	for _, source := range c.Sources {
+		list = append(list, digest(plainSource(source)))
+	}
+	if len(list) == 0 {
+		list = []string{digest(cmp.Or(c.text, c.full))}
+	}
+	slices.Sort(list)
+	return slices.Compact(list)
+}
+
+// about 表示 guard 說的是這一段，不論它在哪個檔案或版本。沒有識別的以檔案為準。
+func (r limitRecord) about(c piece) bool {
+	return r.ID == plainSource(c.ID) && (r.ID != "" || r.Path == plainSource(c.path))
+}
+
+// guarded 表示 r 仍保護這一段。當時的來源全部都在，或留下的來源中有找不到對象的，就是尚未處理。只新增來源不算處理。
+func (p *syncPolicy) guarded(r limitRecord, c piece) bool {
+	if !r.about(c) {
+		return false
+	}
+	now := evidence(c)
+	left := slices.DeleteFunc(slices.Clone(r.Seen), func(source string) bool { return !slices.Contains(now, source) })
+	return len(left) == len(r.Seen) || slices.ContainsFunc(left, func(source string) bool { return p.dangling[source] })
+}
+
+// findDangling 找出現在內容的來源中，寫明條目或檔案卻找不到對象的。
+func (p *syncPolicy) findDangling(now []piece, visible map[[2]string]bool) {
+	p.dangling = map[string]bool{}
+	longest := 0
+	for key := range visible {
+		longest = max(longest, len(key[1]))
+	}
+	for _, c := range now {
+		for _, source := range c.Sources {
+			text, found := plainSource(source), false
+			for name := range phrases(source, longest) {
+				if found = visible[[2]string{anywhere, name}]; found {
+					break
+				}
+			}
+			if !found && (strings.Contains(text, "memory:") || strings.Contains(text, "file:")) {
+				p.dangling[digest(text)] = true
+			}
+		}
+	}
+}
+
+func (r limitRecord) origin(owners []string) origin {
+	return origin{place: r.Place, path: r.Path, id: r.ID, sources: r.Cites, mentions: r.Mentions, owners: owners, local: r.Local, project: r.Project}
+}
 
 // trace 以這台看得到的全部內容計算來源的限制：工作目錄與 private/ 的每一個檔案、Git 中每一處現在的內容與全部歷史，
 // 再加上曾經確定、現在已經找不到的來源。歷史中的條目現在仍看得到時，以現在的範圍為準，但當時所在的檔案仍視為含有它。
@@ -120,15 +176,33 @@ func (s *syncRun) trace() error {
 
 	// 受限的版本所在的位置仍有同一筆時，以現在的為準。只剩其他位置的版本不算，因為受限的那一份是被刪除，不是改為可以同步。
 	var gone []origin
+	p.gonePrivate, p.goneProjects, p.guards = nil, map[string]bool{}, nil
+	if slices.ContainsFunc(records, func(r limitRecord) bool { return r.Place == guard }) {
+		p.findDangling(now, visible)
+	}
+	guarded, handled := map[string]bool{}, map[string]bool{}
+	for _, r := range records {
+		if r.Place != guard {
+			continue
+		}
+		work := slices.DeleteFunc(slices.Clone(now), func(c piece) bool { return c.place != "" || !r.about(c) })
+		if len(work) > 0 && !slices.ContainsFunc(work, func(c piece) bool { return p.guarded(r, c) }) {
+			handled[cmp.Or(r.ID, r.Path)] = true
+			continue
+		}
+		p.guards, p.lost, guarded[r.Path], guarded[r.ID] = append(p.guards, r), true, true, true
+		gone = append(gone, r.origin(nil))
+	}
 	for _, r := range records {
 		switch {
+		case r.Place == guard:
 		case !visible[[2]string{r.Place, cmp.Or(r.ID, r.Path)}]:
-			gone = append(gone, origin{place: r.Place, path: r.Path, id: r.ID, sources: r.Cites, mentions: r.Mentions, owners: p.access.limited(Sync, r.Owners), local: r.Local, project: r.Project})
+			r.Mentions = slices.DeleteFunc(slices.Clone(r.Mentions), func(name string) bool { return handled[name] })
+			gone = append(gone, r.origin(p.access.limited(Sync, r.Owners)))
 		case r.ID != "":
 			seen = append(seen, origin{place: r.Place, path: r.Path, sources: []string{r.ID}})
 		}
 	}
-	p.gonePrivate, p.goneProjects = nil, map[string]bool{}
 	for _, one := range gone {
 		if one.local && namedPrivate(one.path) {
 			p.gonePrivate = append(p.gonePrivate, one.names()...)
@@ -142,21 +216,42 @@ func (s *syncRun) trace() error {
 	for _, r := range records {
 		known[r.Path], known[r.ID], known[scopeProject+r.Project] = true, true, true
 	}
-	missing := func(name string, local bool) {
+	missing := func(name string) {
 		known[name], absent[name], p.lost = true, true, true
-		gone = append(gone, origin{place: lost, id: name, local: local})
+		gone = append(gone, origin{place: lost, id: name})
 	}
-	private := map[string]bool{}
+	protect := func(name string) { // 紀錄直接指出的對象現在仍看得到時，它本身也受限
+		var here []piece
+		for _, c := range now {
+			if name == plainSource(c.ID) || name == plainSource(c.path) {
+				here = append(here, c)
+			}
+		}
+		if work := slices.DeleteFunc(slices.Clone(here), func(c piece) bool { return c.place != "" }); len(work) > 0 {
+			here = work
+		}
+		for _, c := range here {
+			r := limitRecord{Place: guard, Path: plainSource(c.path), ID: plainSource(c.ID), Seen: evidence(c)}
+			if !slices.ContainsFunc(p.guards, func(old limitRecord) bool { return reflect.DeepEqual(old, r) }) {
+				p.guards = append(p.guards, r)
+				gone = append(gone, r.origin(nil))
+			}
+		}
+	}
 	for _, r := range records {
 		for _, name := range r.Mentions {
 			id, project := strings.CutPrefix(name, scopeProject)
-			switch private[name] = true; {
+			switch {
+			case guarded[name]:
+				p.gonePrivate = append(p.gonePrivate, name)
+			case handled[name]:
 			case known[name], slices.Contains(p.private, name), project && (p.privateProjects[id] || overviews[id]):
 			case project:
 				p.goneProjects[id], p.lost = true, true
 			default:
 				p.gonePrivate = append(p.gonePrivate, name)
-				missing(name, true)
+				missing(name)
+				protect(name)
 			}
 		}
 	}
@@ -172,18 +267,43 @@ func (s *syncRun) trace() error {
 		}
 	}
 	p.present = traceOrigins(seen)
-	for _, r := range records {
-		for _, name := range r.Cites {
-			if !known[name] && p.present.limits[name] == unlimited {
-				missing(name, private[name] || namedPrivate(name))
+	cite := func(r limitRecord, had map[string]bool) {
+		for _, name := range r.Cites { // 只是仍為本機限定也算缺少，因為原本可能連位置都不能說出
+			if !had[name] && !absent[name] && !handled[name] && p.present.limits[name] != forbidden && !slices.Contains(p.private, name) {
+				missing(name)
+				protect(name)
 			}
+		}
+	}
+	for _, r := range records {
+		cite(r, known)
+	}
+	// 每筆紀錄沿著引用都到得了最初的原因。到不了時只剩互相引用的紀錄，原因已經遺失。
+	rooted := maps.Clone(absent)
+	maps.Copy(rooted, handled)
+	reaches := func(r limitRecord) bool {
+		return r.Place == guard || r.Local || r.Project != "" || len(r.Owners)+len(r.Mentions) > 0 || slices.ContainsFunc(r.Cites, func(name string) bool { return rooted[name] })
+	}
+	for again := true; again; {
+		again = false
+		for _, r := range records {
+			for _, name := range []string{r.Path, r.ID} {
+				if name != "" && !rooted[name] && reaches(r) {
+					rooted[name], again = true, true
+				}
+			}
+		}
+	}
+	for _, r := range records {
+		if !reaches(r) {
+			cite(r, rooted)
 		}
 	}
 	for again := true; again; { // 沒有識別的紀錄只說明檔案含有哪些條目，條目的紀錄遺失時檔案也算
 		again = false
 		for _, r := range records {
 			if r.ID == "" && !absent[r.Path] && slices.ContainsFunc(r.Cites, func(name string) bool { return absent[name] }) {
-				missing(r.Path, namedPrivate(r.Path))
+				missing(r.Path)
 				again = true
 			}
 		}
@@ -239,7 +359,7 @@ func (p *syncPolicy) records(seen, gone []origin) []limitRecord {
 	merged := map[[3]string]*limitRecord{}
 	keep := func(one origin, missing bool) {
 		key := [3]string{one.place, plainSource(one.path), plainSource(one.id)}
-		if one.place == lost || len(one.names()) == 0 || max(one.own(), p.origins.of(one.sources)) == unlimited {
+		if one.place == lost || one.place == guard || len(one.names()) == 0 || max(one.own(), p.origins.of(one.sources)) == unlimited {
 			return
 		}
 		r := merged[key]
@@ -264,7 +384,7 @@ func (p *syncPolicy) records(seen, gone []origin) []limitRecord {
 	for _, one := range gone {
 		keep(one, true)
 	}
-	var list []limitRecord
+	list := slices.Clone(p.guards)
 	for _, r := range merged {
 		slices.Sort(r.Cites)
 		slices.Sort(r.Mentions)
@@ -273,7 +393,7 @@ func (p *syncPolicy) records(seen, gone []origin) []limitRecord {
 		list = append(list, *r)
 	}
 	slices.SortFunc(list, func(a, b limitRecord) int {
-		return cmp.Or(cmp.Compare(a.Place, b.Place), cmp.Compare(a.Path, b.Path), cmp.Compare(a.ID, b.ID))
+		return cmp.Or(cmp.Compare(a.Place, b.Place), cmp.Compare(a.Path, b.Path), cmp.Compare(a.ID, b.ID), slices.Compare(a.Seen, b.Seen))
 	})
 	return list
 }

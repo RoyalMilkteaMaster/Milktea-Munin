@@ -228,6 +228,9 @@ func TestPropertyReceivedFilesPassTheSameVerdict(t *testing.T) {
 				t.Errorf("還沒套用就改掉了其他設備的 %s：\n%q\n%q", m[1], received[m[1]], got)
 			}
 		}
+		wantOnce(t, remote)
+		wantKept(t, remote, received, after)
+		wantUnsent(t, remote, out, received, after, base.files(t), before)
 		for name := range joinNames(before, after) {
 			if before[name] != after[name] && strings.Contains(out, "未納入同步："+name) {
 				t.Errorf("寫入了不能送出的內容 %s：\n%s\n%s", name, after[name], out)
@@ -265,7 +268,10 @@ func TestPropertyReceivedFilesPassTheSameVerdict(t *testing.T) {
 		// 再次同步不會改變結果，也不會把等待中的舊版本送出。
 		head := gitText(remote, "rev-parse", "main")
 		reads.use(t)
-		syncNow(t, exitOK)
+		again := syncNow(t, exitOK)
+		wantOnce(t, remote)
+		wantKept(t, remote, received, after)
+		wantUnsent(t, remote, again, received, after, base.files(t), before)
 		if got := reads.work(t); !maps.Equal(got, after) {
 			t.Errorf("再次同步改變了工作檔：\n前 %v\n後 %v", after, got)
 		}
@@ -273,6 +279,215 @@ func TestPropertyReceivedFilesPassTheSameVerdict(t *testing.T) {
 			t.Errorf("再次同步改變了遠端：\n%s", gitText(remote, "diff", strings.TrimSpace(head), "main"))
 		}
 	})
+}
+
+var entryMark = regexp.MustCompile(`(?m)^<!-- munin .*?"id":"(m-[^"]+)"`)
+
+// wantOnce 確認遠端目前的內容中，同一個識別只出現一次。
+func wantOnce(t *testing.T, remote string) {
+	t.Helper()
+	found := map[string]string{}
+	for _, name := range strings.Fields(gitText(remote, "ls-tree", "-r", "--name-only", "main")) {
+		for _, m := range entryMark.FindAllStringSubmatch(gitText(remote, "show", "main:"+name), -1) {
+			if other, twice := found[m[1]]; twice {
+				t.Errorf("遠端的 %s 同時在 %s 與 %s", m[1], other, name)
+			}
+			found[m[1]] = name
+		}
+	}
+}
+
+// wantKept 確認其他設備已送出、這台也仍保留在共用位置的條目，沒有從遠端消失。
+func wantKept(t *testing.T, remote string, theirs, ours map[string]string) {
+	t.Helper()
+	ids := func(files map[string]string) map[string]bool {
+		found := map[string]bool{}
+		for name, text := range files {
+			if !strings.HasPrefix(name, "private/") {
+				for _, m := range entryMark.FindAllStringSubmatch(text, -1) {
+					found[m[1]] = true
+				}
+			}
+		}
+		return found
+	}
+	now := map[string]string{}
+	for _, name := range strings.Fields(gitText(remote, "ls-tree", "-r", "--name-only", "main")) {
+		now[name] = gitText(remote, "show", "main:"+name)
+	}
+	mine, sent := ids(ours), ids(now)
+	for id := range ids(theirs) {
+		if mine[id] && !sent[id] {
+			t.Errorf("雙方都還有 %s，遠端卻沒有", id)
+		}
+	}
+}
+
+// wantUnsent 核對回報與實際送出的內容：回報未套用或未納入的檔案，在遠端都是其他設備的版本。
+// 合併結果也不在任何一個送出的提交中，每個提交裡都只能是 known 中的版本，也就是雙方在同步以前各自的內容。
+func wantUnsent(t *testing.T, remote, out string, theirs, ours map[string]string, known ...map[string]string) {
+	t.Helper()
+	commits := strings.Fields(gitText(remote, "rev-list", "main"))
+	for name := range joinNames(append(known, theirs, ours)...) {
+		if !strings.Contains(out, "未套用其他設備的變更："+name+"，") && !strings.Contains(out, "未納入同步："+name+"，") {
+			continue
+		}
+		if at := gitText(remote, "show", "main:"+name); at != theirs[name] {
+			t.Errorf("回報沒有送出 %s，遠端卻已改變：\n%s\n%s", name, at, out)
+		}
+		for _, commit := range commits {
+			text := gitText(remote, "show", commit+":"+name)
+			if !slices.ContainsFunc(append(known, theirs), func(side map[string]string) bool { return side[name] == text }) {
+				t.Errorf("回報沒有送出 %s，提交 %s 卻含合併的結果：\n%s\n%s", name, commit[:8], text, out)
+			}
+		}
+	}
+}
+
+// 種子 2876：乙把丙移到 private/、甲題移出 RULES.md、丁移入 RULES.md；甲把丙移到 topics/b.md 並修改丁。
+// topics/b.md 因為含本機限定的丙而不能套用，丁的搬移也必須一起等待，處理後才一次送出。
+func TestMovedEntriesWaitTogether(t *testing.T) {
+	first, second := entryText("m-0001", "rule", "甲題", "原文一", active), entryText("m-0002", "rule", "乙題", "原文二", active)
+	third, fourth := entryText("m-0003", "decision", "丙題", "原文三", active), entryText("m-0004", "decision", "丁題", "原文四", active)
+	base := map[string]string{"RULES.md": "# 共同規則\n\n" + first + "\n" + second, "topics/a.md": third, "topics/b.md": fourth}
+	other := map[string]string{"RULES.md": base["RULES.md"], "topics/b.md": third + "\n" + strings.Replace(fourth, "原文四", "aa01", 1)}
+	mine := map[string]string{"RULES.md": "# 共同規則\n\n" + second + "\n" + fourth, "topics/a.md": first, "private/topics/a.md": third}
+	for _, start := range []string{"memory-sync", "memory-read"} {
+		t.Run(start, func(t *testing.T) {
+			a, b, remote := twoDevices(t, func(a device) { put(t, a, base) })
+			a.use(t)
+			a.place(t, base, other)
+			wantContains(t, syncNow(t, exitOK), "遠端：已同步")
+			theirs := a.work(t)
+			b.use(t)
+			b.place(t, base, mine)
+			before := b.work(t)
+			munin(t, exitOK, start)
+			for range 3 {
+				out := syncNow(t, exitOK)
+				wantContains(t, out, "RULES.md", "topics/a.md", "未套用其他設備的變更：topics/b.md")
+				wantOnce(t, remote)
+				wantUnsent(t, remote, out, theirs, b.work(t), base, before)
+				for name := range mine {
+					if got := b.work(t)[name]; got != before[name] {
+						t.Errorf("這台的 %s 改變了：\n%s", name, got)
+					}
+				}
+				for _, name := range []string{"RULES.md", "topics/b.md"} {
+					if got := gitText(remote, "show", "main:"+name); got != theirs[name] {
+						t.Errorf("遠端的 %s 改變了：\n%s", name, got)
+					}
+				}
+			}
+			remove(t, b, "private/topics/a.md") // 丙改為可以同步，全部一起送出
+			for range 2 {
+				syncNow(t, exitOK)
+			}
+			wantOnce(t, remote)
+			wantContains(t, gitText(remote, "show", "main:RULES.md"), "m-0004", "aa01")
+			wantContains(t, gitText(remote, "show", "main:topics/a.md"), "m-0001")
+			wantMissing(t, gitText(remote, "show", "main:topics/b.md"), "m-0004")
+		})
+	}
+}
+
+// 雙方各自新增同一主題的條目，其中一方的檔案不能套用時，合併成待確認的結果也不得送出。
+func TestSameTopicWaitsTogether(t *testing.T) {
+	third := entryText("m-0003", "decision", "丙題", "原文三", active)
+	base := map[string]string{"RULES.md": "# 共同規則\n", "topics/a.md": third, "topics/b.md": "# 乙\n"}
+	a, b, remote := twoDevices(t, func(a device) { put(t, a, base) })
+	a.use(t)
+	a.place(t, base, map[string]string{"RULES.md": base["RULES.md"], "topics/b.md": "# 乙\n\n" + third + "\n" + entryText("m-0011", "rule", "同題", "甲的說法", active)})
+	syncNow(t, exitOK)
+	theirs := a.work(t)
+	b.use(t)
+	b.place(t, base, map[string]string{"RULES.md": "# 共同規則\n\n" + entryText("m-0012", "rule", "同題", "乙的說法", active), "topics/b.md": base["topics/b.md"], "private/topics/a.md": third})
+	before := b.work(t)
+	for range 3 {
+		out := syncNow(t, exitOK)
+		wantContains(t, out, "未納入同步：RULES.md", "未套用其他設備的變更：topics/b.md")
+		wantUnsent(t, remote, out, theirs, b.work(t), base, before)
+		wantText(t, b.read(t, "RULES.md"), before["RULES.md"])
+	}
+}
+
+// 條目搬移的來源或目的檔案不能納入時，不論在提交、合併或整理歷史時，遠端都不會有兩筆，也不會整筆消失。
+func TestMovedEntriesStaySingle(t *testing.T) {
+	const secret = "\n密碼 password=Synthetic-Pa55word-123\n"
+	moved, stay := entryText("m-0001", "decision", "甲題", "原文一", active), entryText("m-0002", "decision", "乙題", "原文二", active)
+	base := map[string]string{"topics/a.md": moved + "\n" + stay, "topics/b.md": "# 乙\n"}
+	for blocked, mine := range map[string]map[string]string{
+		"來源": {"topics/a.md": stay + secret, "topics/b.md": "# 乙\n\n" + moved},
+		"目的": {"topics/a.md": stay, "topics/b.md": "# 乙\n\n" + moved + secret},
+	} {
+		for name, start := range map[string]func(t *testing.T, a, b device){
+			"提交": func(t *testing.T, a, b device) { b.place(t, base, mine) },
+			"合併": func(t *testing.T, a, b device) {
+				a.use(t)
+				put(t, a, map[string]string{"topics/c.md": "# 丙\n"})
+				syncNow(t, exitOK)
+				b.use(t)
+				b.place(t, base, mine)
+			},
+			"整理歷史": func(t *testing.T, a, b device) {
+				b.place(t, base, mine)
+				b.git(t, "add", "topics")
+				b.git(t, "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-qm", "synthetic")
+			},
+		} {
+			t.Run(blocked+"/"+name, func(t *testing.T) {
+				a, b, remote := twoDevices(t, func(a device) { put(t, a, base) })
+				b.use(t)
+				start(t, a, b)
+				args := []string{}
+				if name == "整理歷史" {
+					args = []string{"--clean-history", "--confirm"}
+				}
+				for range 2 {
+					_, out := runMunin(append([]string{"memory-sync"}, args...)...)
+					wantOnce(t, remote)
+					wantContains(t, gitText(remote, "show", "main:topics/a.md"), "m-0001")
+					wantContains(t, out, "topics/a.md", "topics/b.md", "有條目與未納入的檔案相同")
+					args = nil
+				}
+				put(t, b, map[string]string{"topics/a.md": stay, "topics/b.md": "# 乙\n\n" + moved})
+				syncNow(t, exitOK)
+				wantOnce(t, remote)
+				wantContains(t, gitText(remote, "show", "main:topics/b.md"), "m-0001")
+				wantMissing(t, gitText(remote, "show", "main:topics/a.md"), "m-0001")
+			})
+		}
+	}
+}
+
+// 種子 300207：甲只把丙移到 topics/b.md；乙把丙移到 private/，並把甲題由 RULES.md 移到原本放丙的 topics/a.md。
+// topics/a.md 要等待，甲題移出 RULES.md 的修改也必須等待，否則遠端會少一筆。
+func TestMovedEntriesAreNotLost(t *testing.T) {
+	first, second := entryText("m-0001", "rule", "甲題", "原文一", active), entryText("m-0002", "rule", "乙題", "原文二", active)
+	third, fourth := entryText("m-0003", "decision", "丙題", "原文三", active), entryText("m-0004", "decision", "丁題", "原文四", active)
+	base := map[string]string{"RULES.md": "# 共同規則\n\n" + first + "\n" + second, "topics/a.md": third, "topics/b.md": fourth}
+	a, b, remote := twoDevices(t, func(a device) { put(t, a, base) })
+	a.use(t)
+	a.place(t, base, map[string]string{"RULES.md": base["RULES.md"], "topics/b.md": third + "\n" + fourth})
+	syncNow(t, exitOK)
+	theirs := a.work(t)
+	b.use(t)
+	b.place(t, base, map[string]string{"RULES.md": "# 共同規則\n\n" + second, "topics/a.md": first, "topics/b.md": fourth, "private/topics/a.md": third})
+	before := b.work(t)
+	for range 3 {
+		out := syncNow(t, exitOK)
+		wantContains(t, gitText(remote, "show", "main:RULES.md"), "m-0001")
+		wantContains(t, out, "RULES.md", "topics/a.md", "topics/b.md")
+		wantOnce(t, remote)
+		wantUnsent(t, remote, out, theirs, b.work(t), base, before)
+	}
+	remove(t, b, "private/topics/a.md")
+	for range 2 {
+		syncNow(t, exitOK)
+	}
+	wantOnce(t, remote)
+	wantContains(t, gitText(remote, "show", "main:topics/a.md"), "m-0001")
+	wantMissing(t, gitText(remote, "show", "main:RULES.md"), "m-0001")
 }
 
 func joinNames(sides ...map[string]string) map[string]bool {
