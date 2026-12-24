@@ -367,7 +367,10 @@ func (s AccessSettings) known(name string) string {
 
 // names 表示文字含隔離專案的識別，不論夾了什麼字元或用什麼寫法。識別已知，因此只看 16 位的部分，
 // 前面的 project:、p 與橫線不在或被隔開時也算，與只憑格式辨識的 identity 不同。
-func (s AccessSettings) names(text string) bool {
+func (s AccessSettings) names(text string) bool { return len(s.named(text)) > 0 }
+
+// named 列出文字含有哪些隔離專案的識別。文字原本就可能含其中一個，要知道有沒有多出來時須逐一比較，不能只用 names。
+func (s AccessSettings) named(text string) (found []string) {
 	folded := ""
 	for target, level := range s.Limits {
 		kind, id := splitTag(target)
@@ -375,7 +378,8 @@ func (s AccessSettings) names(text string) bool {
 			continue
 		}
 		if strings.Contains(strings.ToLower(text), id) {
-			return true
+			found = append(found, id)
+			continue
 		}
 		if formalProject.MatchString(id) {
 			rule, ok := projectSpellings.Load(id)
@@ -383,11 +387,11 @@ func (s AccessSettings) names(text string) bool {
 				rule, _ = projectSpellings.LoadOrStore(id, regexp.MustCompile(spell(skip, id[len("p-"):])))
 			}
 			if folded = cmp.Or(folded, foldComment(text)); rule.(*regexp.Regexp).MatchString(folded) {
-				return true
+				found = append(found, id)
 			}
 		}
 	}
-	return false
+	return found
 }
 
 var (

@@ -63,6 +63,7 @@ var onlyThrough = map[string][]string{
 	"indexTopics.title":    {"serve"},                                               // 接上主題之後由 serve 再檢查憑證
 	"AccessSettings.shown": {"importScan.related"},                                  // 列出整筆以前須先以 offered 判定
 	"AccessSettings.names": {"SetChatScope", "indexTopics.title"},                   // 後者核對接上主題之後最後送出去的文字
+	"AccessSettings.named": {"indexTopics.title"},                                   // 比較接上主題前後多出哪些識別
 }
 
 // contentFlow 追蹤一個套件內的記憶庫內容流向哪些輸出。不分先後與分支，因此可能多報，不會因為改變寫法而少報。

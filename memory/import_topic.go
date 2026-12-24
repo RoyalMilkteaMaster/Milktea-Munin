@@ -167,8 +167,11 @@ func (t *indexTopics) title(e Entry, a *Access) string {
 		}
 		// 加上主題的標題沒有經過 ParseDocument，因此以相同的規則判斷。須連同先前的主題與正文一起看，各自正常的文字接起來可能是另一個專案的識別。
 		// 隔離專案的識別已知，因此另以 names 核對：拆開或截短後少了 project: 或橫線時，misread 認不出來。
+		// 正文原本就可能提到某個隔離專案，因此逐一比較接上前後，多出任何一個就略過。
 		next := title + mark + item.Topic
-		if whole := next + "\n" + e.Body; !misread(whole, e.Scope) && !a.settings.names(next) && (!a.settings.names(whole) || a.settings.names(e.Body)) {
+		whole, before := next+"\n"+e.Body, a.settings.named(title+"\n"+e.Body)
+		formed := slices.ContainsFunc(a.settings.named(whole), func(id string) bool { return !slices.Contains(before, id) })
+		if !misread(whole, e.Scope) && !a.settings.names(next) && !formed {
 			title, mark = next, "、"
 		}
 	}

@@ -162,7 +162,8 @@ func TestIsolationOnlyWithholdsMore(t *testing.T) {
 					t.Errorf("%v：隔離之後反而提供 %s", args, cases[mark])
 				}
 			}
-			if slices.ContainsFunc([]string{"識別", "標題", "正文", "範圍", "檔名", "目錄名", "原因", "時間", "例外", "來源"}, func(field string) bool { return strings.Contains(cases[mark], "憑證在"+field+"，") }) { // 其他欄位不顯示，只要求憑證本身沒有輸出
+			if slices.ContainsFunc([]string{"識別", "標題", "正文", "範圍", "檔名", "目錄名", "原因", "時間", "例外", "來源", "狀態"}, func(field string) bool { return strings.Contains(cases[mark], "憑證在"+field+"，") }) {
+				// 種類與等級在這裡都依位置判定，取代與自訂欄不輸出，因此憑證在這四欄時仍提供普通的正文，只要求憑證本身沒有輸出。
 				t.Errorf("%v：提供了含憑證的內容 %s", args, cases[mark])
 			}
 		}
@@ -306,11 +307,11 @@ func TestHandwrittenHistoryIsListedLikeReading(t *testing.T) {
 	t.Logf("%d 次有缺口", gaps)
 }
 
-// 主題由多個對話的第一則訊息接成。拆開或截短的識別接起來仍完整時，不能送出。
+// 主題由多個對話的第一則訊息接成，之後是正文。拆開或截短的識別接起來仍完整時，不能送出，正文原本已有其他隔離專案時也一樣。
 func TestJoinedTopicsNeverFormAnIdentity(t *testing.T) {
 	f := newImport(t)
 	tag := "project:" + f.idB
-	cases := [][]string{}
+	var splits [][]string
 	// 拆點是 project、冒號、p、橫線的每一個邊界，以及識別的中間與頭尾。
 	cuts := []int{3, 7, 8, 9, 10, 14, 18, 25}
 	for set := 1; set < 1<<len(cuts); set++ {
@@ -331,37 +332,63 @@ func TestJoinedTopicsNeverFormAnIdentity(t *testing.T) {
 			}
 			spaced = append(spaced, part)
 		}
-		cases = append(cases, parts, spaced)
+		splits = append(splits, parts, spaced)
 	}
 	// 截短點落在識別前後的每一個位置，剩下的部分由下一個對話接上。
 	for at := -2; at <= len(tag)+2; at++ {
 		kept := min(max(at, 0), len(tag))
 		for _, size := range []int{59, 60, 61} { // 主題保留的長度前後
 			lead := strings.Repeat("字", size-at)
-			cases = append(cases, []string{lead + tag, tag[kept:]}, []string{lead + tag[:kept] + "額外片段", tag[kept:]}, []string{lead + tag[:kept], "、", tag[kept:]})
+			splits = append(splits, []string{lead + tag, tag[kept:]}, []string{lead + tag[:kept] + "額外片段", tag[kept:]}, []string{lead + tag[:kept], "、", tag[kept:]})
+		}
+	}
+	type joined struct {
+		topics []string
+		start  string // 正文的開頭，緊接在最後一個主題之後
+		others int    // 正文原有幾個其他隔離專案的識別
+	}
+	var cases []joined
+	for _, parts := range splits {
+		for others := range 3 {
+			cases = append(cases, joined{slices.Concat([]string{"對照主題"}, parts, []string{"無害主題"}), "", others})
+			if last := parts[len(parts)-1]; !wholeProject(last, f.idB) { // 最後一段改由正文提供。正文自己已有完整的乙時不是主題造成的
+				cases = append(cases, joined{slices.Concat([]string{"對照主題", "無害主題"}, parts[:len(parts)-1]), last, others})
+			}
 		}
 	}
 	sessions := f.path("sessions")
-	n := 0
+	known := map[string]string{} // 相同的主題共用同一個對話，同一筆中重複的除外
 	var texts strings.Builder
-	for i, parts := range cases {
+	for i, c := range cases {
 		var ids []string
-		for _, part := range slices.Concat([]string{"對照主題"}, parts, []string{"無害主題"}) {
-			n++
-			claudeChat(t, sessions, n, f.home, said{"user", "2026-02-01", part})
-			ids = append(ids, chatItem("claude", conversation(n)))
+		seen := map[string]int{}
+		for _, topic := range c.topics {
+			seen[topic]++
+			key := fmt.Sprint(seen[topic], " ", topic)
+			if known[key] == "" {
+				claudeChat(t, sessions, len(known)+1, f.home, said{"user", "2026-02-01", topic})
+				known[key] = chatItem("claude", conversation(len(known)+1))
+			}
+			ids = append(ids, known[key])
 		}
 		sources, _ := json.Marshal(ids)
-		texts.WriteString(strings.Replace(item(0x2000+i, "Claude Code 對話 2026-02-01", "history", `"global"`, "active", `,"index":2`, fmt.Sprintf("- 來源：Claude Code 對話\n- 案例 %04d", i)), `["user:2026-01-05"]`, string(sources), 1))
+		mention := []string{idC, idD[2:]}[:c.others]
+		if i%2 == 1 {
+			mention = []string{idD, idC[2:]}[:c.others]
+		}
+		body := strings.TrimSpace(fmt.Sprintf("%s\n- 來源：Claude Code 對話\n- 案例 %05d\n- 另見 %s", c.start, i, strings.Join(mention, "、")))
+		texts.WriteString(strings.Replace(item(0x2000+i, "Claude Code 對話 2026-02-01", "history", `"global"`, "active", `,"index":2`, body), `["user:2026-01-05"]`, string(sources), 1))
 	}
 	allow(t, "claude-sessions", sessions)
 	munin(t, exitOK, "memory-import")
 	write(t, filepath.Join(f.library, "history", "2026-02.md"), texts.String())
 	s := newSeam(t)
-	formed := 0
+	formed := map[string]int{}
 	for _, isolated := range []bool{false, true} {
-		limit(t, f.idB, isolated)
-		out := munin(t, exitOK, "memory-search", "--deep", "--budget", "9999999", "Claude")
+		for _, id := range []string{f.idB, idC, idD} {
+			limit(t, id, isolated)
+		}
+		out := munin(t, exitOK, "memory-search", "--deep", "--budget", "99999999", "Claude")
 		entries := strings.Split(out, "Claude Code 對話 2026-02-01")
 		if len(entries) != len(cases)+1 {
 			t.Fatalf("%d 組只列出 %d 筆：\n%.3000s", len(cases), len(entries)-1, out)
@@ -371,20 +398,70 @@ func TestJoinedTopicsNeverFormAnIdentity(t *testing.T) {
 			if _, err := fmt.Sscanf(text[strings.Index(text, "- 案例 "):], "- 案例 %d", &i); err != nil {
 				t.Fatal(err, text)
 			}
-			s.runs["主題"]++
+			c := cases[i]
+			group := fmt.Sprintf("接上主題，正文另有 %d 個", c.others)
+			if c.start != "" {
+				group = fmt.Sprintf("接上正文，正文另有 %d 個", c.others)
+			}
+			s.runs[group]++
 			whole := wholeProject(text, f.idB)
 			if !isolated {
 				if whole {
-					formed++
+					formed[group]++
 				}
 				continue
 			}
-			s.check(!whole, "主題", "第 %d 組 %q 說出完整的識別：\n%s", i, cases[i], text)
-			s.check(strings.Contains(text, "對照主題") && strings.Contains(text, "無害主題"), "主題", "第 %d 組 %q 沒有提供無關的主題：\n%s", i, cases[i], text)
+			s.check(!whole, group, "第 %d 組 %q 說出完整的識別：\n%s", i, c, text)
+			s.check(strings.Contains(text, "對照主題") && strings.Contains(text, "無害主題"), group, "第 %d 組 %q 沒有提供無關的主題：\n%s", i, c, text)
 		}
 	}
-	t.Logf("%d 組，沒有隔離時 %d 組接成完整的識別", len(cases), formed)
-	if formed == 0 {
-		t.Error("沒有任何一組接成識別，這個測試沒有檢查到東西")
+	for _, group := range sortedKeys(s.runs) {
+		t.Logf("%s：%d 組，沒有隔離時 %d 組接成完整的識別", group, s.runs[group]/2, formed[group])
+		if formed[group] == 0 {
+			t.Errorf("%s：沒有任何一組接成識別，沒有檢查到東西", group)
+		}
+	}
+}
+
+// 合成的隔離專案丙與丁，只出現在文字中。
+const idC, idD = "p-c3c3a5a5c3c3a5a5", "p-d4d4b6b6d4d4b6b6"
+
+// 兩個隔離專案同時出現時，逐一比較接上主題前後的識別：多出來的才略過，正文原有的不影響無關的主題。
+func TestTopicsAreComparedForEachIsolatedProject(t *testing.T) {
+	f := newImport(t)
+	b, c := f.idB[2:], idC[2:]
+	sessions := f.path("sessions")
+	for n, topic := range []string{"測試主題 " + b[:8], "測試主題 " + c[:8], "測試主題"} {
+		claudeChat(t, sessions, n+1, f.home, said{"user", "2026-02-01", topic})
+	}
+	allow(t, "claude-sessions", sessions)
+	munin(t, exitOK, "memory-import")
+	both := []string{f.idB, idC}
+	for name, c := range map[string]struct {
+		chat     int
+		body     string
+		isolated []string
+		want     bool
+	}{
+		"新形成乙，正文沒有其他識別":    {1, b[8:] + " 其他資訊", both, false},
+		"新形成乙，正文原有丙":       {1, b[8:] + " 其他資訊 " + idC, both, false},
+		"新形成乙，正文原有丙的 16 位": {1, b[8:] + " 其他資訊 " + c, both, false},
+		"新形成乙，正文原有丙與丁":     {1, b[8:] + " 其他資訊 " + idC + "、" + idD, []string{f.idB, idC, idD}, false},
+		"新形成丙，正文原有乙":       {2, c[8:] + " 其他資訊 " + f.idB, both, false},
+		"新形成丙，正文原有乙的 16 位": {2, c[8:] + " 其他資訊 " + b, both, false},
+		"沒有新形成，正文原有丙":      {1, "其他資訊 " + idC, both, true},
+		"沒有新形成，正文原有乙與丙":    {3, "其他資訊 " + f.idB + "、" + idC, both, true},
+		"沒有隔離乙，正文原有隔離的丙":   {1, b[8:] + " 其他資訊 " + idC, []string{idC}, true},
+		"乙原本就在正文中":         {1, b[8:] + " 其他資訊 " + f.idB, both, true},
+	} {
+		sources, _ := json.Marshal([]string{chatItem("claude", conversation(c.chat))})
+		write(t, filepath.Join(f.library, "history", "2026-02.md"), strings.Replace(item(0x481, "Claude Code 對話 2026-02-01", "history", `"global"`, "active", `,"index":2`, c.body), `["user:2026-01-05"]`, string(sources), 1))
+		for _, id := range []string{f.idB, idC, idD} {
+			limit(t, id, slices.Contains(c.isolated, id))
+		}
+		out := munin(t, exitOK, "memory-search", "--project", f.idA, "--deep", "--budget", "9999", "Claude")
+		if shown := strings.Contains(out, "測試主題"); shown != c.want || !strings.Contains(out, "其他資訊") {
+			t.Errorf("%s：提供主題 %v，預期 %v：\n%s", name, shown, c.want, out)
+		}
 	}
 }
