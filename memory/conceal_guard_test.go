@@ -26,7 +26,7 @@ var notEntries = map[string]string{
 }
 
 // uncovered 列出會碰到檔案、第一行卻不是 defer conceal(…, &err) 的公開函式，err 是它回傳的錯誤。
-// 直接使用檔案功能，或透過套件內其他函式使用都算，使用不限於呼叫，因此先放進變數或當成參數也算。
+// 直接使用檔案功能，或透過套件內其他函式使用都算，使用不限於呼叫，因此先放進變數或當成參數也算，包含套件層級的變數。
 func uncovered(t *testing.T, std types.Importer, files *token.FileSet, trees []*ast.File, except map[string]string) (missing []string, covered int) {
 	t.Helper()
 	info := &types.Info{Uses: map[*ast.Ident]types.Object{}, Defs: map[*ast.Ident]types.Object{}}
@@ -45,6 +45,9 @@ func uncovered(t *testing.T, std types.Importer, files *token.FileSet, trees []*
 			name, ok := n.(*ast.Ident)
 			if !ok {
 				return true
+			}
+			if v, ok := info.Uses[name].(*types.Var); ok && v.Pkg() != nil && v.Parent() == v.Pkg().Scope() {
+				functions[in].uses = append(functions[in].uses, v)
 			}
 			used, ok := info.Uses[name].(*types.Func)
 			if !ok || used.Pkg() == nil {
@@ -66,6 +69,20 @@ func uncovered(t *testing.T, std types.Importer, files *token.FileSet, trees []*
 	}
 	for _, tree := range trees {
 		for _, decl := range tree.Decls {
+			if group, ok := decl.(*ast.GenDecl); ok { // 套件層級的變數，例如 var read = os.ReadFile
+				for _, spec := range group.Specs {
+					if spec, ok := spec.(*ast.ValueSpec); ok {
+						for _, name := range spec.Names {
+							self := info.Defs[name]
+							functions[self] = &function{name: name.Name}
+							for _, value := range spec.Values {
+								inspect(self, value)
+							}
+						}
+					}
+				}
+				continue
+			}
 			decl, ok := decl.(*ast.FuncDecl)
 			if !ok || decl.Body == nil {
 				continue
@@ -98,6 +115,9 @@ func uncovered(t *testing.T, std types.Importer, files *token.FileSet, trees []*
 	}
 	for self := range touches {
 		f := functions[self]
+		if f.decl == nil {
+			continue
+		}
 		results := self.Type().(*types.Signature).Results()
 		if !f.decl.Name.IsExported() || results.Len() == 0 || results.At(results.Len()-1).Type() != types.Universe.Lookup("error").Type() {
 			continue
@@ -180,6 +200,9 @@ var _, _, _ = os.Args, other.Args, errors.New
 		"匯入別名":      {`func F(p string) error { return other.Remove(p) }`, "F"},
 		"經過方法":      {`func F(p string) error { return store{}.load(p) }`, "F"},
 		"先放進變數":     {`func F(p string) error { read := helper; return read(p) }`, "F"},
+		"套件層級的變數":   {`var read = os.ReadFile; func F(p string) error { _, err := read(p); return err }`, "F"},
+		"變數中的匿名函式":  {`var read = func(p string) error { return helper(p) }; func F(p string) error { return read(p) }`, "F"},
+		"變數放在結構內":   {`var table = map[string]func(string) error{"x": helper}; func F(p string) error { return table["x"](p) }`, "F"},
 		"在匿名函式內":    {`func F(p string) error { return func() error { return helper(p) }() }`, "F"},
 		"公開的方法":     {`func (store) F(p string) error { return helper(p) }`, "store.F"},
 		"不是第一行":     {`func F(p string) (err error) { if err = helper(p); err != nil { return }; defer conceal(p, &err); return }`, "F"},

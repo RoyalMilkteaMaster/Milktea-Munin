@@ -407,6 +407,8 @@ func (e *concealed) Unwrap() error { return e.error }
 
 // conceal 是錯誤離開本模組之前的出口，會碰到記憶庫檔案的公開函式都以 defer 呼叫。
 // fileError 的位置與完整路徑（包含作業系統回傳的）都還沒有決定能不能說出來，在這裡統一改為 place 的結果。
+// 不是路徑的文字分不出來源：單獨的專案識別會照常顯示，因為使用者這次可能輸入了它。
+// 因此訊息不可引用檔案的內容，例如自訂欄名、欄位的值與標題，須由產生訊息的地方負責。
 func conceal(runtimeRoot string, err *error) {
 	if *err == nil {
 		return
@@ -455,7 +457,7 @@ func (s AccessSettings) conceal(dataRoot, text string, paths []string) string {
 			text = text[:from] + "記憶庫內的檔案" + text[from+end:]
 		}
 	}
-	// 其餘含隔離專案識別的文字若是路徑也不顯示。單獨的識別只可能來自這次的參數，照常顯示。
+	// 其餘含隔離專案識別的文字若是路徑也不顯示。單獨的識別當成這次的參數，照常顯示，見 conceal。
 	for target, level := range s.Limits {
 		if kind, id := splitTag(target); level == Isolated && kind == "project" {
 			const part = `[^\s：、；，。（）]*`

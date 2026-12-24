@@ -172,6 +172,7 @@ func TestScopeThatDoesNotTakeEffectIsDamage(t *testing.T) {
 	for _, scope := range []string{
 		`"scope":["account:x"],"scope":["global"],`, `"scope":["account:x"],"Scope":["global"],`, `"\u0073cope":["account:x"],"scope":[],`,
 		`"scop":["account:x"],`, `"scop":[" account:x"],`, `"scop":["\u0061ccount\u003ax"],`, `"scop":"account:x",`,
+		`"scop":["acc\u0000ount:x"],`, `"scop":["account\u001b:x"],`, `"scop":["proj\bect:p-0123456789abcdef"],`, `"scop":["project:p-0123\f4567\r89ab\tcd\nef"],`, // 夾了控制字元
 		`"scop":["account:x"],"scop":[],`, `"scop":["project:p-0123456789abcdef"],"scop":[],`, `"scop":[],"scop":["account:x"],"scop":[],"scope":[],`, // 每一次出現都要看
 		`"scop":["project:p-0123456789abcdef"],"scope":["global"],`, `"sources":["project:p-0123456789abcdef"],`, // 沒有生效的專案識別
 	} {
@@ -180,7 +181,8 @@ func TestScopeThatDoesNotTakeEffectIsDamage(t *testing.T) {
 		}
 	}
 	for _, scope := range []string{`"scope":["global"],"note":"account:x",`, `"scope":["account:x"],"link":"\/scope",`, `"note":"說明",`,
-		`"scope":["global"],"sources":["project:p-0123456789abcdef/a.md"],`, `"scope":["project:p-0123456789abcdef"],"note":"project:p-0123456789abcdef",`} {
+		`"scope":["global"],"sources":["project:p-0123456789abcdef/a.md"],`, `"scope":["project:p-0123456789abcdef"],"note":"project:p-0123456789abcdef",`,
+		`"scope":["project:p-0123456789abcdef"],"note":"project:p-0123.4567.89ab.cdef",`} {
 		if broken(scope) {
 			t.Errorf("誤認為損壞：%s", scope)
 		}
@@ -242,8 +244,11 @@ func TestRewritingKeepsOneCopyOfEachField(t *testing.T) {
 			t.Errorf("%s 改寫成 %s", fields, text)
 		}
 	}
-	for _, twice := range []string{`,"Status":"active"`, `,"sources":[]`, `,"note":1,"note":2`, `,"":1,"":2`} {
-		if _, err := save(`"id":"m-0000000000000077","kind":"rule","scope":["global"]` + rest + twice); err == nil || !strings.Contains(err.Error(), "只保留要使用的一個") {
+	if _, err := save(`"id":"p-0123456789abcdef","kind":"rule","scope":["global"]` + rest + `,"note":1,"note":2`); err == nil || !strings.HasPrefix(err.Error(), "這筆條目的註解有重複的自訂欄位") {
+		t.Errorf("識別不是正式的寫法時不應顯示：%v", err)
+	}
+	for twice, want := range map[string]string{`,"Status":"active"`: "有不只一個 status 欄位", `,"sources":[]`: "有不只一個 sources 欄位", `,"note":1,"note":2`: "有重複的自訂欄位", `,"":1,"":2`: "有重複的自訂欄位"} {
+		if _, err := save(`"id":"m-0000000000000077","kind":"rule","scope":["global"]` + rest + twice); err == nil || !strings.Contains(err.Error(), "條目 m-0000000000000077 的註解"+want) || !strings.Contains(err.Error(), "只保留要使用的一個") {
 			t.Errorf("重複的欄位 %s：%v", twice, err)
 		}
 	}

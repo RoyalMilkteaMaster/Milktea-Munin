@@ -30,6 +30,7 @@ type titlePage struct {
 	left    int      // 從起點續讀會列出的筆數，可能含已載入的規則或概覽
 	size    int      // 清單的總筆數
 	shown   []string // 續讀時這一頁的標題
+	counted int      // 只計入筆數、不在清單內的情境內容
 }
 
 // standing 是始終適用的內容，紅燈一律供應，因此不在其中。
@@ -145,8 +146,9 @@ func (r *ReadResult) listTitles(found []Found, q ReadRequest, budget int) {
 	for unsure := 1; t.version != q.Continue && unsure <= titlesShown; unsure++ {
 		t = indexTitles(found, unsure)
 	}
+	counted := len(firstUnsure(found, len(found))) - len(firstUnsure(t.list, len(t.list)))
 	found = t.list
-	r.titles = titlePage{version: t.version, from: q.Offset, size: len(found)}
+	r.titles = titlePage{version: t.version, from: q.Offset, size: len(found), counted: counted}
 	if q.Continue != t.version || q.Offset >= len(found) {
 		return
 	}
@@ -192,6 +194,8 @@ func (p titlePage) String() string {
 		p.from-len(p.shown)+1, p.from, p.size, strings.Join(p.shown, "\n"))
 	if p.left > 0 {
 		text += fmt.Sprintf("\n\n其餘 %d 筆的標題：%s", p.left, p.more())
+	} else if p.counted > 0 {
+		text += "\n\n" + plural(p.counted, "背景不在清單內，需要時以 munin memory-search 查找")
 	}
 	return text
 }

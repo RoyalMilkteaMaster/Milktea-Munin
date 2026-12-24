@@ -183,3 +183,59 @@ func TestNoFailureNamesIsolatedProjects(t *testing.T) {
 		}
 	}
 }
+
+// 錯誤訊息的文字也不能引用檔案的內容：甲有權讀寫的條目，欄名、識別或欄位的值可能寫著乙的識別。
+func TestFailuresNeverQuoteWhatTheFileSays(t *testing.T) {
+	const own = "m-0000000000000100"
+	zero := strings.Repeat("0", 64)
+	refused := 0
+	for name, change := range map[string]func(entry, id string) string{
+		"重複的欄名": func(e, id string) string { return strings.Replace(e, "} -->", `,"`+id+`":1,"`+id+`":2} -->`, 1) },
+		"含空白的重複欄名": func(e, id string) string {
+			return strings.Replace(e, "} -->", `,"private/代號 `+id+` 副本.md":1,"private/代號 `+id+` 副本.md":2} -->`, 1)
+		},
+		"含已知欄位的重複": func(e, id string) string {
+			return strings.Replace(e, "} -->", `,"`+id+`":1,"`+id+`":2,"Status":"active"} -->`, 1)
+		},
+		"種類": func(e, id string) string { return strings.Replace(e, `"kind":"decision"`, `"kind":"`+id+`"`, 1) },
+		"狀態": func(e, id string) string { return strings.Replace(e, `"status":"active"`, `"status":"`+id+`"`, 1) },
+		"等級": func(e, id string) string { return strings.Replace(e, "} -->", `,"level":"`+id+`"} -->`, 1) },
+		"要更新的識別": func(e, id string) string {
+			return strings.Replace(e, `"status":"active"`, `"status":"pending","replaces":"`+id+`"`, 1)
+		},
+		"自訂欄位的值":    func(e, id string) string { return strings.Replace(e, "} -->", `,"note":"project:`+id+`"} -->`, 1) },
+		"正文提到專案的識別": func(e, id string) string { return e + "見 project:" + id + "\n" },
+		"另有相同識別的條目": func(e, id string) string { return e + "\n" + strings.Replace(e, "}", `,"`+id+`":1}`, 1) },
+	} {
+		f := newReadFixture(t)
+		memoryAccess(t, exitOK, "--limit", "project:"+f.idB+"=isolated")
+		f.add(t, "decisions/quoted.md", change(item(0x100, "甲的決策", "decision", `"project:`+f.idA+`"`, "active", "", "舊值")+"\n", f.idB))
+		data, _ := os.ReadFile(filepath.Join(f.library, "decisions", "quoted.md"))
+		seen := zero
+		if entries := memory.ParseDocument(data).Entries(); len(entries) > 0 {
+			seen = entries[0].Version()
+		}
+		for _, args := range [][]string{
+			{"memory-write", "--project", f.idA, "--basis", "requested", "--id", own, "--seen", seen, "--body", "新值"},
+			{"memory-write", "--project", f.idA, "--basis", "requested", "--id", own, "--seen", seen, "--title", "新標題", "--confirm"},
+			{"memory-pending", "--project", f.idA, "--id", own, "--seen", seen, "--accept"},
+			{"memory-pending", "--project", f.idA, "--id", own, "--seen", zero, "--discard"},
+			{"project-update", "--progress", "新進度"}, {"project-show"},
+		} {
+			var out bytes.Buffer
+			code := run(args, &out, &out)
+			if code != exitOK {
+				refused++
+			}
+			if strings.Contains(strings.ToLower(out.String()), f.idB) {
+				t.Errorf("%s：munin %v（%d）說出乙的識別：\n%s", name, args, code, out.String())
+			}
+			if code != exitOK && strings.HasPrefix(name, "重複的") && args[0] == "memory-write" {
+				wantContains(t, out.String(), "條目 "+own, "有重複的自訂欄位", "每個欄位只保留要使用的一個")
+			}
+		}
+	}
+	if refused < 20 {
+		t.Errorf("只有 %d 個命令失敗，沒有測到錯誤訊息", refused)
+	}
+}

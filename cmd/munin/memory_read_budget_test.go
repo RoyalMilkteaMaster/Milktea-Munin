@@ -135,7 +135,7 @@ func TestLongTitlesOfUnknownScopeYieldToBodies(t *testing.T) {
 	out := munin(t, exitOK, "memory-read", "--project", fixedProject)
 	wantContains(t, out, "其餘 2 筆的標題")
 	all := followTitles(t, out, "--project", fixedProject)
-	wantContains(t, all, "（第 4–5 筆，共 5 筆）")
+	wantContains(t, all, "（第 4–5 筆，共 5 筆）", "另有 998 筆背景不在清單內，需要時以 munin memory-search 查找")
 	if n := strings.Count(all, "情境"); n != 2 {
 		t.Errorf("說明續讀 2 筆，實際 %d 筆：\n%s", n, all)
 	}
@@ -170,7 +170,7 @@ func TestBackgroundPriorityHoldsForEveryPair(t *testing.T) {
 	pick := func(from ...int) int { return from[r.IntN(len(from))] }
 	inside := `"project:` + fixedProject + `"`
 	pending := regexp.MustCompile(`另有 (\d+) 筆未載入，(?:需要時|其中含共同規則，高風險操作前先)以 (?:munin memory-search (?:查找|補讀)：(.*)\n(?:其餘 (\d+) 筆的標題：)?|munin memory-search --continue)`)
-	seen := map[string]int{}
+	seen, pairs := map[string]int{}, map[string]int{}
 	for c := range cases {
 		// 標題的開頭就是類別。R 紅燈、G 規則、甲 概覽、S 常駐、C 情境
 		var reds, rules, standing, unsure, profile []string
@@ -322,6 +322,23 @@ func TestBackgroundPriorityHoldsForEveryPair(t *testing.T) {
 			seen["其他正文讓位"]++
 		}
 
+		// 逐對統計：前者完整、後者讓位的組數。每一對都要出現過，上面的核對才有意義。
+		layers := []struct {
+			name           string
+			present, whole bool
+		}{
+			{"紅燈", len(reds) > 0, true}, {"規則", len(rules) > 0, len(missing) == 0}, {"概覽", true, served("甲")},
+			{"常駐標題", len(unloaded) > 0, len(listed) >= len(unloaded)}, {"情境標題", len(promised) > len(unloaded), len(listed) == len(promised)},
+			{"其他正文", len(standing) > 0, len(slices.DeleteFunc(slices.Clone(standing), served)) == 0},
+		}
+		for i, upper := range layers {
+			for _, lower := range layers[i+1:] {
+				if pairs[upper.name+"＞"+lower.name] += 0; upper.present && upper.whole && lower.present && !lower.whole {
+					pairs[upper.name+"＞"+lower.name]++
+				}
+			}
+		}
+
 		// 續讀的筆數與集合就是初載說的。
 		if continued {
 			seen["續讀"]++
@@ -342,7 +359,15 @@ func TestBackgroundPriorityHoldsForEveryPair(t *testing.T) {
 			}
 		}
 	}
-	t.Log(seen)
+	t.Log(seen, pairs)
+	for name, n := range pairs {
+		if n < 5 {
+			t.Errorf("%s 只有 %d 組", name, n)
+		}
+	}
+	if len(pairs) != 15 {
+		t.Errorf("統計了 %d 對，應為 15 對", len(pairs))
+	}
 	for _, name := range []string{"規則讓位", "概覽讓位", "標題讓位", "其他正文讓位", "續讀"} {
 		if seen[name] < cases/20 {
 			t.Errorf("%s 只有 %d 組，生成的範圍不夠", name, seen[name])

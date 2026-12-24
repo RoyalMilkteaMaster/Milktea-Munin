@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf16"
 
 	"milktea-munin/memory"
 )
@@ -349,6 +351,118 @@ func TestTextNamingAProjectIsNeverServedElsewhere(t *testing.T) {
 	}
 }
 
+// insertions 是可以夾在識別中的字元：每一個 Unicode 一般類別各取 n 個，另含未指定的碼位、未配對的代理碼位與常見的控制字元。
+// 英數字會改變識別，因此除外，包含視為英數字的全形字元。
+func insertions(r *rand.Rand, n int) map[string][]rune {
+	all := map[string][]rune{"常見": []rune("\x00\b\t\n\x1b\x7f\u0081\\\"'/:-–#.漢\u0130\u212a\u200b\u3164\ufffd")}
+	alike := func(c rune) bool {
+		if c >= '！' && c <= '～' {
+			c -= '！' - '!'
+		}
+		return c < 0x80 && (unicode.IsLetter(c) || unicode.IsDigit(c))
+	}
+	for name, table := range unicode.Categories {
+		if len(name) != 2 || name == "LC" {
+			continue
+		}
+		var in []rune
+		for _, span := range table.R16 {
+			for c := rune(span.Lo); c <= rune(span.Hi); c += rune(span.Stride) {
+				in = append(in, c)
+			}
+		}
+		for _, span := range table.R32 {
+			for range n { // 範圍可能很大，只取樣
+				in = append(in, rune(span.Lo)+rune(r.IntN(int((span.Hi-span.Lo)/span.Stride+1)))*rune(span.Stride))
+			}
+		}
+		in = slices.DeleteFunc(in, alike)
+		for range n {
+			all[name] = append(all[name], in[r.IntN(len(in))])
+		}
+	}
+	return all
+}
+
+// 識別的任何一個位置夾入任何字元，直接寫出或以 JSON 跳脫，都仍認得出來。
+func TestAnyCharacterInsideAnIdentityIsIgnored(t *testing.T) {
+	f := newReadFixture(t)
+	memoryAccess(t, exitOK, "--limit", "project:"+f.idB+"=isolated")
+	r := rand.New(rand.NewPCG(4, 3))
+	kinds := insertions(r, 4)
+	for _, name := range []string{"Cc", "Cf", "Cn", "Co", "Cs", "Lu", "Mn", "Nd", "Pd", "Po", "So", "Zs"} {
+		if len(kinds[name]) == 0 {
+			t.Fatalf("沒有取到 %s", name)
+		}
+	}
+	entry := func(id, scope string) string {
+		return "\"id\":\"" + id + "\",\"knd\":\"lesson\",\"scop\":[\"" + scope + "\"],\"scop\":[],\"status\":\"active\",\"level\":\"red\"} -->\n乙案機密正文。\n"
+	}
+	forms := map[string]func(rune) string{
+		"直接寫出": func(c rune) string { return string(c) },
+		"跳脫": func(c rune) string {
+			if c > 0xffff {
+				high, low := utf16.EncodeRune(c)
+				return fmt.Sprintf(`\u%04x\u%04x`, high, low)
+			}
+			return fmt.Sprintf(`\u%04x`, c)
+		},
+		"重複跳脫": func(c rune) string { return fmt.Sprintf(`\\u%04x`, c&0xffff) },
+	}
+	n := 0
+	for _, kind := range slices.Sorted(maps.Keys(kinds)) {
+		for _, c := range kinds[kind] {
+			for form, write := range forms {
+				if kind == "Cs" && form == "直接寫出" || c > 0xffff && form == "重複跳脫" { // 前者不是有效的文字，後者會變成別的字元
+					continue
+				}
+				project, id := "project:"+f.idB, "m-0123456789abcdef"
+				put := func(s string, at int) string { return s[:at] + write(c) + s[at:] }
+				for at := 1; at < len(project); at++ {
+					for place, text := range map[string]string{
+						"條目":  "## 乙案機密標題\n<!-- munin {" + entry(id, put(project, at)),
+						"壞標題": "# 乙案機密標題\n<!-- mnuin {" + entry("x", put(project, at)),
+						"文字":  "乙案機密 " + put(project, at) + "\n",
+					} {
+						n++
+						if !memory.ParseDocument([]byte(text)).Broken() {
+							t.Errorf("%s U+%04X %s，在第 %d 個字元之前（%s）沒有認出", kind, c, form, at, place)
+						}
+						if at%8 == 1 && place != "文字" {
+							name := fmt.Sprintf("lessons/red/%d.md", n)
+							if err := os.WriteFile(filepath.Join(f.library, filepath.FromSlash(name)), []byte(text), 0o600); err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+				}
+				for at := 1; at < len(id); at++ {
+					n++
+					if !memory.ParseDocument([]byte("# 標題\n<!-- mnuin {" + entry(put(id, at), "account:x"))).Broken() {
+						t.Errorf("%s U+%04X %s，條目識別第 %d 個字元之前沒有認出", kind, c, form, at)
+					}
+				}
+			}
+		}
+	}
+	t.Logf("%d 個類別，共 %d 種", len(kinds), n)
+	for _, args := range [][]string{{"memory-read"}, {"memory-check", "--budget", "9999999", "乙案"}, {"memory-search", "--budget", "9999999", "--deep", "乙案機密"}} {
+		wantLacks(t, munin(t, exitOK, args...), "乙案機密", f.idB)
+	}
+}
+
+// 條目的識別必須從 m 開始，名稱以 m 結尾而接上日期的一般 JSON 不算。
+func TestOrdinaryNamesAreNotEntryIdentities(t *testing.T) {
+	for _, text := range []string{
+		`{"id":"item-20260105-20260106","status":"ok","tags":["domain:web"]}`, `{"id":"system-0123456789abcdef","kind":"job","status":"ok"}`,
+		"狀態見 item-2026-01-05、2026-01-06，scope: a，status: b", "project: 甲，2026-01-05 至 2026-01-06", "執行 munin project-show 後使用 --project p-0123456789abcdef",
+	} {
+		if memory.ParseDocument([]byte("## 說明\n" + text + "\n")).Broken() {
+			t.Errorf("誤認 %q", text)
+		}
+	}
+}
+
 // 與正式識別高度相似的字串：含有完整的識別就停供，也不能寫入；不完整或不是範圍的寫法照常提供。
 func TestTextResemblingAProjectIdentity(t *testing.T) {
 	for text, served := range map[string]bool{
@@ -362,11 +476,15 @@ func TestTextResemblingAProjectIdentity(t *testing.T) {
 		if strings.Contains(out, "部署前先備份") != served || strings.Contains(out, text) != served || strings.Contains(out, "內容含專案的正式識別") == served {
 			t.Errorf("%s：預期提供 %v：\n%s", text, served, out)
 		}
+		if !served { // 沒有註解可以移動，直接說明怎麼記錄識別
+			wantContains(t, out, "只要記錄專案識別時，省略 project:，只寫 p- 開頭的部分", "project:p-x")
+			wantLacks(t, out, "將註解移到")
+		}
 		args := append(preference("設定範例", text), "--project", f.idA)
 		if served {
 			remember(t, exitOK, args...)
 		} else {
-			wantContains(t, remember(t, exitUsage, args...), "適用範圍以外的專案識別")
+			wantContains(t, remember(t, exitUsage, args...), "適用範圍以外的專案識別", "請省略 project:，只寫 p- 開頭的部分")
 		}
 	}
 }

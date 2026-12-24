@@ -30,17 +30,28 @@ const (
 // 沒有解析成有效條目的文字，不能只憑位置當成全域的手寫內容，界線見 docs/memory-format.md。比對前一律先經過 foldComment。
 // 專案的正式識別是隨機產生的，出現就足以判斷，不需要任何結構。帳號、環境、AI 與領域沒有這種識別，
 // 一般 JSON 也有 scope、id 或以 project: 開頭的文字，因此須有條目的正式識別，或多個條目欄位一起出現。
-var (
-	gap = `[^\pL\pN]*`
+const (
+	// \n 這類跳脫可能是控制字元，也可能是反斜線接著原本的字母，因此 foldComment 不解開，比對時兩種都試。
+	control = `\\[bfnrt]`
+	gap     = `(?:[^\pL\pN]|` + control + `)*`
+	start   = `(?:^|[^\pL\pN]|` + control + `)`
+	// 尋找正式識別時，只有英數字與必要的冒號、橫線有意義，其他字元不論種類都略過，等於先刪除再比對。
+	skip  = `(?:[^a-z0-9]|` + control + `)*`
+	hex16 = `([0-9a-f](?:` + skip + `[0-9a-f]){15})`
+	dash  = `[\p{Pd}−]`
+)
 
-	identity      = regexp.MustCompile(`project` + gap + `:` + gap + `p[\p{Pd}−]+([0-9a-f]{16})`)
-	markedComment = regexp.MustCompile(`<[^\pL\pN<]*[!\-–—][^\pL\pN<]*munin` + gap + `(?:\{|["'“”„‟‘’](?:id|kind|scope|sources|status)["'“”„‟‘’]` + gap + `:)`)
+var (
+	identity      = regexp.MustCompile(strings.Join(strings.Split("project", ""), skip) + skip + `:` + skip + `p` + skip + dash + skip + hex16)
+	ownID         = regexp.MustCompile(`(?:^|[^a-z0-9]|` + control + `)m` + skip + dash + skip + hex16)
+	formalID      = regexp.MustCompile(`^m-[0-9a-f]{16}$`)
+	markedComment = regexp.MustCompile(`<(?:[^\pL\pN<]|` + control + `)*[!\-–—](?:[^\pL\pN<]|` + control + `)*munin` + gap + `(?:\{|["'“”„‟‘’](?:id|kind|scope|sources|status)["'“”„‟‘’]` + gap + `:)`)
 	bareComment   = regexp.MustCompile(`munin` + gap + `\{`)
-	ownID         = regexp.MustCompile(`[:\[,{]` + gap + `m[\p{Pd}−]+[0-9a-f]{16}`)
-	ownKind       = regexp.MustCompile(`(?:^|[^\pL\pN])kind` + gap + `:` + gap + `(?:profile|preference|rule|decision|lesson|overview|daily|history)(?:$|[^\pL\pN])`)
-	entryField    = regexp.MustCompile(`(?:^|[^\pL\pN])(id|kind|scope|sources|status)` + gap + `:`)
+	ownKind       = regexp.MustCompile(start + `kind` + gap + `:` + gap + `(?:profile|preference|rule|decision|lesson|overview|daily|history)(?:$|[^\pL\pN])`)
+	entryField    = regexp.MustCompile(start + `(id|kind|scope|sources|status)` + gap + `:`)
 	anyScope      = regexp.MustCompile(`[\["'“”„‟‘’]` + gap + `(?:project|account|environment|ai|domain)` + gap + `:`)
-	jsonEscape    = regexp.MustCompile(`\\\\|(?:\\u[0-9a-f]{4})+|\\[/"bfnrt]`)
+	jsonEscape    = regexp.MustCompile(`\\\\|(?:\\u[0-9a-f]{4})+|\\[/"]`)
+	notHex        = regexp.MustCompile(`[^0-9a-f]`)
 )
 
 // hasEntryComment 表示經過 foldComment 的文字含條目註解。寫壞的註解通常只壞一兩處，其餘部分仍足以辨識。
@@ -55,29 +66,38 @@ func hasEntryComment(text string) bool {
 	for _, m := range entryField.FindAllStringSubmatch(text, -1) {
 		fields[m[1]] = true
 	}
-	if ownID.MatchString(text) {
-		return len(fields) >= 2 || anyScope.MatchString(text)
+	scoped := anyScope.MatchString(text)
+	if (len(fields) >= 2 || scoped) && ownID.MatchString(text) {
+		return true
 	}
-	return len(fields) >= 3 && ownKind.MatchString(text) && (anyScope.MatchString(text) || bareComment.MatchString(text))
+	return len(fields) >= 3 && ownKind.MatchString(text) && (scoped || bareComment.MatchString(text))
 }
 
 // namesOthers 表示經過 foldComment 的文字含有 scope 以外的正式專案識別。
 func namesOthers(text string, scope []string) bool {
-	return strings.Contains(text, "project") && slices.ContainsFunc(identity.FindAllStringSubmatch(text, -1), func(m []string) bool {
-		return !slices.Contains(scope, "project:p-"+m[1])
+	if !strings.Contains(text, ":") {
+		return false
+	}
+	return slices.ContainsFunc(identity.FindAllStringSubmatch(text, -1), func(m []string) bool {
+		return !slices.Contains(scope, "project:p-"+notHex.ReplaceAllString(m[1], ""))
 	})
 }
 
-// foldComment 解開 JSON 的跳脫，沿用憑證檢查的正規化，並移除所有空白與看不見的字元，例如屬於字母的 U+3164。
-// 換行與空白行也移除，因此判斷與文字怎麼分段無關。
+// foldComment 解開 JSON 的跳脫，沿用憑證檢查的正規化，再只留下看得見的字元：文字、數字、標點與符號。
+// 空白、換行與控制字元都移除，因此判斷與文字怎麼分段無關。
 func foldComment(text string) string {
 	clean := func(text string) string {
-		return strings.ToLower(strings.Map(func(c rune) rune {
-			if unicode.IsSpace(c) || c > unicode.MaxLatin1 && unicode.Is(unicode.Other_Default_Ignorable_Code_Point, c) {
+		return strings.Map(func(c rune) rune {
+			switch {
+			case 'A' <= c && c <= 'Z': // 其他文字的大寫不轉換，例如 U+0130 會變成 i
+				return c + 'a' - 'A'
+			case ' ' < c && c <= '~':
+				return c
+			case !unicode.In(c, unicode.L, unicode.N, unicode.P, unicode.S), unicode.Is(unicode.Other_Default_Ignorable_Code_Point, c):
 				return -1
 			}
 			return c
-		}, normalizeWidth(text)))
+		}, normalizeWidth(text))
 	}
 	text = clean(text)
 	for range 8 { // shortcut: 寫在字串中的 JSON 會重複跳脫，解到八層為止，需要更多層時再提高
@@ -428,8 +448,15 @@ func (d *Document) Remove(id string) {
 // markdown 產生條目文字，並確認重新讀取後仍是同一筆且不影響後面的內容。
 // 所有條目寫入都經過這裡，因此在此拒絕明確的憑證，寫入功能不需各自檢查。待確認的情況由各命令詢問。
 func (e Entry) markdown() (string, error) {
-	if len(e.twice) > 0 {
-		return "", InvalidInput(fmt.Sprintf("條目 %s 的註解有不只一個 %.40q 欄位（已知欄位不分大小寫），改寫會遺失其中的值。請使用者開啟檔案，只保留要使用的一個", e.ID, e.twice[0]))
+	if len(e.twice) > 0 { // 自訂欄名與不是正式識別的 id 都是檔案的內容，可能含隔離專案的識別，不放進訊息，見 conceal
+		name, field := "這筆條目", "有重複的自訂欄位"
+		if formalID.MatchString(e.ID) {
+			name = "條目 " + e.ID + " "
+		}
+		if at := slices.IndexFunc(e.twice, func(name string) bool { return slices.Contains(entryFields, name) }); at >= 0 {
+			field = "有不只一個 " + e.twice[at] + " 欄位（不分大小寫）"
+		}
+		return "", InvalidInput(name + "的註解" + field + "，改寫會遺失其中的值。請使用者開啟檔案，每個欄位只保留要使用的一個")
 	}
 	if e.Scope == nil {
 		e.Scope = []string{}
@@ -458,7 +485,7 @@ func (e Entry) markdown() (string, error) {
 	}
 	check := ParseDocument([]byte(text + "\n## 後續內容\n")).sections
 	if len(check) != 2 || check[0].entry == nil || check[0].entry.Title != e.Title || check[0].entry.Body != body {
-		return "", errors.New("條目的標題或正文會破壞檔案結構：標題須為單行，正文不得含二級標題、munin 註解、適用範圍以外的專案識別（project:p- 開頭）或未關閉的程式碼區塊")
+		return "", errors.New("條目的標題或正文會破壞檔案結構：標題須為單行，正文不得含二級標題、munin 註解、適用範圍以外的專案識別（project:p- 開頭）或未關閉的程式碼區塊。只要記錄專案識別時，請省略 project:，只寫 p- 開頭的部分")
 	}
 	return text, nil
 }
