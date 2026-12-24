@@ -55,13 +55,22 @@ func TestLabelStemsCoverEveryLabel(t *testing.T) {
 	if len(labels) < 400 {
 		t.Fatalf("只展開 %d 種", len(labels))
 	}
+	special := 0
 	for _, label := range labels {
-		// 正規式不分大小寫時，ſ 與 s、K（U+212A）與 k 也相同。
-		for _, text := range []string{label, strings.ToUpper(label), strings.NewReplacer("s", "ſ", "k", "\u212a").Replace(label)} {
+		// 正規式不分大小寫時，ſ 與 s、K（U+212A）與 k 也相同。語法樹中的文字是大寫，先轉成小寫才替換得到。
+		lower := strings.ToLower(label)
+		folded := strings.NewReplacer("s", "ſ", "k", "\u212a").Replace(lower)
+		if folded != lower {
+			special++
+		}
+		for _, text := range []string{label, strings.ToUpper(label), folded} {
 			if !mayHaveLabel(text) {
 				t.Errorf("預檢漏掉 %q", text)
 			}
 		}
 	}
-	t.Logf("%d 種寫法", len(labels))
+	if special < 100 {
+		t.Errorf("只有 %d 種寫法含 ſ 或 U+212A", special)
+	}
+	t.Logf("%d 種寫法，其中 %d 種換成 ſ 或 U+212A", len(labels), special)
 }

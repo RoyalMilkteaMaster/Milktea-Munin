@@ -3,7 +3,6 @@ package memory
 import (
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -16,7 +15,8 @@ type PendingEntry struct {
 
 // Pending 列出目前對話可讀的待確認內容，不變更任何資料。
 // PEM 起始標記之後可能還有候選，無法得知有幾筆，因此每個檔案列為一項，只有位置。
-func Pending(runtimeRoot string, c Context) ([]PendingEntry, error) {
+func Pending(runtimeRoot string, c Context) (pending []PendingEntry, err error) {
+	defer conceal(runtimeRoot, &err)
 	config, _, err := openLibrary(runtimeRoot)
 	if err != nil {
 		return nil, err
@@ -29,7 +29,8 @@ func Pending(runtimeRoot string, c Context) ([]PendingEntry, error) {
 }
 
 // Pending 同上，供已取得授權的同一次操作沿用，不再次辨識專案。只讀取取得授權時接入的記憶庫。
-func (a *Access) Pending() ([]PendingEntry, error) {
+func (a *Access) Pending() (pending []PendingEntry, err error) {
+	defer conceal(a.runtimeRoot, &err)
 	dataRoot, err := a.library()
 	if err != nil {
 		return nil, err
@@ -41,19 +42,19 @@ func (a *Access) Pending() ([]PendingEntry, error) {
 	if err := w.load(); err != nil {
 		return nil, err
 	}
-	var pending []PendingEntry
 	for _, e := range w.entries {
 		// 正文含標記的候選不能採用也不能捨棄，由所在的檔案代表。
 		if e.Status == "pending" && !hasPEM(e.raw) && w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
-			locked := e.duplicated()
+			locked := w.shown(&e).duplicated()
 			if locked == nil {
 				locked = w.lockedOverview(e)
+				conceal(a.runtimeRoot, &locked)
 			}
-			pending = append(pending, PendingEntry{e, w.currentOf(e), locked})
+			pending = append(pending, PendingEntry{*w.shown(&e), w.shown(w.currentOf(e)), locked})
 		}
 	}
 	for _, path := range w.maskedFiles(nil) {
-		pending = append(pending, PendingEntry{Proposal: maskedIn(path)})
+		pending = append(pending, PendingEntry{Proposal: maskedIn(w.access.settings.known(path))})
 	}
 	return pending, nil
 }
@@ -103,7 +104,7 @@ func (w *writer) lockedOverview(e StoredEntry) error {
 		}
 		overviews, _, err := loadOverviews(w.dataRoot)
 		if err != nil {
-			return err
+			return w.access.settings.unreadableOverview(w.dataRoot, err)
 		}
 		if path, err = maskedOverview(w.dataRoot, projectOf(e.Entry), overviews); path == "" {
 			return err
@@ -115,11 +116,12 @@ func (w *writer) lockedOverview(e StoredEntry) error {
 	if !slices.Contains(w.maskedFiles(nil), path) {
 		path = unlisted
 	}
-	return maskedError(path)
+	return maskedError(w.access.settings.known(path))
 }
 
 // Decide 採用或捨棄待確認內容。顯示後任一方又有變更時不執行，回傳雙方的現況。
-func Decide(d Decision) (*WriteResult, error) {
+func Decide(d Decision) (result *WriteResult, err error) {
+	defer conceal(d.RuntimeRoot, &err)
 	if err := CheckSecret(d.ID, false); err != nil {
 		return nil, err
 	}
@@ -128,6 +130,7 @@ func Decide(d Decision) (*WriteResult, error) {
 		return nil, err
 	}
 	defer unlock()
+	defer func() { w.show(result) }()
 	w.notSecret = d.NotSecret
 	proposal, err := w.byID(d.ID)
 	if err != nil {
@@ -145,9 +148,9 @@ func Decide(d Decision) (*WriteResult, error) {
 		currentVersion = current.Version()
 	}
 	if d.Accept {
-		err = CheckAccept(current, proposal)
+		err = CheckAccept(w.shown(current), w.shown(proposal))
 	} else if hasPEM(proposal.raw) {
-		err = maskedError(proposal.Path)
+		err = maskedError(w.shown(proposal).Path)
 	}
 	if err == nil {
 		err = w.lockedOverview(*proposal)
@@ -195,7 +198,7 @@ func (w *writer) currentOf(proposal StoredEntry) *StoredEntry {
 		if len(files) == 0 {
 			return nil
 		}
-		e := maskedIn(strings.Join(files, "、"))
+		e := maskedIn(w.known(files))
 		return &e
 	}
 	if proposal.Replaces == "" {

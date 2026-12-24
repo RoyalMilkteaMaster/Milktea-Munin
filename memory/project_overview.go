@@ -43,6 +43,7 @@ type ProjectUpdate struct {
 // 沒有任何變化時 changed 為 false，且不寫入檔案。
 // 順序為對話的授權、目標專案的授權，之後才是輸入、PEM 標記與版本，未授權時不會從後面的訊息得知專案或檔案。
 func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
+	defer conceal(u.RuntimeRoot, &err)
 	access, p, err := u.open()
 	if err != nil {
 		return nil, false, err // 被擋下時連寫入鎖的檔案也不建立
@@ -84,7 +85,7 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	}
 	if len(overviews) > 1 {
 		return p, false, &NeedsConfirmation{fmt.Sprintf("專案 %s 有 %d 份概覽，請先決定保留哪一份：%s、%s",
-			p.ID, len(overviews), overviews[0].Path, overviews[1].Path)}
+			p.ID, len(overviews), access.place(overviews[0].Path), access.place(overviews[1].Path))}
 	}
 	for _, path := range broken {
 		// 整個目錄無法讀取時，已知專案的概覽可能就在裡面。
@@ -115,7 +116,7 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 			return p, false, err
 		case path != "" && p.Overview != nil:
 			return p, false, &NeedsConfirmation{fmt.Sprintf("專案 %s 同時有可同步與本機限定的概覽，不能確定進度該留在哪裡。請先決定保留哪一份，並移除另一份：%s、%s",
-				p.ID, target.Path, access.place(path))}
+				p.ID, access.place(target.Path), access.place(path))}
 		case path != "":
 			return p, false, &NeedsConfirmation{"這個專案已有概覽，但不是 project-overviews/ 或 private/project-overviews/ 內 <專案識別>.md 的有效條目，請先修正，不另建一份：" + access.place(path)}
 		}
@@ -242,7 +243,7 @@ func otherOverview(dataRoot, id, target string, exists bool) (string, error) {
 			continue // 失效的連結沒有內容
 		}
 		if err != nil {
-			return "", unreadableOverview(err)
+			return "", &unreadableFile{file.name, err}
 		}
 		if slices.ContainsFunc(ParseDocument(data).Entries(), func(e Entry) bool { return ours(judge(file, e)) }) {
 			return path, nil

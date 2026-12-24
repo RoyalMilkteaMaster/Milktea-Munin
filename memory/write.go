@@ -84,14 +84,15 @@ type writer struct {
 	dataRoot  string
 	access    *Access
 	entries   []StoredEntry
-	broken    []string
+	broken    []StoredEntry // 未能讀取或條目註解有問題的檔案，見 loadEntries
 	masked    []StoredEntry // 有內容在 PEM 起始標記之後的位置，見 loadEntries
 	notSecret bool
 	origins   []Context // 匯入內容原本的存取情境
 }
 
 // Remember 新增或更正一筆記憶。與所見版本不同時不覆蓋，另存為待確認條目以保留雙方。
-func Remember(r WriteRequest) (*WriteResult, error) {
+func Remember(r WriteRequest) (_ *WriteResult, err error) {
+	defer conceal(r.RuntimeRoot, &err)
 	// 先檢查所有輸入，之後的錯誤與提示才能引用它們。
 	e := r.Entry
 	input := strings.Join(slices.Concat([]string{e.Title, e.Body, e.Reason, e.Time, e.Level, e.Kind, e.ID, r.Seen, string(r.Basis)}, e.Exceptions, e.Sources, e.Scope), "\n")
@@ -108,7 +109,7 @@ func Remember(r WriteRequest) (*WriteResult, error) {
 	return result, err
 }
 
-func remember(r WriteRequest, words string) (*WriteResult, error) {
+func remember(r WriteRequest, words string) (result *WriteResult, err error) {
 	if err := r.validate(); err != nil {
 		return nil, err
 	}
@@ -117,6 +118,7 @@ func remember(r WriteRequest, words string) (*WriteResult, error) {
 		return nil, err
 	}
 	defer unlock()
+	defer func() { w.show(result) }()
 	w.notSecret = r.NotSecret
 	policy, err := w.access.WritePolicy()
 	if err != nil {
@@ -219,7 +221,7 @@ func (w *writer) correct(r WriteRequest, policy WritePolicy, words string) (*Wri
 		return nil, err
 	}
 	if hasPEM(target.raw) { // 新內容取代不了標記之後的部分
-		return nil, maskedError(target.Path)
+		return nil, maskedError(w.access.settings.known(target.Path))
 	}
 	if r.Private && !w.isPrivate(target.Path) {
 		return nil, InvalidInput("更正不會搬移條目。這筆位於可同步的位置，不能以 --private 改為本機限定")
@@ -327,13 +329,18 @@ func openWriter(runtimeRoot string, c Context) (w *writer, unlock func(), err er
 // load 載入所有條目，並標示使用相同識別的各筆位置，這次對話無權得知的不列出。
 func (w *writer) load() (err error) {
 	if w.entries, w.broken, w.masked, err = loadEntries(w.dataRoot); err != nil {
+		var file *unreadableFile
+		if errors.As(err, &file) {
+			place, _ := w.access.tell(file.name, locate(file.name).Scope, nil)
+			return errors.New("無法讀取，不能確認既有內容：" + cmp.Or(place, w.dataRoot))
+		}
 		return err
 	}
 	places := map[string][]string{}
 	for _, e := range w.entries {
-		path := e.Path
-		if w.access.Check(Read, Resource{Path: path, Scope: e.Scope}) != nil {
-			path = "另一個檔案（這次對話無權得知）"
+		path := w.access.settings.known(e.Path)
+		if w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) != nil {
+			path = elsewhere
 		}
 		places[e.ID] = append(places[e.ID], path)
 	}
@@ -353,18 +360,35 @@ func (e StoredEntry) duplicated() error {
 	return InvalidInput(fmt.Sprintf("多筆條目使用識別 %s，請先修正：%s", e.ID, e.shared))
 }
 
-// loadEntries 讀取記憶庫的所有條目，broken 是未能讀取或含有無法解析註解的檔案。
+// unreadableFile 表示記憶庫內的檔案或目錄無法讀取。訊息沒有名稱，由知道授權的呼叫端補上。
+type unreadableFile struct {
+	name string // 相對於記憶庫
+	err  error
+}
+
+func (e *unreadableFile) Error() string {
+	return "記憶庫內有檔案或目錄無法讀取，不能確認既有內容，未變更任何資料。請使用者檢查讀取權限"
+}
+func (e *unreadableFile) Unwrap() error { return e.err }
+
+// loadEntries 讀取記憶庫的所有條目，broken 是未能讀取或條目註解有問題的檔案，只有位置與已知的範圍，不能直接寫進訊息，見 Access.tell。
 // 列舉的檔案與每一筆的判定都與 ReadMemory 相同，否則會以對話讀不到的內容當成現值。
 // PEM 起始標記之後的內容沒有載入，masked 只有位置、由位置決定的種類，以及供核對授權的範圍。
 // shortcut: 每次寫入都讀取整個記憶庫，條目多到寫入變慢時再加上可重建的索引。
-func loadEntries(dataRoot string) (entries []StoredEntry, broken []string, masked []StoredEntry, err error) {
-	files, unreadable, broken := markdownFiles(dataRoot)
+func loadEntries(dataRoot string) (entries []StoredEntry, broken, masked []StoredEntry, err error) {
+	files, unreadable, blocked := markdownFiles(dataRoot)
+	damaged := func(name string, scope []string) {
+		broken = append(broken, StoredEntry{Entry{Scope: scope}, filepath.FromSlash(name)})
+	}
+	for _, name := range blocked {
+		damaged(name, locate(name).Scope)
+	}
 	for _, name := range unreadable {
 		// 失效的連結沒有內容。其他情況可能藏有同主題的現值，不能繼續。
 		if info, err := os.Lstat(filepath.Join(dataRoot, filepath.FromSlash(name))); err != nil || name == "" || info.Mode()&fs.ModeSymlink == 0 {
-			return nil, nil, nil, errors.New("無法讀取，不能確認既有內容：" + cmp.Or(name, dataRoot))
+			return nil, nil, nil, &unreadableFile{name, err}
 		}
-		broken = append(broken, name)
+		damaged(name, locate(name).Scope)
 	}
 	names := map[string][]markdown{} // 同一個檔案可由連結以多個名稱讀到
 	var order []string
@@ -381,14 +405,17 @@ func loadEntries(dataRoot string) (entries []StoredEntry, broken []string, maske
 		}
 		data, err := os.ReadFile(filepath.Join(dataRoot, filepath.FromSlash(path)))
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, nil, &unreadableFile{path, err}
 		}
 		doc, err := parseText(path, data)
-		if err != nil || doc.Broken() {
-			broken = append(broken, path)
-		}
 		if err != nil {
+			damaged(path, placeOf(names[real][0]).Scope)
 			continue
+		}
+		for _, s := range doc.sections {
+			if s.broken != intact {
+				damaged(path, s.ownScope(names[real][0]))
+			}
 		}
 		for _, entry := range doc.Entries() {
 			e := judge(names[real][0], entry)
@@ -421,6 +448,32 @@ func (w *writer) maskedFiles(match func(StoredEntry) bool) []string {
 	return files
 }
 
+// shown 是供顯示的條目，見 AccessSettings.shown。
+func (w *writer) shown(e *StoredEntry) *StoredEntry {
+	if e == nil {
+		return nil
+	}
+	shown := w.access.settings.shown(*e)
+	return &shown
+}
+
+func (w *writer) show(r *WriteResult) {
+	if r != nil {
+		r.Current, r.Proposal = w.shown(r.Current), w.shown(r.Proposal)
+	}
+}
+
+// known 將已確認可讀的位置寫進訊息，見 AccessSettings.known。
+func (w *writer) known(files []string) string {
+	var places []string
+	for _, file := range files {
+		if place := w.access.settings.known(file); !slices.Contains(places, place) {
+			places = append(places, place)
+		}
+	}
+	return strings.Join(places, "、")
+}
+
 // maskedTopic 列出標記之後可能有 next 同主題現值的檔案。無法得知內容，因此以位置的種類判斷，沒有特定種類的位置也算。
 func (w *writer) maskedTopic(next StoredEntry, private bool) []string {
 	return w.maskedFiles(func(e StoredEntry) bool {
@@ -438,9 +491,15 @@ func (w *writer) byID(id string) (*StoredEntry, error) {
 	files := w.maskedFiles(nil)
 	switch {
 	case len(files) > 0:
-		return nil, fmt.Errorf("找不到指定的識別，它可能在標記之後。%w", maskedError(strings.Join(files, "、")))
+		return nil, fmt.Errorf("找不到指定的識別，它可能在標記之後。%w", maskedError(w.known(files)))
 	case len(w.broken) > 0:
-		return nil, InvalidInput(fmt.Sprintf("找不到條目 %s。下列檔案含無法解析的註解、不是 UTF-8 文字，或經連結指向記憶庫以外等不供讀取的位置，請先檢查：%s", id, strings.Join(w.broken, "、")))
+		var places []string
+		for _, e := range w.broken {
+			if place, _ := w.access.tell(e.Path, e.Scope, nil); !slices.Contains(places, place) {
+				places = append(places, place)
+			}
+		}
+		return nil, InvalidInput(fmt.Sprintf("找不到條目 %s。下列位置有檔案的條目註解無法解析或位置不對、不是 UTF-8 文字，或經連結指向記憶庫以外等不供讀取的位置，請先檢查：%s", id, strings.Join(places, "、")))
 	}
 	return nil, InvalidInput(fmt.Sprintf("找不到條目 %s，可能已被移除。要重新保存請省略識別", id))
 }
@@ -593,10 +652,10 @@ func (w *writer) save(next Entry, target *StoredEntry, path string, also ...file
 		if !sameText(target.Title, next.Title) {
 			for _, private := range []bool{false, true} {
 				if other := w.find(next, path, private, sameTopic); other != nil {
-					return nil, InvalidInput(fmt.Sprintf("新標題與另一筆有效內容同主題：%s（%s）。請更正那一筆，或使用不同標題", other.ID, other.Path))
+					return nil, InvalidInput(fmt.Sprintf("新標題與另一筆有效內容同主題：%s（%s）。請更正那一筆，或使用不同標題", other.ID, w.access.settings.known(other.Path)))
 				}
 				if files := w.maskedTopic(StoredEntry{next, path}, private); len(files) > 0 {
-					return nil, fmt.Errorf("不能確認新標題是否與另一筆有效內容同主題。%w", maskedError(strings.Join(files, "、")))
+					return nil, fmt.Errorf("不能確認新標題是否與另一筆有效內容同主題。%w", maskedError(w.known(files)))
 				}
 			}
 		}
@@ -651,7 +710,7 @@ func (w *writer) save(next Entry, target *StoredEntry, path string, also ...file
 	}
 	result := &WriteResult{State: Saved, Current: stored, Remote: w.remote(path, true), Notes: w.otherPlace(next, path)}
 	if files := w.maskedFiles(nil); len(files) > 0 {
-		result.Notes = append(result.Notes, "下列檔案有 PEM 的起始標記，無法確認標記之後是否已有相同或衝突的記憶。"+maskedAdvice+"："+strings.Join(files, "、"))
+		result.Notes = append(result.Notes, "下列檔案有 PEM 的起始標記，無法確認標記之後是否已有相同或衝突的記憶。"+maskedAdvice+"："+w.known(files))
 	}
 	return result, nil
 }
@@ -659,15 +718,17 @@ func (w *writer) save(next Entry, target *StoredEntry, path string, also ...file
 // otherPlace 說明可同步與本機限定兩處都有同主題內容的情況。
 func (w *writer) otherPlace(next Entry, path string) []string {
 	other := w.find(next, path, !w.isPrivate(path), sameTopic)
-	switch {
-	case other == nil:
+	if other == nil {
 		return nil
-	case !sameValue(other.Entry, next):
-		return []string{"另一個保存位置仍有同主題的不同內容（" + other.Path + "）。本機限定的內容在這台電腦優先，其他設備使用可同步的內容"}
-	case w.isPrivate(path):
-		return []string{"相同內容另存在可同步的位置（" + other.Path + "），那一份與 Git 歷史、其他設備的副本不會因此移除"}
 	}
-	return []string{"相同內容也保存在本機限定的位置（" + other.Path + "）"}
+	at := w.access.settings.known(other.Path)
+	switch {
+	case !sameValue(other.Entry, next):
+		return []string{"另一個保存位置仍有同主題的不同內容（" + at + "）。本機限定的內容在這台電腦優先，其他設備使用可同步的內容"}
+	case w.isPrivate(path):
+		return []string{"相同內容另存在可同步的位置（" + at + "），那一份與 Git 歷史、其他設備的副本不會因此移除"}
+	}
+	return []string{"相同內容也保存在本機限定的位置（" + at + "）"}
 }
 
 func (w *writer) change(path string, edit func(*Document) error) fileChange {

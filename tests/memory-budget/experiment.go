@@ -249,15 +249,22 @@ func (c *conversation) has(needs ...need) bool {
 var (
 	versionShown = regexp.MustCompile(`；版本 ([0-9a-f]{8})`)
 	unloaded     = regexp.MustCompile(`(?m)^另有 \d+ 筆未載入.*(?:補讀|查找)：(.*)$`)
+	titlePage    = regexp.MustCompile(`(?m)^常駐內容的標題（.*：\n((?:.+\n)+)`)
+	titleNext    = regexp.MustCompile(`--continue ([g-v]{8}:\d+)`)
 	continuation = regexp.MustCompile(`續讀[完]?：munin memory-search (--deep )?--continue (([0-9a-f]{8}):\d+)`)
 )
 
-// listedTitles 回傳初載列出的未載入標題。讀者只知道這些標題，須完整比對，不能以部分文字猜測。
-func listedTitles(background string) []string {
-	if m := unloaded.FindStringSubmatch(background); m != nil {
-		return strings.Split(m[1], "、")
+// listedTitles 回傳初載或標題清單列出的未載入標題，與續讀清單的位置。讀者只知道這些標題，須完整比對，不能以部分文字猜測。
+func listedTitles(out string) (titles []string, next string) {
+	if m := unloaded.FindStringSubmatch(out); m != nil {
+		titles = strings.Split(m[1], "、")
+	} else if m := titlePage.FindStringSubmatch(out); m != nil {
+		titles = strings.Split(strings.TrimSpace(m[1]), "\n")
 	}
-	return nil
+	if m := titleNext.FindStringSubmatch(out); m != nil {
+		next = m[1]
+	}
+	return titles, next
 }
 
 // follow 執行一個步驟。查找在資訊足夠時停止，操作前檢查須依輸出的要求讀完。
@@ -311,8 +318,13 @@ func (c *conversation) talk(t task) (initial int) {
 	if background == "" {
 		return initial
 	}
-	listed := listedTitles(background)
+	listed, next := listedTitles(background)
 	for _, n := range t.background {
+		for !c.has(n) && !slices.Contains(listed, n.title) && next != "" { // 標題還沒列出時，照提示續讀清單
+			var more []string
+			more, next = listedTitles(c.run("memory-search", false, false, []string{"--continue", next}, nil))
+			listed = append(listed, more...)
+		}
 		if !c.has(n) && slices.Contains(listed, n.title) {
 			c.follow(step{command: "memory-search", terms: []string{n.title}, needs: []need{n}})
 		}

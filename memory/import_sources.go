@@ -119,7 +119,8 @@ func importSources(config map[string]json.RawMessage) (sources []ImportSource, e
 }
 
 // AllowImportSource 授權一個來源或改變它的範圍，須由使用者本人確認。
-func AllowImportSource(runtimeRoot string, s ImportSource, confirmed bool) error {
+func AllowImportSource(runtimeRoot string, s ImportSource, confirmed bool) (err error) {
+	defer conceal(runtimeRoot, &err)
 	if _, _, err := openLibrary(runtimeRoot); err != nil {
 		return err
 	}

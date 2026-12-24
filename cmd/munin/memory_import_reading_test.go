@@ -159,10 +159,10 @@ func TestReadingNeverRevealsWithheldText(t *testing.T) {
 							wantLacks(t, out, "含明確的憑證", "無法辨識而未提供")
 						}
 						out = read("沒有這個詞")
-						if got := strings.Contains(out, "條目的狀態無法辨識"); got != (x.state == "狀態寫錯") { // 範圍也無法辨識時只計入缺口的筆數
+						if got := strings.Contains(out, "條目的狀態無法辨識"); got != strings.HasPrefix(x.state, "狀態") {
 							t.Errorf("%v：是否列出狀態的缺口為 %v", x, got)
 						}
-						if got := strings.Contains(out, "另有 1 筆在封存、待確認或歷史索引中相符或不能提供"); got != (allowed == nil && x.state != "狀態與範圍都寫錯" && x.state != "註解損壞") {
+						if got := strings.Contains(out, "另有 1 筆在封存、待確認或歷史索引中相符或不能提供"); got != (allowed == nil && x.state != "註解損壞") {
 							t.Errorf("%v：是否計入不能提供的索引為 %v", x, got)
 						}
 					}

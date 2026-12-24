@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // chatView 是這次對一個對話的判斷，plan 再依當時的索引補上範圍。
@@ -103,7 +104,7 @@ func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
 				unsure[id] = true
 			}
 			if readable {
-				p.unsure = append(p.unsure, e.ID)
+				p.unsure = append(p.unsure, a.settings.id(e.ID))
 			}
 		}
 		if !slices.ContainsFunc(chats, func(id string) bool { return s.views[id] != nil }) {
@@ -120,7 +121,7 @@ func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
 				}
 				p.edits[e.Path][e.ID] = chats
 				if next.Title != e.Title && strings.TrimSpace(e.Title) != "" && !isCurrentIndex(e.Entry) && readable {
-					p.retitled = append(p.retitled, e.ID)
+					p.retitled = append(p.retitled, a.settings.id(e.ID))
 				}
 				for _, id := range chats {
 					if item, ok := p.items[id]; ok {
@@ -138,7 +139,7 @@ func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
 			}
 			return recorded && !item.Open
 		}) {
-			p.withheld = append(p.withheld, e.ID)
+			p.withheld = append(p.withheld, a.settings.id(e.ID))
 		}
 		for _, id := range chats {
 			if limits[id] == nil {
@@ -153,7 +154,7 @@ func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
 				p.items[id] = item.titled(e.ID, title)
 			}
 			if p.items[id].Notice && readable {
-				p.notices = append(p.notices, ScopeNotice{Entry: e.ID, Item: id, Scope: next.Scope})
+				p.notices = append(p.notices, ScopeNotice{Entry: a.settings.id(e.ID), Item: id, Scope: a.settings.tags(next.Scope)})
 			}
 		}
 	}
@@ -268,25 +269,51 @@ func (s *importScan) revise(e Entry, items map[string]importedItem) (next Entry,
 	return next, true
 }
 
-// unreadIndexes 列出 history/ 中有條目讀不出來的檔案：註解無法解析、標題連「## 」一起刪除（註解因此併入前一段），或在 PEM 起始標記之後。
-func unreadIndexes(dataRoot string) (names []string) {
-	files, _, _ := markdownFiles(dataRoot)
-	for _, f := range files {
-		if !strings.HasPrefix(f.name, "history/") {
-			continue
-		}
-		data, _ := os.ReadFile(filepath.Join(dataRoot, filepath.FromSlash(f.name)))
-		comments := 0
-		for line := range strings.Lines(string(data)) {
-			if strings.HasPrefix(strings.TrimSpace(line), commentStart) {
-				comments++
-			}
-		}
-		if comments > len(ParseDocument(data).Entries()) {
-			names = append(names, f.name)
+// unreadIndexes 列出 history/ 中有內容不能提供的檔案。只使用讀取的判定：檔案能不能讀取、pieces 列舉的每一段，以及 serve。
+// 不另外計算，否則讀取不提供的內容會沒有任何說明。只有這次對話能讀取的內容才列入。
+func (s *importScan) unreadIndexes() (places []string) {
+	files, unreadable, blocked := markdownFiles(s.dataRoot)
+	add := func(name string) {
+		if place := s.access.settings.place(name); !slices.Contains(places, place) {
+			places = append(places, place)
 		}
 	}
-	return names
+	past := func(f markdown) bool { return placeOf(f).past }
+	topics := &indexTopics{runtimeRoot: s.RuntimeRoot}
+	for _, f := range files {
+		if !past(f) {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(s.dataRoot, filepath.FromSlash(f.name)))
+		if err != nil || !utf8.Valid(data) {
+			add(f.name)
+			continue
+		}
+		for _, p := range pieces(f, data) {
+			if p.hidden || p.broken != intact {
+				add(f.name)
+				continue
+			}
+			e := p.judged
+			e.Scope = topics.scope(e)
+			if s.access.Check(Read, Resource{Path: filepath.FromSlash(f.name), Scope: e.Scope}) == nil &&
+				serve(e, f.name, s.fits(e.Scope, s.Context), topics, s.access).barred != "" {
+				add(f.name)
+			}
+		}
+	}
+	for _, name := range slices.Concat(unreadable, blocked) {
+		if past(markdown{name: name, real: name}) {
+			add(name)
+		}
+	}
+	return places
+}
+
+// fits 與讀取的 match 相同，但目前專案不明時當成不屬於任何專案：匯入處理所有專案的來源，設有隔離對象時這樣的對話本來就不能匯入。
+func (s *importScan) fits(scope []string, c Context) int {
+	c.Project = cmp.Or(c.Project, None)
+	return match(scope, c, nil)
 }
 
 // retitles 表示這是舊版索引，而且標題與這個對話的紀錄的摘要相符。
@@ -425,7 +452,7 @@ func (s *importScan) writeIndexes(w *writer, p *indexPlan, unwritten map[string]
 	slices.Sort(paths)
 	for _, path := range slices.Compact(paths) {
 		lost := func(err error, what string, chats []string) {
-			failed = append(failed, fmt.Errorf("索引 %s 的%s沒有寫入：%w", filepath.ToSlash(path), what, err))
+			failed = append(failed, fmt.Errorf("索引 %s 的%s沒有寫入：%w", w.access.settings.place(filepath.ToSlash(path)), what, err))
 			for _, id := range chats {
 				unwritten[id] = true
 			}
@@ -442,7 +469,7 @@ func (s *importScan) writeIndexes(w *writer, p *indexPlan, unwritten map[string]
 					err = doc.Put(next)
 				}
 				if err != nil {
-					lost(err, "條目 "+e.ID+" ", chats)
+					lost(err, "條目 "+w.access.settings.id(e.ID)+" ", chats)
 				}
 			}
 			for _, e := range p.created[path] {
@@ -461,7 +488,7 @@ func (s *importScan) writeIndexes(w *writer, p *indexPlan, unwritten map[string]
 		}))
 		if err != nil {
 			for _, entry := range slices.Sorted(maps.Keys(p.edits[path])) {
-				lost(err, "條目 "+entry+" ", p.edits[path][entry])
+				lost(err, "條目 "+w.access.settings.id(entry)+" ", p.edits[path][entry])
 			}
 			for _, e := range p.created[path] {
 				lost(err, "新對話 "+e.Sources[0]+" ", e.Sources)
@@ -473,24 +500,18 @@ func (s *importScan) writeIndexes(w *writer, p *indexPlan, unwritten map[string]
 
 // ClearScopeNotices 在使用者看到之後，不再重複告知。輸出期間其他命令可能又加上限制或索引，
 // 因此在記憶庫鎖內確認目前的內容仍與告知時相同，不同時保留，下次告知。
-func ClearScopeNotices(runtimeRoot string, notices []ScopeNotice) error {
+// 條目與匯入時相同，由 openWriter 在鎖內載入，c 是執行匯入的對話。
+func ClearScopeNotices(runtimeRoot string, c Context, notices []ScopeNotice) (err error) {
+	defer conceal(runtimeRoot, &err)
 	if len(notices) == 0 {
 		return nil
 	}
-	unlock, err := lockLibrary(runtimeRoot)
+	w, unlock, err := openWriter(runtimeRoot, c)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	_, dataRoot, err := openLibrary(runtimeRoot)
-	if err != nil {
-		return err
-	}
-	entries, _, _, err := loadEntries(dataRoot)
-	if err != nil {
-		return err
-	}
-	indexes := indexesOf(entries)
+	indexes := indexesOf(w.entries)
 	return updateImportRecord(runtimeRoot, func(record importRecord) {
 		for _, n := range notices {
 			limits := map[string][]string{}

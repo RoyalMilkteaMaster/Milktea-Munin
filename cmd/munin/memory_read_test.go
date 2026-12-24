@@ -36,7 +36,41 @@ func wantLacks(t *testing.T, out string, parts ...string) {
 
 type readFixture struct{ home, library, a, b, idA, idB string }
 
-// newReadFixture 建立甲乙專案、共同偏好與三級教訓，並把目前目錄切到甲。
+// fixIdentities 把兩個專案與概覽條目的隨機識別換成固定的。識別的寫法會影響估算，隨機時剛好在額度邊界的結果每次不同。
+func (f *readFixture) fixIdentities(t *testing.T) {
+	t.Helper()
+	fixed := []string{"p-aa00aa00aa00aa00", "p-bb11bb11bb11bb11"}
+	swap := strings.NewReplacer(f.idA, fixed[0], f.idB, fixed[1])
+	overviews := filepath.Join(f.library, "project-overviews")
+	for i, id := range []string{f.idA, f.idB} {
+		data, err := os.ReadFile(filepath.Join(overviews, id+".md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, filepath.Join(overviews, fixed[i]+".md"), anyEntryID.ReplaceAllString(swap.Replace(string(data)), fmt.Sprintf("m-%016x", 0xaa00+i)))
+		if err := os.Remove(filepath.Join(overviews, id+".md")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	config := filepath.Join(f.home, ".munin", "config.json")
+	data, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, config, swap.Replace(string(data)))
+	daily, _ := filepath.Glob(filepath.Join(f.library, "daily", "*.md"))
+	for i, path := range daily {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0xdd00 + i<<4
+		write(t, path, anyEntryID.ReplaceAllStringFunc(swap.Replace(string(data)), func(string) string { n++; return fmt.Sprintf("m-%016x", n) }))
+	}
+	f.idA, f.idB = fixed[0], fixed[1]
+}
+
+// newReadFixture 建立甲乙專案、共同偏好與三級教訓，識別都固定，並把目前目錄切到甲。
 func newReadFixture(t *testing.T) readFixture {
 	t.Helper()
 	f := readFixture{home: newUser(t)}
@@ -46,6 +80,7 @@ func newReadFixture(t *testing.T) readFixture {
 	f.b = newProject(t, filepath.Join(f.home, "乙"), "乙")
 	f.idA = idIn(t, munin(t, exitOK, "project-update", "--dir", f.a, "--summary", "甲簡介", "--progress", "甲進度"))
 	f.idB = idIn(t, munin(t, exitOK, "project-update", "--dir", f.b, "--summary", "乙簡介", "--progress", "乙進度"))
+	f.fixIdentities(t)
 	inA, inB := `"project:`+f.idA+`"`, `"project:`+f.idB+`"`
 	f.add(t, "PREFERENCES.md", item(1, "回覆語言", "preference", `"global"`, "active", "", "使用繁體中文回覆。"))
 	f.add(t, "RULES.md", item(2, "甲的限制", "rule", inA, "active", "", "甲只支援單機。"))
@@ -98,11 +133,14 @@ func TestRedLessonsAreNeverCutAndOthersStayWithinBudget(t *testing.T) {
 	os.Remove(filepath.Join(f.library, "lessons", "red", "long.md"))
 	for i := range 30 {
 		f.add(t, "PREFERENCES.md", item(100+i, fmt.Sprintf("偏好%d", i), "preference", `"global"`, "active", "", strings.Repeat("內容", 15)))
-	}
-	out = munin(t, exitOK, "memory-read")
-	wantContains(t, out, "甲只支援單機。", "未載入", "memory-search")
-	if n := memory.EstimateTokens(out); n > memory.BackgroundBudget {
-		t.Errorf("初載估算 %d，超過 %d：\n%s", n, memory.BackgroundBudget, out)
+		if i != 19 && i != 29 { // 20 筆與 30 筆都要守住額度
+			continue
+		}
+		out = munin(t, exitOK, "memory-read")
+		wantContains(t, out, "甲只支援單機。", "未載入", "memory-search")
+		if n := memory.EstimateTokens(out); n > memory.BackgroundBudget {
+			t.Errorf("%d 筆偏好時初載估算 %d，超過 %d：\n%s", i+1, n, memory.BackgroundBudget, out)
+		}
 	}
 
 	// 實驗額度只影響這一次。
@@ -773,4 +811,108 @@ func TestPrivateContentWinsOnTheSameTopic(t *testing.T) {
 		f.add(t, "private/daily/2026-01-06.md", item(431, "進度", "daily", `"global"`, "active", "", "本機進度"))
 		wantLacks(t, munin(t, exitOK, "memory-search", "進度"), mark)
 	})
+}
+
+// FU-3：沒有載入的常駐內容都要列出標題，或說明取得標題的命令，否則 AI 不知道有這筆可以補讀。
+func TestEveryStandingItemIsLoadedOrListed(t *testing.T) {
+	f := newReadFixture(t)
+	titles := []string{"回覆語言", "甲的限制", "稱呼方式"}
+	f.add(t, "USER.md", item(20, "稱呼方式", "profile", `"global"`, "active", "", "以小名稱呼。"))
+	for i := range 40 { // 日期較新，排在回覆語言之前
+		titles = append(titles, fmt.Sprintf("常駐偏好%d號", i))
+		f.add(t, "PREFERENCES.md", strings.Replace(item(100+i, titles[len(titles)-1], "preference", `"global"`, "active", "", strings.Repeat("內容", 15)), "2026-01-05", "2026-02-05", 1))
+		f.add(t, "preferences/情境.md", fmt.Sprintf("## 情境%d號\n情境內容\n", i))
+	}
+	for _, budget := range []string{"1", "150", "300", "600"} {
+		out := munin(t, exitOK, "memory-read", "--budget", budget)
+		wantContains(t, out, "以 munin memory-search")
+		wantContains(t, followTitles(t, out), titles...)
+		if n := strings.Count(out, "情境"); n > 5 { // 無法確認是否相關的內容仍只列前幾筆
+			t.Errorf("額度 %s 列出 %d 筆情境偏好", budget, n)
+		}
+	}
+	out := munin(t, exitOK, "memory-read")
+	wantContains(t, out, "甲只支援單機。") // 標題再多，也不擠掉規則的內容
+	wantContains(t, munin(t, exitOK, "memory-search", "回覆語言"), "使用繁體中文回覆。")
+}
+
+// FU-6：註解不在條目位置時看不出範圍屬於哪一段內容，因此不能當成全域的手寫內容提供。
+func TestMisplacedCommentsAreDamageNotGlobalNotes(t *testing.T) {
+	base := newReadFixture(t)
+	const secret = "乙案代號不外傳"
+	entry := lesson(0x51, "red", "乙的機密標題", `"project:`+base.idB+`"`, secret)
+	lines := strings.SplitN(entry, "\n", 3)
+	title, comment, body := strings.TrimPrefix(lines[0], "## "), lines[1], strings.TrimSpace(lines[2])+"\n"
+	own := lesson(0x50, "red", "全域的紅燈", `"global"`, "全域正文。")
+	text := func(parts ...string) string { return strings.Join(parts, "\n") }
+	for name, content := range map[string]string{
+		"一級標題":       text("# "+title, comment, body),
+		"三級標題":       text("### "+title, comment, body),
+		"沒有標題":       text(comment, body),
+		"沒有空格的標題":    text("##"+title, comment, body),
+		"縮排的標題":      text(" ## "+title, comment, body),
+		"底線式標題":      text(title, "---", comment, body),
+		"註解在標題之前":    text(comment, "## "+title, body),
+		"註解在一級標題之前":  text(comment, "# "+title, body),
+		"註解與標題之間有文字": text("## "+title, "前言", comment, body),
+		"註解在同一行文字之後": text("## "+title, "說明 "+comment, body),
+		"註解在標題同一行":   text("## "+title+" "+comment, body),
+		"一級標題下的小節":   text("# "+title, comment, "前言", "## 小節", body),
+		"兩個註解共用標題":   text(own+comment, body),
+		"接在條目後的小標題":  text(own+"### "+title, comment, body),
+		"程式碼區塊":      text("## "+title, "```", comment, "```", body),
+		"未關閉的程式碼區塊":  text("```", "# "+title, comment, body),
+		"跨行的註解":      text("## "+title, strings.NewReplacer("munin {", "munin\n{", "} -->", "}\n-->").Replace(comment), body),
+		"大小寫":        text("## "+title, strings.Replace(comment, "munin", "Munin", 1), body),
+		"多餘的空白":      text("## "+title, strings.Replace(comment, "<!-- munin", "<!--  munin", 1), body),
+		"缺少空白":       text("## "+title, strings.Replace(comment, "<!-- munin {", "<!--munin{", 1), body),
+		"沒有結尾":       text("# "+title, strings.TrimSuffix(comment, " -->"), body),
+		"換行為 CRLF":   strings.ReplaceAll("\ufeff"+text("# "+title, comment, body), "\n", "\r\n"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReadFixture(t)
+			content := strings.ReplaceAll(content, base.idB, f.idB)
+			write(t, filepath.Join(f.library, "lessons", "red", "誤放.md"), content)
+			commands := [][]string{{"memory-read"}, {"memory-check", "代號"}, {"memory-search", "代號"}, {"memory-search", "--deep", "乙的機密標題"}}
+			check := func(place string) {
+				t.Helper()
+				for _, args := range commands {
+					out := munin(t, exitOK, args...)
+					wantContains(t, out, place+"：條目", "必要規則不完整")
+					wantLacks(t, out, secret, title, f.idB, "m-0000000000000051", "munin {")
+				}
+			}
+			check("lessons/red/誤放.md")
+
+			// 寫入使用同一判定：找不到這筆，指出檔案，不變更。
+			now := snapshot(t, f.library)
+			out := remember(t, exitUsage, "--basis", "requested", "--id", "m-0000000000000051", "--seen", strings.Repeat("0", 64), "--body", "新值")
+			wantContains(t, out, "條目註解無法解析或位置不對", "誤放.md")
+			wantSame(t, now, snapshot(t, f.library))
+
+			memoryAccess(t, exitOK, "--limit", "project:"+f.idB+"=isolated")
+			check("lessons/red")
+			wantLacks(t, munin(t, exitOK, "memory-read"), "誤放")
+		})
+	}
+}
+
+// 誤放的註解只影響它所在與之後沒有自己註解的內容。之後的小節可能屬於同一筆，因此一併不提供。
+func TestMisplacedCommentKeepsItsNeighbours(t *testing.T) {
+	f := newReadFixture(t)
+	stray := strings.Replace(lesson(0x51, "red", "誤放", `"global"`, "誤放正文。"), "## ", "## 說明\n### ", 1)
+	write(t, filepath.Join(f.library, "lessons", "red", "多筆.md"), "## 手寫在前\n手寫在前的正文。\n\n"+lesson(0x52, "red", "條目在前", `"global"`, "條目在前的正文。")+
+		stray+"## 手寫在後\n手寫在後的正文。\n\n"+lesson(0x53, "red", "條目在後", `"global"`, "條目在後的正文。")+"## 手寫在最後\n手寫在最後的正文。\n")
+	out := munin(t, exitOK, "memory-read")
+	wantContains(t, out, "手寫在前的正文。", "條目在前的正文。", "條目在後的正文。", "多筆.md：條目註解不在二級標題的下一行", "之後沒有註解的 2 段內容")
+	wantLacks(t, out, "誤放正文。", "手寫在後的正文。", "手寫在最後的正文。")
+}
+
+// 平台指引的標記與一般註解不是條目註解。
+func TestOtherCommentsStayHandwritten(t *testing.T) {
+	f := newReadFixture(t)
+	write(t, filepath.Join(f.library, "RULES.md"), "# 共同規則\n<!-- munin:begin -->\n<!-- 手寫說明 -->\n先說結論\n<!-- munin:end -->\n")
+	out := munin(t, exitOK, "memory-read")
+	wantContains(t, out, "先說結論")
+	wantLacks(t, out, "無法解析")
 }

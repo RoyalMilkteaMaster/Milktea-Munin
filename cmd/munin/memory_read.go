@@ -52,7 +52,7 @@ func runMemoryRead(name string, stage memory.ReadStage, args []string, stdout, s
 	}
 	if stage == memory.Lookup {
 		flags.BoolVar(&request.Deep, "deep", false, "一併查找封存、待確認與歷史索引")
-		flags.Func("continue", "續讀節錄的`版本:位置`，照輸出的指示填寫，不加關鍵詞", func(value string) (err error) {
+		flags.Func("continue", "續讀節錄或標題清單的`版本:位置`，照輸出的指示填寫，不加關鍵詞", func(value string) (err error) {
 			version, offset, _ := strings.Cut(value, ":")
 			if request.Offset, err = strconv.Atoi(offset); err != nil || request.Offset < 0 || len(version) < 8 {
 				return fmt.Errorf("格式為 版本前 8 碼:位置")

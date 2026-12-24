@@ -8,8 +8,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // Level 是允許的讀寫範圍。零值是隔離，漏填時不會放寬。
@@ -123,7 +125,8 @@ type Access struct {
 }
 
 // OpenAccess 依目前設定核對存取情境。
-func OpenAccess(runtimeRoot string, c Context) (*Access, error) {
+func OpenAccess(runtimeRoot string, c Context) (_ *Access, err error) {
+	defer conceal(runtimeRoot, &err) // 辨識專案時會讀取概覽
 	config, err := readConfig(runtimeRoot)
 	if err != nil {
 		return nil, err
@@ -310,8 +313,13 @@ func (a *Access) limitIn(c Context, d dimension) Level {
 	if d.kind != "project" || len(c.owners) == 0 {
 		return a.settings.limitOf(splitTag(d.kind + ":" + d.id))
 	}
+	return a.strictest(c.owners)
+}
+
+// strictest 是幾個可能的範圍中最嚴的等級。
+func (a *Access) strictest(owners [][]string) Level {
 	level := ReadWrite
-	for _, owner := range c.owners {
+	for _, owner := range owners {
 		level = min(level, a.scopeLevel(owner))
 	}
 	return level
@@ -453,6 +461,263 @@ func narrower(derived, source []string) bool {
 			return k == kind && v == id
 		})
 	})
+}
+
+// elsewhere 代替不能告知的檔案位置。
+const elsewhere = "另一個檔案（這次對話無權得知）"
+
+// tell 決定缺口與錯誤訊息能不能提到一個內容有問題的檔案，以及說到哪一層，讀取與寫入都以此為準。
+// scope 是內容已知的範圍，不知道時由位置決定。不能確認適用這次對話時 ok 為 false。
+func (a *Access) tell(name string, scope, domains []string) (place string, ok bool) {
+	fits := match(scope, a.context, domains)
+	// 專案不明時，專案限定的內容可能屬於任何專案，與不適用相同。範圍的種類不認得時仍說出可以說的位置。
+	if a.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: scope}) != nil || fits == matchNo ||
+		fits == matchHidden && !unrecognized(scope) {
+		return elsewhere, false
+	}
+	return a.settings.place(name), true
+}
+
+// place 在設有任何隔離對象時只留下固定的分類，因為其他目錄與檔案的名稱可能透露隔離對象。
+func (s AccessSettings) place(name string) string {
+	if !s.isolates() {
+		return name
+	}
+	parts := strings.Split(strings.ToLower(filepath.ToSlash(name)), "/")
+	known := 0
+	for known < len(parts) && slices.Contains(categories, parts[known]) {
+		known++
+	}
+	if known == 0 {
+		return "記憶庫的其他位置"
+	}
+	return strings.Join(parts[:known], "/")
+}
+
+func (s AccessSettings) isolates() bool {
+	return slices.ContainsFunc(limitKinds, func(kind string) bool { return s.limitOf(kind, "") == Isolated })
+}
+
+// categories 是記憶庫固定的目錄與檔案名稱，見 locate。
+var categories = []string{"private", "memory.md", "user.md", "preferences.md", "rules.md", "preferences", "decisions",
+	"lessons", "red", "orange", "yellow", "project-overviews", "daily", "history", "archive"}
+
+// known 是已確認可讀的檔案位置。名稱含隔離專案的識別時仍只說分類。
+func (s AccessSettings) known(name string) string {
+	if s.names(name) {
+		return s.place(name)
+	}
+	return name
+}
+
+// names 表示文字含隔離專案的識別，不論夾了什麼字元或用什麼寫法。識別已知，因此只看 16 位的部分，
+// 前面的 project:、p 與橫線不在或被隔開時也算，與只憑格式辨識的 identity 不同。
+func (s AccessSettings) names(text string) bool { return len(s.named(text)) > 0 }
+
+// named 列出文字含有哪些隔離專案的識別。文字原本就可能含其中一個，要知道有沒有多出來時須逐一比較，不能只用 names。
+func (s AccessSettings) named(text string) (found []string) {
+	folded := ""
+	for target, level := range s.Limits {
+		kind, id := splitTag(target)
+		if level != Isolated || kind != "project" {
+			continue
+		}
+		if strings.Contains(strings.ToLower(text), id) {
+			found = append(found, id)
+			continue
+		}
+		if formalProject.MatchString(id) {
+			rule, ok := projectSpellings.Load(id)
+			if !ok {
+				rule, _ = projectSpellings.LoadOrStore(id, regexp.MustCompile(spell(skip, id[len("p-"):])))
+			}
+			if folded = cmp.Or(folded, foldComment(text)); rule.(*regexp.Regexp).MatchString(folded) {
+				found = append(found, id)
+			}
+		}
+	}
+	return found
+}
+
+var (
+	formalProject    = regexp.MustCompile(`^p-[0-9a-f]{16}$`)
+	projectSpellings sync.Map // 隔離專案的識別對應到比對各種寫法的樣式
+)
+
+// hiddenID 代替不能說出來的條目識別。它不能用在命令中，因此使用者須開啟檔案處理。
+const hiddenID = "（識別未顯示）"
+
+// id 是輸出中的條目識別。使用者可以手寫任何文字，因此含隔離專案的識別時不顯示。與 place、known 相同，須在組成訊息以前套用。
+func (s AccessSettings) id(id string) string {
+	if s.names(id) {
+		return hiddenID
+	}
+	return id
+}
+
+// tags 是輸出中的適用範圍，寫法不認得時仍可能含隔離專案的識別。
+func (s AccessSettings) tags(scope []string) []string {
+	if !slices.ContainsFunc(scope, s.names) {
+		return scope
+	}
+	shown := slices.Clone(scope)
+	for i, tag := range shown {
+		if s.names(tag) {
+			shown[i] = "（範圍未顯示）"
+		}
+	}
+	return shown
+}
+
+// withheld 是原始條目不能提供的原因，判定見 StoredEntry.Withheld，其中的識別換成可以顯示的。
+func (s AccessSettings) withheld(e StoredEntry) string {
+	reason := e.Withheld()
+	if rest, ok := strings.CutPrefix(reason, "條目 "+e.ID+" "); ok {
+		return "條目 " + s.id(e.ID) + " " + rest
+	}
+	return reason
+}
+
+// Barred 是不能輸出這筆內容的原因，可以輸出時為空字串。顯示用的條目沿用換掉識別與位置以前的判定。
+func (e StoredEntry) Barred() string {
+	if e.verdict != nil {
+		return *e.verdict
+	}
+	return e.Withheld()
+}
+
+// shown 是供顯示的條目，須已確認可以提供給這次對話。能不能輸出在換掉識別與位置以前判定，由 Barred 取得。
+func (s AccessSettings) shown(e StoredEntry) StoredEntry {
+	shown := e
+	if e.verdict == nil {
+		reason := s.withheld(e)
+		shown.verdict = &reason
+	}
+	shown.Path, shown.ID, shown.Scope = s.known(e.Path), s.id(e.ID), s.tags(e.Scope)
+	return shown
+}
+
+// strictSettings 供沒有授權檢查的命令決定能否說出位置。設定無效時當成設有隔離對象，不因此停止。
+func strictSettings(config map[string]json.RawMessage) AccessSettings {
+	settings, err := decodeAccessSettings(config)
+	if err != nil {
+		return AccessSettings{Limits: map[string]Level{"project:": Isolated}}
+	}
+	return settings
+}
+
+// file 與 place 相同，但 path 是完整路徑，可以說出檔案時照原樣回傳。專案命令只辨識歸屬，沒有對話的授權可以核對。
+func (s AccessSettings) file(dataRoot, path string) string {
+	name, err := filepath.Rel(dataRoot, path)
+	if err != nil || !s.isolates() {
+		return path
+	}
+	return s.place(filepath.ToSlash(name))
+}
+
+// fileError 是訊息提到檔案、但還沒決定能不能說出來的錯誤。path 是訊息中的寫法，conceal 由此得知路徑在哪裡結束。
+type fileError struct{ path, text string }
+
+func (e *fileError) Error() string { return e.text }
+
+// concealed 只換掉訊息，原因仍可用 errors.Is 與 errors.As 判斷。
+type concealed struct {
+	text string
+	error
+}
+
+func (e *concealed) Error() string { return e.text }
+func (e *concealed) Unwrap() error { return e.error }
+
+// conceal 是錯誤離開本模組之前的出口，會碰到記憶庫檔案的公開函式都以 defer 呼叫。
+// fileError 的位置與完整路徑（包含作業系統回傳的）都還沒有決定能不能說出來，在這裡統一改為 place 的結果。
+// 不是路徑的文字分不出來源：單獨的專案識別會照常顯示，因為使用者這次可能輸入了它。
+// 因此訊息不可引用檔案的內容，例如自訂欄名、欄位的值與標題，須由產生訊息的地方負責。
+func conceal(runtimeRoot string, err *error) {
+	if *err == nil {
+		return
+	}
+	config, failed := readConfig(runtimeRoot)
+	settings := strictSettings(config)
+	var dataRoot string
+	if failed != nil || !settings.isolates() || decodeKey(config, keyDataRoot, &dataRoot) != nil || dataRoot == "" {
+		return
+	}
+	before := (*err).Error()
+	text := settings.conceal(dataRoot, before, pathsIn(*err))
+	if text == before {
+		return
+	}
+	var question *NeedsConfirmation
+	if errors.As(*err, &question) { // 呼叫端直接使用 Question
+		*err = &NeedsConfirmation{text}
+		return
+	}
+	*err = &concealed{text, *err}
+}
+
+func (s AccessSettings) conceal(dataRoot, text string, paths []string) string {
+	slices.SortFunc(paths, func(a, b string) int { return len(b) - len(a) }) // 較長的先換，不會留下後半段
+	roots := []string{dataRoot, realPath(dataRoot)}
+	for _, path := range paths {
+		inside := slices.IndexFunc(roots, func(root string) bool { return strings.HasPrefix(path, root+string(filepath.Separator)) }) // 不解析連結
+		switch {
+		case !filepath.IsAbs(path):
+			text = strings.ReplaceAll(text, path, s.place(path))
+		case inside >= 0:
+			text = strings.ReplaceAll(text, path, s.file(roots[inside], path))
+		case s.names(path): // 使用者的連結指向記憶庫以外
+			text = strings.ReplaceAll(text, path, "記憶庫以外的位置")
+		}
+	}
+	// 沒有以 fileError 標明的路徑看不出在哪裡結束，因此到行尾都不顯示。
+	for _, root := range roots {
+		root += string(filepath.Separator)
+		for from := strings.Index(text, root); from >= 0; from = strings.Index(text, root) {
+			end := strings.IndexByte(text[from:], '\n')
+			if end < 0 {
+				end = len(text) - from
+			}
+			text = text[:from] + "記憶庫內的檔案" + text[from+end:]
+		}
+	}
+	// 其餘含隔離專案識別的文字若是路徑也不顯示。單獨的識別當成這次的參數，照常顯示，見 conceal。
+	for target, level := range s.Limits {
+		if kind, id := splitTag(target); level == Isolated && kind == "project" {
+			const part = `[^\s：、；，。（）]*`
+			text = regexp.MustCompile(`(?i)`+part+regexp.QuoteMeta(id)+part).ReplaceAllStringFunc(text, func(found string) string {
+				if strings.ContainsAny(found, `/\`) || strings.HasSuffix(strings.ToLower(found), ".md") {
+					return "記憶庫內的檔案"
+				}
+				return found
+			})
+		}
+	}
+	return text
+}
+
+// pathsIn 列出錯誤與所有原因提到的路徑。
+func pathsIn(err error) []string {
+	var paths []string
+	switch e := err.(type) {
+	case *fileError:
+		paths = append(paths, e.path)
+	case *fs.PathError:
+		paths = append(paths, e.Path)
+	case *os.LinkError:
+		paths = append(paths, e.Old, e.New)
+	}
+	switch e := err.(type) {
+	case interface{ Unwrap() error }:
+		if cause := e.Unwrap(); cause != nil {
+			paths = append(paths, pathsIn(cause)...)
+		}
+	case interface{ Unwrap() []error }:
+		for _, cause := range e.Unwrap() {
+			paths = append(paths, pathsIn(cause)...)
+		}
+	}
+	return slices.DeleteFunc(paths, func(path string) bool { return len(path) < 2 })
 }
 
 func (a *Access) checkPath(op Operation, path string) error {

@@ -15,7 +15,7 @@ import (
 )
 
 // 匯入的正常流程不能被授權的核對擋下。每一種流程的結束碼、輸出與寫入的檔案，都與 testdata/import_normal.golden 相同。
-// 這份結果由主線 579261f 產生，之後加嚴檢查時必須仍然通過。確實要改變行為時，以 MUNIN_UPDATE_GOLDEN=1 重新產生，並逐項說明差異。
+// 這份結果由主線 fbe80ee 產生（前八種流程與 579261f 產生的相同），之後加嚴檢查時必須仍然通過。確實要改變行為時，以 MUNIN_UPDATE_GOLDEN=1 重新產生，並逐項說明差異。
 func TestNormalImportFlowsAreNotBlocked(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("結果含路徑的寫法，只在類 Unix 系統比對")
@@ -120,6 +120,19 @@ func TestNormalImportFlowsAreNotBlocked(t *testing.T) {
 			n.step("memory-history", n.claude)
 			n.step("memory-import", "--from", "claude-memory")
 		}},
+		{"既有內容的寫法有問題", func(n *normalFlow) {
+			// 相關的既有內容、讀不出來的索引與範圍的種類不認得的條目，判定與讀取相同。
+			write(n.T, filepath.Join(n.f.library, "decisions", "合成.md"),
+				item(0x700, "合成的筆記", "decision", `"global"`, "active", "", "合成的筆記")+
+					item(0x701, "另一則合成的筆記", "decision", `"global","projct:x"`, "active", "", "合成的筆記"))
+			n.step("memory-import")
+			write(n.T, filepath.Join(n.f.library, "history", "手寫.md"), "## 手寫的索引\n沒有條目註解的內容\n\n"+
+				item(0x702, "寫錯狀態的索引", "history", `"global"`, "actve", "", "- 來源：Claude Code 對話")+
+				item(0x703, "範圍寫錯的索引", "history", `"global","projct:x"`, "active", "", "- 來源：Claude Code 對話"))
+			n.step("memory-import")
+			n.step("memory-search", "--deep", "合成")
+			n.step("memory-read")
+		}},
 	}
 	var got strings.Builder
 	for _, flow := range flows {
@@ -196,7 +209,7 @@ func (n *normalFlow) step(args ...string) string {
 
 func (n *normalFlow) index() string {
 	n.Helper()
-	paths, _ := filepath.Glob(filepath.Join(n.f.library, "history", "*.md"))
+	paths, _ := filepath.Glob(filepath.Join(n.f.library, "history", "2026-*.md"))
 	if len(paths) != 1 {
 		n.Fatalf("索引檔：%q", paths)
 	}

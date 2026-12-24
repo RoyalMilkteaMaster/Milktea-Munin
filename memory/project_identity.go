@@ -64,11 +64,23 @@ type Project struct {
 	also   []string   // 另外適用限制的專案：它們登記的路徑現在是連結，指到這個目錄或它在本專案內的上層
 	at     location   // 目前位置，尚未寫入設定
 	mapped bool       // ID 來自本機對照
+
+	settings AccessSettings // 只供決定怎麼說出位置
+	dataRoot string
+}
+
+// OverviewPlace 是供顯示的概覽位置，見 AccessSettings.known。
+func (p *Project) OverviewPlace() string {
+	if name, err := filepath.Rel(p.dataRoot, p.Overview.Path); err == nil && p.settings.names(name) {
+		return p.settings.place(name)
+	}
+	return p.Overview.Path
 }
 
 // ShowProject 供對話查詢目錄 dir 或識別 id 的專案，id 為空字串時以 dir 為準。
 // 先核對對話，再核對目標專案，之後才說明概覽、候選或檔案，見 checkProject。
 func ShowProject(runtimeRoot string, c Context, dir, id string) (p *Project, err error) {
+	defer conceal(runtimeRoot, &err)
 	access, err := openProjects(runtimeRoot, c, Read)
 	if err != nil {
 		return nil, err
@@ -90,7 +102,7 @@ func ShowProject(runtimeRoot string, c Context, dir, id string) (p *Project, err
 	}
 	switch {
 	case len(p.owners) == 0: // 已確定歸屬，或沒有可能的專案
-	case access.limitIn(Context{owners: p.owners}, dimension{kind: "project"}) < ReadWrite:
+	case access.strictest(p.owners) < ReadWrite:
 		p.next = "這個位置可能屬於唯讀的專案，不能直接決定" + decideOwner
 	case access.checkScope(Write, nil) != nil:
 		p.next = "這次對話只能讀取。使用者決定後，在可以寫入的對話" + updateOwner
@@ -183,21 +195,26 @@ func (a *Access) place(path string) string {
 	if slices.ContainsFunc(scopes, func(scope []string) bool { return a.checkScope(Read, scope) != nil }) {
 		return unlisted
 	}
-	return path
+	return a.settings.file(a.dataRoot, path) // 可以得知的位置，仍依授權設定決定說到哪一層
 }
 
 // withoutPlace 讓讀取失敗的說明不含這次對話無權得知的檔案。
 func (a *Access) withoutPlace(err error) error {
+	var file *unreadableFile
+	if errors.As(err, &file) {
+		return file.overview(a.place(filepath.Join(a.dataRoot, filepath.FromSlash(file.name))))
+	}
 	var failed *fs.PathError
 	if errors.As(err, &failed) && contains(a.dataRoot, failed.Path) && a.place(failed.Path) == unlisted {
-		return unreadableOverview(fmt.Errorf("%s：%w", unlisted, failed.Err))
+		return (&unreadableFile{err: failed}).overview(unlisted)
 	}
 	return err
 }
 
 // IdentifyProject 判斷 dir 屬於哪個專案，不變更任何資料，不判斷存取授權，因此結果不可直接提供給對話，見 ShowProject。
 // 其他模組一律由此取得專案識別。名稱與位置都由路徑衍生，拆開後就認不出憑證，因此路徑含明確的憑證時為 *SecretError。
-func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
+func IdentifyProject(runtimeRoot, dir string) (_ *Project, err error) {
+	defer conceal(runtimeRoot, &err)
 	config, dataRoot, err := openLibrary(runtimeRoot)
 	if err != nil {
 		return nil, err
@@ -205,11 +222,14 @@ func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
 	return identifyEntered(config, dataRoot, dir)
 }
 
+// identifyEntered 沒有對話的授權可以核對，讀取失敗時依授權設定決定位置能說到哪一層。
 func identifyEntered(config map[string]json.RawMessage, dataRoot, dir string) (*Project, error) {
-	return enterProject(dir, func(dir string) (*Project, error) { return identifyIn(config, dataRoot, dir) })
+	p, err := enterProject(dir, func(dir string) (*Project, error) { return identifyIn(config, dataRoot, dir) })
+	return p, strictSettings(config).unreadableOverview(dataRoot, err)
 }
 
 // identify 與 identifyEntered 相同。dir 就是對話的工作目錄時沿用取得授權時的結果，不再走訪一次 Git 歷史。
+// 讀取失敗的說明由呼叫端以 withoutPlace 決定。
 func (a *Access) identify(dir string) (*Project, error) {
 	return enterProject(dir, func(dir string) (*Project, error) {
 		if a.here != nil && dir == a.context.Dir {
@@ -242,9 +262,10 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 	if err != nil {
 		return nil, err
 	}
+	settings := strictSettings(config)
 	overviews, broken, err := loadOverviews(dataRoot)
 	if err != nil {
-		return nil, err
+		return nil, err // 位置能不能說出來由呼叫端決定，見 identifyEntered 與 Access.withoutPlace
 	}
 	if dir, err = filepath.Abs(dir); err != nil {
 		return nil, err
@@ -262,7 +283,7 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 	if err != nil {
 		return nil, err
 	}
-	p := identifyAt(locations, overviews, broken, dataRoot, root, at)
+	p := identifyAt(settings, locations, overviews, broken, dataRoot, root, at)
 	switch {
 	case len(linked.projects) == 0:
 	case p.ID != "":
@@ -270,19 +291,19 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 		p.also = slices.DeleteFunc(slices.Compact(slices.Sorted(slices.Values(linked.projects))), func(id string) bool { return id == p.ID })
 	case len(p.Candidates) > 0:
 		for _, id := range linked.projects {
-			p.Candidates = append(p.Candidates, "另一個專案登記的路徑現在是連到這裡的連結："+id)
+			p.Candidates = append(p.Candidates, "另一個專案登記的路徑現在是連到這裡的連結："+settings.id(id))
 			p.owners = append(p.owners, []string{scopeProject + id})
 		}
 	default:
 		// 實際的位置不屬於任何已登記的專案：專案搬移後在原處留下連結，以那個登記為準。
-		p = identifyAt(locations, overviews, broken, dataRoot, linked.root, location{Root: linked.root})
+		p = identifyAt(settings, locations, overviews, broken, dataRoot, linked.root, location{Root: linked.root})
 	}
 	return p, nil
 }
 
 // identifyAt 判斷根目錄為 root、位置為 at 的專案。
-func identifyAt(locations []location, overviews []Overview, broken []string, dataRoot, root string, at location) *Project {
-	p := &Project{Root: root, at: at}
+func identifyAt(settings AccessSettings, locations []location, overviews []Overview, broken []string, dataRoot, root string, at location) *Project {
+	p := &Project{Root: root, at: at, settings: settings, dataRoot: dataRoot}
 	p.Name = filepath.Base(p.at.Root)
 
 	previous := ""
@@ -302,7 +323,7 @@ func identifyAt(locations []location, overviews []Overview, broken []string, dat
 	var matches []string
 	for _, o := range overviews {
 		if o.afterPEM {
-			p.Candidates = append(p.Candidates, "檔案內有 PEM 的起始標記，不能排除標記之後是同一專案。"+maskedAdvice+"："+o.Path)
+			p.Candidates = append(p.Candidates, "檔案內有 PEM 的起始標記，不能排除標記之後是同一專案。"+maskedAdvice+"："+settings.file(dataRoot, o.Path))
 			p.owners = append(p.owners, ownerOf(dataRoot, o.Path))
 			continue
 		}
@@ -342,14 +363,15 @@ func identifyAt(locations []location, overviews []Overview, broken []string, dat
 		return p
 	}
 	for _, path := range broken {
-		p.Candidates = append(p.Candidates, "概覽無法讀取或註解無法解析，不能排除是同一專案："+path)
+		p.Candidates = append(p.Candidates, "概覽無法讀取或註解無法解析，不能排除是同一專案："+settings.file(dataRoot, path))
 		p.owners = append(p.owners, ownerOf(dataRoot, path))
 	}
 	return p
 }
 
 // FindProject 以識別取得概覽，並找出它在本機的位置。與 IdentifyProject 相同，不判斷存取授權。
-func FindProject(runtimeRoot, id string) (*Project, error) {
+func FindProject(runtimeRoot, id string) (_ *Project, err error) {
+	defer conceal(runtimeRoot, &err)
 	config, dataRoot, err := openLibrary(runtimeRoot)
 	if err != nil {
 		return nil, err
@@ -373,13 +395,13 @@ func findIn(config map[string]json.RawMessage, dataRoot, id string) (*Project, e
 	}
 	overviews, _, err := loadOverviews(dataRoot)
 	if err != nil {
-		return nil, err
+		return nil, strictSettings(config).unreadableOverview(dataRoot, err)
 	}
 	o := overviewOf(overviews, id)
 	if o == nil {
 		return nil, InvalidInput("找不到專案 " + id)
 	}
-	return &Project{ID: id, Name: o.Title, Overview: o}, nil
+	return &Project{ID: id, Name: o.Title, Overview: o, settings: strictSettings(config), dataRoot: dataRoot}, nil
 }
 
 // DocumentPath 將本專案的文件來源轉成本機路徑，不屬於本專案或本機沒有位置時為空字串。
@@ -674,7 +696,7 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 		}
 		data, err := os.ReadFile(full(file.name))
 		if err != nil {
-			return nil, nil, unreadableOverview(err)
+			return nil, nil, &unreadableFile{file.name, err}
 		}
 		doc, err := parseText(file.name, data)
 		if err != nil || doc.Broken() {
@@ -712,9 +734,22 @@ func (f markdown) otherProject(id string) bool {
 	return named(f.real) != "" && named(f.real) != id && !slices.ContainsFunc(f.names(), func(a markdown) bool { return named(a.name) == id })
 }
 
-// unreadableOverview 說明因讀取失敗而停止的原因與下一步。
-func unreadableOverview(err error) error {
-	return fmt.Errorf("無法確認這個專案是否已有概覽，未變更任何資料。請使用者檢查下列檔案或目錄的讀取權限，修正後再執行：%w", err)
+// unreadableOverview 說明因讀取失敗而停止的原因與下一步，位置依授權設定決定能說到哪一層。其他錯誤不變。
+func (s AccessSettings) unreadableOverview(dataRoot string, err error) error {
+	var file *unreadableFile
+	if !errors.As(err, &file) {
+		return err
+	}
+	return file.overview(s.file(dataRoot, filepath.Join(dataRoot, filepath.FromSlash(file.name))))
+}
+
+// overview 是概覽讀取失敗的說明，place 是已決定可以說出來的位置。
+func (file *unreadableFile) overview(place string) error {
+	cause := file.err
+	if failed := (*fs.PathError)(nil); errors.As(cause, &failed) {
+		cause = failed.Err // 原本的訊息含完整路徑
+	}
+	return fmt.Errorf("無法確認這個專案是否已有概覽，未變更任何資料。請使用者檢查下列檔案或目錄的讀取權限，修正後再執行：%s：%w", place, cause)
 }
 
 func overviewOf(overviews []Overview, id string) *Overview {

@@ -62,7 +62,7 @@ func setLimits(t *testing.T, home string, change func(*memory.AccessSettings)) {
 	}
 }
 
-func limit(target string, level memory.Level) func(*memory.AccessSettings) {
+func limitTo(target string, level memory.Level) func(*memory.AccessSettings) {
 	return func(s *memory.AccessSettings) { s.SetLimit(target, level) }
 }
 
@@ -254,7 +254,7 @@ func TestEveryCommandGoesThroughAccessContext(t *testing.T) {
 			wantSame(t, before, libraryState(t, f.home))
 		})
 	}
-	setLimits(t, f.home, limit("project:"+f.idA, memory.Isolated))
+	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
 	_, out := call("memory-init")
 	wantLacks(t, out, append([]string{f.idA, f.idB, "乙"}, secretWords...)...)
 }
@@ -274,7 +274,7 @@ func TestCopiesOfAnIsolatedProjectStayIsolated(t *testing.T) {
 			if err := os.Symlink(repo, link); err != nil {
 				t.Skip("無法建立符號連結")
 			}
-			setLimits(t, home, limit("project:"+id, memory.Isolated))
+			setLimits(t, home, limitTo("project:"+id, memory.Isolated))
 			places := []string{repo, filepath.Join(repo, "docs"), worktree, link, copyDir(t, repo, filepath.Join(home, "copy"))}
 			check := func(dir string) {
 				t.Helper()
@@ -318,7 +318,7 @@ func TestCopiesOfAnIsolatedProjectStayIsolated(t *testing.T) {
 func TestRenamedCopyWithoutGitIsNoWiderThanUnregistered(t *testing.T) {
 	f := newReadFixture(t)
 	t.Setenv(memory.EphemeralEnv, "0")
-	setLimits(t, f.home, limit("project:"+f.idA, memory.Isolated))
+	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
 	named, renamed := copyDir(t, f.a, filepath.Join(f.home, "別處", "乙")), copyDir(t, f.a, filepath.Join(f.home, "沒有登記過的名稱"))
 	reads := func(dir string, claim ...string) string {
 		t.Helper()
@@ -342,7 +342,7 @@ func TestRenamedCopyWithoutGitIsNoWiderThanUnregistered(t *testing.T) {
 		s.SetLimit("project:"+f.idB, memory.ReadOnly)
 	})
 	wantContains(t, munin(t, exitFailed, "project-update", "--new"), "受限")
-	setLimits(t, f.home, limit("project:"+f.idA, memory.Isolated))
+	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
 	t.Chdir(f.home)
 	if err := os.Rename(f.a, filepath.Join(f.home, "搬走後改名")); err != nil {
 		t.Fatal(err)
@@ -434,9 +434,9 @@ func TestAmbiguousDirectoryShowsNoMoreThanUnregistered(t *testing.T) {
 	}
 	limits := map[string]func(*memory.AccessSettings){"沒有限制": func(*memory.AccessSettings) {}}
 	for _, target := range []string{"project:" + f.idA, "project:" + idC, "ai:codex"} {
-		limits[target+"=隔離"], limits[target+"=唯讀"] = limit(target, memory.Isolated), limit(target, memory.ReadOnly)
+		limits[target+"=隔離"], limits[target+"=唯讀"] = limitTo(target, memory.Isolated), limitTo(target, memory.ReadOnly)
 	}
-	limits["project:"+f.idB+"=唯讀"] = limit("project:"+f.idB, memory.ReadOnly)
+	limits["project:"+f.idB+"=唯讀"] = limitTo("project:"+f.idB, memory.ReadOnly)
 	compared := 0
 	for _, name := range slices.Sorted(maps.Keys(limits)) {
 		setLimits(t, f.home, limits[name])
@@ -523,7 +523,7 @@ func TestAmbiguousDirectoryShowsNoMoreThanUnregistered(t *testing.T) {
 
 	// 可能的專案隔離時什麼也不提供。
 	restore()
-	setLimits(t, f.home, limit("project:"+f.idB, memory.Isolated))
+	setLimits(t, f.home, limitTo("project:"+f.idB, memory.Isolated))
 	for _, args := range reads {
 		if code, got := in(named, args); code != exitFailed || seenMarks.MatchString(got) {
 			t.Errorf("%v 結束碼 %d\n%s", args, code, got)
@@ -564,7 +564,7 @@ func TestCopyOfEmptyRepositoryIsJudgedByName(t *testing.T) {
 	repo := newProject(t, filepath.Join(f.home, "丙"), "丙")
 	gitIn(t, repo, "init", "-q")
 	id := idIn(t, munin(t, exitOK, "project-update", "--dir", repo, "--summary", "丙機密"))
-	setLimits(t, f.home, limit("project:"+id, memory.Isolated))
+	setLimits(t, f.home, limitTo("project:"+id, memory.Isolated))
 	named, same := copyDir(t, repo, filepath.Join(f.home, "別處", "乙")), copyDir(t, repo, filepath.Join(f.home, "別處", "丙"))
 	t.Chdir(same)
 	wantContains(t, munin(t, exitFailed, "memory-read"), "受限")
@@ -576,7 +576,7 @@ func TestCopyOfEmptyRepositoryIsJudgedByName(t *testing.T) {
 	gitIn(t, repo, "commit", "-qm", "丙")
 	setLimits(t, f.home, func(*memory.AccessSettings) {})
 	munin(t, exitOK, "project-update", "--dir", repo, "--seen", seen(t, repo), "--progress", "有提交")
-	setLimits(t, f.home, limit("project:"+id, memory.Isolated))
+	setLimits(t, f.home, limitTo("project:"+id, memory.Isolated))
 	t.Chdir(copyDir(t, repo, filepath.Join(f.home, "再一處", "乙")))
 	wantContains(t, munin(t, exitFailed, "memory-read"), "受限")
 }
@@ -715,7 +715,7 @@ func TestDeclaredProjectIsNotReplacedSilently(t *testing.T) {
 	}
 
 	// 受限的對話得到固定文字，連宣告的是不是目前的專案都看不出來。
-	setLimits(t, f.home, limit("project:"+f.idA, memory.Isolated))
+	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
 	claims = append(claims, f.idA)
 	wantLacks(t, same(exitOK, "memory-access"), f.idA)
 	for _, args := range writes {
@@ -760,7 +760,7 @@ func TestAmbiguousDirectoryHasAWorkingNextStep(t *testing.T) {
 	connectPlatforms(t, f.home)
 	for i, level := range []memory.Level{memory.ReadOnly, memory.Isolated} {
 		t.Run("無關的專案"+level.String(), func(t *testing.T) {
-			setLimits(t, f.home, limit("project:"+f.idA, level))
+			setLimits(t, f.home, limitTo("project:"+f.idA, level))
 			inPlatforms(t, []string{"claude", "codex"}[:i]...) // 由平台啟動時相同
 			dir := newProject(t, filepath.Join(f.home, "無關"+fmt.Sprint(i), "乙"), "同名")
 			t.Chdir(dir)
@@ -776,7 +776,7 @@ func TestAmbiguousDirectoryHasAWorkingNextStep(t *testing.T) {
 	clone := newProject(t, filepath.Join(f.home, "別處", "甲"), "同名")
 	steps := []string{"歸屬不明", "由使用者本人以 munin memory-access 調整授權", "munin project-update"}
 	hidden := append([]string{f.idA, f.idB, f.home}, secretWords...)
-	setLimits(t, f.home, limit("project:"+f.idA, memory.ReadOnly))
+	setLimits(t, f.home, limitTo("project:"+f.idA, memory.ReadOnly))
 	t.Chdir(clone)
 	out := munin(t, exitNeedsConfirm, "project-show")
 	wantContains(t, out, "唯讀的專案", "munin memory-access 調整授權")
@@ -786,7 +786,7 @@ func TestAmbiguousDirectoryHasAWorkingNextStep(t *testing.T) {
 		wantContains(t, out, steps...)
 		wantLacks(t, out, hidden...)
 	}
-	setLimits(t, f.home, limit("project:"+f.idA, memory.Isolated))
+	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
 	refused := [][]string{{"memory-read"}, {"memory-read", "--project", "none"}, {"memory-read", "--project", f.idA}, {"project-show"}, {"project-update", "--new"}, {"settings"}}
 	for _, args := range refused {
 		out := munin(t, exitFailed, args...)
@@ -820,12 +820,12 @@ func TestAmbiguousDirectoryHasAWorkingNextStep(t *testing.T) {
 	t.Setenv(memory.EphemeralEnv, "0")
 
 	// 沒有登記的目錄省略專案時，說明要到專案的目錄或明確宣告 none。
-	setLimits(t, f.home, limit("project:"+f.idA, memory.Isolated))
+	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
 	t.Chdir(t.TempDir())
 	wantContains(t, munin(t, exitFailed, "settings", "--set", "notify_mode=quiet"), "確定不屬於任何專案時加上 --project none")
 	munin(t, exitOK, "settings", "--set", "notify_mode=quiet", "--project", "none")
 	// 其他原因的限制不會提到專案。
-	setLimits(t, f.home, limit("environment:"+environment.Current(), memory.Isolated))
+	setLimits(t, f.home, limitTo("environment:"+environment.Current(), memory.Isolated))
 	wantLacks(t, munin(t, exitFailed, "settings"), "歸屬", "--project none")
 }
 
@@ -874,13 +874,13 @@ func TestProjectCommandsRespectTheTarget(t *testing.T) {
 		}
 	}
 
-	setLimits(t, f.home, limit("project:"+f.idA, memory.Isolated))
+	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
 	before := libraryState(t, f.home)
 	refuse("project-show", points["project-show"].read)
 	refuse("project-update", points["project-update"].write)
 	wantSame(t, before, libraryState(t, f.home))
 
-	setLimits(t, f.home, limit("project:"+f.idA, memory.ReadOnly))
+	setLimits(t, f.home, limitTo("project:"+f.idA, memory.ReadOnly))
 	before = libraryState(t, f.home)
 	wantContains(t, munin(t, exitOK, "project-show", "--dir", f.a), f.idA, "甲簡介")
 	wantContains(t, munin(t, exitOK, "project-show", "--project", f.idA), "甲簡介")
@@ -896,7 +896,7 @@ func TestProjectCommandsRespectTheTarget(t *testing.T) {
 	wantSame(t, before, libraryState(t, f.home))
 
 	// 受限的識別不論是否存在都得到相同結果，不能用來探測。
-	setLimits(t, f.home, limit("project:p-00000000000000ff", memory.Isolated))
+	setLimits(t, f.home, limitTo("project:p-00000000000000ff", memory.Isolated))
 	for _, args := range [][]string{{"project-show", "--project", "p-00000000000000ff"}, {"project-update", "--dir", other, "--project", "p-00000000000000ff"}} {
 		out := munin(t, exitFailed, args...)
 		wantContains(t, out, "受限")
@@ -904,7 +904,7 @@ func TestProjectCommandsRespectTheTarget(t *testing.T) {
 	}
 
 	// 隔離甲不影響其他專案，也不影響登記新專案。
-	setLimits(t, f.home, limit("project:"+f.idA, memory.Isolated))
+	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
 	munin(t, exitOK, "project-update", "--progress", "乙新進度", "--seen", seen(t, f.b))
 	munin(t, exitOK, "project-show", "--dir", other)
 	munin(t, exitOK, "project-update", "--dir", other, "--summary", "丙簡介")
@@ -913,7 +913,7 @@ func TestProjectCommandsRespectTheTarget(t *testing.T) {
 	// 概覽另外限定受限的帳號時，整份都不提供。
 	overview := filepath.Join(f.library, "project-overviews", f.idB+".md")
 	write(t, overview, strings.Replace(readFile(t, overview), `"project:`+f.idB+`"`, `"project:`+f.idB+`","account:codex/x"`, 1))
-	setLimits(t, f.home, limit("account:codex/x", memory.Isolated))
+	setLimits(t, f.home, limitTo("account:codex/x", memory.Isolated))
 	for _, args := range [][]string{{"project-show"}, {"project-show", "--project", f.idB}, {"project-update", "--summary", "新"}} {
 		code, out := call(append(args, "--account", "codex/y")...)
 		if wantLacks(t, out, "乙簡介", overview); code != exitFailed {
@@ -939,7 +939,7 @@ func TestProjectCommandsDoNotNameRestrictedFiles(t *testing.T) {
 			write(t, filepath.Join(f.library, filepath.FromSlash(c.path)), text)
 			t.Chdir(f.b)
 			wantContains(t, munin(t, exitFailed, "project-update", "--summary", "新"), "甲案機密.md") // 沒有限制時照常說明位置
-			setLimits(t, f.home, limit("project:"+f.idA, memory.Isolated))
+			setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
 			out := munin(t, exitFailed, "project-update", "--summary", "新")
 			wantContains(t, out, "PEM 的起始標記", "無權得知")
 			wantLacks(t, out, "甲案機密", f.idA)
@@ -967,7 +967,7 @@ func TestProjectCommandsDoNotNameRestrictedFiles(t *testing.T) {
 		}
 		t.Chdir(f.b)
 		wantContains(t, munin(t, exitFailed, "project-show"), "甲案機密.md")
-		setLimits(t, f.home, limit("project:"+f.idA, memory.Isolated))
+		setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
 		for _, args := range [][]string{{"project-show"}, {"project-show", "--project", f.idB}, {"project-update", "--summary", "新"}} {
 			wantLacks(t, munin(t, exitFailed, args...), "甲案機密")
 		}
@@ -1085,10 +1085,10 @@ func TestDeclaredContextNeverWidensDetectedContext(t *testing.T) {
 
 	limits := map[string]func(*memory.AccessSettings){"沒有限制": func(*memory.AccessSettings) {}}
 	for _, scope := range scopes[1:] {
-		limits[scope+"=隔離"] = limit(scope, memory.Isolated)
+		limits[scope+"=隔離"] = limitTo(scope, memory.Isolated)
 	}
 	for _, scope := range []string{"project:" + idA, "account:claude/default", "ai:codex", "environment:" + here} { // 每類各一個
-		limits[scope+"=唯讀"] = limit(scope, memory.ReadOnly)
+		limits[scope+"=唯讀"] = limitTo(scope, memory.ReadOnly)
 	}
 	for _, level := range []memory.Level{memory.Isolated, memory.ReadOnly, memory.ReadWrite} {
 		limits["隨拋標識="+level.String()] = func(s *memory.AccessSettings) { s.Ephemeral = level }
@@ -1213,7 +1213,7 @@ func TestDeclaredPlatformDoesNotRevealItsContent(t *testing.T) {
 func TestUnknownWorkingDirectoryIgnoresDeclaredProject(t *testing.T) {
 	f := newReadFixture(t)
 	t.Setenv(memory.EphemeralEnv, "0")
-	setLimits(t, f.home, limit("project:"+f.idA, memory.Isolated))
+	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
 	gone := filepath.Join(f.home, "已刪除")
 	os.MkdirAll(gone, 0o700)
 	t.Chdir(gone)

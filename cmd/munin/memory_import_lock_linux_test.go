@@ -390,6 +390,8 @@ func TestImportRechecksSourcesAfterWaiting(t *testing.T) {
 						problem = "停止但改變了記憶庫或匯入紀錄"
 					case strings.Contains(out, topic) || strings.Contains(out, note) || strings.Contains(out, "合成.md"):
 						problem = "停止但輸出了來源"
+					case strings.Contains(out, f.idB) || strings.Contains(out, idC):
+						problem = "停止但說出了其他專案的識別"
 					}
 					if problem != "" {
 						failed[origin.name+"："+name]++

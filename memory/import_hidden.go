@@ -236,6 +236,7 @@ func (s *importScan) findCommand(code string) string {
 
 // FindHidden 重新核對授權與範圍後，回傳 --hidden 目前仍會列出、短碼相符的檔案。短碼由來源與相對路徑產生，不能證明內容沒有改變。
 func FindHidden(r ImportRequest, code string) (path string, err error) {
+	defer conceal(r.RuntimeRoot, &err)
 	r.Locate = true
 	report, err := Import(r)
 	if err != nil {

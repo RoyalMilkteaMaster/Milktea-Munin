@@ -232,9 +232,11 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 	if s.key, s.keyFresh, err = loadImportKey(r.RuntimeRoot); err != nil {
 		return nil, err
 	}
-	if s.entries, _, _, err = loadEntries(dataRoot); err != nil {
+	w := &writer{dataRoot: dataRoot, access: s.access} // 只借用載入，訊息依授權說出位置
+	if err := w.load(); err != nil {
 		return nil, err
 	}
+	s.entries = w.entries
 	s.taken = importedFrom(s.entries)
 	locations, err := projectLocations(config)
 	if err != nil {
@@ -465,7 +467,8 @@ func (s *importScan) update(change func(importRecord)) error {
 
 // Import 讀取已授權來源的增量：建立歷史索引，略過重複與 Munin 自己的輸出，並列出需要語意判斷的項目。
 // 不呼叫模型，也不直接保存待分類的內容。
-func Import(r ImportRequest) (*ImportReport, error) {
+func Import(r ImportRequest) (_ *ImportReport, err error) {
+	defer conceal(r.RuntimeRoot, &err)
 	s, err := newImportScan(r)
 	if err != nil {
 		return nil, err
@@ -552,7 +555,7 @@ func Import(r ImportRequest) (*ImportReport, error) {
 	}
 	found.Indexed, found.Restricted = len(s.planned.indexed), found.Restricted+len(s.planned.barred)
 	found.Notices, found.Unsure, found.Retitled, found.Unshown = s.planned.notices, s.planned.unsure, s.planned.retitled, s.planned.withheld
-	found.Unread = unreadIndexes(s.dataRoot)
+	found.Unread = s.unreadIndexes()
 	return s.report, err
 }
 
@@ -1069,7 +1072,7 @@ func (s *importScan) considerNote(src ImportSource, item sourceItem, o origin) e
 	}
 	s.groups[key] = len(s.report.Candidates)
 	s.report.Candidates = append(s.report.Candidates, Candidate{Refs: []string{ref}, Source: src.Name(), Place: item.place, Project: o.project,
-		Date: day(item.time), Text: item.text, Hidden: at != nil, At: at, Finds: finds, Related: s.related(item.id, item.text)})
+		Date: day(item.time), Text: item.text, Hidden: at != nil, At: at, Finds: finds, Related: s.related(item.id, item.text, o)})
 	return nil
 }
 
@@ -1300,7 +1303,7 @@ func (s *importScan) considerChat(id string) error {
 	known.Seen = done.String()
 	offer.Text = strings.Join(texts, "\n")
 	offer.Refs = []string{id + "@" + part.String() + "/" + s.offerCode(id, part, offer.Text)}
-	offer.Related = s.related(item.id, offer.Text)
+	offer.Related = s.related(item.id, offer.Text, o)
 	s.report.Candidates = append(s.report.Candidates, offer)
 	finish(false)
 	return nil
@@ -1347,7 +1350,7 @@ var muninOutput = regexp.MustCompile(`<!-- munin|Munin 啟動訊息|(?:共同記
 func fromMunin(text string) bool { return muninOutput.MatchString(text) }
 
 // related 找出可能同義或矛盾的既有內容，只用文字比對，語意由 AI 判斷。
-func (s *importScan) related(id, text string) []StoredEntry {
+func (s *importScan) related(id, text string, about origin) []StoredEntry {
 	type match struct {
 		StoredEntry
 		score float64
@@ -1355,7 +1358,7 @@ func (s *importScan) related(id, text string) []StoredEntry {
 	var matches []match
 	pairs := pairsOf(strings.ReplaceAll(text, Hidden, ""))
 	for _, e := range s.entries {
-		if e.Kind == "history" || e.Status == "archived" || s.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) != nil {
+		if e.Kind == "history" || e.Status == "archived" || !s.offered(e, about) {
 			continue
 		}
 		score := overlap(pairs, pairsOf(e.Title+" "+e.Body))
@@ -1369,9 +1372,21 @@ func (s *importScan) related(id, text string) []StoredEntry {
 	slices.SortStableFunc(matches, func(a, b match) int { return cmp.Compare(b.score, a.score) })
 	var found []StoredEntry
 	for _, m := range matches[:min(relatedMost, len(matches))] {
-		found = append(found, m.StoredEntry)
+		found = append(found, s.access.settings.shown(m.StoredEntry))
 	}
 	return found
+}
+
+// offered 表示既有條目可以列在 about 這一項旁邊，授權與範圍的判定與讀取相同。無法辨識的範圍一律不列出。
+// 設有隔離對象時，還須適用這次對話或這一項原本的情境，因為寫錯的範圍可能只是看起來屬於別的對象。
+// 沒有隔離對象時，其他專案的條目照常列出，才不會重複保存。
+func (s *importScan) offered(e StoredEntry, about origin) bool {
+	if s.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) != nil || unrecognized(e.Scope) {
+		return false
+	}
+	return !s.access.settings.isolates() || slices.ContainsFunc(append([]Context{s.Context}, about.contexts...), func(c Context) bool {
+		return s.fits(e.Scope, c) >= matchUnknown
+	})
 }
 
 func pairsOf(text string) map[string]bool {
@@ -1484,7 +1499,8 @@ type imported struct {
 }
 
 // DecideImport 依決定保存、合併或略過，並記錄已處理的版本。沒有保存內容時結果為 nil。
-func DecideImport(d ImportDecision) (*WriteResult, error) {
+func DecideImport(d ImportDecision) (_ *WriteResult, err error) {
+	defer conceal(d.RuntimeRoot, &err)
 	i := &imported{items: map[string]string{}, codes: map[string]string{}, exclude: d.Exclude, correction: d.Correction, unsure: d.Unsure}
 	var ids, sources []string
 	for _, ref := range d.Refs {
@@ -1504,7 +1520,6 @@ func DecideImport(d ImportDecision) (*WriteResult, error) {
 	if d.Entry.Kind == "daily" {
 		return nil, InvalidInput("每日摘要只記錄當天的交接，匯入內容請選擇其他種類")
 	}
-	var err error
 	if i.scan, err = newImportScan(ImportRequest{RuntimeRoot: d.RuntimeRoot, Context: d.Context, Here: d.Here}); err != nil {
 		return nil, err
 	}
@@ -1781,7 +1796,8 @@ type HistoryText struct {
 }
 
 // ReadHistory 在需要時才讀取原文，內容不保存到任何位置。每次讀取都重新核對授權。
-func ReadHistory(r HistoryRequest) (*HistoryText, error) {
+func ReadHistory(r HistoryRequest) (_ *HistoryText, err error) {
+	defer conceal(r.RuntimeRoot, &err)
 	if m := itemRef.FindStringSubmatch(r.Item); m == nil || !isChat(r.Item) || m[1] != r.Item {
 		return nil, InvalidInput("項目識別須照歷史索引的內容填寫")
 	}

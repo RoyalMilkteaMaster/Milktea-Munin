@@ -494,6 +494,8 @@ func quoteWord(word string) string { return "「" + strings.Trim(word, "_0123456
 func normalizeWidth(text string) string {
 	return strings.Map(func(c rune) rune {
 		switch {
+		case c > ' ' && c < 0x7f, c >= 0x4e00 && c <= 0x9fff: // 英數字與漢字最多，不必逐一查表
+			return c
 		case c >= '！' && c <= '～':
 			return c - '！' + '!'
 		case strings.ContainsRune("﹕︰∶꞉", c):

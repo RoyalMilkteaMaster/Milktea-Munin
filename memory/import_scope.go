@@ -10,7 +10,8 @@ import (
 
 // SetChatScope 由使用者移除一個對話已失效的範圍限制，同時更新索引與這台電腦的紀錄。
 // 目前的來源仍屬於某個專案時不能移除它，沒有完整讀取時也不能確認，因此都拒絕。
-func SetChatScope(d ImportDecision) error {
+func SetChatScope(d ImportDecision) (err error) {
+	defer conceal(d.RuntimeRoot, &err)
 	if len(d.Refs) != 1 || !isChat(d.Refs[0]) || itemRef.FindStringSubmatch(d.Refs[0]) == nil || strings.Contains(d.Refs[0], "@") {
 		return InvalidInput("調整範圍時須指明一個對話的識別")
 	}
@@ -52,7 +53,7 @@ func SetChatScope(d ImportDecision) error {
 	origins := []Context{}
 	for _, c := range copies {
 		if !narrower(wanted.Scope, c.origin.tags()) {
-			return InvalidInput("目前的來源仍屬於 " + strings.Join(c.origin.tags(), "、") + "，不能移除這項限制")
+			return InvalidInput("目前的來源仍屬於 " + strings.Join(s.access.settings.tags(c.origin.tags()), "、") + "，不能移除這項限制")
 		}
 		origins = append(origins, c.origin.contexts...)
 	}
@@ -86,8 +87,15 @@ func SetChatScope(d ImportDecision) error {
 	for _, e := range entries {
 		for _, other := range chatsOf(e.Entry) {
 			if other != id && !narrower(wanted.Scope, record[other].Scope) {
-				return InvalidInput("這筆索引還包含其他對話，它們需要 " + strings.Join(record[other].Scope, "、") + "，不能移除這項限制")
+				if err := w.access.Check(Read, Resource{Scope: record[other].Scope}); err != nil { // 訊息會列出識別
+					return err
+				}
+				return InvalidInput("這筆索引還包含其他對話，它們需要 " + strings.Join(w.access.settings.tags(record[other].Scope), "、") + "，不能移除這項限制")
 			}
+		}
+		// 寫錯的範圍看不出原本限制給誰，改寫會讓讀取開始提供這一筆。
+		if w.access.settings.isolates() && (unrecognized(e.Scope) || slices.ContainsFunc(e.Scope, w.access.settings.names)) {
+			return &Restricted{"索引的適用範圍無法辨識，不能由這次對話改寫。請使用者開啟 history/ 的檔案修正"}
 		}
 		for _, scope := range [][]string{e.Scope, wanted.Scope} {
 			if err := w.access.Check(Write, Resource{Path: e.Path, Scope: scope, Origins: origins}); err != nil {

@@ -139,8 +139,10 @@ func TestSchemesKeepRedLightsAndIsolation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		listed := listedTitles(calls[0].output)
+		listed, _ := listedTitles(calls[0].output)
 		for _, c := range calls[1:] {
+			more, _ := listedTitles(c.output)
+			listed = append(listed, more...)
 			for _, n := range task.background {
 				if c.args[len(c.args)-1] == n.title && !slices.Contains(listed, n.title) {
 					t.Errorf("%s 查找了沒有列出的標題「%s」", task.name, n.title)
@@ -192,11 +194,11 @@ func TestProblemsAreReported(t *testing.T) {
 
 func TestReaderKnowsOnlyListedTitles(t *testing.T) {
 	const background = "共同記憶（本專案：x）\n\n另有 34 筆未載入，其中含共同規則，高風險操作前先以 munin memory-search 補讀：甲案功能範圍、先說結論\n"
-	if got := listedTitles(background); !slices.Equal(got, []string{"甲案功能範圍", "先說結論"}) { // 「甲案」只是其中一部分，不算列出
+	if got, _ := listedTitles(background); !slices.Equal(got, []string{"甲案功能範圍", "先說結論"}) { // 「甲案」只是其中一部分，不算列出
 		t.Errorf("列出的標題：%q", got)
 	}
 	const preferences = "共同記憶（本專案：x）\n\n另有 1 筆未載入，需要時以 munin memory-search 查找：回覆語言\n"
-	if got := listedTitles(preferences); !slices.Equal(got, []string{"回覆語言"}) {
+	if got, _ := listedTitles(preferences); !slices.Equal(got, []string{"回覆語言"}) {
 		t.Errorf("列出的標題：%q", got)
 	}
 }
