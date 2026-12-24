@@ -33,10 +33,14 @@ func ChangeSettings(location memory.InitOptions, mode, profile string) error {
 	if err != nil {
 		return err
 	}
+	// 先改本機設定。記憶庫在途中改接時會在這裡停止，這時還沒有改寫可攜需求。
+	if err := saveSettings(location.RuntimeRoot, saved, settings); err != nil {
+		return err
+	}
 	for _, d := range []*document{l.common, l.profile} {
 		if err := d.save(); err != nil {
-			return err
+			return errors.Join(err, saveSettings(location.RuntimeRoot, settings, saved))
 		}
 	}
-	return saveSettings(location.RuntimeRoot, saved, settings)
+	return nil
 }

@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,20 +18,20 @@ const (
 	keyMemoryEnabled = "memory_enabled"
 )
 
-func readConfig(runtimeRoot string) (map[string]json.RawMessage, error) {
+// loadConfig 讀取目前的本機設定，raw 是檔案內容，檔案不存在時為 nil。一般讀取用 readConfig。
+func loadConfig(runtimeRoot string) (config map[string]json.RawMessage, raw []byte, err error) {
 	path := filepath.Join(runtimeRoot, configFile)
 	data, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return map[string]json.RawMessage{}, nil
+		return map[string]json.RawMessage{}, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var config map[string]json.RawMessage
 	if err := json.Unmarshal(data, &config); err != nil || config == nil {
-		return nil, fmt.Errorf("本機設定 %s 無法解析，未變更：%v", path, err)
+		return nil, nil, fmt.Errorf("本機設定 %s 無法解析，未變更：%v", path, err)
 	}
-	return config, nil
+	return config, data, nil
 }
 
 // ConnectedDataRoot 回傳本機已接入的記憶庫位置，尚未接入時為空字串。
@@ -77,15 +78,23 @@ func configKeyIn(config map[string]json.RawMessage, key string, into any) error 
 }
 
 // UpdateConfig 在跨程序鎖內改寫本機設定，update 只改自己的鍵，其他模組的鍵會保留。
+// 接入的記憶庫已不是命令開始時的那一個時，不呼叫 update 也不寫入。
 func UpdateConfig(runtimeRoot string, update func(config map[string]json.RawMessage) error) error {
-	path := filepath.Join(runtimeRoot, configFile)
-	unlock, err := Lock(path + ".lock")
+	unlock, err := lockConfig(runtimeRoot)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	config, err := readConfig(runtimeRoot)
+	return editConfig(runtimeRoot, update)
+}
+
+// editConfig 與 UpdateConfig 相同，呼叫端須持有 lockConfig 的鎖。
+func editConfig(runtimeRoot string, update func(config map[string]json.RawMessage) error) error {
+	config, raw, err := loadConfig(runtimeRoot)
 	if err != nil {
+		return err
+	}
+	if err := checkLibrary(runtimeRoot, config); err != nil {
 		return err
 	}
 	before := maps.Clone(config)
@@ -93,18 +102,29 @@ func UpdateConfig(runtimeRoot string, update func(config map[string]json.RawMess
 		return err
 	}
 	if maps.EqualFunc(before, config, func(a, b json.RawMessage) bool { return string(a) == string(b) }) {
+		keepConfig(runtimeRoot, config)
 		return nil
 	}
 	data, err := json.MarshalIndent(config, "", "  ")
 	if err != nil {
 		return err
 	}
-	return WriteFileAtomic(path, append(data, '\n'))
+	// 使用者或其他程式可以不經過鎖改寫這個檔案，寫入以前再核對一次，不以舊內容覆寫。
+	if _, latest, err := loadConfig(runtimeRoot); err != nil {
+		return err
+	} else if !bytes.Equal(latest, raw) {
+		return &Restricted{"本機設定在處理期間已被改寫，未變更，請重新執行"}
+	}
+	if err := WriteFileAtomic(filepath.Join(runtimeRoot, configFile), append(data, '\n')); err != nil {
+		return err
+	}
+	keepConfig(runtimeRoot, config)
+	return nil
 }
 
-// connect 記錄記憶庫位置並啟用 Memory，保留其他模組的設定。
+// connect 記錄記憶庫位置並啟用 Memory，保留其他模組的設定。呼叫端須持有 lockConfig 的鎖。
 func connect(runtimeRoot, dataRoot string) error {
-	return UpdateConfig(runtimeRoot, func(config map[string]json.RawMessage) error {
+	return editConfig(runtimeRoot, func(config map[string]json.RawMessage) error {
 		location, err := json.Marshal(dataRoot)
 		config[keyDataRoot] = location
 		config[keyMemoryEnabled] = json.RawMessage("true")

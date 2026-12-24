@@ -58,16 +58,36 @@ func Init(o InitOptions) (*InitReport, error) {
 		}
 	}
 	report := &InitReport{DataRoot: root, Created: !exists}
-	if err := addMissingFiles(root, report); err != nil {
-		return nil, err
-	}
-	if err := connect(o.RuntimeRoot, root); err != nil {
+	if err := initLibrary(o.RuntimeRoot, root, report); err != nil {
 		return nil, err
 	}
 	checkAccess(root, report)
 	checkPlatforms(o.Home, o.RuntimeRoot, report)
 	checkSync(root, report)
 	return report, nil
+}
+
+// initLibrary 在 config.json 的鎖內補上根文件並接入，途中不會由其他 Munin 程序改接。
+func initLibrary(runtimeRoot, root string, report *InitReport) error {
+	unlock, err := lockConfig(runtimeRoot)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := refreshConfig(runtimeRoot); err != nil {
+		return err
+	}
+	config, err := readConfig(runtimeRoot)
+	if err != nil {
+		return err
+	}
+	if err := addMissingFiles(root, report); err != nil {
+		return err
+	}
+	if connected, err := libraryIn(runtimeRoot, config); err == nil && connected == root {
+		return nil // 已接入同一個位置，沒有要改寫的設定
+	}
+	return connect(runtimeRoot, root)
 }
 
 // Inspect 檢查已接入的記憶庫與平台，不改動既有內容，只以暫存檔確認能否寫入。尚未接入時 DataRoot 為空字串。

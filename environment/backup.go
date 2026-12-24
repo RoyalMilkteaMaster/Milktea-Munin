@@ -154,24 +154,40 @@ func Backup(o Options) (*Report, error) {
 		return report, nil
 	}
 
-	// 先確認本機狀態可寫，再改動可攜需求，最後才更新基準，中斷後重跑會重新比對。
+	// 先確認本機狀態可寫，最後才更新基準，中斷後重跑會重新比對。
 	if err := os.MkdirAll(filepath.Dir(baselinePath), 0o700); err != nil {
 		return nil, err
 	}
-	for _, d := range []*document{l.common, l.profile} {
-		if err := d.save(); err != nil {
-			return nil, err
-		}
-		if d.changed {
-			report.Written = append(report.Written, d.path)
-		}
-	}
-	if _, err := os.Stat(dataRoot); err == nil {
+	record := func() error {
 		if err := memory.AttachDataRoot(runtimeRoot, dataRoot); err != nil {
-			return nil, err
+			return err
 		}
+		return saveSettings(runtimeRoot, saved, settings)
 	}
-	if err := saveSettings(runtimeRoot, saved, settings); err != nil {
+	// 在設定的鎖內核對並寫入，途中不會改接記憶庫。已有私人資料時先記錄設定，被拒絕時還沒有改寫可攜需求。
+	if err := memory.HoldConfig(runtimeRoot, func() error {
+		_, missing := os.Stat(dataRoot)
+		if missing == nil {
+			if err := record(); err != nil {
+				return err
+			}
+		}
+		for _, d := range []*document{l.common, l.profile} {
+			if err := d.save(); err != nil {
+				return err
+			}
+			if d.changed {
+				report.Written = append(report.Written, d.path)
+			}
+		}
+		if missing == nil {
+			return nil
+		}
+		if _, err := os.Stat(dataRoot); err != nil {
+			return saveSettings(runtimeRoot, saved, settings)
+		}
+		return record()
+	}); err != nil {
 		return nil, err
 	}
 	data, err := json.MarshalIndent(baseline{o.Now, c.newBaseline(), inventory.Sources}, "", "  ")

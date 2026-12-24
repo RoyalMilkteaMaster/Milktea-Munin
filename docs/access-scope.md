@@ -87,8 +87,11 @@ Munin 只管理經由 Munin 的存取，無法阻止有檔案權限的程式直�
 
 - 以對話的專案為寫入或查詢對象的命令，輸出 `Access.ProjectNote`。寫入專案層偏好使用 `Access.SetPreference`，它會拒絕沒有採用的宣告。同時變更其他設定時，先呼叫 `Access.CheckProjectPreference`。
 - 每次 `OpenAccess` 都會辨識專案，在未登記的大型 Git 儲存庫要走訪完整歷史。同一次操作只讀取時共用一份授權，等待鎖或套用下一項變更之前才重新取得。
-- 沿用一份 `Access` 時，記憶庫位置、是否啟用、專案對照與授權都來自取得它的那一份設定，不可中途重新讀取，否則改接記憶庫時會以舊的授權讀取新的內容。只有本機層的偏好讀取最新值，它不屬於任何記憶庫，也不影響授權。核心以 `Access` 保存的設定與 `Access.library` 取得，不再呼叫 `openLibrary`、`ConnectedDataRoot` 或 `IdentifyProject`。
-- 同一次輸出還包含其他模組自行讀取的狀態時（例如 Keeper），輸出或記錄以前呼叫 `Access.CheckUnchanged`，設定已改變就停止。寫入以前在鎖內重新取得授權。
+- 一個命令從頭到尾只屬於一個記憶庫。`run` 以 `memory.BeginCommand` 開始，之後各模組讀到的本機設定都是同一份，不需要各自核對。取得跨程序鎖後會重新讀取一次，才能看到等待期間的變更。這時已改接其他記憶庫的話，讀取仍沿用原本的一份，寫入則停止。
+- 寫入在鎖內核對，不一致就停止，不寫入任何內容。記憶庫的寫入鎖與 `UpdateConfig` 都會拒絕已改接的記憶庫。以對話的授權改寫本機設定時，另外在鎖內核對授權仍與取得時相同。
+- 呼叫其他模組寫入記憶庫或設定時（例如環境清單與 Keeper），以 `memory.HoldConfig` 包住，在裡面取得授權再呼叫。同時要改設定與記憶庫時先改設定，被拒絕時記憶庫才沒有變更。鎖的順序是記憶庫、本機設定、Keeper。
+- 只有輸出、沒有寫入的命令可以沿用開始時的授權完成。輸出還包含其他模組的狀態時（例如 Keeper），輸出或記錄以前呼叫 `Access.CheckUnchanged`，設定已改變就停止。
+- 新命令也要列入 `cmd/munin/switch_points_test.go` 的 `pointCommands`。它在命令每次讀取設定、開啟記憶庫檔案或呼叫 Git 時改接另一個記憶庫，結果只能與全程使用原記憶庫相同，或停止且沒有變更。
 - 讀寫記憶或專案資料的命令以 `contextFlags` 取得情境，傳給核心，不自行組成 `Context`，也不直接使用宣告的專案識別。
 - `IdentifyProject` 與 `FindProject` 不判斷授權，結果不可直接輸出。供對話查詢用 `ShowProject`，更新用 `UpdateProject`，其他用途先以結果的識別呼叫 `Check`。
 - 匯入來源的情境放在 `Resource.Origins`，不經過專案辨識，由匯入端依來源紀錄填寫。無法確認的欄位留空，不填 `none`。

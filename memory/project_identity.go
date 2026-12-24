@@ -109,10 +109,7 @@ func openProjects(runtimeRoot string, c Context, op Operation) (*Access, error) 
 	if err := access.checkScope(op, nil); err != nil {
 		return nil, err
 	}
-	_, dataRoot, err := openLibrary(runtimeRoot)
-	if err == nil && dataRoot != access.dataRoot {
-		err = &Restricted{"接入的記憶庫已改變，請重新執行"}
-	}
+	_, err = access.library()
 	return access, err
 }
 
@@ -409,10 +406,14 @@ func projectLocations(config map[string]json.RawMessage) ([]location, error) {
 	return locations, nil
 }
 
-// rememberLocation 記錄目前位置屬於 p.ID，取代同一位置的舊紀錄。
-func (p *Project) rememberLocation(runtimeRoot string) error {
+// rememberLocation 記錄目前位置屬於 p.ID，取代同一位置的舊紀錄。呼叫端須持有 lockConfig 的鎖。
+// 識別由 access 的記憶庫與授權決定，設定已改變時不寫入，否則會改掉另一個記憶庫的對照。沒有變更時同樣核對。
+func (p *Project) rememberLocation(access *Access) error {
 	p.at.Project = p.ID
-	return UpdateConfig(runtimeRoot, func(config map[string]json.RawMessage) error {
+	return editConfig(access.runtimeRoot, func(config map[string]json.RawMessage) error {
+		if err := access.checkSame(config); err != nil {
+			return err
+		}
 		locations, err := projectLocations(config)
 		if err != nil || slices.Contains(locations, p.at) {
 			return err

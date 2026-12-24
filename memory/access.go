@@ -132,13 +132,24 @@ func OpenAccess(runtimeRoot string, c Context) (*Access, error) {
 	return openAccess(runtimeRoot, config, c)
 }
 
+// accessKeys 是授權所依據的設定。
+var accessKeys = []string{keyDataRoot, keyMemoryEnabled, keyProjectLocations, keyAccessLimits, keyEphemeralAccess, keyEphemeralDirs}
+
+var errAccessChanged = &Restricted{"接入的記憶庫或授權設定已改變，請重新執行"}
+
 // CheckUnchanged 核對授權所依據的設定仍與取得時相同，無法確認時也視為已改變。沿用同一份授權，又使用其他模組自行讀取的狀態時，提供結果以前先呼叫。
 func (a *Access) CheckUnchanged() error {
-	config, err := readConfig(a.runtimeRoot)
-	for _, key := range []string{keyDataRoot, keyMemoryEnabled, keyProjectLocations, keyAccessLimits, keyEphemeralAccess, keyEphemeralDirs} {
-		if err != nil || string(config[key]) != string(a.config[key]) {
-			return &Restricted{"接入的記憶庫或授權設定已改變，請重新執行"}
-		}
+	config, _, err := loadConfig(a.runtimeRoot)
+	if err != nil {
+		config = nil
+	}
+	return a.checkSame(config)
+}
+
+// checkSame 核對 config 中授權所依據的設定與取得授權時相同。改寫設定的程式在鎖內以剛讀到的 config 呼叫。
+func (a *Access) checkSame(config map[string]json.RawMessage) error {
+	if config == nil || !sameKeys(a.config, config, accessKeys...) {
+		return errAccessChanged
 	}
 	return nil
 }

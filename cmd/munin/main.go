@@ -7,6 +7,8 @@ import (
 	"maps"
 	"os"
 	"slices"
+
+	"milktea-munin/memory"
 )
 
 // 結束碼供平台 Skills 判斷下一步。
@@ -46,6 +48,7 @@ func run(args []string, stdout, stderr io.Writer) (code int) {
 			stdout, stderr = out.stream(stdout), out.stream(stderr)
 		}
 		if c, ok := commands[args[0]]; ok {
+			defer memory.BeginCommand()() // 整個命令沿用同一份本機設定，不會混用兩個記憶庫
 			return c.run(args[1:], stdout, stderr)
 		}
 		fmt.Fprintf(stderr, "未知命令：%s\n", args[0])

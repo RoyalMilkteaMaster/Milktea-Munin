@@ -268,7 +268,16 @@ func (s *settingsCenter) change(changes map[string]string, confirmed bool) int {
 		return exitFailed
 	}
 	defer unlock()
+	// 各項在設定的同一個鎖內核對並套用，期間不能改接記憶庫或調整授權，不會只有部分項目屬於新的記憶庫。
+	code := exitFailed
+	if err := memory.HoldConfig(s.runtimeRoot, func() error { code = s.apply(changes); return nil }); err != nil {
+		fmt.Fprintln(s.stderr, "未變更設定：", err)
+	}
+	return code
+}
 
+// apply 依序套用各項設定，由 HoldConfig 呼叫。
+func (s *settingsCenter) apply(changes map[string]string) int {
 	type step struct {
 		keys  []string
 		apply func(map[string]string) error
@@ -295,7 +304,8 @@ func (s *settingsCenter) change(changes map[string]string, confirmed bool) int {
 		for _, key := range step.keys {
 			before[key], _ = s.moduleSetting(key)
 		}
-		// 取得鎖或套用前一項的期間，授權可能已收緊。
+		// 等待鎖的期間授權可能已收緊，因此在鎖內重新取得。
+		var err error
 		if s.access, err = openLocalState(s.runtimeRoot, s.context, memory.Write); err == nil {
 			err = step.apply(changes)
 		}

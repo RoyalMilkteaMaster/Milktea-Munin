@@ -163,7 +163,13 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	if unchanged {
 		edits = nil
 	}
-	if err := writeFiles(edits, func() error { return p.rememberLocation(u.RuntimeRoot) }); err != nil || unchanged {
+	// 核對、對照與概覽在同一個鎖內完成，期間不能改接記憶庫或收緊授權。
+	release, err := lockConfig(u.RuntimeRoot)
+	if err != nil {
+		return p, false, err
+	}
+	defer release()
+	if err := writeFiles(edits, func() error { return p.rememberLocation(access) }); err != nil || unchanged {
 		return p, false, err
 	}
 	// 重新讀取剛才記錄的專案對照，記憶庫仍是取得授權時的那一個。

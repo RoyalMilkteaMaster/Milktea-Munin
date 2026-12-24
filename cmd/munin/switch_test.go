@@ -101,7 +101,11 @@ func TestLibrarySwitchedDuringCommand(t *testing.T) {
 				if wantContains(t, out, "甲庫正文"); code != exitOK {
 					t.Errorf("結束碼 %d", code)
 				}
-			case "settings", "notices", "project-show": // 還會用到其他模組的狀態或之後要寫入，因此停止
+			case "project-show":
+				if wantContains(t, out, "尚未登記"); code != exitOK {
+					t.Errorf("結束碼 %d", code)
+				}
+			case "settings", "notices": // 提供其他模組的狀態以前再核對一次，因此停止
 				if wantContains(t, out, "已改變，請重新執行"); code != exitFailed {
 					t.Errorf("結束碼 %d，預期 %d", code, exitFailed)
 				}
@@ -110,11 +114,19 @@ func TestLibrarySwitchedDuringCommand(t *testing.T) {
 	}
 
 	// 只收緊授權、記憶庫不變時，同樣不提供結果。
+	tightened := strings.Replace(setA, `"access_limits": {`, `"access_limits": {"ai:codex": "isolated",`, 1)
+	if tightened == setA {
+		t.Fatal("沒有收緊授權")
+	}
 	for _, name := range []string{"settings", "notices"} {
 		write(t, config, setA)
-		code, out := switchDuring(t, home, strings.Replace(setA, `"isolated"`, `"read-only"`, 1), name, "--project", "none")
+		os.Remove(record)
+		code, out := switchDuring(t, home, tightened, name, "--ai", "codex", "--project", "none")
 		if wantContains(t, out, "已改變，請重新執行"); code != exitFailed {
 			t.Errorf("%s 結束碼 %d，預期 %d", name, code, exitFailed)
+		}
+		if _, err := os.Stat(record); err == nil {
+			t.Errorf("%s 停止後記下已告知：%s", name, readFile(t, record))
 		}
 	}
 
