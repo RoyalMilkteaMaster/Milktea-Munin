@@ -29,6 +29,7 @@ type origin struct {
 	owners   []string // 授權不允許的範圍，由 owners 取得
 	local    bool     // 只能留在這台電腦
 	project  string   // 它是這個專案的本機限定概覽
+	writers  []string // 這次對話沒有寫入權的範圍，只在放行時取得
 }
 
 func (o origin) own() limit {
@@ -84,7 +85,10 @@ func (a *Access) limited(op Operation, scope []string) (list []string) {
 }
 
 // traceOrigins 沿著來源把限制傳到底，不限層數，互相引用也會結束。seen 須包含這台看得到的全部內容，含 private/。
-func traceOrigins(seen []origin) origins {
+func traceOrigins(seen []origin) origins { return traceWith(seen, origin.own) }
+
+// traceWith 是唯一決定「來源解析到哪些對象」的地方。限制與寫入權都由它沿著同一組來源關係傳遞，只有每一筆自己的判定不同。
+func traceWith(seen []origin, own func(origin) limit) origins {
 	known, longest := map[string]bool{}, 0
 	names := make([][]string, len(seen))
 	for i, one := range seen {
@@ -107,7 +111,7 @@ func traceOrigins(seen []origin) origins {
 	for again := true; again; { // 限制只會變嚴，因此一定會停
 		again = false
 		for i, one := range seen {
-			level := one.own()
+			level := own(one)
 			for _, name := range cited[i] {
 				level = max(level, found[name])
 			}

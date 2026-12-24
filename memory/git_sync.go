@@ -147,9 +147,11 @@ type syncRun struct {
 	versions   []introducedFile       // 見 everyVersion
 	versionsOf []string
 	disk       map[string]*diskFile
-	gone       bool               // 尚未送出的歷史有內容引用已經找不到的來源
-	applying   bool               // 已取得記憶庫的鎖，代碼相符時可以保存放行的結果
-	releasing  map[[3]string]bool // 這次放行的 guard，之後每次重新核對仍以它們算出同一份計畫
+	gone       bool              // 尚未送出的歷史有內容引用已經找不到的來源
+	applying   bool              // 已取得記憶庫的鎖，代碼相符時可以保存放行的結果
+	applied    bool              // 放行已經保存
+	releasing  map[string]string // 這次放行的內容，之後每次重新核對仍以它們算出同一份計畫
+	pending    func() error      // 保存這次算出的限制，見 keepPending
 }
 
 // PreviewRelease 列出受保護而可以放行的內容與確認用的代碼。它只讀取，不取得鎖，不建立 Git，也不保存任何狀態。
@@ -211,7 +213,7 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (*SyncResult, error) {
 	state = trackCopies(ctx, s.dataRoot, state) // 同步可能放回同名的檔案，之前之後各核對一次
 	err = s.execute(state)
 	var refused *NeedsConfirmation
-	if s.Release && s.releasing == nil && errors.As(err, &refused) { // 代碼不符：沒有放行，也不留下這次同步的狀態
+	if s.Release && !s.applied && errors.As(err, &refused) { // 代碼不符：沒有放行，也不留下這次同步的狀態
 		s.result.Question = refused.Question
 		return s.result, nil
 	}
@@ -553,7 +555,10 @@ func (s *syncRun) renew() error {
 	case s.policy.timing == "manual" && s.Event != SyncManual:
 		return &syncStopped{"已設為只在使用者要求時同步"}
 	}
-	return s.sameRemote()
+	if err := s.sameRemote(); err != nil {
+		return err
+	}
+	return s.keepPending() // 全部的執行條件都通過以後才保存
 }
 
 // sameRemote 確認遠端仍是這次開始連線時的位址。還沒有連線時不核對。
@@ -574,6 +579,7 @@ func (s *syncRun) reload() error {
 		s.policy, err = openSyncPolicy(s.RuntimeRoot, s.dataRoot, access)
 	}
 	if err == nil {
+		s.policy.writers = s.Release
 		err = s.trace()
 	}
 	return err
@@ -1399,6 +1405,9 @@ func (s *syncRun) apply(from, to gitTree) (left map[string]gitFile, err error) {
 		}
 		if again {
 			if err := s.reload(); err != nil {
+				return nil, err
+			}
+			if err := s.keepPending(); err != nil {
 				return nil, err
 			}
 			continue
