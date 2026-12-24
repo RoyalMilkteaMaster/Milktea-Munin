@@ -44,6 +44,17 @@ func Set() *Trap {
 	must(os.MkdirAll(filepath.Join(home, ".config", "go", "telemetry"), 0o700))
 	must(os.WriteFile(filepath.Join(home, ".config", "go", "telemetry", "mode"), []byte("off"), 0o600))
 
+	// 見 GoFlags。go 會先以 -V=full 查詢工具版本，此時不加參數。
+	must(os.WriteFile(filepath.Join(dir, "toolexec"), []byte(`#!/bin/sh
+tool=$1
+shift
+case "$tool $1" in
+*"/link -V=full") ;;
+*/link\ *) set -- `+t.Flags()+` "$@" ;;
+esac
+exec "$tool" "$@"
+`), 0o700))
+
 	// 換掉 HOME 後仍沿用原本的 Go 快取，測試才能建置執行檔。
 	for _, name := range []string{"GOCACHE", "GOPATH", "GOMODCACHE"} {
 		if value, err := exec.Command("go", "env", name).Output(); err == nil {
@@ -54,9 +65,6 @@ func Set() *Trap {
 	path := slices.DeleteFunc(filepath.SplitList(os.Getenv("PATH")), func(p string) bool { return strings.HasPrefix(p, "/mnt/") })
 	must(os.Setenv("PATH", strings.Join(append([]string{bin}, path...), string(os.PathListSeparator))))
 	must(os.Setenv("ORCA_CLI_COMMAND", filepath.Join(dir, "orca-command")))
-	if os.Getenv("MUNIN_TEST_MODELS") != "" {
-		return t // 本人選擇以真實登入執行，需要原本的設定目錄
-	}
 	for _, name := range []string{"HOME", "USERPROFILE"} {
 		must(os.Setenv(name, home))
 	}
@@ -69,6 +77,15 @@ func Set() *Trap {
 // Flags 是建置 munin 的參數，讓執行檔使用替身而不是寫在程式中的主機位置。
 func (t *Trap) Flags() string {
 	return "-X 'milktea-munin/environment.windowsPowerShell=" + t.PowerShell + "' -X 'milktea-munin/ai-platforms/codex.SystemSkills=" + t.SystemSkills + "'"
+}
+
+// GoFlags 是與 Flags 效果相同的環境變數，供不能改變建置指令的情況使用，例如依 README 或發行流程建置。
+// 原生 Windows 不能執行 toolexec 腳本，也沒有這兩個主機位置，因此不替換。
+func (t *Trap) GoFlags() string {
+	if runtime.GOOS == "windows" {
+		return "GOFLAGS="
+	}
+	return "GOFLAGS=-toolexec=" + filepath.Join(t.dir, "toolexec")
 }
 
 // Record 記下對程式內接縫的呼叫。

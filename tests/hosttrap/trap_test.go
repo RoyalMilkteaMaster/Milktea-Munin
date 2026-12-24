@@ -1,14 +1,17 @@
 package hosttrap_test
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
 	"testing"
+	"testing/fstest"
 
 	"milktea-munin/tests/hosttrap"
 )
@@ -21,35 +24,62 @@ func keepEnv(t *testing.T) {
 	}
 }
 
-// 陷阱本身要有效：碰到任一替身就失敗，沒有碰到時維持原本的結果。
+// 陷阱本身要有效：碰到任一替身就失敗，沒有碰到時維持原本的結果。選用測試開啟時也一樣，不碰呼叫端的家目錄。
 func TestTrapCatchesCalls(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("替身是 shell 腳本")
 	}
 	keepEnv(t)
-	home := os.Getenv("HOME")
-	quiet := hosttrap.Set()
-	if code := quiet.Check(0); code != 0 {
-		t.Errorf("沒有碰到替身時結束碼為 %d", code)
-	}
-	for _, call := range []func(*hosttrap.Trap) string{
-		func(*hosttrap.Trap) string { return os.Getenv("ORCA_CLI_COMMAND") },
-		func(*hosttrap.Trap) string { return filepath.Join(os.Getenv("HOME"), ".orca", "cli", "bin", "orca") },
-		func(t *hosttrap.Trap) string { return t.PowerShell },
-		func(*hosttrap.Trap) string { return "orca-ide" },
-		func(*hosttrap.Trap) string { return "crontab" },
-		func(*hosttrap.Trap) string { return "systemctl" },
+	outer := t.TempDir() // 呼叫端的合成家目錄，陷阱失效時只會碰到這裡
+	calls := filepath.Join(outer, "calls")
+	for name, text := range map[string]string{
+		".orca/cli/bin/orca":        "#!/bin/sh\necho \"$0 $*\" >> '" + calls + "'\n",
+		".config/go/telemetry/mode": "off", // go 指令的背景程序會妨礙移除暫存目錄
 	} {
-		os.Setenv("HOME", home) // 前一組的家目錄已移除，go 指令會再把它建回來
-		trap := hosttrap.Set()
-		if strings.Contains(os.Getenv("PATH"), "/mnt/") {
-			t.Error("PATH 仍含 Windows 目錄")
+		path := filepath.Join(outer, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
 		}
-		program := call(trap)
-		exec.Command(program, "probe").Run()
-		if code := trap.Check(0); code == 0 {
-			t.Errorf("沒有抓到 %s", program)
+		if err := os.WriteFile(path, []byte(text), 0o700); err != nil {
+			t.Fatal(err)
 		}
+	}
+	set := func() *hosttrap.Trap {
+		for _, name := range []string{"HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME"} {
+			os.Setenv(name, outer)
+		}
+		return hosttrap.Set()
+	}
+	for _, mode := range []string{"MUNIN_TEST_NONE", "MUNIN_TEST_MODELS", "MUNIN_TEST_PLATFORMS", "MUNIN_TEST_CODEX"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Setenv(mode, "synthetic")
+			if code := set().Check(0); code != 0 {
+				t.Errorf("沒有碰到替身時結束碼為 %d", code)
+			}
+			for _, call := range []func(*hosttrap.Trap) string{
+				func(*hosttrap.Trap) string { return os.Getenv("ORCA_CLI_COMMAND") },
+				func(*hosttrap.Trap) string { return filepath.Join(os.Getenv("HOME"), ".orca", "cli", "bin", "orca") },
+				func(t *hosttrap.Trap) string { return t.PowerShell },
+				func(*hosttrap.Trap) string { return "orca-ide" },
+				func(*hosttrap.Trap) string { return "crontab" },
+				func(*hosttrap.Trap) string { return "systemctl" },
+			} {
+				trap := set()
+				for _, env := range os.Environ() {
+					if strings.Contains(env, outer) || strings.HasPrefix(env, "PATH=") && strings.Contains(env, "/mnt/") {
+						t.Errorf("仍指向呼叫端的環境：%s", env)
+					}
+				}
+				program := call(trap)
+				exec.Command(program, "probe").Run()
+				if code := trap.Check(0); code == 0 {
+					t.Errorf("沒有抓到 %s", program)
+				}
+			}
+		})
+	}
+	if data, err := os.ReadFile(calls); err == nil {
+		t.Errorf("執行了呼叫端的程式：%s", data)
 	}
 }
 
@@ -102,39 +132,48 @@ func TestFlagsReplaceHostLocations(t *testing.T) {
 
 // 新增測試套件、建置點或寫死的主機位置時，必須一併隔離。
 func TestEveryPackageUsesTheTrap(t *testing.T) {
-	const root = "../.."
-	hostPath := regexp.MustCompile("[\"`]/(mnt|etc|usr|opt|var|bin|sbin|run)/[^\"`]*")
-	known := map[string]string{
-		"environment/scan.go":           "\"/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe \"/mnt/", // 後者只轉換路徑
-		"ai-platforms/codex/install.go": "\"/etc/codex/skills",
+	problems, tested := unguarded(t, os.DirFS("../.."))
+	for _, problem := range problems {
+		t.Error(problem)
 	}
-	tested, trapped := map[string]bool{}, map[string]bool{}
-	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || filepath.Ext(path) != ".go" {
+	if tested < 9 {
+		t.Errorf("只找到 %d 個測試套件", tested)
+	}
+}
+
+var hostPath = regexp.MustCompile("[\"`]/(mnt|etc|usr|opt|var|bin|sbin|run)/[^\"`]*")
+
+// known 是產品中寫死的主機位置。
+var known = map[string]string{
+	"environment/scan.go":           "\"/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe \"/mnt/", // 後者只轉換路徑
+	"ai-platforms/codex/install.go": "\"/etc/codex/skills",
+}
+
+// unguarded 列出沒有隔離的地方，以及有測試的套件數。fs.FS 的路徑在所有系統都使用斜線，不需轉換。
+func unguarded(t *testing.T, source fs.FS) (problems []string, tested int) {
+	t.Helper()
+	report := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
+	product, tests := map[string]string{}, map[string]string{} // 各資料夾的程式與測試
+	err := fs.WalkDir(source, ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || path.Ext(name) != ".go" || path.Dir(name) == "tests/hosttrap" {
 			return err
 		}
-		data, err := os.ReadFile(path)
+		data, err := fs.ReadFile(source, name)
 		if err != nil {
 			return err
 		}
-		text, name := string(data), filepath.ToSlash(strings.TrimPrefix(path, root+string(filepath.Separator)))
-		dir := filepath.Dir(name)
-		if dir == "tests/hosttrap" {
-			return nil
-		}
+		text := string(data)
 		if !strings.HasSuffix(name, "_test.go") {
+			product[path.Dir(name)] += text
 			if got := strings.Join(hostPath.FindAllString(text, -1), " "); got != known[name] {
-				t.Errorf("%s 有未隔離的主機位置：%s", name, got)
+				report("%s 有未隔離的主機位置：%s", name, got)
 			}
 			return nil
 		}
-		tested[dir] = true
-		if strings.Contains(text, "hosttrap.Run(") || strings.Contains(text, "hosttrap.Set()") && strings.Contains(text, "trap.Check(") {
-			trapped[dir] = true
-		}
+		tests[path.Dir(name)] += text
 		for line := range strings.Lines(text) {
 			if strings.Contains(line, `"go", "build"`) && !strings.Contains(line, "trap.Flags()") {
-				t.Errorf("%s 建置時沒有使用 trap.Flags()：%s", name, strings.TrimSpace(line))
+				report("%s 建置時沒有使用 trap.Flags()：%s", name, strings.TrimSpace(line))
 			}
 		}
 		return nil
@@ -142,12 +181,45 @@ func TestEveryPackageUsesTheTrap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tested) < 9 {
-		t.Errorf("只找到 %d 個測試套件", len(tested))
+	for dir, text := range tests {
+		if !strings.Contains(text, "hosttrap.Run(") && !(strings.Contains(text, "hosttrap.Set()") && strings.Contains(text, "trap.Check(")) {
+			report("%s 的 TestMain 沒有使用 hosttrap", dir)
+		}
+		if strings.Contains(text, `"release-build"`) && !strings.Contains(text, "trap.GoFlags()") {
+			report("%s 以發行流程建置時沒有使用 trap.GoFlags()", dir)
+		}
+		// 測試程序直接執行產品程式時，-ldflags 不會生效，須在 TestMain 替換變數。
+		if (dir == "ai-platforms/codex" || strings.Contains(product[dir], `"milktea-munin/ai-platforms/codex"`)) && !strings.Contains(text, "SystemSkills = trap.SystemSkills") {
+			report("%s 沒有替換 codex.SystemSkills", dir)
+		}
+		if dir == "environment" && !strings.Contains(text, "windowsPowerShell = trap.PowerShell") {
+			report("%s 沒有替換 windowsPowerShell", dir)
+		}
 	}
-	for dir := range tested {
-		if !trapped[dir] {
-			t.Errorf("%s 的 TestMain 沒有使用 hosttrap", dir)
+	return problems, len(tests)
+}
+
+func TestUnguardedFindsGaps(t *testing.T) {
+	const run, set = "hosttrap.Run(m)", "trap := hosttrap.Set(); trap.Check(0); "
+	for name, c := range map[string]struct {
+		file, text, want string
+	}{
+		"已知的主機位置":        {"ai-platforms/codex/install.go", `"/etc/codex/skills"`, ""},
+		"新的主機位置":         {"keeper/new.go", `"/etc/synthetic"`, "keeper/new.go 有未隔離的主機位置"},
+		"沒有陷阱":           {"keeper/a_test.go", "", "keeper 的 TestMain 沒有使用 hosttrap"},
+		"有陷阱":            {"keeper/a_test.go", run, ""},
+		"直接建置":           {"release/a_test.go", run + `"go", "build"`, "release/a_test.go 建置時沒有使用 trap.Flags()"},
+		"發行流程":           {"release/a_test.go", run + `"release-build"`, "release 以發行流程建置時沒有使用 trap.GoFlags()"},
+		"Codex 只有陷阱":     {"ai-platforms/codex/a_test.go", run, "ai-platforms/codex 沒有替換 codex.SystemSkills"},
+		"Codex 已替換":      {"ai-platforms/codex/a_test.go", set + "SystemSkills = trap.SystemSkills", ""},
+		"使用 Codex 的套件":   {"cmd/munin/a_test.go", set, "cmd/munin 沒有替換 codex.SystemSkills"},
+		"PowerShell 未替換": {"environment/a_test.go", run, "environment 沒有替換 windowsPowerShell"},
+		"守門套件自己":         {"tests/hosttrap/a_test.go", `"go", "build"`, ""},
+	} {
+		source := fstest.MapFS{c.file: {Data: []byte(c.text)}, "cmd/munin/codex.go": {Data: []byte(`import "milktea-munin/ai-platforms/codex"`)}}
+		problems, _ := unguarded(t, source)
+		if got := strings.Join(problems, "\n"); (got == "") != (c.want == "") || !strings.HasPrefix(got, c.want) {
+			t.Errorf("%s：得到 %q，預期 %q", name, got, c.want)
 		}
 	}
 }

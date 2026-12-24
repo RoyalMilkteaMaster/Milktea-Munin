@@ -623,6 +623,9 @@ func TestPlatformInstallCanUpdateAndIsNotDowngraded(t *testing.T) {
 	if err := os.Chmod(filepath.Join(download, exeName), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS != "windows" && !strings.Contains(read(t, filepath.Join(download, exeName)), trap.SystemSkills) {
+		t.Fatal("執行檔會搜尋這台電腦的系統 Skills，沒有使用 hosttrap 的替身")
+	}
 	write(t, filepath.Join(home, ".codex", "config.toml"), "")
 	execute(t, filepath.Join(download, exeName), home, 0, "codex-install")
 

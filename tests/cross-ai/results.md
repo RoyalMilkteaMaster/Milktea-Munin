@@ -8,12 +8,30 @@
 
 | 層級 | 指令 | 需要 |
 |---|---|---|
-| 核心命令 | `go test ./tests/cross-ai` | Go、Git |
-| 實際輸入 | `MUNIN_TEST_PLATFORMS=1 go test -count=1 -run TestActualInput ./tests/cross-ai` | 兩個 CLI，不需登入。平台連到本機的替代模型服務 |
+| 核心命令 | `go test ./tests/cross-ai` | Go、Git。在 Git 工作目錄以待提交清單為公開內容，在解壓的原始碼 ZIP 則以整個目錄套用 `.gitignore` |
+| 實際輸入 | `MUNIN_TEST_PLATFORMS=1 go test -count=1 -run 'TestActualInput\|TestCleanInstallInPlatforms' ./tests/cross-ai` | 兩個 CLI，不需登入。平台連到本機的替代模型服務 |
 | 真實模型 | `MUNIN_TEST_MODELS=<目錄> go test -count=1 -v -timeout 20m -run TestRealModels ./tests/cross-ai` | **會使用本人的登入與額度**，每個平台 3 個對話、共 18 則訊息，約 1 分鐘。逐字紀錄與使用者訊息存於指定目錄 |
+| 入口與提到換電腦 | `MUNIN_TEST_MODELS=<目錄> go test -count=1 -v -run TestRealModelEntries ./tests/cross-ai` | 同上，每個平台 5 個對話、共 5 則訊息。加上 `/codex/entries` 或 `/claude/mention` 可只執行一部分 |
 | 沒讀過背景的舊對話 | 同上，改為 `-run TestRealModelLateRead` | 同上，只有 Codex，1 個對話、2 則訊息。**尚未以真實模型執行** |
 
 前兩層的結果固定。真實模型的回覆每次不同，單次通過不代表每次都會通過，曾經失敗的行為見[真實模型中失敗過的行為](#真實模型中失敗過的行為)。
+
+## 乾淨安裝
+
+`clean_install_test.go` 以本機的公開庫、原始碼 ZIP 與發行包代替下載，依序執行 `README.md` 的所有 Bash 區塊，只替換 `<…>` 占位文字。ZIP 保留原本的資料夾結構。README 出現測試不認得的區塊時會失敗，PowerShell 的寫法沒有執行。每位使用者有自己的家目錄與設定目錄，套件管理器與排程都是替代程式。各介面的支援情況見 [platform-support.md](../../docs/platform-support.md)。
+
+| 情況 | 證據 |
+|---|---|
+| 三種取得方式，各自單裝與並用，每個平台兩個帳號 | 核心命令：安裝後刪除下載的資料夾，四個入口都能使用。只多出程式與入口，原有指令與 Skill 不變。重跑後只有一份記憶庫、一個排程，其他檔案不變 |
+| 兩位使用者 | 核心命令：互不改變對方的檔案，也讀不到對方的偏好。公開原始碼與發行包分開核對，不含作者目錄中的合成私人檔案 |
+| 沒有平台標識時的 `ai:` 限制 | 核心命令：不附 `--ai` 時套用最嚴的一項，自稱其他平台可以繞過。說明見 [platform-support.md](../../docs/platform-support.md#antigravity) |
+| 只使用 Memory | 核心命令：沒有環境備份、Keeper、排程或安裝 |
+| 手動啟動建置 | 核心命令：確認前沒有安裝也不改變檔案，確認後只安裝一次 |
+| 平台列出的名稱 | 實際輸入：安裝的平台各列出四個 `munin-*`，沒有命名空間，沒安裝的平台沒有。呼叫一個入口只載入該入口 |
+| 一般提到換電腦 | 實際輸入：備份、建置與初始化的名稱及流程都不在請求中。真實模型：兩個平台各 1 次，都沒有執行管理命令 |
+| 四個入口的流程 | 真實模型：Codex 2026-12-24 各 1 次，都執行了對應命令，備份與建置停在等待確認。Claude Code 沿用 2026-12-23 的紀錄，見它的 [README](../../ai-platforms/claude/README.md)。之後建置入口多了引導接入帳號的步驟，備份流程多了一句提醒，**這兩處尚未以真實模型執行** |
+
+真實模型使用專案層級的副本，沒有安裝到真實帳號。
 
 ## 能力
 
