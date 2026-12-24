@@ -163,6 +163,11 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 			found[i] = whole(e)
 		}
 	}
+	for i, p := range found { // 拆出的一行只有那一行，其中一部分要清除就整項清除
+		if batch(i) != nil && from[i-len(w.entries)] != "" && p.left != nil {
+			found[i] = whole(pool[i])
+		}
+	}
 	report := &PurgeReport{Target: seeds[0], Library: scope.Library}
 	if err := w.checkWrite(report.Target.Path, report.Target.Entry, nil); err != nil {
 		return nil, err
@@ -191,7 +196,7 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 	for _, f := range list {
 		if f.damaged != nil {
 			scope.Others = append(scope.Others, "damaged "+shortHash(string(f.damaged)))
-			report.Keep = append(report.Keep, "隔離中的其他復原內容：有一次遺忘的紀錄已損壞，無法確認是否含相同資訊，保留在 "+forgottenFile)
+			report.Keep = append(report.Keep, "隔離中的其他復原內容：有一次遺忘的紀錄已損壞，無法確認是否含相同資訊，"+DamagedHelp)
 		}
 	}
 	if len(scope.Unlisted) > 0 {

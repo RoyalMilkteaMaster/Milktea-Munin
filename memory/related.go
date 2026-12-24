@@ -103,7 +103,7 @@ func (e StoredEntry) split(mark string) (p piece, ok bool) {
 	}
 	left := *doc.sections[0].entry
 	left.past, left.unclear = e.past, e.unclear
-	if p = whole(e); line != "" && left.Body == "" { // 沒有其他內容
+	if p = whole(e); line != "" && left.Body == "" && e.bare() { // 沒有其他內容
 		return p, true
 	}
 	p.Body, p.left, p.cuts = line, &left, append(cuts, field)
@@ -145,6 +145,17 @@ func progressIn(raw string) []string {
 	return fields.Progress
 }
 
+// cutMarks 是切除片段中的標記。片段恰為欄位陣列的一項，或整個 progress_marks 欄位，以解碼後的值為準。
+func cutMarks(text string) (marks []string, ok bool) {
+	item := strings.Trim(text, ","+blank)
+	if json.Unmarshal([]byte("["+item+"]"), &marks) == nil && len(marks) == 1 {
+		return marks, true
+	}
+	var field map[string][]string
+	err := json.Unmarshal([]byte("{"+item+"}"), &field)
+	return field["progress_marks"], err == nil && len(field) == 1 && len(field["progress_marks"]) > 0
+}
+
 // jsonItem 是 JSON 物件或陣列中的一項在原文中的位置。
 type jsonItem struct {
 	name              string // 物件的欄位名稱
@@ -184,12 +195,6 @@ func cutItem(raw string, items []jsonItem, i int) cut {
 	return cut{from, raw[from:to]}
 }
 
-// splitEnd 分開一行的內容與換行。
-func splitEnd(line string) (content, end string) {
-	content = strings.TrimSuffix(strings.TrimSuffix(line, "\n"), "\r")
-	return content, line[len(content):]
-}
-
 // isDailyOf 表示專案的每日摘要，適用範圍或來源任一含有專案就算。
 func (e StoredEntry) isDailyOf(project string) bool {
 	return e.Kind == "daily" && project != "" && (slices.Contains(e.Scope, scopeProject+project) || slices.Contains(e.Sources, scopeProject+project))
@@ -198,7 +203,7 @@ func (e StoredEntry) isDailyOf(project string) bool {
 func fieldOf(body, label string) string {
 	for line := range strings.SplitSeq(body, "\n") {
 		if value, ok := strings.CutPrefix(line, "- "+label+"："); ok {
-			return value
+			return strings.TrimSpace(value)
 		}
 	}
 	return ""

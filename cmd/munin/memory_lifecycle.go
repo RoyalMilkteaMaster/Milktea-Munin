@@ -159,15 +159,15 @@ func runMemoryRestore(args []string, stdout, stderr io.Writer) int {
 	if _, r.RuntimeRoot, err = localRoots(); err != nil {
 		return writeFailure(err, stdout, stderr)
 	}
-	if err := memory.RemoveExpired(r.RuntimeRoot, r.Now); err != nil {
-		return writeFailure(err, stdout, stderr)
-	}
-	if r.ID != "" {
+	if r.ID != "" { // 成功時一併移除期滿的內容，失敗時不變更任何資料
 		result, err := memory.Restore(*r)
 		if err != nil {
 			return writeFailure(err, stdout, stderr)
 		}
 		return printArchived(stdout, result, "已復原（%s）")
+	}
+	if err := memory.RemoveExpired(r.RuntimeRoot, r.Now); err != nil {
+		return writeFailure(err, stdout, stderr)
 	}
 	found, damaged, err := memory.Recoverables(r.RuntimeRoot, r.Context, r.Now)
 	if err != nil {
@@ -178,7 +178,7 @@ func runMemoryRestore(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "  - %s（%s）：--id %s，%s 期滿\n", shownTitle(f.StoredEntry), visible(f.Path, false), visible(f.ID, false), localTime(f.Until, ""))
 	}
 	if damaged > 0 {
-		fmt.Fprintf(stdout, "另有 %d 筆的復原紀錄已損壞，不能復原也不會自動移除，原樣保留在這台電腦的本機狀態\n", damaged)
+		fmt.Fprintf(stdout, "另有 %d 筆的復原紀錄已損壞，不能復原也不會自動移除。%s\n", damaged, memory.DamagedHelp)
 	}
 	return exitOK
 }

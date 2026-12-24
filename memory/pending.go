@@ -1,6 +1,8 @@
 package memory
 
 import (
+	"encoding/json"
+	"maps"
 	"slices"
 	"time"
 )
@@ -100,6 +102,17 @@ func Decide(d Decision) (*WriteResult, error) {
 	next.Time, next.Exceptions, next.unclear = proposal.Time, proposal.Exceptions, proposal.unclear
 	next.Sources = mergeSources(mergeSources(next.Sources, proposal.Sources...), "user:"+d.Now.Format(time.DateOnly))
 	next.Progress = proposal.withID(next.ID).Progress // 正文整份換成候選的，歸屬也是
+	if proposal.Body == "" {                          // 正文已隨進度停用，只更正其他欄位
+		next.Body, next.Progress = current.Body, current.Progress
+	}
+	if len(proposal.extra) > 0 { // 候選隨後移除，它的自訂欄位一併保留
+		next.extra = map[string]json.RawMessage{}
+		maps.Copy(next.extra, current.extra)
+		maps.Copy(next.extra, proposal.extra)
+		if !sameExtra(current.Entry, next) {
+			return nil, InvalidInput("待確認內容與現值有名稱相同但值不同的自訂欄位，未變更。請使用者先修改檔案，只保留要採用的值")
+		}
+	}
 	path := w.destination(next, current, d.Now)
 	if err := w.checkWrite(path, next, proposal); err != nil { // 本機限定的候選不能寫入可同步的現值
 		return nil, err

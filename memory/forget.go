@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -36,6 +37,7 @@ type forgotten struct {
 	Beside   []string   `json:"beside,omitempty"`   // 遺忘當時就已並存的同主題條目，復原時不算衝突
 	Sum      string     `json:"sum"`                // 以上內容的摘要，不符表示紀錄已損壞
 
+	raw     json.RawMessage // 讀取時的原文，發現與另一批重複時用來原樣保留
 	damaged json.RawMessage // 損壞的紀錄，原樣保留。ID 盡可能讀出，其他欄位為零值
 }
 
@@ -50,7 +52,45 @@ type setAside struct {
 	Cuts []cut  `json:"cuts,omitempty"` // 只移出部分時，由條目原文切除的各段
 }
 
-var errDamaged = errors.New("復原內容 " + forgottenFile + " 的紀錄已損壞，無法確認放回後的內容，未變更任何資料")
+// same 表示與 x 是同一次移出的內容，例如中斷後重做。
+func (s setAside) same(x setAside) bool {
+	if s.From != "" { // 自成一筆的文字每次使用新的識別
+		return s.Path == x.Path && s.From == x.From && s.Rest == x.Rest && slices.Equal(s.Cuts, x.Cuts)
+	}
+	return s.Path == x.Path && x.From == "" && s.Text == x.Text
+}
+
+// sound 檢查不需原檔就能判定的結構：位置、片段與移出的內容互相一致。
+func (s setAside) sound() bool {
+	doc := ParseDocument([]byte(s.Text))
+	if len(doc.sections) != 1 || doc.sections[0].entry == nil || s.At < 0 {
+		return false
+	}
+	if s.From == "" {
+		return s.Cuts == nil
+	}
+	line, rest := doc.sections[0].entry.Body, s.Cuts
+	if line != "" { // 先切除恰好一行，再切除標記
+		if len(s.Cuts) < 2 || !slices.Contains([]string{line + "\n", line + "\r\n", "\n" + line, "\r\n" + line}, s.Cuts[0].Text) {
+			return false
+		}
+		rest = s.Cuts[1:]
+	}
+	var all []string
+	for _, c := range rest {
+		marks, ok := cutMarks(c.Text)
+		if !ok || c.At <= len(commentStart) || line != "" && c.At >= s.Cuts[0].At {
+			return false
+		}
+		all = append(all, marks...)
+	}
+	return s.At == 0 && len(all) > 0 && (line == "" || slices.Contains(all, progressMark(s.From, line)))
+}
+
+var errDamaged = errors.New("復原紀錄已損壞，無法確認放回後的內容，未變更任何資料。" + DamagedHelp)
+
+// DamagedHelp 說明損壞的紀錄在哪裡與下一步。Runtime Root 可以另外指定，因此不寫死完整路徑。
+const DamagedHelp = "紀錄原樣保留在本機狀態目錄（預設 ~/.munin）的 " + forgottenFile + "。確定不需要其中任何復原內容時，可自行刪除該檔案"
 
 // join 把內容接回剩下的部分 rest，並確認再移出一次會得到相同的紀錄。不符時回傳錯誤，不猜測位置。
 func (s setAside) join(rest string) (*Document, error) {
@@ -124,15 +164,40 @@ func (f forgotten) sum() string {
 // readForgotten 讀取一次遺忘，不完整或與摘要不符時只保留原樣。
 func readForgotten(data json.RawMessage) (f forgotten) {
 	err := json.Unmarshal(data, &f)
-	if err == nil && f.Sum == f.sum() && len(f.Items) > 0 && !slices.ContainsFunc(f.Items, func(s setAside) bool {
-		doc := ParseDocument([]byte(s.Text))
-		return len(doc.sections) != 1 || doc.sections[0].entry == nil || (s.From == "") != (s.Cuts == nil)
-	}) {
+	again, _ := json.Marshal(f)
+	var plain bytes.Buffer
+	_ = json.Compact(&plain, data)
+	// 重新編碼後相同，才沒有重複、缺漏或不認得的欄位。
+	if err == nil && bytes.Equal(again, plain.Bytes()) && f.Sum == f.sum() && len(f.Items) > 0 &&
+		!slices.ContainsFunc(f.Items, func(s setAside) bool { return !s.sound() }) && f.ID == f.Items[0].entry().ID {
+		f.raw = data
 		return f
 	}
 	var known struct{ ID string }
 	_ = json.Unmarshal(data, &known)
 	return forgotten{ID: known.ID, damaged: data}
+}
+
+// check 在遺忘變更任何資料以前，確認紀錄能通過讀取時的驗證，並由移出後的 docs 重建出原本的檔案 before。
+func (f forgotten) check(docs map[string]*Document, before map[string]string) error {
+	f.Sum = f.sum()
+	data, err := json.Marshal(f)
+	if err != nil {
+		return err
+	}
+	again := readForgotten(data)
+	ok := again.damaged == nil
+	for _, s := range slices.Backward(again.Items) {
+		done, err := s.putInto(docs[s.Path])
+		ok = ok && done && err == nil
+	}
+	for path, text := range before {
+		ok = ok && string(docs[path].Bytes()) == text
+	}
+	if !ok {
+		return InvalidInput("這筆或一併停用的內容，寫法無法保證復原後相同，未變更。請先整理條目註解，或查看範圍後徹底刪除：munin memory-purge --id " + f.ID)
+	}
+	return nil
 }
 
 func (f forgotten) until() time.Time { return f.At.Add(RecoveryPeriod) }
@@ -170,13 +235,23 @@ func loadForgotten(runtimeRoot string, now time.Time) (list []forgotten, changed
 		err = json.Unmarshal(data, &batches)
 	}
 	if err != nil { // 不能當成沒有內容，改寫會失去其他復原資料
-		return nil, false, fmt.Errorf("復原內容 %s 無法讀取，未變更：%w", forgottenFile, err)
+		return nil, false, fmt.Errorf("復原內容無法讀取，未變更：%w。%s", err, DamagedHelp)
 	}
+	copies := map[string]int{}
 	for _, batch := range batches {
-		if f := readForgotten(batch); f.expired(now) {
+		f := readForgotten(batch)
+		if f.expired(now) {
 			changed = true
-		} else {
-			list = append(list, f)
+			continue
+		}
+		if f.damaged == nil {
+			copies[f.Sum]++
+		}
+		list = append(list, f)
+	}
+	for i, f := range list {
+		if copies[f.Sum] > 1 { // 同一次遺忘不會有兩份
+			list[i] = forgotten{ID: f.ID, damaged: f.raw}
 		}
 	}
 	return list, changed, nil
@@ -303,7 +378,7 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 		return nil, err
 	}
 	f := forgotten{ID: e.ID, At: r.Now.UTC()}
-	docs := map[string]*Document{} // 依序試算移出後的檔案，記下放回的位置
+	docs, before := map[string]*Document{}, map[string]string{} // 依序試算移出後的檔案，記下放回的位置
 	for _, p := range pieces {
 		text, err := p.text()
 		if err != nil { // 先於紅燈的確認，那項確認不包含永久移除
@@ -314,13 +389,16 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 			if err != nil {
 				return nil, err
 			}
-			docs[p.Path] = ParseDocument(data)
+			docs[p.Path], before[p.Path] = ParseDocument(data), string(data)
 		}
 		item, err := p.setAside(text, docs[p.Path])
 		if err != nil {
 			return nil, err
 		}
 		f.Items = append(f.Items, item)
+	}
+	if err := f.check(docs, before); err != nil {
+		return nil, err
 	}
 	if !e.deep() {
 		if err := r.checkRed(e.Entry); err != nil {
@@ -343,7 +421,7 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 	}
 
 	// 先保存復原內容與排除紀錄，最後才移出記憶庫。中斷時內容仍在，重做即可。
-	before := slices.Clone(list)
+	old := slices.Clone(list)
 	if i := latest(list, e.ID); i >= 0 && list[i].damaged == nil && f.absorb(list[i]) {
 		list = slices.Delete(list, i, i+1)
 	}
@@ -354,7 +432,7 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 	}
 	undo := func(err error) error {
 		_, undone := exclude(r.RuntimeRoot, added, false)
-		return errors.Join(err, undone, saveForgotten(r.RuntimeRoot, before))
+		return errors.Join(err, undone, saveForgotten(r.RuntimeRoot, old))
 	}
 	f.Excluded = mergeSources(f.Excluded, added...)
 	if err := saveForgotten(r.RuntimeRoot, append(list, f)); err != nil {
@@ -415,19 +493,16 @@ func latest(list []forgotten, id string) int {
 	return -1
 }
 
-// absorb 併入同一筆先前的遺忘，例如中斷後重做。內容不同時不併入，兩個版本都保留到各自期滿。
+// absorb 併入同一筆先前的遺忘，例如中斷後重做。位置或內容不同時不併入，兩個版本都保留到各自期滿。
 func (f *forgotten) absorb(old forgotten) bool {
-	items := slices.Clone(f.Items)
 	key := func(s setAside) string { return cmp.Or(s.From, s.entry().ID) }
 	for _, s := range old.Items {
 		i := slices.IndexFunc(f.Items, func(x setAside) bool { return key(x) == key(s) })
-		if i < 0 {
-			items = append(items, s)
-		} else if !sameContent(f.Items[i].entry().Entry, s.entry().Entry) {
+		if i < 0 || !s.same(f.Items[i]) { // 併入這次沒有的項目會延長它的期限
 			return false
 		}
 	}
-	f.Items, f.Excluded = items, old.Excluded
+	f.Excluded = old.Excluded
 	return true
 }
 
@@ -707,8 +782,11 @@ func Restore(r LifecycleRequest) (*WriteResult, error) {
 	for _, s := range f.Items {
 		item := s.entry()
 		if j := holder(rest, r.ID, item); j >= 0 {
-			if !slices.ContainsFunc(rest[j].Items, func(x setAside) bool { return x.entry().ID == item.ID }) {
+			switch i := slices.IndexFunc(rest[j].Items, func(x setAside) bool { return x.entry().ID == item.ID }); {
+			case i < 0:
 				rest[j].Items = append(slices.Clone(rest[j].Items), s)
+			case !s.same(rest[j].Items[i]): // 另一個版本，留在自己的一次遺忘中
+				rest = append(rest, forgotten{ID: item.ID, At: f.At, Items: []setAside{s}})
 			}
 			result.Notes = []string{"相關的索引或摘要也來自另一筆仍在遺忘中的內容，到那一筆也復原時才放回"}
 			continue
@@ -807,8 +885,16 @@ func (w *writer) putBack(s setAside, item StoredEntry) (*rewriting, error) {
 	if s.From != "" && item.Body == "" { // 只有失效的標記，摘要又有改動時沒有要放回的內容
 		return nil, nil
 	}
+	if s.From != "" { // 由 Munin 另成一筆的文字。整筆移出的維持原文
+		item.Replaces = "" // 只有一行，不能再用來取代整筆摘要
+		text, err := item.markdown()
+		if err != nil {
+			return nil, err
+		}
+		item.raw = text + "\n"
+	}
 	if j := slices.IndexFunc(w.entries, func(x StoredEntry) bool { return x.ID == item.ID }); j >= 0 {
-		if sameContent(w.entries[j].Entry, item.Entry) { // 上次復原中斷，接著完成
+		if x := w.entries[j]; x.Path == item.Path && x.Version() == item.Version() { // 上次復原中斷，接著完成
 			return nil, nil
 		}
 		return nil, InvalidInput("記憶庫已有相同識別但內容不同的條目，未復原：" + w.named(w.entries[j]))
@@ -819,22 +905,15 @@ func (w *writer) putBack(s setAside, item StoredEntry) (*rewriting, error) {
 				return err
 			}
 		}
-		text, own, newline := string(doc.Bytes()), strings.TrimPrefix(s.Text, "\ufeff"), "\n"
+		text, own, newline := string(doc.Bytes()), item.raw, "\n"
 		if strings.Contains(text, "\r\n") {
 			newline = "\r\n"
 		}
-		if s.From != "" { // 由 Munin 另成一筆的文字，換行與檔案一致。整筆移出的維持原文
-			item.Replaces = "" // 只有一行，不能再用來取代整筆摘要
-			var err error
-			if own, err = item.markdown(); err != nil {
-				return err
-			}
-			own = strings.ReplaceAll(own+"\n", "\n", newline)
+		if s.From != "" { // 換行與檔案一致
+			own = strings.ReplaceAll(own, "\n", newline)
 		}
-		for text != "" && !strings.HasSuffix(toLF(text), "\n\n") {
-			text += newline
-		}
-		*doc = *ParseDocument([]byte(text + own))
-		return nil
+		gap, err := blankLine(text, newline)
+		*doc = *ParseDocument([]byte(text + gap + own))
+		return err
 	}}, nil
 }

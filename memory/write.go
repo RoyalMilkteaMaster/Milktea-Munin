@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -87,6 +88,7 @@ type writer struct {
 	broken    []string
 	notSecret bool
 	origins   []Context // 匯入內容原本的存取情境
+	automatic string    // 這次自動加入的日期來源，使用者明確指定時為空字串
 }
 
 // Remember 新增或更正一筆記憶。與所見版本不同時不覆蓋，另存為待確認條目以保留雙方。
@@ -117,6 +119,9 @@ func remember(r WriteRequest, words string) (*WriteResult, error) {
 	}
 	defer unlock()
 	w.notSecret = r.NotSecret
+	if source := r.defaultSource(); !slices.Contains(r.Entry.Sources, source) {
+		w.automatic = source
+	}
 	policy, err := w.access.WritePolicy()
 	if err != nil {
 		return nil, err
@@ -190,7 +195,9 @@ func (w *writer) add(r WriteRequest, policy WritePolicy) (*WriteResult, error) {
 		if other := w.find(next, path, !r.Private, sameTopic); other != nil && !sameValue(other.Entry, next) {
 			return ask("另一個保存位置已有同主題的不同內容。要改變現值請更正那一筆，確定兩者並存才另外保存", other)
 		}
-		if similar := w.find(next, path, r.Private, func(e, next StoredEntry) bool { return e.Body == next.Body && narrower(next.Scope, e.Scope) }); similar != nil && !sameText(similar.Title, next.Title) {
+		if similar := w.find(next, path, r.Private, func(e, next StoredEntry) bool {
+			return strings.Trim(e.Body, blank) == strings.Trim(next.Body, blank) && narrower(next.Scope, e.Scope)
+		}); similar != nil && !sameText(similar.Title, next.Title) {
 			return ask("已有正文相同但標題不同的一筆。同一件事不必再存，確定是另一件事才另外保存", similar)
 		}
 		if w.handwritten(path, next.Title) {
@@ -420,6 +427,7 @@ func sameValue(e, next Entry) bool {
 	if next.Time == "" {
 		next.Time = e.Time
 	}
+	e.Body, next.Body = strings.Trim(e.Body, blank), strings.Trim(next.Body, blank) // 只差前後空白不另存一筆
 	return sameContent(e, next)
 }
 
@@ -462,6 +470,17 @@ func sameContent(a, b Entry) bool {
 		slices.Equal(a.Exceptions, b.Exceptions)
 }
 
+// sameExtra 表示 e 的自訂欄位都已在 next 中。
+func sameExtra(e, next Entry) bool {
+	for key, value := range e.extra {
+		var a, b bytes.Buffer // 只差排版的視為相同
+		if json.Compact(&a, value) != nil || json.Compact(&b, next.extra[key]) != nil || !bytes.Equal(a.Bytes(), b.Bytes()) {
+			return false
+		}
+	}
+	return true
+}
+
 func (w *writer) handwritten(path, title string) bool {
 	data, err := os.ReadFile(filepath.Join(w.dataRoot, path))
 	return err == nil && slices.ContainsFunc(ParseDocument(data).sections, func(s section) bool {
@@ -499,8 +518,8 @@ func (w *writer) undecided(reason string, next Entry, target *StoredEntry, path 
 		return result, nil
 	}
 	for i, e := range w.entries {
-		if e.Status == "pending" && e.Replaces == next.Replaces && sameTopic(e, StoredEntry{next, path}) && sameContent(e.Entry, next) &&
-			len(missingSources(e.Sources, next.Sources)) == 0 && w.isPrivate(e.Path) == w.isPrivate(path) {
+		if e.Status == "pending" && e.Replaces == next.Replaces && sameTopic(e, StoredEntry{next, path}) && sameContent(e.Entry, next) && sameOwner(e.Entry, kept) &&
+			len(missing(append(slices.Clone(e.Sources), w.automatic), next.Sources)) == 0 && w.isPrivate(e.Path) == w.isPrivate(path) {
 			result.Proposal = &w.entries[i]
 			return result, nil
 		}
@@ -534,10 +553,14 @@ func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResul
 		if err := w.checkWrite(path, next, target); err != nil {
 			return nil, err
 		}
-		if !sameText(target.Title, next.Title) {
+		mine := next
+		if target.Title != next.Title {
+			mine.Progress = nil // 標題不再是 project-update 寫的，不適用 find 的豁免
+		}
+		if !sameText(target.Title, next.Title) || len(target.Progress) > 0 && len(mine.Progress) == 0 {
 			for _, private := range []bool{false, true} {
-				if other := w.find(next, path, private, sameTopic); other != nil {
-					return nil, InvalidInput(fmt.Sprintf("新標題與另一筆有效內容同主題：%s（%s）。請更正那一筆，或使用不同標題", other.ID, other.Path))
+				if other := w.find(mine, path, private, sameTopic); other != nil {
+					return nil, InvalidInput(fmt.Sprintf("標題與另一筆有效內容同主題：%s（%s）。請更正那一筆，或使用不同標題", other.ID, other.Path))
 				}
 			}
 		}
@@ -556,12 +579,19 @@ func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResul
 		}
 		return nil
 	}
+	settled := func(e StoredEntry) bool {
+		return e.Status == "pending" && e.ID != next.ID && sameContent(e.Entry, next) && sameOwner(e.Entry, next) && sameTopic(e, StoredEntry{next, e.Path}) &&
+			(e.Replaces == "" || e.Replaces == next.ID) && len(missingSources(next.Sources, e.Sources)) == 0 && sameExtra(e.Entry, next)
+	}
+	for _, e := range w.entries { // 候選的日期可能由使用者指定，移除候選前先併入
+		if (e.Path == path || target != nil && e.Path == target.Path) && settled(e) {
+			next.Sources = mergeSources(next.Sources, e.Sources...)
+		}
+	}
 	settle := func(path string, doc *Document) {
-		place, _ := fileAt(w.dataRoot, filepath.Join(w.dataRoot, path))
-		for _, e := range doc.Entries() {
-			if e = judge(place, e); e.Status == "pending" && e.ID != next.ID && sameContent(e, next) && sameTopic(StoredEntry{e, path}, StoredEntry{next, path}) &&
-				(e.Replaces == "" || e.Replaces == next.ID) && len(missingSources(next.Sources, e.Sources)) == 0 {
-				doc.Remove(e.ID)
+		for _, e := range w.entries {
+			if e.Path == path && settled(e) {
+				_ = removeSeen(doc, e) // 期間又有改動就保留
 			}
 		}
 	}
@@ -665,9 +695,10 @@ func (r *WriteRequest) validate() error {
 	if !slices.Contains([]Basis{Requested, Confirmed, Handoff, Inferred}, r.Basis) {
 		return InvalidInput("必須標明寫入依據：requested、confirmed、handoff 或 inferred。寒暄與一次性細節不保存")
 	}
-	for _, field := range []*string{&e.Title, &e.Body, &e.Reason, &e.Time} {
+	for _, field := range []*string{&e.Title, &e.Reason, &e.Time} {
 		*field = strings.Trim(toLF(*field), blank)
 	}
+	e.Body = trimBody(textLines(e.Body))
 	if e.Level != "" && !slices.Contains(entryLevels, e.Level) {
 		return InvalidInput("等級須為 red、orange 或 yellow")
 	}
@@ -775,6 +806,7 @@ func (r *WriteRequest) applyTo(target Entry) (Entry, error) {
 		next.Exceptions = withoutBlank(e.Exceptions) // 只給空白表示清空
 	}
 	next.Sources = mergeSources(target.Sources, e.Sources...)
+	next.Progress = next.ownProgress() // 之後的比較與同主題檢查以更正後的歸屬為準
 	return next, nil
 }
 
@@ -802,6 +834,11 @@ func missingSources(have, want []string) []string {
 	return slices.DeleteFunc(slices.Clone(want), func(s string) bool {
 		return slices.Contains(have, s) || dateSource.MatchString(s)
 	})
+}
+
+// missing 列出 have 沒有的項目。
+func missing(have, want []string) []string {
+	return slices.DeleteFunc(slices.Clone(want), func(s string) bool { return slices.Contains(have, s) })
 }
 
 func mergeSources(existing []string, added ...string) []string {

@@ -54,7 +54,7 @@ func (e Entry) Version() string {
 	if e.raw == "" {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(strings.TrimRight(toLF(e.raw), blank)))
+	sum := sha256.Sum256([]byte(toLF(strings.TrimSuffix(e.raw, ending(e.raw)))))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -112,7 +112,7 @@ func parseEntry(raw, heading, comment string) *Entry {
 		delete(e.extra, key)
 	}
 	_, body, _ := strings.Cut(raw, comment)
-	e.Body = trimBody(body)
+	e.Body = trimBody(textLines(body))
 	e.Progress = e.ownProgress()
 	return e
 }
@@ -150,16 +150,47 @@ func nextFence(open, line string) string {
 
 func toLF(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }
 
-// trimBody 去掉前後的空白行。第一行的縮排是內容，移出前一行後可能才成為第一行。
-func trimBody(s string) string {
-	s = strings.TrimRight(toLF(s), blank)
-	for {
-		line, rest, more := strings.Cut(s, "\n")
-		if !more || strings.TrimSpace(line) != "" {
-			return s
-		}
-		s = rest
+// textLines 是原始文字各行的內容。解析檔案與接收輸入各使用一次，之後以 LF 相接的正文不再辨認 CRLF。
+func textLines(raw string) (lines []string) {
+	for line := range strings.SplitAfterSeq(raw, "\n") {
+		content, _ := splitEnd(line)
+		lines = append(lines, content)
 	}
+	return lines
+}
+
+// trimBody 去掉前後的空白行，以 LF 相接。第一行的縮排是內容，移出前一行後可能才成為第一行。
+func trimBody(lines []string) string {
+	empty := func(line string) bool { return strings.Trim(line, blank) == "" }
+	for len(lines) > 0 && empty(lines[0]) {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && empty(lines[len(lines)-1]) {
+		lines = lines[:len(lines)-1]
+	}
+	return strings.Join(lines, "\n")
+}
+
+// splitEnd 分開一行的內容與換行。換行只有 LF 與 CRLF，其他位元組都是內容。
+func splitEnd(line string) (content, end string) {
+	content, ended := strings.CutSuffix(line, "\n")
+	if ended {
+		content = strings.TrimSuffix(content, "\r")
+	}
+	return content, line[len(content):]
+}
+
+// ending 是最後一個有內容的行之後的換行與空白行。
+func ending(raw string) string {
+	rest := raw[len(strings.TrimRight(raw, blank)):]
+	at := strings.Index(rest, "\n")
+	if at < 0 {
+		return ""
+	}
+	if at > 0 && rest[at-1] == '\r' {
+		at--
+	}
+	return rest[at:]
 }
 
 // Entries 依檔案順序回傳所有條目的副本。
@@ -209,18 +240,36 @@ func (d *Document) Put(e Entry) error {
 	text = strings.ReplaceAll(text, "\n", newline)
 	if at >= 0 {
 		raw := d.sections[at].raw
-		d.sections[at] = ParseDocument([]byte(text + raw[len(strings.TrimRight(raw, blank)):])).sections[0]
-		return nil
-	}
-	if whole != "" {
-		gap := ""
-		for !strings.HasSuffix(toLF(whole+gap), "\n\n") {
-			gap += newline
+		d.sections[at] = ParseDocument([]byte(text + ending(raw))).sections[0]
+	} else {
+		gap, err := blankLine(whole, newline)
+		if err != nil {
+			return err
 		}
-		d.sections[len(d.sections)-1].raw += gap
+		if gap != "" {
+			d.sections[len(d.sections)-1].raw += gap
+		}
+		at = len(d.sections)
+		d.sections = append(d.sections, ParseDocument([]byte(text + newline)).sections[0])
 	}
-	d.sections = append(d.sections, ParseDocument([]byte(text + newline)).sections[0])
+	// 以最後的檔案文字重新解析，這一筆須與預期相同，其他部分不受影響。
+	check := ParseDocument(d.Bytes()).sections
+	if !slices.EqualFunc(check, d.sections, func(a, b section) bool { return a.raw == b.raw }) || check[at].entry == nil ||
+		check[at].entry.Title != e.Title || check[at].entry.Body != trimBody(strings.Split(e.Body, "\n")) || !slices.Equal(check[at].entry.Progress, e.ownProgress()) {
+		return InvalidInput("寫入後的內容會與預期不同，未變更")
+	}
 	return nil
+}
+
+// blankLine 是在 text 之後另起一段需要的換行。最後一行以單獨的 CR 結尾時，加上換行會改變那一行。
+func blankLine(text, newline string) (gap string, err error) {
+	if strings.HasSuffix(text, "\r") {
+		return "", InvalidInput("檔案最後一行以單獨的 CR 結尾，加入內容會改變那一行，未變更。請先在檔案結尾加上換行")
+	}
+	for text != "" && !strings.HasSuffix(toLF(text+gap), "\n\n") {
+		gap += newline
+	}
+	return gap, nil
 }
 
 // Remove 移除指定識別的條目，沒有時不變更。
@@ -249,8 +298,11 @@ func (e Entry) markdown() (string, error) {
 		}
 		meta = append(append(meta[:len(meta)-1], ','), extra[1:]...)
 	}
-	body := trimBody(e.Body)
-	text := strings.TrimRight("## "+e.Title+"\n"+commentStart+string(meta)+commentEnd+"\n"+body, blank)
+	body := trimBody(strings.Split(e.Body, "\n"))
+	text := "## " + e.Title + "\n" + commentStart + string(meta) + commentEnd
+	if body != "" {
+		text += "\n" + body
+	}
 	if !utf8.ValidString(text) { // 會讓整個檔案無法讀取。檢查實際寫入的文字，無效的欄位相接後可能變成有效
 		return "", errors.New("標題或正文不是有效的 UTF-8 文字")
 	}
@@ -259,7 +311,7 @@ func (e Entry) markdown() (string, error) {
 	}
 	check := ParseDocument([]byte(text + "\n## 後續內容\n")).sections
 	if len(check) != 2 || check[0].entry == nil || check[0].entry.Title != e.Title || check[0].entry.Body != body {
-		return "", errors.New("條目的標題或正文會破壞檔案結構：標題須為單行，正文不得含二級標題或未關閉的程式碼區塊")
+		return "", errors.New("條目的標題或正文會破壞檔案結構：標題須為單行，正文不得含二級標題或未關閉的程式碼區塊，行尾不得有單獨的 CR")
 	}
 	return text, nil
 }
@@ -274,7 +326,7 @@ func (e Entry) ownProgress() (marks []string) {
 		return nil
 	}
 	count := map[string]int{}
-	for line := range strings.SplitSeq(trimBody(e.Body), "\n") {
+	for line := range strings.SplitSeq(e.Body, "\n") {
 		count[progressMark(e.ID, line)]++
 	}
 	for _, mark := range e.Progress {
@@ -288,15 +340,31 @@ func (e Entry) ownProgress() (marks []string) {
 
 // withID 換成新的識別，歸屬隨正文轉為新識別的標記。
 func (e Entry) withID(id string) Entry {
-	marks := e.Progress
-	e.Progress = nil
+	lines := e.progressLines()
+	e.ID, e.Progress = id, nil
+	for _, line := range lines {
+		e.Progress = append(e.Progress, progressMark(id, line))
+	}
+	return e
+}
+
+// progressLines 是標記所指的各行。
+func (e Entry) progressLines() (lines []string) {
 	for line := range strings.SplitSeq(e.Body, "\n") {
-		if slices.Contains(marks, progressMark(e.ID, line)) {
-			e.Progress = append(e.Progress, progressMark(id, line))
+		if slices.Contains(e.Progress, progressMark(e.ID, line)) {
+			lines = append(lines, line)
 		}
 	}
-	e.ID = id
-	return e
+	return lines
+}
+
+// sameOwner 表示 a 與 b 由 project-update 寫入的部分相同。文字相同而歸屬不同時，不能互相取代。
+func sameOwner(a, b Entry) bool { return slices.Equal(a.progressLines(), b.progressLines()) }
+
+// bare 表示正文以外沒有 project-update 不會寫入的欄位。以命令更正過的會多出日期來源。
+func (e Entry) bare() bool {
+	return len(e.Scope) == 1 && slices.Equal(e.Scope, e.Sources) && len(e.extra) == 0 &&
+		e.Level+e.Reason+e.Time+e.Replaces == "" && len(e.Exceptions) == 0
 }
 
 // SaveEntry 在記憶庫鎖內將一筆條目寫入檔案，檔案不存在時建立。path 須在已接入的記憶庫內。
