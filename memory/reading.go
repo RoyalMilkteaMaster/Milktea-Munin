@@ -210,14 +210,14 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				}
 				continue
 			}
-			e.Title = topics.title(e, access)
+			shown := topics.title(e, access)
 			switch {
 			case masked:
 				if e.ID != "" && explicitSecret(e.ID, "") == nil && fits != matchHidden && (!e.deep() || q.Deep) {
 					marked = "標記在條目 " + e.ID + " 內，"
 				}
 			case own.unclear == unclearStatus:
-				problem(name, "條目的狀態無法辨識，未當成有效內容："+cmp.Or(e.Title, e.ID))
+				problem(name, "條目的狀態無法辨識，未當成有效內容："+cmp.Or(shown, e.ID))
 			case own.deep(): // 不是有效內容，種類與等級不影響現在的規則
 			case own.unclear == unclearLevel && own.Level != "":
 				problem(name, "等級無法辨識，只能以所在的 red、orange 或 yellow 目錄判斷")
@@ -227,6 +227,10 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				problem(name, "種類無法辨識，也無法由位置判斷，可能是必要規則")
 			}
 
+			// 整筆不能提供的條目保留原本的標題，之後才會照樣扣留並列出缺口。換上的標題與主題也經過同一個檢查。
+			if shown != e.Title && (StoredEntry{e, name}).Withheld() == "" {
+				e.Title = shown
+			}
 			f := Found{Entry: e, Path: name, fits: fits, local: file.local(), stale: place.deep()}
 			f.countHits(terms)
 			all = append(all, f)

@@ -282,7 +282,7 @@ func withTags(scope, tags []string) []string {
 	if len(tags) == 0 && len(scope) > 0 {
 		return scope
 	}
-	kept := slices.DeleteFunc(slices.Clone(scope), func(tag string) bool { return len(scopeTags([]string{tag})) == 0 })
+	kept := slices.DeleteFunc(slices.Clone(scope), func(tag string) bool { return foldTag(tag) == "global" })
 	if kept = append(kept, tags...); len(kept) == 0 {
 		return []string{"global"}
 	}
@@ -397,8 +397,8 @@ func (s *importScan) writeIndexes(w *writer, p *indexPlan, unwritten map[string]
 	paths = append(paths, slices.Collect(maps.Keys(p.created))...)
 	slices.Sort(paths)
 	for _, path := range slices.Compact(paths) {
-		lost := func(err error, entry string, chats []string) {
-			failed = append(failed, fmt.Errorf("索引 %s 的條目 %s 沒有寫入：%w", filepath.ToSlash(path), entry, err))
+		lost := func(err error, what string, chats []string) {
+			failed = append(failed, fmt.Errorf("索引 %s 的%s沒有寫入：%w", filepath.ToSlash(path), what, err))
 			for _, id := range chats {
 				unwritten[id] = true
 			}
@@ -411,7 +411,7 @@ func (s *importScan) writeIndexes(w *writer, p *indexPlan, unwritten map[string]
 				}
 				next, _ := s.revise(e, p.items)
 				if err := doc.Put(next); err != nil {
-					lost(err, e.ID, chats)
+					lost(err, "條目 "+e.ID+" ", chats)
 				}
 			}
 			for _, e := range p.created[path] {
@@ -420,17 +420,17 @@ func (s *importScan) writeIndexes(w *writer, p *indexPlan, unwritten map[string]
 					err = doc.Put(e)
 				}
 				if err != nil {
-					lost(err, e.ID, e.Sources)
+					lost(err, "新對話 "+e.Sources[0]+" ", e.Sources)
 				}
 			}
 			return nil
 		}))
 		if err != nil {
 			for _, entry := range slices.Sorted(maps.Keys(p.edits[path])) {
-				lost(err, entry, p.edits[path][entry])
+				lost(err, "條目 "+entry+" ", p.edits[path][entry])
 			}
 			for _, e := range p.created[path] {
-				lost(err, e.ID, e.Sources)
+				lost(err, "新對話 "+e.Sources[0]+" ", e.Sources)
 			}
 		}
 	}

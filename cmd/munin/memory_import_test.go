@@ -1190,8 +1190,8 @@ func TestReferencesDoNotSpanWhatIsNoLongerAuthorized(t *testing.T) {
 // A5：標題或正文的一部分被遮蔽後，不同情境仍是不同項目。每次改動後只列出改動的那一項，並指出它在原處的位置。
 func TestHiddenPartsDoNotMergeDifferentContexts(t *testing.T) {
 	const intro = "# 用量\n- 留意 Token 用量\n\n說明一段\n\n"
-	section := func(n int) string { return fmt.Sprintf("# 專案 v%d\n- 縮排使用四格\n\n", n) }
-	item := func(n int) string { return fmt.Sprintf("- 專案 v%d\n  縮排使用四格\n", n) }
+	section := func(n int) string { return fmt.Sprintf("# 專案 OnlyCaseQz%d\n- 縮排使用四格\n\n", n) }
+	item := func(n int) string { return fmt.Sprintf("- 專案 OnlyCaseQz%d\n  縮排使用四格\n", n) }
 	for name, c := range map[string]struct {
 		text func(int) string
 		line int // 第一項所在的行
@@ -1211,7 +1211,7 @@ func TestHiddenPartsDoNotMergeDifferentContexts(t *testing.T) {
 				out, items := wantWaiting(t, 2)
 				at := func(n int) string { return fmt.Sprintf("n.md 第 %d 行", c.line+n*c.step) }
 				wantContains(t, out, at(0), at(1))
-				wantLacks(t, out, "專案 v")
+				wantLacks(t, out, "OnlyCaseQz")
 				if name == "標題" {
 					wantContains(t, out, "所在的標題未顯示")
 				}
@@ -1223,12 +1223,12 @@ func TestHiddenPartsDoNotMergeDifferentContexts(t *testing.T) {
 				f.document(t, "n.md", "2026-01-02", build(versions...))
 				out, items = wantWaiting(t, 1)
 				wantContains(t, out, at(slices.Index(versions, 3)))
-				wantLacks(t, out, "專案 v")
+				wantLacks(t, out, "OnlyCaseQz")
 				apply(t, exitOK, items[0], "--skip")
 				wantWaiting(t, 0)
 				for name, content := range snapshot(t, f.home) {
 					if !strings.HasPrefix(name, "docs/") {
-						wantLacks(t, content, "專案 v")
+						wantLacks(t, content, "OnlyCaseQz")
 					}
 				}
 			})

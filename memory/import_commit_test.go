@@ -489,6 +489,48 @@ func TestRemovingALimitRechecksAfterWaiting(t *testing.T) {
 	}
 }
 
+// B15：移除限制時紀錄無法寫入，索引須還原。寫入紀錄以前中斷時，先前的限制仍然有效，重新執行可以完成。
+func TestRemovingALimitIsAllOrNothing(t *testing.T) {
+	for name, fault := range map[string]func(string, []byte) error{
+		"紀錄無法寫入":   func(string, []byte) error { return errors.New("合成的寫入失敗") },
+		"寫入紀錄以前中斷": func(string, []byte) error { panic("合成的中斷") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCommitCase(t)
+			c.must(c.try())
+			set := func(scope string) (err error) {
+				defer func() {
+					if problem := recover(); problem != nil {
+						err = fmt.Errorf("%v", problem)
+					}
+				}()
+				r := c.request()
+				return SetChatScope(ImportDecision{WriteRequest: WriteRequest{RuntimeRoot: c.runtimeRoot, Context: r.Context, Confirmed: true, Entry: Entry{Scope: []string{scope}}}, Here: r.Here, Refs: []string{c.item}})
+			}
+			c.must(set("project:p-00000000000000aa"))
+			c.second()
+			c.write(c.index("b"), strings.Replace(c.read(c.index("b")), `"kind":`, `  "kind": `, 1)+"\n\n") // 還原時保留使用者的寫法
+			before := c.files()
+			c.Cleanup(func() { stateFault = nil })
+			stateFault = fault
+			if set("global") == nil {
+				t.Fatal("應回報失敗")
+			}
+			c.resume()
+			if name == "紀錄無法寫入" && !maps.Equal(before, c.files()) {
+				t.Error("失敗時索引與紀錄都應還原")
+			}
+			if titles := c.shown(); len(titles) > 0 {
+				t.Errorf("先前的限制應繼續有效：%q", titles)
+			}
+			c.must(set("global"))
+			if len(c.shown()) == 0 {
+				t.Error("重新執行後應移除限制")
+			}
+		})
+	}
+}
+
 // 沒有要寫入的內容時，提供待分類的文字以前同樣核對授權。
 func TestListingRechecksAfterWaiting(t *testing.T) {
 	c := newCommitCase(t)

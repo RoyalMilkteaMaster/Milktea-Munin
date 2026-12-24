@@ -2,6 +2,8 @@ package memory
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -85,14 +87,23 @@ func SetChatScope(d ImportDecision) error {
 	}
 	known.Lifted = scopeTags(slices.DeleteFunc(append(removed, known.Lifted...), func(tag string) bool { return narrower(wanted.Scope, []string{tag}) }))
 	known.Scope, known.Source, known.Done, known.Notice = scopeTags(wanted.Scope), "", false, false
-	if err := updateImportRecord(d.RuntimeRoot, func(record importRecord) { record[id] = known }); err != nil {
-		return err
+	save := func() error {
+		return updateImportRecord(d.RuntimeRoot, func(record importRecord) { record[id] = known })
 	}
 	if len(entries) == 0 {
-		return nil
+		return save()
 	}
-	var changes []fileChange
+	// 先改寫索引，最後才更新紀錄：讀取時兩者的限制都要符合，因此中斷時先前的限制仍然有效。
+	var changes, undo []fileChange
 	for _, e := range entries {
+		before, err := os.ReadFile(filepath.Join(w.dataRoot, e.Path))
+		if err != nil {
+			return err
+		}
+		undo = append(undo, w.change(e.Path, func(doc *Document) error {
+			*doc = *ParseDocument(before)
+			return nil
+		}))
 		changes = append(changes, w.change(e.Path, func(doc *Document) error {
 			for _, current := range doc.Entries() {
 				if current.ID == e.ID {
@@ -103,6 +114,14 @@ func SetChatScope(d ImportDecision) error {
 			return ErrVersionChanged
 		}))
 	}
-	_, err = w.apply("", changes...)
-	return err
+	if _, err := w.apply("", changes...); err != nil {
+		return err
+	}
+	if err := save(); err != nil {
+		if _, failed := w.apply("", undo...); failed != nil {
+			return errors.Join(err, ErrNotRestored, failed)
+		}
+		return err
+	}
+	return nil
 }

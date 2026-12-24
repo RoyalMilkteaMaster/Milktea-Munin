@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -2198,7 +2199,9 @@ func TestImportNeverReusesMaskedContent(t *testing.T) {
 		return out
 	}
 	for range 2 { // 沒有寫入的索引下次再核對
-		wantContains(t, kept(munin(t, exitFailed, "memory-import")), "沒有寫入", "起始標記", "history/2026-02.md")
+		out := kept(munin(t, exitFailed, "memory-import"))
+		wantContains(t, out, "新對話 "+c.item+" 沒有寫入", "起始標記", "history/2026-02.md")
+		wantLacks(t, out, "條目 m-") // 還沒有寫入的識別在檔案中找不到
 	}
 	out, items := waiting(t, "--from", "document") // 不需更新索引時照常執行
 	wantContains(t, kept(out), "在 PEM 起始標記之後", "history/2026-02.md")
@@ -2215,4 +2218,114 @@ func TestImportNeverReusesMaskedContent(t *testing.T) {
 	wantContains(t, c.search(echo), echo)
 	apply(t, exitOK, note, asPreference("global", "登入習慣", "先登入")...)
 	wantContains(t, readFile(t, preferences), "先登入")
+}
+
+// B15：變更範圍失敗時，索引與這台電腦的紀錄都不變，先前的限制繼續有效。
+func TestFailedScopeChangeKeepsTheLimit(t *testing.T) {
+	for name, x := range map[string]struct {
+		second string // 同步取得的另一筆索引的標題
+		code   int
+		block  func(t *testing.T, folder string) (undo func())
+	}{
+		"檔案不可寫": {"Claude Code 對話 2026-02-01", exitFailed, func(t *testing.T, folder string) func() {
+			mode := func(mode os.FileMode) {
+				if err := os.Chmod(folder, mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mode(0o555)
+			if probe, err := os.CreateTemp(folder, "x"); err == nil {
+				probe.Close()
+				os.Remove(probe.Name())
+				mode(0o700)
+				t.Skip("這個帳號不受資料夾權限限制")
+			}
+			t.Cleanup(func() { mode(0o700) })
+			return func() { mode(0o700) }
+		}},
+		"內容檢查拒絕": {"部署 ghp_" + strings.Repeat("a1", 15), exitUsage, func(*testing.T, string) func() { return func() {} }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newChats(t, false)
+			c.put("one", claudeLines("", said{"user", "2026-02-01", echo}))
+			c.update()
+			wide := readFile(t, c.indexFile())
+			munin(t, exitOK, "memory-import-apply", "--item", c.item, "--scope", "project:"+c.idA, "--confirm")
+			// 由同步取得的另一筆較寬，而且排在後面，因此前一筆先通過檢查。
+			second := entryID.ReplaceAllString(wide, "m-00000000000000bb")
+			second = strings.Replace(second, "## Claude Code 對話 2026-02-01", "## "+x.second, 1)
+			write(t, filepath.Join(c.library, "history", "2026-03.md"), second)
+			limited := func(when string) {
+				t.Helper()
+				if out := munin(t, exitOK, "memory-search", "--project", c.idB, "--deep", echo); !strings.Contains(out, "沒有找到") {
+					t.Errorf("%s：其他專案取得受限的主題：\n%s", when, out)
+				}
+			}
+			limited("變更之前")
+			undo := x.block(t, filepath.Join(c.library, "history"))
+			before := snapshot(t, c.home)
+			munin(t, x.code, "memory-import-apply", "--item", c.item, "--scope", "global", "--confirm")
+			undo()
+			if !sameFiles(before, snapshot(t, c.home)) {
+				t.Error("失敗時不應變更索引與紀錄")
+			}
+			limited("失敗之後")
+
+			// 排除原因後可以完成。
+			write(t, filepath.Join(c.library, "history", "2026-03.md"), wide[:0])
+			munin(t, exitOK, "memory-import-apply", "--item", c.item, "--scope", "global", "--confirm")
+			wantContains(t, munin(t, exitOK, "memory-search", "--project", c.idB, "--deep", echo), echo)
+		})
+	}
+}
+
+// B16：替換標題之前就須整筆扣留的條目，搜尋時照樣扣留並列出缺口。
+func TestReplacedTitlesStillWithholdTheEntry(t *testing.T) {
+	const credential, mark = "ghp_", "BodySentinelFresh"
+	title := "部署紀錄 " + credential + strings.Repeat("a1", 15)
+	for name, x := range map[string]struct {
+		talk   string
+		change func(index string) string
+		terms  []string
+	}{
+		"部分遮蔽，人工標題含憑證": {"資料庫密碼", func(index string) string {
+			return regexp.MustCompile(`(?m)^## .*$`).ReplaceAllString(index, "## "+title)
+		}, []string{mark, "部署紀錄"}},
+		"沒有遮蔽，人工標題含憑證": {"一般內容", func(index string) string {
+			return regexp.MustCompile(`(?m)^## .*$`).ReplaceAllString(index, "## "+title)
+		}, []string{mark, "部署紀錄"}},
+		"舊版索引的標題含憑證": {"一般內容", func(index string) string {
+			return strings.Replace(regexp.MustCompile(`(?m)^## .*$`).ReplaceAllString(index, "## "+title), `,"index":2`, "", 1)
+		}, []string{mark, "部署紀錄"}},
+		"範圍含憑證，這台電腦另有限制": {"一般內容", func(index string) string {
+			return regexp.MustCompile(`"scope":\[[^\]]*\]`).ReplaceAllString(index, `"scope":["global:`+credential+strings.Repeat("a1", 15)+`"]`)
+		}, []string{mark}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newChats(t, false)
+			c.put("one", claudeLines(c.a, said{"user", "2026-02-01", "NormalOpening"}, said{"assistant", "2026-02-01", "好"}, said{"user", "2026-02-01", x.talk}))
+			c.update()
+			index := strings.TrimRight(x.change(readFile(t, c.indexFile())), "\n") + "\n- 附註：" + mark + "\n"
+			write(t, c.indexFile(), index)
+			for _, again := range []bool{false, true} {
+				if again { // 匯入會略過不能改寫的條目，結果仍相同
+					var out bytes.Buffer
+					run([]string{"memory-import"}, &out, &out)
+					wantLacks(t, out.String(), credential+"a1")
+				}
+				for _, term := range x.terms {
+					out := c.search(term)
+					wantContains(t, out, "含明確的憑證", "history/2026-02.md")
+					wantLacks(t, out, credential+"a1", "- 附註", "NormalOpening")
+				}
+			}
+		})
+	}
+
+	// 本機紀錄的主題也經過同一個檢查。
+	c := newChats(t, false)
+	c.put("one", claudeLines("", said{"user", "2026-02-01", echo}))
+	c.update()
+	c.editRecord(func(record map[string]map[string]any) { record[c.item]["topic"] = title })
+	wantLacks(t, c.search("Claude"), credential+"a1", "部署紀錄")
 }
