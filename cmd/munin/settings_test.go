@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -429,6 +430,110 @@ func TestSavedNotice(t *testing.T) {
 	seen := versionID.FindString(munin(t, exitOK, "project-show", "--dir", project))
 	wantContains(t, munin(t, exitOK, "project-update", "--dir", project, "--seen", seen, "--progress", "第二步"), "告知使用者已保存於本機")
 	wantMissing(t, munin(t, exitNeedsConfirm, "project-update", "--dir", project, "--seen", seen, "--progress", "第三步"), "通知：")
+}
+
+// noticeLines 回傳輸出中指示如何告知使用者的行。
+func noticeLines(out string) (lines []string) {
+	for line := range strings.Lines(out) {
+		if strings.HasPrefix(line, "通知：") {
+			lines = append(lines, strings.TrimSpace(line))
+		}
+	}
+	return lines
+}
+
+func wantNotice(t *testing.T, what, out string, want ...string) {
+	t.Helper()
+	if got := noticeLines(out); !slices.Equal(got, want) {
+		t.Errorf("%s：通知為 %q，預期 %q\n%s", what, got, want, out)
+	}
+}
+
+const rememberedNotice = "通知：回覆使用者「已記在共同記憶庫」"
+
+// 只有實際存入新內容才指示告知，明確要求者一律回覆，例行保存依通知模式。
+func TestMemoryWriteNoticeFollowsResult(t *testing.T) {
+	routine := map[string]string{
+		noticeImportant: "通知：例行保存，不需告知使用者", noticeQuiet: "通知：例行保存，不需告知使用者", noticeInstant: "通知：告知使用者已保存於本機",
+	}
+	for mode, routineNotice := range routine {
+		for basis, saved := range map[string]string{"requested": rememberedNotice, "confirmed": routineNotice, "handoff": routineNotice} {
+			t.Run(mode+"/"+basis, func(t *testing.T) {
+				library := newMemory(t)
+				settings(t, exitOK, set("notify_mode="+mode)...)
+				save := func(wantCode int, title, body string, more ...string) string {
+					t.Helper()
+					return remember(t, wantCode, append([]string{"--basis", basis, "--kind", "daily", "--scope", "domain:docs", "--title", title, "--body", body}, more...)...)
+				}
+				out := save(exitOK, "主題", "合成內容。")
+				wantContains(t, out, "本機：已保存")
+				wantNotice(t, "已保存", out, saved)
+				first := only(t, stored(t, library, "active"))
+
+				before := snapshot(t, library)
+				out = save(exitOK, "主題", "合成內容。")
+				wantContains(t, out, "本機：無變化")
+				wantNotice(t, "重複內容", out)
+				out = save(exitUsage, "", "合成內容。")
+				wantContains(t, out, "本機：未保存")
+				wantNotice(t, "缺少標題", out)
+				out = save(exitUsage, "憑證", "password: synthetic-value-1")
+				wantContains(t, out, "本機：未保存")
+				wantNotice(t, "明確憑證", out)
+				out = save(exitNeedsConfirm, "提示詞", "密碼存在管理員")
+				wantContains(t, out, "本機：未保存")
+				wantNotice(t, "提到標示詞", out)
+				wantSame(t, before, snapshot(t, library))
+
+				folder := filepath.Join(library, "daily")
+				if err := os.Chmod(folder, 0o500); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.Chmod(folder, 0o700) })
+				if f, err := os.Create(filepath.Join(folder, "probe")); err == nil {
+					f.Close()
+					t.Skip("目前帳號不受目錄權限限制")
+				}
+				out = save(exitFailed, "另一主題", "無法寫入。")
+				wantContains(t, out, "本機：未保存")
+				wantNotice(t, "無法寫入", out)
+				if err := os.Chmod(folder, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				wantSame(t, before, snapshot(t, library))
+
+				out = save(exitNeedsConfirm, "主題", "不同的內容。")
+				wantContains(t, out, "已另存為待確認")
+				wantNotice(t, "待確認", out)
+				if e := only(t, stored(t, library, "active")); e.Version() != first.Version() {
+					t.Errorf("待確認時改動了有效內容：%+v", e)
+				}
+			})
+		}
+	}
+}
+
+// 採用是使用者本人決定保存，與明確要求記住相同。捨棄與未執行的決定不確認已記住。
+func TestPendingNoticeFollowsDecision(t *testing.T) {
+	for _, mode := range []string{noticeImportant, noticeQuiet, noticeInstant} {
+		library := newMemory(t)
+		settings(t, exitOK, set("notify_mode="+mode)...)
+		remember(t, exitOK, preference("語言", "中文。")...)
+		out := remember(t, exitNeedsConfirm, preference("語言", "英文。")...)
+		wantNotice(t, mode+" 列出待確認", munin(t, exitOK, "memory-pending"))
+		discarded := decide(t, exitOK, out, "捨棄")
+		wantContains(t, discarded, "已捨棄待確認內容")
+		wantNotice(t, mode+" 捨棄", discarded)
+
+		out = remember(t, exitNeedsConfirm, preference("語言", "日文。")...)
+		active := only(t, stored(t, library, "active"))
+		remember(t, exitOK, "--basis", "requested", "--id", active.ID, "--seen", active.Version(), "--body", "法文。")
+		out = decide(t, exitNeedsConfirm, out, "採用")
+		wantNotice(t, mode+" 現值已改變", out)
+		accepted := decide(t, exitOK, out, "採用")
+		wantContains(t, accepted, "本機：已保存")
+		wantNotice(t, mode+" 採用", accepted, rememberedNotice)
+	}
 }
 
 // 隔離的對話不能經設定入口查看或修改共用狀態，唯讀的對話只能查看。
