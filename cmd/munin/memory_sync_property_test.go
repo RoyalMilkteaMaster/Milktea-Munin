@@ -376,17 +376,17 @@ type syncWalk struct {
 	a, b           device
 	remote         string
 	version        int
-	handled        map[string]bool // 已在使用者要求的同步中說明過
 	code           int
 	out, last      string
 	offlineAllowed bool
+	moves          bool          // 加入純本機模式與連續的移入、移回
 	queue          []func() bool // 需要連續發生才有意義的步驟
 }
 
 var walkFiles = map[string]string{"item1": "RULES.md", "item2": "daily/2026-01-05.md", "item3": "topics/note.md", "item4": "decisions/one.md"}
 
 func newSyncWalk(t *testing.T, r *rand.Rand) *syncWalk {
-	w := &syncWalk{r: r, handled: map[string]bool{}}
+	w := &syncWalk{r: r}
 	w.a, w.b, w.remote = twoDevices(t, func(a device) {
 		put(t, a, map[string]string{
 			"RULES.md":            "# 共同規則\n\n" + entryText("m-0001", "rule", "甲", "item1-v0.", active),
@@ -428,6 +428,28 @@ func (w *syncWalk) private(item string) bool {
 	return strings.Contains(text, item+"-v")
 }
 
+func (w *syncWalk) hide(t *testing.T, item string) bool {
+	t.Helper()
+	name := walkFiles[item]
+	w.last = "乙移入 private/ " + item
+	if text, ok := w.b.text(name); ok && strings.Contains(text, item+"-v") && !w.private(item) {
+		put(t, w.b, map[string]string{"private/" + name: text})
+		w.b.take(t, name)
+	}
+	return false
+}
+
+func (w *syncWalk) unhide(t *testing.T, item string) bool {
+	t.Helper()
+	name := walkFiles[item]
+	w.last = "乙移回 " + item
+	if text, ok := w.b.text("private/" + name); ok {
+		put(t, w.b, map[string]string{name: text})
+		remove(t, w.b, "private/"+name)
+	}
+	return false
+}
+
 // step 執行一個動作。command 表示乙執行了會處理同步的命令。
 func (w *syncWalk) step(t *testing.T) (command bool) {
 	t.Helper()
@@ -446,6 +468,30 @@ func (w *syncWalk) step(t *testing.T) (command bool) {
 		w.queue = w.queue[1:]
 		return next()
 	}
+	if w.moves && w.r.Intn(5) == 0 { // 說明過一項之後，同一項移回再移入，或換成另一項
+		other := pick(w.r, items...)
+		storage := func(value string) func() bool {
+			return func() bool {
+				return b("settings", "--layer", "local", "--set", "sync_storage="+value, "--confirm") && false
+			}
+		}
+		notices := func() bool { return b("notices") && false }
+		handle := func() bool {
+			return b(pick(w.r, []string{"memory-sync"}, []string{"memory-sync"}, []string{"memory-read", "--project", "none"}, []string{"memory-sync", "--event", "end"})...)
+		}
+		hide, unhide := func() bool { return w.hide(t, item) }, func() bool { return w.unhide(t, item) }
+		switch w.r.Intn(3) {
+		case 0: // 只告知、沒有同步，就換成另一項
+			w.queue = []func() bool{hide, notices, unhide}
+		case 1:
+			w.queue = []func() bool{hide, notices, handle, unhide, handle}
+			other = item
+		case 2:
+			w.queue = []func() bool{hide, notices, handle}
+		}
+		w.queue = append(w.queue, func() bool { return w.hide(t, other) }, notices, handle)
+		return storage(pick(w.r, "local", "git"))()
+	}
 	switch n := w.r.Intn(24); n {
 	case 0, 1:
 		w.last = "甲修改 " + item
@@ -463,20 +509,12 @@ func (w *syncWalk) step(t *testing.T) (command bool) {
 		w.last = "乙修改 " + item
 		w.edit(t, w.b, item, name)
 	case 8, 9, 10:
-		w.last = "乙移入 private/ " + item
-		if text, ok := w.b.text(name); ok && strings.Contains(text, item+"-v") && !w.private(item) {
-			put(t, w.b, map[string]string{"private/" + name: text})
-			w.b.take(t, name)
-		}
+		w.hide(t, item)
 	case 11:
 		w.last = "乙修改本機限定的 " + item
 		w.edit(t, w.b, item, "private/"+name)
 	case 12:
-		w.last = "乙移回 " + item
-		if text, ok := w.b.text("private/" + name); ok {
-			put(t, w.b, map[string]string{name: text})
-			remove(t, w.b, "private/"+name)
-		}
+		w.unhide(t, item)
 	case 13, 14:
 		return b("settings", "--layer", "local", "--set", "sync_content="+pick(w.r, "memory-only", "standard"), "--confirm") && false
 	case 15, 16, 17:
@@ -532,36 +570,76 @@ func (w *syncWalk) step(t *testing.T) (command bool) {
 }
 
 // 只要遠端歷史或待套用的版本仍有現在是本機限定的內容，就有提醒，直到使用者在自己要求的同步中看到。
+// 只核對使用者看得到的通知與磁碟上的狀態，不使用程式內部的判斷。
 func TestPropertyRemainingCopiesAreAlwaysDisclosed(t *testing.T) {
 	const reminder = "仍可能保有副本"
 	eachSeed(t, 10, func(t *testing.T, r *rand.Rand) {
 		w := newSyncWalk(t, r)
+		w.moves = true
+		handled, announced := map[string]bool{}, map[string]bool{} // 使用者要求的同步已說明、notices 已告知
 		var steps []string
-		for range 22 {
+		// probe 以狀態檔的複本執行 notices，不影響之後的步驟。
+		probe := func(forget bool) string {
+			home := t.TempDir()
+			if err := os.CopyFS(filepath.Join(home, ".munin"), os.DirFS(filepath.Join(w.b.home, ".munin"))); err != nil {
+				t.Fatal(err)
+			}
+			if forget {
+				os.Remove(filepath.Join(home, ".munin", "notices.json"))
+			}
+			device{home, w.b.library}.use(t)
+			_, out := runMunin("notices")
+			return out
+		}
+		for range 26 {
 			command := w.step(t)
 			steps = append(steps, w.last)
+			fail := func(text, out string) {
+				t.Helper()
+				t.Fatalf("%s：\n%s\n%s", text, strings.Join(steps, "\n"), out)
+			}
+			told := strings.Contains(w.out, reminder)
 			old := gitText(w.remote, "log", "-p", "--format=", "--all") + gitText(w.b.library, "log", "-p", "-m", "--format=", "refs/munin/received")
-			waiting := false
+			waiting, fresh := false, false
 			for item := range walkFiles {
 				if !w.private(item) {
 					if command { // 移回後再次改為限定時，須重新說明
-						delete(w.handled, item)
+						delete(handled, item)
+						delete(announced, item)
 					}
 					continue
 				}
-				if command && strings.HasPrefix(w.last, "乙 memory-sync") && !strings.Contains(w.last, "--event") && strings.Contains(w.out, reminder) {
-					w.handled[item] = true
+				if command && strings.HasPrefix(w.last, "乙 memory-sync") && !strings.Contains(w.last, "--event") && told {
+					handled[item] = true
 				}
-				waiting = waiting || strings.Contains(old, item+"-v") && !w.handled[item]
+				if strings.Contains(old, item+"-v") && !handled[item] {
+					announced[item] = announced[item] || w.last == "乙 notices" && told
+					waiting, fresh = true, fresh || !announced[item]
+				}
 			}
-			if w.b.use(t); waiting && inspect(w.b.home, filepath.Join(w.b.home, ".munin")).sync.Copies == 0 {
-				t.Fatalf("沒有提醒仍有副本：\n%s\n%s", strings.Join(steps, "\n"), w.out)
+			if out := probe(true); waiting && !strings.Contains(out, reminder) {
+				fail("notices 沒有列出仍有副本的項目", out)
+			}
+			switch out := probe(false); {
+			case fresh && !strings.Contains(out, reminder):
+				fail("notices 把沒有告知過的項目當成已告知", out)
+			case w.last == "乙 notices" && strings.Contains(out, reminder):
+				fail("notices 重複告知同一件事", out)
+			}
+			var disk struct{ Copies int }
+			if data, err := os.ReadFile(filepath.Join(w.b.home, ".munin", "sync.json")); err != nil {
+				t.Fatal(err)
+			} else if err := json.Unmarshal(data, &disk); err != nil {
+				t.Fatal(err)
+			}
+			if command && waiting && disk.Copies == 0 {
+				fail("sync.json 沒有記錄仍有副本的項目", w.out)
 			}
 		}
 	})
 }
 
-// 每個時間只在對應的事真的發生時更新。
+// 每個時間只在對應的事真的發生時更新，發生時也一定更新。預期值由操作、連線與雙方的 Git 推導，不看實際的時間。
 func TestPropertyTimesFollowWhatHappened(t *testing.T) {
 	eachSeed(t, 10, func(t *testing.T, r *rand.Rand) {
 		w := newSyncWalk(t, r)
@@ -585,6 +663,7 @@ func TestPropertyTimesFollowWhatHappened(t *testing.T) {
 			}
 			return f
 		}
+		unreachable := false // 上一次嘗試時離線，讀取前的取得五分鐘內不再嘗試
 		var steps []string
 		for range 26 {
 			before := look()
@@ -593,24 +672,30 @@ func TestPropertyTimesFollowWhatHappened(t *testing.T) {
 				continue
 			}
 			after := look()
-			has := exec.Command("git", "-C", w.b.library, "merge-base", "--is-ancestor", after.tip, "HEAD").Run() == nil
 			_, err := os.Stat(w.remote)
+			online, reading := err == nil, strings.HasPrefix(w.last, "乙 memory-read")
+			stopped := strings.Contains(w.out, "超過一半") // 連線前就停下來詢問
+			tried := !stopped && !(reading && unreachable)
+			if tried || stopped {
+				unreachable = tried && !online
+			}
+			has := exec.Command("git", "-C", w.b.library, "merge-base", "--is-ancestor", after.tip, "HEAD").Run() == nil
+			level := strings.TrimSpace(gitText(w.b.library, "rev-parse", "HEAD")) == after.tip
 			created := false
 			for id := range after.commits {
 				created = created || !before.commits[id]
 			}
+			synced := !reading && tried && online && level
 			for name, c := range map[string]struct{ got, want bool }{
-				"pushed":    {!after.Pushed.Equal(before.Pushed), after.tip != before.tip},
-				"committed": {!after.Committed.Equal(before.Committed), created},
-				"success":   {!after.Success.Equal(before.Success), strings.Contains(w.out, "遠端：已同步")},
-				"fetched":   {!after.Fetched.Equal(before.Fetched), err == nil && has && !after.Fetched.Equal(before.Fetched)},
+				"pushed":     {!after.Pushed.Equal(before.Pushed), after.tip != before.tip},
+				"committed":  {!after.Committed.Equal(before.Committed), created},
+				"success":    {!after.Success.Equal(before.Success), synced},
+				"輸出「遠端：已同步」": {strings.Contains(w.out, "遠端：已同步"), synced},
+				"fetched":    {!after.Fetched.Equal(before.Fetched), tried && online && has},
 			} {
 				if c.got != c.want {
 					t.Fatalf("%s 更新為 %v，預期 %v：\n%s\n%s", name, c.got, c.want, strings.Join(steps, "\n"), w.out)
 				}
-			}
-			if strings.Contains(w.out, "遠端：已同步") && after.Fetched.Equal(before.Fetched) {
-				t.Fatalf("完成同步時也已取得全部提交，fetched 應一併更新：\n%s", strings.Join(steps, "\n"))
 			}
 		}
 	})

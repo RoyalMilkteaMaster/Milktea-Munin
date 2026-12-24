@@ -1062,3 +1062,55 @@ func TestCopiesInFetchedHistoryAreDisclosedAtOnce(t *testing.T) {
 	b.use(t)
 	wantContains(t, syncNow(t, exitOK), "1 項已改為本機限定")
 }
+
+// 純本機時移回再移入，仍要重新提醒。期間由哪一種命令經手都一樣。
+func TestCopiesAreDisclosedAgainInLocalMode(t *testing.T) {
+	const text = "# 甲\n合成內容\n"
+	for name, between := range map[string][]string{"要求同步": {"memory-sync"}, "只讀取": {"memory-read", "--project", "none"}} {
+		t.Run(name, func(t *testing.T) {
+			_, b, _ := twoDevices(t, func(a device) { put(t, a, map[string]string{"topics/a.md": text}) })
+			b.use(t)
+			settings(t, exitOK, "--layer", "local", "--set", "sync_storage=local")
+			for range 2 {
+				put(t, b, map[string]string{"private/topics/a.md": text})
+				remove(t, b, "topics/a.md")
+				wantContains(t, munin(t, exitOK, "notices"), "隱私：1 項內容已停止同步")
+				wantContains(t, syncNow(t, exitOK), "1 項已改為本機限定")
+				put(t, b, map[string]string{"topics/a.md": text})
+				remove(t, b, "private/topics/a.md")
+				wantMissing(t, munin(t, exitOK, between...), "仍可能保有副本")
+			}
+		})
+	}
+}
+
+// 說明過一項後，另一項移入時數量相同，仍須告知。同一件事不重複，紀錄不含檔名與內容。
+func TestNoticesDistinguishCopiesWithTheSameCount(t *testing.T) {
+	_, b, _ := twoDevices(t, func(a device) {
+		put(t, a, map[string]string{"topics/a.md": "# 甲\n合成一\n", "topics/b.md": "# 乙\n合成二\n"})
+	})
+	b.use(t)
+	hide := func(name, text string) {
+		put(t, b, map[string]string{"private/" + name: text})
+		remove(t, b, name)
+	}
+	hide("topics/a.md", "# 甲\n合成一\n")
+	wantContains(t, munin(t, exitOK, "notices"), "隱私：1 項內容已停止同步")
+	wantText(t, munin(t, exitOK, "notices"), "")
+	put(t, b, map[string]string{"topics/a.md": "# 甲\n合成一\n"}) // 還沒同步就換成另一項
+	remove(t, b, "private/topics/a.md")
+	hide("topics/b.md", "# 乙\n合成二\n")
+	wantContains(t, munin(t, exitOK, "notices"), "隱私：1 項內容已停止同步")
+	wantContains(t, syncNow(t, exitOK), "1 項已改為本機限定")
+	put(t, b, map[string]string{"topics/b.md": "# 乙\n合成二\n"})
+	remove(t, b, "private/topics/b.md")
+	syncNow(t, exitOK)
+	hide("topics/a.md", "# 甲\n合成一\n")
+	wantContains(t, munin(t, exitOK, "notices"), "隱私：1 項內容已停止同步")
+	wantText(t, munin(t, exitOK, "notices"), "")
+	wantContains(t, syncNow(t, exitOK), "1 項已改為本機限定")
+	hide("topics/b.md", "# 乙\n合成二\n")
+	wantContains(t, munin(t, exitOK, "notices"), "隱私：1 項內容已停止同步")
+	wantText(t, munin(t, exitOK, "notices"), "")
+	wantMissing(t, readFile(t, filepath.Join(b.home, ".munin", "notices.json")), "topics", "a.md", "b.md", "合成")
+}

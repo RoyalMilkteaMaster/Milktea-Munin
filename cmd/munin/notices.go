@@ -170,7 +170,7 @@ func (h health) notices() (list []notice) {
 		}
 	}
 	if h.sync.Copies > 0 {
-		list = append(list, notice{"copies", urgent, h.sync.Copies, fmt.Sprintf("隱私：%d 項內容已停止同步，舊提交、遠端歷史與其他設備仍可能保有副本。執行 munin memory-sync 查看", h.sync.Copies)})
+		list = append(list, notice{"copies:" + h.sync.CopiesID(), urgent, h.sync.Copies, fmt.Sprintf("隱私：%d 項內容已停止同步，舊提交、遠端歷史與其他設備仍可能保有副本。執行 munin memory-sync 查看", h.sync.Copies)})
 	}
 	if h.sync.Behind {
 		add("behind", ordinary, "遠端：其他設備有新內容尚未合併，執行 munin memory-sync")

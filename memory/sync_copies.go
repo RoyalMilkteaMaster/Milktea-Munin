@@ -3,6 +3,7 @@ package memory
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -22,6 +23,11 @@ func CurrentSyncState(ctx context.Context, runtimeRoot string) (SyncState, error
 		return state, err
 	}
 	return trackCopies(ctx, dataRoot, state), nil
+}
+
+// CopiesID 辨識目前等待說明的項目，項目不同或說明過後再次出現時都會改變。只含次數與雜湊。
+func (state SyncState) CopiesID() string {
+	return fmt.Sprintf("%d-%s", state.Round, digest(strings.Join(slices.Sorted(slices.Values(state.Pending)), "\n"))[:16])
 }
 
 // trackCopies 找出目前屬於本機限定、但歷史或待套用版本中仍有的內容，把還沒說明的加入 Copies。
