@@ -52,6 +52,7 @@ type purgeItem struct {
 type purgePlan struct {
 	report  *PurgeReport
 	list    []forgotten
+	expired bool // 紀錄檔中還有期滿的內容，已不在 list
 	found   map[int]piece
 	start   int // found 中隔離內容的起點
 	pieces  []piece
@@ -100,7 +101,10 @@ func Purge(r LifecycleRequest, code string) (*PurgeReport, error) {
 		_, undone := exclude(r.RuntimeRoot, added, false)
 		return nil, errors.Join(err, undone)
 	}
-	if err := saveForgotten(r.RuntimeRoot, rest); err != nil {
+	if len(p.list) > 0 || p.expired { // 原本就沒有紀錄時不改寫，留著的金鑰可能屬於暫時移走的紀錄
+		err = saveForgotten(r.RuntimeRoot, rest)
+	}
+	if err != nil {
 		_, undone := exclude(r.RuntimeRoot, added, false)
 		return nil, errors.Join(err, undone, undo())
 	}
@@ -112,7 +116,7 @@ func Purge(r LifecycleRequest, code string) (*PurgeReport, error) {
 
 // planPurge 以 w 目前的授權與條目盤點範圍，不變更任何資料。
 func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan, error) {
-	list, _, err := loadForgotten(r.RuntimeRoot, r.Now)
+	list, expired, err := loadForgotten(r.RuntimeRoot, r.Now)
 	if err != nil {
 		return nil, err
 	}
@@ -176,7 +180,7 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 		return nil, &Restricted{"隔離中的復原內容有部分不允許這項操作，未變更任何資料"}
 	}
 
-	p := &purgePlan{report: report, list: list, found: found, start: len(w.entries)}
+	p := &purgePlan{report: report, list: list, expired: expired, found: found, start: len(w.entries)}
 	for _, i := range slices.Sorted(maps.Keys(found)) {
 		x, where := found[i], "記憶庫目前的內容"
 		item := purgeItem{Path: x.Path, Real: realPath(filepath.Join(w.dataRoot, x.Path)), ID: x.ID, Version: x.whole.Version(), Body: x.Body}

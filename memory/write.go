@@ -661,7 +661,7 @@ func (w *writer) edit(path string, change func(*Document) error, id string) (sto
 	// 不留下空檔。根文件與使用者的連結除外。
 	full := filepath.Join(w.dataRoot, path)
 	if info, statErr := os.Lstat(full); err == nil && statErr == nil && info.Mode().IsRegular() && info.Size() == 0 && filepath.Dir(path) != "." {
-		err = os.Remove(full)
+		err = removeFile(full)
 	}
 	return stored, err
 }

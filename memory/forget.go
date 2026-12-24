@@ -470,19 +470,19 @@ func saveKey(runtimeRoot string, key []byte) error {
 	return WriteFileAtomic(filepath.Join(runtimeRoot, forgottenKeyFile), []byte(hex.EncodeToString(key)+"\n"))
 }
 
-// saveForgotten 須持有記憶庫鎖。
+// saveForgotten 須持有記憶庫鎖。失敗時紀錄與金鑰維持原狀，呼叫端不必還原它們。讀不懂的紀錄逐位元組保留。
 func saveForgotten(runtimeRoot string, list []forgotten) error {
 	path := filepath.Join(runtimeRoot, forgottenFile)
 	if len(list) == 0 {
-		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		if err := removeFile(path); err != nil {
 			return err
 		}
-		_ = os.Remove(filepath.Join(runtimeRoot, forgottenKeyFile)) // 沒有紀錄時已無用途。紀錄已經移除，留下金鑰不算失敗
+		_ = removeFile(filepath.Join(runtimeRoot, forgottenKeyFile)) // 沒有紀錄時已無用途。紀錄已經移除，留下金鑰不算失敗
 		return nil
 	}
 	var key []byte
+	var fresh bool
 	if slices.ContainsFunc(list, func(f forgotten) bool { return f.damaged == nil }) { // 全部損壞時不產生金鑰，原本的那一把可能還找得回來
-		var fresh bool
 		var err error
 		if key, fresh, err = recoveryKey(runtimeRoot); err == nil && fresh { // 先保存金鑰，中斷時才不會留下無法驗證的紀錄
 			err = saveKey(runtimeRoot, key)
@@ -491,7 +491,7 @@ func saveForgotten(runtimeRoot string, list []forgotten) error {
 			return err
 		}
 	}
-	batches := make([]json.RawMessage, len(list))
+	batches := make([][]byte, len(list))
 	for i, f := range list {
 		if batches[i] = f.damaged; f.damaged != nil {
 			continue
@@ -502,11 +502,12 @@ func saveForgotten(runtimeRoot string, list []forgotten) error {
 		}
 		batches[i] = data
 	}
-	data, err := json.Marshal(batches)
-	if err != nil {
-		return err
+	// 不以 json.Marshal 合併：它會重新編碼讀不懂的紀錄，改寫後可能與另一批相同而讓兩批都不能復原。
+	err := WriteFileAtomic(path, slices.Concat([]byte("["), bytes.Join(batches, []byte(",")), []byte("]\n")))
+	if err != nil && fresh {
+		_ = removeFile(filepath.Join(runtimeRoot, forgottenKeyFile))
 	}
-	return WriteFileAtomic(path, append(data, '\n'))
+	return err
 }
 
 // RemoveExpired 移除期滿的復原內容，沒有時不取得鎖也不寫入。
@@ -635,8 +636,13 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	key, fresh, err := recoveryKey(r.RuntimeRoot)
+	_, fresh, err := recoveryKey(r.RuntimeRoot)
 	if err != nil {
+		return nil, err
+	}
+	record := filepath.Join(r.RuntimeRoot, forgottenFile)
+	stored, err := os.ReadFile(record)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
 	for _, x := range w.entries {
@@ -665,20 +671,24 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	undo := func(err error) error {
-		_, undone := exclude(r.RuntimeRoot, added, false)
-		err = errors.Join(err, undone, saveForgotten(r.RuntimeRoot, old))
-		if len(old) == 0 && !fresh { // 沒有紀錄時金鑰會一併移除，原本就有的要留下
-			err = errors.Join(err, saveKey(r.RuntimeRoot, key))
-		}
-		return err
-	}
 	f.Excluded = mergeSources(f.Excluded, added...)
 	if err := saveForgotten(r.RuntimeRoot, append(list, f)); err != nil {
-		return nil, undo(err)
+		_, undone := exclude(r.RuntimeRoot, added, false)
+		return nil, errors.Join(err, undone)
 	}
 	if _, err := w.rewrite(takeOuts(pieces)); err != nil {
-		return nil, undo(err)
+		if errors.Is(err, errHalfway) { // 移出的部分只剩復原紀錄中的這一份
+			return nil, fmt.Errorf("%w。復原內容已保留，問題排除後可放回：munin memory-restore --id %s", err, f.ID)
+		}
+		// 原樣放回紀錄檔。原本沒有時只需移除，金鑰只移除這次新產生的。
+		var undone error
+		if stored != nil {
+			undone = WriteFileAtomic(record, stored)
+		} else if undone = removeFile(record); undone == nil && fresh {
+			undone = removeFile(filepath.Join(r.RuntimeRoot, forgottenKeyFile))
+		}
+		_, included := exclude(r.RuntimeRoot, added, false)
+		return nil, errors.Join(err, undone, included)
 	}
 	w.reload()
 	var waits string
@@ -792,7 +802,10 @@ func takeOuts(pieces []piece) (changes []rewriting) {
 	return changes
 }
 
-// rewrite 先算出所有檔案改寫後的內容，全部成功才開始寫入，寫入失敗時還原已改寫的部分。
+// errHalfway 表示寫入失敗後，已改寫的檔案也無法還原。
+var errHalfway = errors.New("已改寫的檔案無法還原")
+
+// rewrite 先算出所有檔案改寫後的內容，全部成功才開始寫入，寫入失敗時還原已改寫的部分，還原也失敗時為 errHalfway。
 // 回傳還原全部檔案的動作。
 func (w *writer) rewrite(changes []rewriting) (undo func() error, err error) {
 	type file struct {
@@ -832,7 +845,13 @@ func (w *writer) rewrite(changes []rewriting) (undo func() error, err error) {
 	}
 	for _, f := range files {
 		if err := replace(f.path, f.before, f.doc); err != nil {
-			return nil, errors.Join(err, undo())
+			if data, _ := os.ReadFile(filepath.Join(w.dataRoot, f.path)); string(data) == string(f.doc.Bytes()) { // 已寫入，之後才失敗
+				written++
+			}
+			if undone := undo(); undone != nil {
+				err = errors.Join(err, errHalfway, undone)
+			}
+			return nil, err
 		}
 		written++
 	}

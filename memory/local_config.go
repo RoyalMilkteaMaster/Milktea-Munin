@@ -113,8 +113,25 @@ func AttachDataRoot(runtimeRoot, dataRoot string) error {
 	})
 }
 
+// BeforeWrite 在寫入或移除（remove）檔案以前呼叫。只供測試模擬磁碟不能寫入，正式執行時不改變。
+var BeforeWrite = func(path string, remove bool) error { return nil }
+
+// removeFile 移除檔案，原本就沒有時不算失敗。
+func removeFile(path string) error {
+	if err := BeforeWrite(path, true); err != nil {
+		return err
+	}
+	if err := os.Remove(path); !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // WriteFileAtomic 先寫暫存檔再更名，中斷時保留原檔案。
 func WriteFileAtomic(path string, data []byte) error {
+	if err := BeforeWrite(path, false); err != nil {
+		return err
+	}
 	temp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*")
 	if err != nil {
 		return err
