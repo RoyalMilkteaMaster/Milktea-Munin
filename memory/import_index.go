@@ -18,7 +18,6 @@ type chatView struct {
 	item   importedItem // 判斷後的紀錄
 	tags   []string     // 這次辨識到的專案
 	latest *chatCopy    // 完整讀取時最新的一份，其他情況為 nil
-	old    string       // 舊版會使用的索引標題
 }
 
 // spoken 是索引描述的訊息，不含 Munin 自己的輸出。
@@ -108,13 +107,15 @@ func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
 				for _, id := range chats {
 					if item, ok := p.items[id]; ok {
 						p.indexed[id] = true
-						item.Notice = item.Notice || !narrower(e.Scope, next.Scope)
+						if item.Notice = item.Notice || !narrower(e.Scope, next.Scope); next.Title != e.Title {
+							item.Generic = next.Title
+						}
 						p.items[id] = item
 					}
 				}
 			}
 		}
-		if _, marked := next.extra[indexMark]; readable && marked && !isGenericTitle(next.Title) && slices.ContainsFunc(chats, func(id string) bool {
+		if readable && isCurrentIndex(next) && !isGenericTitle(next.Title) && slices.ContainsFunc(chats, func(id string) bool {
 			item, recorded := p.items[id]
 			if !recorded {
 				item, recorded = s.record[id]
@@ -151,7 +152,7 @@ func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
 				if a.Check(Write, Resource{Path: path, Scope: e.Scope}) == nil {
 					p.created[path] = append(p.created[path], e)
 					p.indexed[id] = true
-					item.Indexed, item.Title = withIndexed(item.Indexed, end), ""
+					item.Indexed, item.Title, item.Generic = withIndexed(item.Indexed, end), "", e.Title
 				} else {
 					p.bar([]string{id})
 				}
@@ -177,7 +178,7 @@ func (p *indexPlan) bar(chats []string) {
 
 // incomplete 是索引寫入以前的紀錄：保護與範圍已是最後的內容，其他仍保留先前的狀態，中斷後會重新核對。
 func incomplete(before, item importedItem) importedItem {
-	item.Source, item.Done, item.Indexed, item.Title = "", false, before.Indexed, before.Title
+	item.Source, item.Done, item.Indexed, item.Title, item.Generic = "", false, before.Indexed, before.Title, before.Generic
 	item.From = slices.Compact(slices.Sorted(slices.Values(slices.Concat(before.From, item.From))))
 	if len(item.From) == 0 {
 		item.From = nil
@@ -185,7 +186,8 @@ func incomplete(before, item importedItem) importedItem {
 	return item
 }
 
-// revise 是一筆索引應有的內容，保留其他欄位。sure 為 false 表示舊版的標題無法確認是不是由對話取得。
+// revise 是一筆索引應有的內容，保留其他欄位。sure 為 false 表示舊版的標題無法確認是誰寫的，須由使用者決定。
+// 只有空白的標題，以及與這台電腦最後一次寫入的相同的標題，才確定屬於程式。
 func (s *importScan) revise(e Entry, items map[string]importedItem) (next Entry, sure bool) {
 	chats := chatsOf(e)
 	next = e
@@ -196,7 +198,7 @@ func (s *importScan) revise(e Entry, items map[string]importedItem) (next Entry,
 			next.Body = setField(next.Body, "來源", v.latest.source.Name())
 			next.Body = setField(next.Body, "期間", fmt.Sprintf("%s 至 %s，%d 則訊息", cmp.Or(day(spoken[0].time), "不明"), cmp.Or(day(spoken[len(spoken)-1].time), "不明"), count))
 			next.Body = setField(next.Body, "原文", "munin memory-history "+v.id)
-			if isGenericTitle(next.Title) {
+			if isCurrentIndex(e) && next.Title == s.record[v.id].Generic {
 				next.Title = genericTitle(next)
 			}
 		}
@@ -211,20 +213,19 @@ func (s *importScan) revise(e Entry, items map[string]importedItem) (next Entry,
 	}
 	next.Scope = withTags(e.Scope, tags)
 
-	_, marked := e.extra[indexMark]
 	switch {
 	case strings.TrimSpace(e.Title) == "":
 		next.Title = genericTitle(next)
-	case marked || isGenericTitle(e.Title):
+	case isCurrentIndex(e) || isGenericTitle(e.Title):
 	case slices.ContainsFunc(chats, func(id string) bool {
-		v := s.views[id]
-		return s.record[id].Title == shortHash(e.Title) || v != nil && v.latest != nil && v.old == e.Title
+		// 舊版程式與使用者寫過相同的標題時，紀錄的摘要也相同，因此只在對話確實有未提供的內容時先移除它。
+		return s.record[id].Title == shortHash(e.Title) && items[id].Source != "" && !items[id].Open
 	}):
 		next.Title = genericTitle(next)
-	case slices.ContainsFunc(chats, func(id string) bool { return s.record[id].Title == "" }):
+	default:
 		return next, false
 	}
-	if !marked {
+	if !isCurrentIndex(e) {
 		if next.extra = maps.Clone(e.extra); next.extra == nil {
 			next.extra = map[string]json.RawMessage{}
 		}
@@ -234,9 +235,7 @@ func (s *importScan) revise(e Entry, items map[string]importedItem) (next Entry,
 }
 
 func sameIndex(a, b Entry) bool {
-	_, marked := a.extra[indexMark]
-	_, other := b.extra[indexMark]
-	return a.Title == b.Title && a.Body == b.Body && slices.Equal(a.Scope, b.Scope) && marked == other
+	return a.Title == b.Title && a.Body == b.Body && slices.Equal(a.Scope, b.Scope) && isCurrentIndex(a) == isCurrentIndex(b)
 }
 
 // withTags 加上缺少的限制，已有的寫法不變。

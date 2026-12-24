@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -46,8 +47,8 @@ type sourceItem struct {
 	keeper       bool        // 由 Keeper 喚醒的維護對話
 
 	redact   redactor
-	named    bool   // 對話的標題提到標示詞，遮蔽及於整個對話，不能只看各則訊息
-	sealedAt int    // 私鑰標記之前的訊息數，沒有標記時不使用
+	named    bool   // 對話的標題提到標示詞
+	whole    bool   // 遮蔽及於整個對話，不能只比較各則訊息：標題提到標示詞、私鑰標記在所有訊息之前，或有遮蔽而沒有訊息
 	previous string // 前一則的說話者與原文，用來略過重複的紀錄
 	turns    int    // 已讀取的訊息數
 	broken   string // 對話沒有完整讀取的原因
@@ -77,10 +78,23 @@ type message struct {
 	after  bool       // 先前已有遮蔽的內容，這一則可能引用它
 }
 
-// utterance 是一則訊息原文的雜湊，以及有沒有內容被遮蔽。只在讀取期間使用。
+// utterance 是一則訊息原文的雜湊，以及各行有沒有提供，空行一律不算。只在讀取期間使用。
 type utterance struct {
-	sum    string
-	hidden bool
+	sum   string
+	shown []bool
+}
+
+// within 表示兩則的原文相同，而且這裡提供的每一行，other 也都提供。
+func (u utterance) within(other utterance) bool {
+	if u.sum != other.sum {
+		return false
+	}
+	for n, shown := range u.shown {
+		if shown && !other.shown[n] {
+			return false
+		}
+	}
+	return true
 }
 
 // sourceReader 讀取一個來源。各格式只負責解析，授權、範圍與去敏由 importScan 處理。
@@ -384,6 +398,7 @@ func (r *sourceReader) sessions(name *regexp.Regexp, sample string, kinds []stri
 		defer file.Close()
 		sum := sha256.New() // 摘要取自實際解析的內容，平台同時在寫入時，下次仍會發現
 		in, pos := bufio.NewReaderSize(io.TeeReader(file, sum), 1<<16), int64(0)
+		var bad []string // 無法解析的行號
 		for at, last := 1, false; !last; at++ {
 			data, err := in.ReadBytes('\n')
 			if last = err == io.EOF; err != nil && !last {
@@ -403,10 +418,15 @@ func (r *sourceReader) sessions(name *regexp.Regexp, sample string, kinds []stri
 					m.pos, m.at = pos, at
 					item.add(m)
 				}) {
-					item.broken = "有無法解析或格式不符的紀錄"
+					bad = append(bad, strconv.Itoa(at))
 				}
 			}
 			item.seal(data)
+		}
+		if n := len(bad); n > 5 {
+			item.broken = fmt.Sprintf("第 %s 行等 %d 行無法解析或格式不符", strings.Join(bad[:5], "、"), n)
+		} else if n > 0 {
+			item.broken = fmt.Sprintf("第 %s 行無法解析或格式不符", strings.Join(bad, "、"))
 		}
 		item.stamp = hex.EncodeToString(sum.Sum(nil))
 		if len(item.messages) == 0 {
@@ -516,14 +536,15 @@ func (i *sourceItem) add(m message) {
 	i.keeper = i.keeper || m.user && strings.HasPrefix(text, KeeperPrompt)
 	m.own = fromMunin(plainText(text))
 	m.after = i.redact.asked || i.redact.sealed
-	sealed := i.redact.sealed
-	if text, m.hidden = i.redact.say(m.user, m.at, raw, shown); m.hidden != (hideReason{}) {
-		i.masked = true
+	text, reasons := i.redact.say(m.user, m.at, raw, shown)
+	u := utterance{shortHash(same), make([]bool, len(reasons))}
+	for n, line := range strings.Split(text, "\n") {
+		if u.shown[n] = reasons[n] == (hideReason{}) && strings.TrimSpace(line) != ""; m.hidden == (hideReason{}) {
+			m.hidden = reasons[n]
+		}
 	}
-	if i.redact.sealed && !sealed {
-		i.sealedAt = len(i.said)
-	}
-	i.said = append(i.said, utterance{shortHash(same), m.hidden != (hideReason{})})
+	i.masked = i.masked || m.hidden != (hideReason{})
+	i.said = append(i.said, u)
 	parts := split(strings.Trim(text, blank))
 	end := m.pos
 	for at, part := range parts {
@@ -553,9 +574,7 @@ func (i *sourceItem) seal(raw []byte) {
 }
 
 func (i *sourceItem) sealAll() {
-	if !i.redact.sealed {
-		i.redact.sealed, i.sealedAt = true, len(i.said)
-	}
+	i.redact.sealed, i.whole = true, i.whole || len(i.said) == 0
 }
 
 // follows 表示這一則緊接著前一則。中間有未授權或日期不明的訊息時不算，兩者不能記成連續的範圍。
@@ -584,6 +603,7 @@ func (i *sourceItem) settle() {
 		i.hideAll(hiddenTitle)
 	}
 	i.masked = i.masked || i.redact.sealed
+	i.whole = i.whole || i.named || i.masked && len(i.said) == 0
 }
 
 // hideAll 不提供整個對話。
@@ -592,30 +612,30 @@ func (i *sourceItem) hideAll(kind hideKind) {
 	for at := range i.messages {
 		i.messages[at].text, i.messages[at].hidden = Hidden, hideReason{kind: kind}
 	}
-	for at := range i.said {
-		i.said[at].hidden = true
+	for _, u := range i.said {
+		clear(u.shown)
 	}
 }
 
-// startOf 表示 other 是這個對話較新的內容：每一則都相同，而且這裡遮蔽的部分，那裡也都遮蔽。
-// 這裡在結尾已出現私鑰標記時，那裡接下來的內容也須遮蔽。
+// startOf 表示 other 是這個對話較新的內容：每一則都相同，而且這裡遮蔽的每一行，那裡也都遮蔽。
+// 這裡已出現私鑰標記時，那裡接下來的內容也須全部遮蔽。
 func (i *sourceItem) startOf(other *sourceItem) bool {
-	if len(i.said) > len(other.said) || i.masked && !other.masked ||
-		i.redact.sealed && (!other.redact.sealed || other.sealedAt > len(i.said)) {
+	if len(i.said) > len(other.said) || i.masked && !other.masked || i.redact.sealed && (!other.redact.sealed ||
+		slices.ContainsFunc(other.said[len(i.said):], func(u utterance) bool { return slices.Contains(u.shown, true) })) {
 		return false
 	}
 	for at, u := range i.said {
-		if newer := other.said[at]; u.sum != newer.sum || u.hidden && !newer.hidden {
+		if !other.said[at].within(u) {
 			return false
 		}
 	}
 	return true
 }
 
-// hides 表示較新的 other 遮蔽的每一則，這裡也都遮蔽。
+// hides 表示較新的 other 遮蔽的每一行，這裡也都遮蔽。須先以 startOf 確認。
 func (i *sourceItem) hides(other *sourceItem) bool {
 	for at, u := range i.said {
-		if other.said[at].hidden && !u.hidden {
+		if !u.within(other.said[at]) {
 			return false
 		}
 	}

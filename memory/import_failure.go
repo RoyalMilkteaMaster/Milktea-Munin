@@ -15,7 +15,7 @@ import (
 type readFailure struct {
 	src     ImportSource
 	item    sourceItem      // 無法讀取的對話，不知道是哪些對話時 id 為空字串
-	reason  string          // 固定文字，不含來源的內容
+	reason  string          // 固定文字與行號，不含來源的內容
 	objects int             // 匯出檔中沒有對話識別的物件數
 	ids     map[string]bool // 那些物件提到的識別
 	asked   bool            // 屬於這次選擇的來源與條件

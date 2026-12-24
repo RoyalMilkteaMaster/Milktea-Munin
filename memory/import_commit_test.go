@@ -152,7 +152,10 @@ func (c *commitCase) interrupt(n int, crash bool) {
 	}
 }
 
-func (c *commitCase) resume() { writeState = WriteFileAtomic }
+func (c *commitCase) resume() {
+	writeState = WriteFileAtomic
+	c.must(os.Chmod(c.runtimeRoot, 0o700))
+}
 
 // try 執行一次匯入，合成的中斷視為失敗。
 func (c *commitCase) try() (err error) {
@@ -191,7 +194,11 @@ func TestInterruptedUpdatesNeverRevealHiddenContent(t *testing.T) {
 		message string
 		before  bool // 保護還沒寫入，已知限制是本機搜尋仍可能顯示舊主題
 	}{
-		"第一次寫入紀錄失敗":  {func(c *commitCase) { c.interrupt(1, false) }, "先前的主題", true},
+		"第一次寫入紀錄失敗": {func(c *commitCase) { c.interrupt(1, false) }, "先前的主題", true},
+		"紀錄實際上無法寫入": {func(c *commitCase) { // 不替換 writeState
+			c.must(os.Chmod(c.runtimeRoot, 0o500))
+			c.Cleanup(func() { os.Chmod(c.runtimeRoot, 0o700) })
+		}, "先前的主題", true},
 		"第一次寫入紀錄後中斷": {func(c *commitCase) { c.interrupt(1, true) }, "", false},
 		"所有索引無法寫入":   {func(c *commitCase) { lock("")(c); lock("b")(c) }, "沒有寫入", false},
 		"只有一個索引無法寫入": {lock("b"), "沒有寫入", false},
@@ -266,6 +273,25 @@ func TestInterruptedUpdatesNeverRevealHiddenContent(t *testing.T) {
 		}
 		c.resume()
 		c.must(c.try())
+	})
+	t.Run("中斷後的標題", func(t *testing.T) { // 索引還沒寫入時照常更新。已寫入而沒有留下紀錄時無法判明是誰寫的，不再改寫
+		for n, want := range map[int]string{1: "2026-02-01", 2: "2026-02-03"} {
+			c := newCommitCase(t)
+			c.put(c.line("user", "2026-02-05", commitWord))
+			c.must(c.try())
+			c.put(c.line("user", "2026-02-03", commitWord) + c.line("user", "2026-02-05", "續談"))
+			c.interrupt(n, n == 1) // 第 2 次是最後的紀錄，寫入失敗
+			if c.try() == nil {
+				t.Fatal("應中斷")
+			}
+			c.resume()
+			c.must(c.try())
+			c.put(c.line("user", "2026-02-01", commitWord) + c.line("user", "2026-02-05", "續談"))
+			c.must(c.try())
+			if text := c.read(c.index("")); !strings.Contains(text, "## Claude Code 對話 "+want+"\n") || !strings.Contains(text, "2026-02-01 至 2026-02-05") {
+				t.Errorf("第 %d 次寫入後中斷，標題應為 %s：\n%s", n, want, text)
+			}
+		}
 	})
 	t.Run("完成以前保留先前的來源", func(t *testing.T) { // 第 6 節第 3 步
 		c := newCommitCase(t)

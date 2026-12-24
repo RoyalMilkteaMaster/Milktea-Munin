@@ -493,18 +493,10 @@ func (s *importScan) survey() (gaps map[string]*surveyed, err error) {
 		}
 		asked[f.item.id] = asked[f.item.id] || f.asked
 	}
-	unsure := map[string]bool{} // 舊版索引的標題須與來源比對
-	for _, e := range s.entries {
-		if _, marked := e.extra[indexMark]; e.Kind == "history" && !marked && !isGenericTitle(e.Title) {
-			for _, id := range chatsOf(e.Entry) {
-				unsure[id] = true
-			}
-		}
-	}
 	for _, id := range s.order {
 		known := s.record[id]
 		s.due[id] = asked[id] && (!known.Done || known.Source == "" || known.Source != s.version(stamps[id], known.dirs(), nil) || len(s.affecting(id, here[id], false)) > 0 ||
-			s.Locate || s.filtered() && known.Hidden > 0 || unsure[id])
+			s.Locate || s.filtered() && known.Hidden > 0)
 		if s.due[id] {
 			for at := range here[id] {
 				gaps[at].due = true
@@ -864,17 +856,17 @@ func newest(copies []chatCopy) int {
 	return best
 }
 
-// settle 核對同一個對話的各份副本，回傳最新的一份。其他副本都是它的前段，遮蔽也不比它多時，才確定它較新。
+// settle 核對同一個對話的各份副本，回傳最新的一份。其他副本都是它的前段，遮蔽的每一行它也都遮蔽時，才確定它較新。
 // 否則只要其中一份有遮蔽，就整個對話都不提供，不能因為選了另一份而顯示被遮蔽的內容。較舊的一份顯示了最新一份遮蔽的內容時，
-// 那一份也不提供。標題提到標示詞時遮蔽及於整個對話，不一定有訊息可以比較，因此其他各份也都不提供。
+// 那一份也不提供。任何一份的遮蔽及於整個對話時，不一定有訊息可以比較，因此不看其他條件，全部都不提供。
 // 標題沒有經過去敏，有任何遮蔽時就不使用。之後不論選用哪一份，都不會顯示被遮蔽的內容。
 func settle(copies []chatCopy) (latest *chatCopy, masked bool) {
 	latest = &copies[newest(copies)]
 	masked = slices.ContainsFunc(copies, func(c chatCopy) bool { return c.item.masked })
-	hidden := slices.ContainsFunc(copies, func(c chatCopy) bool { return c.item.named || masked && !c.item.startOf(&latest.item) })
+	hidden := slices.ContainsFunc(copies, func(c chatCopy) bool { return c.item.whole || masked && !c.item.startOf(&latest.item) })
 	for i := range copies {
 		if item := &copies[i].item; masked && (hidden || !item.hides(&latest.item)) {
-			if item.masked, item.title = true, ""; !item.named { // 已有更明確的原因
+			if item.masked, item.title = true, ""; !item.whole { // 已有更明確的原因
 				item.hideAll(hiddenCopy)
 			}
 		} else if masked {
@@ -1017,7 +1009,6 @@ func (s *importScan) considerChat(id string) error {
 		finish(true)
 		return nil
 	}
-	v.old = cmp.Or(known.Topic, strings.TrimSpace(whole.source.Name()+" "+firstDay(whole.item.messages)))
 	s.locateMessages(src, item)
 	if mode != HistoryFull || !slices.ContainsFunc(item.messages, func(m message) bool { return !m.own }) {
 		finish(true)
@@ -1063,7 +1054,9 @@ func (s *importScan) considerChat(id string) error {
 		if offer.Hidden {
 			s.report.Withheld++
 		}
-		known.Seen = done.String()
+		if c == whole { // 指定較舊的一份時，它不提供的內容，最新的一份可能可以提供
+			known.Seen = done.String()
+		}
 		finish(!outside && c == whole)
 		return nil
 	}
@@ -1079,13 +1072,6 @@ func (s *importScan) considerChat(id string) error {
 // offerCode 讓代號只對當時提供的文字有效。
 func (s *importScan) offerCode(id string, part span, text string) string {
 	return s.digest(strings.Join([]string{id, part.String(), text}, "\n"))
-}
-
-func firstDay(messages []message) string {
-	if len(messages) == 0 {
-		return ""
-	}
-	return day(messages[0].time)
 }
 
 // line 是一段訊息供 AI 或使用者查看的文字，全部不能提供時為空字串。

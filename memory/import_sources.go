@@ -31,6 +31,9 @@ type ImportSource struct {
 // ID 只供在這台電腦指明來源。
 func (s ImportSource) ID() string { return shortHash(s.Format, s.Path)[:8] }
 
+// Chats 表示這個來源提供對話，只有對話有主題。
+func (s ImportSource) Chats() bool { return importFormats[s.Format].chats }
+
 // Name 是來源種類的顯示名稱。
 func (s ImportSource) Name() string { return cmp.Or(importFormats[s.Format].name, s.Format) }
 

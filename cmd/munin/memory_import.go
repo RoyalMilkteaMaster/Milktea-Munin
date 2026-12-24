@@ -129,6 +129,9 @@ func runMemoryImport(args []string, stdout, stderr io.Writer) int {
 
 // isTerminal 讓路徑只顯示在使用者自己的畫面，不進入 AI 的對話。它不是安全邊界，AI 能執行的命令仍可讀取相同的檔案。
 var isTerminal = func(w io.Writer) bool {
+	if masked, ok := w.(maskedStream); ok { // run 包裝了這類命令的輸出
+		w = masked.target
+	}
 	file, ok := w.(*os.File)
 	if !ok {
 		return false
@@ -315,8 +318,10 @@ func printIndexNotes(w io.Writer, r *memory.ImportReport) {
 		fmt.Fprintf(w, "%d 筆索引有你修改的標題，因對話有未提供的內容，搜尋時暫不顯示：%s\n", len(r.Unshown), shortList(r.Unshown))
 	}
 	if len(r.Unsure) > 0 {
-		fmt.Fprintf(w, "舊版索引 %d 筆無法確認標題是否取自對話，搜尋時不顯示：%s\n", len(r.Unsure), shortList(r.Unsure))
-		fmt.Fprintln(w, `  要保留標題時，在條目的註解加上 "index":2。不保留時清空標題，下次匯入改為來源與日期`)
+		fmt.Fprintf(w, "舊版索引 %d 筆無法確認標題取自對話還是由你修改。確認以前不改寫標題，檔案照常同步，各設備搜尋時都不顯示這個標題：%s\n", len(r.Unsure), shortList(r.Unsure))
+		fmt.Fprintln(w, `  請開啟 history/ 的檔案，找出註解中沒有 "index":2 的條目逐筆決定。結果隨檔案同步，只需在一台設備處理：`)
+		fmt.Fprintln(w, `    保留為自己的標題：在註解加上 "index":2，已有 index 時將值改為 2。標題會同步到其他設備`)
+		fmt.Fprintln(w, `    換成來源與日期：清空標題，保留「## 」，下次匯入時改寫`)
 	}
 }
 
@@ -525,16 +530,27 @@ func runMemoryImportSource(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return importFailure(err, stdout, stderr)
 	}
+	before := allowed
 	if allowed, found, err = memory.ImportSources(home, runtimeRoot); err != nil {
 		return importFailure(err, stdout, stderr)
 	}
+	account := func(s memory.ImportSource) string {
+		if s.Account == "" {
+			return ""
+		}
+		return "，帳號 " + s.Account
+	}
+	for _, old := range before {
+		same := func(s memory.ImportSource) bool {
+			return s.ID() == old.ID() && s.Account == old.Account && s.ImportRange.String() == old.ImportRange.String()
+		}
+		if old.Chats() && !slices.ContainsFunc(allowed, same) {
+			fmt.Fprintf(stdout, "依原本授權（範圍：%s%s）取得的對話主題暫停顯示，重新匯入後依目前的授權更新。來源檔已不存在時無法重新匯入，以原本的範圍與帳號重新授權就會恢復。\n", old.ImportRange, account(old))
+		}
+	}
 	fmt.Fprintln(stdout, "已授權的來源：")
 	for _, s := range allowed {
-		account := ""
-		if s.Account != "" {
-			account = "，帳號 " + s.Account
-		}
-		fmt.Fprintf(stdout, "  %s  %s（%s）：%s%s，範圍：%s\n", s.ID(), s.Format, s.Name(), s.Path, account, s.ImportRange)
+		fmt.Fprintf(stdout, "  %s  %s（%s）：%s%s，範圍：%s\n", s.ID(), s.Format, s.Name(), s.Path, account(s), s.ImportRange)
 	}
 	if len(allowed) == 0 {
 		fmt.Fprintln(stdout, "  無")

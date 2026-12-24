@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,10 +16,13 @@ import (
 // 是否同步主題由使用者決定，目前依「不同步」實作，與這個決定有關的程式都在這個檔案：
 // 建立索引時的標題由 genericTitle 產生，搜尋時的主題由 indexTopics 加上。
 
-// indexMark 是條目註解中的欄位，表示標題不是程式由對話取得的。沒有這個欄位的匯入索引是舊版，標題可能取自對話。
+// indexMark 是條目註解中的欄位，值為 currentIndex 時表示標題不是程式由對話取得的。其他值與沒有這個欄位的匯入索引
+// 都是舊版，標題可能取自對話。
 const indexMark = "index"
 
 var currentIndex = json.RawMessage("2")
+
+func isCurrentIndex(e Entry) bool { return bytes.Equal(e.extra[indexMark], currentIndex) }
 
 // topicBasis 是保存主題時，其中一份副本的情境。平台與帳號取自目前授權的來源，不另外保存。
 type topicBasis struct {
@@ -47,16 +51,15 @@ func (s *importScan) topicOf(item sourceItem) string {
 		}
 	}
 	text, _, _ = strings.Cut(strings.Trim(text, blank), "\n")
-	if runes := []rune(text); len(runes) > maxTitle {
-		text = string(runes[:maxTitle]) + "…"
-	}
-	text = strings.TrimSpace(text)
 	home, _ := os.UserHomeDir()
-	if strings.Contains(text, Hidden) ||
+	if strings.Contains(text, Hidden) || // 截短可能只留下路徑的前半段，因此先核對
 		slices.ContainsFunc(append([]string{home, s.dataRoot}, item.dirs...), func(dir string) bool { return dir != "" && strings.Contains(text, dir) }) {
 		return ""
 	}
-	return text
+	if runes := []rune(text); len(runes) > maxTitle {
+		text = string(runes[:maxTitle]) + "…"
+	}
+	return strings.TrimSpace(text)
 }
 
 // chatsOf 是索引描述的對話。使用者合併過的索引可能有多個。
@@ -71,7 +74,7 @@ func chatsOf(e Entry) (chats []string) {
 
 var titleDay = regexp.MustCompile(`^(?: \d{4}-\d{2}-\d{2})?$`)
 
-// isGenericTitle 認出只有來源名稱與日期的標題。其他標題都屬於使用者。
+// isGenericTitle 認出只有來源名稱與日期的標題。它不含對話的內容，但使用者也可能寫成相同的格式。
 func isGenericTitle(title string) bool {
 	for _, f := range importFormats {
 		if rest, ok := strings.CutPrefix(title, f.name); ok && f.chats && titleDay.MatchString(rest) {
@@ -147,9 +150,8 @@ func (t *indexTopics) title(e Entry, a *Access) string {
 		return e.Title
 	}
 	t.load()
-	_, current := e.extra[indexMark]
 	if generic := isGenericTitle(e.Title); !generic {
-		hidden := !current || t.damaged || slices.ContainsFunc(chats, func(id string) bool {
+		hidden := !isCurrentIndex(e) || t.damaged || slices.ContainsFunc(chats, func(id string) bool {
 			item, recorded := t.record[id]
 			return recorded && !item.Open
 		})

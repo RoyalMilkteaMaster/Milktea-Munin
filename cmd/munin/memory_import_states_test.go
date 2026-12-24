@@ -21,7 +21,7 @@ import (
 	"milktea-munin/memory"
 )
 
-// 由任意的先前狀態與意外開始，檢查一次匯入的結果。序列測試確認改變的過程，這裡確認每一種起點，共 25,920 種。
+// 由任意的先前狀態與意外開始，檢查一次匯入的結果。序列測試確認改變的過程，這裡確認每一種起點，共 57,600 種。
 // 平常執行涵蓋任三個維度所有組合的子集。MUNIN_IMPORT_STATES=all 完整列舉，或以失敗時列出的編號重播一種。
 var stateAxes = []struct {
 	name   string
@@ -29,10 +29,10 @@ var stateAxes = []struct {
 }{
 	{"先前", []string{"沒有匯入過", "U", "P", "F"}},
 	{"目前", []string{"U", "P", "F"}},
-	{"副本", []string{"單份", "相同", "較舊"}},
+	{"副本", []string{"單份", "相同", "較舊", "較短而且從頭遮蔽"}},
 	{"讀取", []string{"完整", "一行毀損", "檔尾截斷", "變成連結", "來源不見", "另一個來源不見"}},
-	{"索引", []string{"不變", "已移除", "人工標題", "舊版", "兩筆", "較寬的範圍"}},
-	{"紀錄", []string{"不變", "遺失", "金鑰遺失", "第 7 輪的格式"}},
+	{"索引", []string{"不變", "已移除", "人工標題", "人工改日期", "舊版", "版本值不對", "兩筆", "較寬的範圍"}},
+	{"紀錄", []string{"不變", "遺失", "金鑰遺失", "第 7 輪的格式", "第 7 輪的格式，標題摘要不同"}},
 	{"執行", []string{"使用者", "Keeper", "指定第一個來源", "先列出位置", "強制重算"}},
 }
 
@@ -76,7 +76,7 @@ func coveringStates(rng *rand.Rand, total int) (list []int) {
 		for i := range c {
 			for j := i + 1; j < len(c); j++ {
 				for k := j + 1; k < len(c); k++ {
-					keys[n] = (((i*7+j)*7+k)*6+c[i])*36 + c[j]*6 + c[k]
+					keys[n] = (((i*7+j)*7+k)*8+c[i])*64 + c[j]*8 + c[k]
 					n++
 				}
 			}
@@ -119,10 +119,12 @@ func coveringStates(rng *rand.Rand, total int) (list []int) {
 
 func sliceOf(keys [35]int) []int { return keys[:] }
 
-// stateCopy 是一份副本的內容。gen 分辨先前與目前的文字，short 只含前兩則。
+// stateCopy 是一份副本的內容。gen 分辨先前與目前的文字。
 type stateCopy struct {
 	gen, state string
 	count      int
+	marked     bool // 部分遮蔽時，由第一則第二行的私鑰標記開始，而不是第二則的標示詞
+	head       bool // 最前面的工具輸出含有私鑰標記，因此整個對話遮蔽
 }
 
 func (v stateCopy) word(part string) string { return "Zq" + v.gen + part }
@@ -135,13 +137,18 @@ func (v stateCopy) words() (list []string) {
 }
 
 func (v stateCopy) text(dir string) string {
-	reply := "好的 "
-	if v.state == "P" {
+	first, reply := "先處理 "+v.word("aa"), "好的 "
+	if v.marked {
+		first += "\n" + pemLine
+	} else if v.state == "P" {
 		reply = "密碼是什麼 "
 	}
-	messages := []said{{"user", "2026-02-01", "先處理 " + v.word("aa")}, {"assistant", "2026-02-01", reply + v.word("bb")},
+	messages := []said{{"user", "2026-02-01", first}, {"assistant", "2026-02-01", reply + v.word("bb")},
 		{"user", "2026-02-02", "再看 " + v.word("cc")}, {"user", "2026-02-03", "最後 " + v.word("dd")}}
 	text := claudeLines(dir, messages[:v.count]...)
+	if v.head {
+		return pemLines + text
+	}
 	if v.state == "F" {
 		text += titleLine("資料庫密碼 " + v.word("tt"))
 	}
@@ -189,7 +196,10 @@ var (
 	oldRecord  = regexp.MustCompile(`"(seen|indexed)":"[^"]*"`)
 )
 
-const humanTitle = "人工標題"
+const (
+	humanTitle = "人工標題"
+	humanDay   = "Claude Code 對話 2025-12-31" // 使用者寫成和程式相同的格式
+)
 
 // stateRun 在自己的目錄執行一種起點，回傳第一個不符之處。
 type stateRun struct {
@@ -284,14 +294,19 @@ func (s *stateRun) entries() []memory.Entry {
 
 func (s *stateRun) run() {
 	// 第一次匯入。
-	prior := stateCopy{"prev", stateAxes[0].values[s.stateCase[0]], 3}
+	shape := func(gen, state string, count int) stateCopy { // 兩份的同一則訊息只有部分行同時遮蔽
+		return stateCopy{gen, state, count, s.is("副本", "較短而且從頭遮蔽") && state == "P", false}
+	}
+	prior := shape("prev", stateAxes[0].values[s.stateCase[0]], 3)
 	imported := !s.is("先前", "沒有匯入過")
 	second := func(v stateCopy) []stateCopy { // 另一個來源的副本
 		switch {
 		case s.is("副本", "相同"):
 			return []stateCopy{v}
 		case s.is("副本", "較舊"):
-			return []stateCopy{{"prev", "U", 2}}
+			return []stateCopy{{gen: "prev", state: "U", count: 2}}
+		case s.is("副本", "較短而且從頭遮蔽"):
+			return []stateCopy{{v.gen, "F", 2, v.marked, true}}
 		}
 		return nil
 	}
@@ -325,8 +340,11 @@ func (s *stateRun) run() {
 		index = ""
 	case s.is("索引", "人工標題"):
 		index = regexp.MustCompile(`(?m)^## .*$`).ReplaceAllString(index, "## "+humanTitle)
-	case s.is("索引", "舊版"):
-		index = strings.Replace(regexp.MustCompile(`(?m)^## .*$`).ReplaceAllString(index, "## "+oldTitle), `,"index":2`, "", 1)
+	case s.is("索引", "人工改日期"):
+		index = regexp.MustCompile(`(?m)^## .*$`).ReplaceAllString(index, "## "+humanDay)
+	case s.is("索引", "舊版"), s.is("索引", "版本值不對"):
+		mark := map[bool]string{true: "", false: `,"index":1`}[s.is("索引", "舊版")]
+		index = strings.Replace(regexp.MustCompile(`(?m)^## .*$`).ReplaceAllString(index, "## "+oldTitle), `,"index":2`, mark, 1)
 	case s.is("索引", "兩筆"):
 		index += "\n" + entryID.ReplaceAllString(index, "m-00000000000000bb")
 	case s.is("索引", "較寬的範圍"):
@@ -346,13 +364,17 @@ func (s *stateRun) run() {
 		s.must(os.Remove(s.path(".munin", "import-key")))
 	default:
 		legacy = true
-		fields := append(oldRecord.FindAllString(s.read(s.record()), -1), `"stamp":"0000000000000000"`, `"title":"`+titleHash(oldTitle)+`"`)
+		title := oldTitle
+		if s.is("紀錄", "第 7 輪的格式，標題摘要不同") {
+			title = "後來的標題"
+		}
+		fields := append(oldRecord.FindAllString(s.read(s.record()), -1), `"stamp":"0000000000000000"`, `"title":"`+titleHash(title)+`"`)
 		s.write(s.record(), `{"`+s.item+`":{`+strings.Join(fields, ",")+"}}\n")
 	}
 	exact := recorded && !legacy // 有方案乙的紀錄
 
 	// 目前的來源。
-	available := put(stateCopy{"newx", stateAxes[1].values[s.stateCase[1]], 4})
+	available := put(shape("newx", stateAxes[1].values[s.stateCase[1]], 4))
 	unknown := false
 	from := []bool{exact, exact && !s.is("副本", "單份")} // 先前提供過副本的來源
 	switch {
@@ -461,7 +483,7 @@ func (s *stateRun) run() {
 	if got := anyWord.FindString(record[s.item].Topic); got != topic {
 		s.fail("P1、P2：紀錄的主題是 %q，應為 %q", got, topic)
 	}
-	for _, v := range []stateCopy{{"prev", "", 3}, {"newx", "", 4}} {
+	for _, v := range []stateCopy{{gen: "prev", count: 3}, {gen: "newx", count: 4}} {
 		for _, word := range append(v.words(), v.word("tt")) {
 			if found := s.search(s.idA, word); (word == topic && (existing > 0 || complete) && !(titled && s.is("索引", "人工標題"))) != (len(found) > 0) {
 				s.fail("P1、P2：以 %s 搜尋得到 %d 筆，主題應為 %q", word, len(found), topic)
@@ -478,8 +500,8 @@ func (s *stateRun) run() {
 	if len(entries) != want {
 		s.fail("P2：應有 %d 筆索引，實際 %d 筆", want, len(entries))
 	}
-	// 沒有紀錄可以確認時，舊版的標題留在檔案，但不提供。
-	unsure := s.is("索引", "舊版") && existing > 0 && !(legacy && !untouched) && !(complete && oldTitle == "先處理 "+topic)
+	// 舊版的標題無法證明是誰寫的，因此留在檔案，不提供也不標記。摘要相同而且對話確實有未提供的內容時才移除。
+	unsure := (s.is("索引", "舊版") || s.is("索引", "版本值不對")) && existing > 0 && !(legacy && s.is("紀錄", "第 7 輪的格式") && complete && now.state != "U")
 	limited := !s.is("索引", "較寬的範圍") || (exact || len(available) > 0) && !untouched
 	for _, e := range entries {
 		switch {
@@ -487,11 +509,14 @@ func (s *stateRun) run() {
 			if e.Title != humanTitle {
 				s.fail("人工標題變成 %q", e.Title)
 			}
-		case unsure:
-			if e.Title != oldTitle || !untouched && !slices.Contains(report.Unsure, e.ID) {
-				s.fail("無法確認的舊版標題應保留並列出：%q %v", e.Title, report.Unsure)
+		case s.is("索引", "人工改日期") && existing > 0:
+			if e.Title != humanDay {
+				s.fail("人工標題變成 %q", e.Title)
 			}
-		case untouched && s.is("索引", "舊版"):
+		case unsure:
+			if e.Title != oldTitle || !slices.Contains(report.Unsure, e.ID) || strings.Contains(s.read(s.index()), `"index":2`) {
+				s.fail("無法確認的舊版標題應保留並列出：%q %v\n%s", e.Title, report.Unsure, s.read(s.index()))
+			}
 		default:
 			if m := genericDay.FindString(e.Title); m != e.Title {
 				s.fail("P1：索引的標題是 %q", e.Title)

@@ -37,7 +37,7 @@
 | `sources` | 來源陣列，格式為 `類型:識別`，例如 `user:日期`。匯入的來源為 `類型:雜湊@版本`，見[增量紀錄](memory-import.md#增量紀錄) |
 | `status` | `active`、`pending`（待確認）、`archived` |
 | `level`、`reason`、`time`、`exceptions` | 教訓專用。`level` 為 `red`、`orange` 或 `yellow` |
-| `index` | 只用於匯入的 `history` 條目，值為 `2`，表示標題不是程式由對話取得的。見[舊版索引](memory-import.md#舊版索引) |
+| `index` | 只用於匯入的 `history` 條目，值為數字 `2`，表示標題不是程式由對話取得的。其他值與沒有這個欄位的都是舊版。見[舊版索引](memory-import.md#舊版索引) |
 | `replaces` | 只用於 `pending`。採用後要更新的條目識別，沒有時表示採用後成為新條目。見 [記憶寫入](memory-write.md) |
 
 - **版本不寫進檔案。** 讀取時對整筆條目（標題、註解與正文，換行統一為 LF，去除結尾空白）計算 SHA-256。寫入前重算並與所見版本比對，手動修改也會被發現。

@@ -36,8 +36,8 @@ func (r *redactor) clean(raw, shown string) (string, []hideReason) {
 	return text, reasons
 }
 
-// say 遮蔽位於 at 的一則訊息，並回傳其中第一個原因。
-func (r *redactor) say(user bool, at int, raw, shown string) (string, hideReason) {
+// say 遮蔽位於 at 的一則訊息，並回傳各行遮蔽的原因。
+func (r *redactor) say(user bool, at int, raw, shown string) (string, []hideReason) {
 	if r.answered && user == r.asker {
 		r.open, r.answered = false, false
 	}
@@ -47,12 +47,7 @@ func (r *redactor) say(user bool, at int, raw, shown string) (string, hideReason
 	} else if r.open && user != r.asker {
 		r.answered = true
 	}
-	for _, reason := range reasons {
-		if reason != (hideReason{}) {
-			return text, reason
-		}
-	}
-	return text, hideReason{}
+	return text, reasons
 }
 
 // mask 的 all 表示整份文字都遮蔽。at 是訊息的位置，提到標示詞後不再依段落與標題縮小範圍，文件則為 0。

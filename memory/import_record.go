@@ -39,7 +39,8 @@ type importedItem struct {
 	Lifted []string `json:"lifted,omitempty"` // 使用者在這台電腦確認移除的限制，其他設備加回時不再採用
 	Notice bool     `json:"notice,omitempty"` // 既有索引加上了限制，尚未告知使用者
 
-	Title string `json:"title,omitempty"` // 舊版程式產生的索引標題的雜湊，只用來處理舊版的索引
+	Generic string `json:"generic,omitempty"` // 這台電腦最後一次寫入索引的固定標題，只含來源與日期。目前的標題不同時就是使用者的
+	Title   string `json:"title,omitempty"`   // 舊版紀錄的索引標題的雜湊，只用來處理舊版的索引
 }
 
 func (i importedItem) same(other importedItem) bool { return reflect.DeepEqual(i, other) }

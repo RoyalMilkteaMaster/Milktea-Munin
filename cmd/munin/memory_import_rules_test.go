@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -341,6 +342,37 @@ func TestHiddenContentStaysHidden(t *testing.T) {
 			c.hidden()
 			c.unfinished(0)
 		},
+		"B-1 同一則訊息的遮蔽範圍不同，較長的一份之後追加": func(c *chats) {
+			first := claudeLines("", said{"user", day, echo + "\n" + pemLine})
+			c.put("one", first)
+			c.put("two", pemLines+first)
+			c.hidden()
+			c.put("one", first+claudeLines("", said{"assistant", day, "一般"}))
+			c.hidden()
+			c.hidden("--from", "claude-sessions")
+			c.unfinished(0)
+		},
+		"B-1 同一則訊息的遮蔽範圍不同，前面還有一般訊息": func(c *chats) {
+			start, first := claudeLines("", said{"user", day, "開始"}), claudeLines("", said{"user", day, echo + "\n" + pemLine})
+			c.put("two", start+first+claudeLines("", said{"assistant", day, "一般"}))
+			c.put("one", start+pemLines+first)
+			c.hidden()
+			c.hidden("--from", "orca-claude")
+			c.unfinished(0)
+		},
+		"B-1 只有私鑰標記的副本，另一份的標記在第一則之中": func(c *chats) {
+			c.put("one", claudeLines("", said{"user", day, echo + "\n" + pemLine}, said{"assistant", day, "一般"}))
+			c.put("two", pemLines)
+			c.hidden()
+			c.unfinished(0)
+		},
+		"B-1 較舊的一份在標記之後還沒有訊息": func(c *chats) {
+			start := claudeLines("", said{"user", day, "開始"})
+			c.put("one", start+claudeLines("", said{"user", day, echo + "\n" + pemLine}, said{"assistant", day, "一般"}))
+			c.put("two", start+pemLines)
+			c.hidden()
+			c.unfinished(0)
+		},
 		"指定較舊的副本時，較新的一份已遮蔽": func(c *chats) {
 			prefer(c.T, "history_import=full")
 			start, answer := claudeLines("", said{"user", day, "開始"}), claudeLines("", said{"assistant", day, echo})
@@ -554,6 +586,13 @@ func TestProtectionEndsWhenTheSourcesAreComplete(t *testing.T) {
 			c.visible()
 			c.unfinished(0)
 		},
+		"兩份副本的遮蔽範圍相同": func(c *chats) { // 對照組：第一行仍照常提供
+			first := claudeLines("", said{"user", day, echo + "\n" + pemLine})
+			c.put("one", first+claudeLines("", said{"assistant", day, "一般"}))
+			c.put("two", first)
+			c.visible()
+			c.unfinished(0)
+		},
 		"毀損修復": func(c *chats) {
 			c.put("one", open+"{毀損\n")
 			c.update()
@@ -639,6 +678,48 @@ func TestManualTitlesAreNeverRewritten(t *testing.T) {
 	wantContains(t, c.search("Manual"), "Manual\n")
 }
 
+// B12：符合通用格式不能證明是程式寫的，只有與這台電腦最後一次寫入的相同時才更新。
+func TestGenericTitlesWrittenByTheUserAreKept(t *testing.T) {
+	const mine = "Claude Code 對話 2025-12-31"
+	early := claudeLines("", said{"user", "2026-01-31", "較早的開頭"})
+	open := claudeLines("", said{"user", "2026-02-01", "開始"})
+	more := claudeLines("", said{"user", "2026-02-02", "續談"})
+	c := newChats(t, false)
+	c.put("one", open)
+	c.update()
+	c.retitle(mine)
+	for i, text := range []string{open, open + more, early + open + more, early + open + more + titleLine("資料庫密碼"), open + more} {
+		c.put("one", text)
+		c.update()
+		if c.title() != mine {
+			t.Fatalf("第 %d 次匯入後，使用者的標題變成 %q", i+1, c.title())
+		}
+	}
+	// 清空後交還程式，之後再隨來源更新。
+	c.retitle("")
+	c.update()
+	if c.title() != generic {
+		t.Errorf("清空後的標題是 %q", c.title())
+	}
+	c.put("one", early+open+more)
+	c.update()
+	if want := "Claude Code 對話 2026-01-31"; c.title() != want {
+		t.Errorf("程式寫入的標題應更新為 %q：%q", want, c.title())
+	}
+
+	// 由另一台設備建立的索引，或紀錄遺失後，都不知道標題是誰寫的。
+	if err := os.Remove(c.path(".munin", "import-record.json")); err != nil {
+		t.Fatal(err)
+	}
+	before := c.title()
+	c.put("one", open+more)
+	c.update()
+	if c.title() != before {
+		t.Errorf("沒有紀錄時不應改寫標題：%q", c.title())
+	}
+	wantContains(t, readFile(t, c.indexFile()), "2026-02-01 至 2026-02-02，2 則訊息")
+}
+
 // 主題只由讀取結果提供，封存、更正與合併等寫入流程都重新讀取檔案。
 func TestTopicsAreNeverWrittenToTheLibrary(t *testing.T) {
 	c := newChats(t, false)
@@ -691,6 +772,12 @@ func TestTopicsOnlyQuoteWhatIsProvided(t *testing.T) {
 		"Munin 的輸出在前": {func(*chats) string { return user("Munin 啟動訊息\n舊內容", "第二則") }, "第二則"},
 		"含有家目錄":       {func(c *chats) string { return user("請看 " + home(c) + "/notes") }, ""},
 		"含有工作目錄":      {func(*chats) string { return user("請看 /synthetic/project/notes") }, ""},
+		"截短處在工作目錄之中": {func(*chats) string {
+			return user(strings.Repeat("長", 50) + " /synthetic/project/notes")
+		}, ""},
+		"平台標題的截短處在工作目錄之中": {func(*chats) string {
+			return user("第一則") + titleLine(strings.Repeat("長", 50)+" /synthetic/project/notes")
+		}, ""},
 		"第一行是固定格式的憑證": {func(*chats) string { return user("gh" + "p_" + strings.Repeat("a1", 18) + "\n第二行") }, ""},
 		"標示詞之後的訊息": {func(*chats) string {
 			return user("注意 Token 用量") + claudeLines("", said{"assistant", day, "好"}) + user("可能引用它")
@@ -812,6 +899,75 @@ func TestTopicsFollowTheCurrentAuthorization(t *testing.T) {
 	c.shows(echo)
 	wantContains(t, readFile(t, c.indexFile()), "project:"+c.idA)
 	wantContains(t, munin(t, exitUsage, "memory-history", c.item), "來源已不存在")
+}
+
+// 改變授權後主題不再顯示，來源檔已不存在時，重新匯入也不會恢復，因此須告知恢復的方法。
+func TestChangingTheAuthorizationExplainsTheTopics(t *testing.T) {
+	c := newChats(t, false)
+	path := c.path("three")
+	write(t, filepath.Join(path, "x", conversation(1)+".jsonl"), claudeLines("", said{"user", "2026-02-01", echo}))
+	source := func(more ...string) string {
+		return munin(t, exitOK, append([]string{"memory-import-source", "--allow", "claude-sessions", "--path", path, "--confirm"}, more...)...)
+	}
+	original := []string{"--until", "2026-12-31", "--source-account", "synthetic-a"}
+	wantLacks(t, source(original...), "主題")
+	c.update()
+	c.shows(echo)
+	wantLacks(t, source(original...), "主題") // 沒有改變
+	c.shows(echo)
+
+	if err := os.Remove(filepath.Join(path, "x", conversation(1)+".jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	for _, changed := range [][]string{{"--since", "2026-01-01", "--source-account", "synthetic-a"}, {"--until", "2026-12-31"}} {
+		wantContains(t, source(changed...), "主題", "重新匯入", "來源檔已不存在", "範圍：到 2026-12-31，帳號 synthetic-a", "就會恢復")
+		c.update()
+		wantLacks(t, c.search(c.item), echo)
+		source(original...)
+		c.shows(echo)
+	}
+	id := regexp.MustCompile(`(?m)^  ([0-9a-f]{8})  .*three`).FindStringSubmatch(munin(t, exitOK, "memory-import-source"))[1]
+	wantContains(t, munin(t, exitOK, "memory-import-source", "--remove", id), "主題", "範圍：到 2026-12-31，帳號 synthetic-a", "就會恢復")
+	wantLacks(t, c.search(c.item), echo)
+	source(original...)
+	c.shows(echo)
+}
+
+// 以 --from 指定較舊的副本時，它因遮蔽不同而整份不提供，不能把最新一份可以提供的內容也記為處理過。
+func TestChoosingAnOlderCopyDoesNotSkipContent(t *testing.T) {
+	for name, older := range map[string]string{
+		"沒有標記":     claudeLines("", said{"user", "2026-02-01", echo}, said{"assistant", "2026-02-01", "先備份"}),
+		"標記在第二則之中": claudeLines("", said{"user", "2026-02-01", echo}, said{"assistant", "2026-02-01", "先備份\n" + pemLine}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newChats(t, false)
+			prefer(t, "history_import=full")
+			c.put("two", older)
+			second := strings.TrimPrefix(older, claudeLines("", said{"user", "2026-02-01", echo}))
+			c.put("one", claudeLines("", said{"user", "2026-02-01", echo})+pemLines+second+claudeLines("", said{"user", "2026-02-02", "續談"}))
+			wantLacks(t, munin(t, exitOK, "memory-import", "--from", c.sourceID("orca-claude")), echo, "先備份")
+			out := munin(t, exitOK, "memory-import")
+			wantContains(t, out, "| 使用者："+echo)
+			wantLacks(t, out, "先備份", "續談")
+		})
+	}
+}
+
+func TestUnreadableLinesAreLocated(t *testing.T) {
+	line := claudeLines("", said{"user", "2026-02-01", echo})
+	for name, x := range map[string]struct{ text, want string }{
+		"兩行":     {line + "{毀損\n" + line + `{"type":3}` + "\n" + line, "第 2、4 行無法解析或格式不符"},
+		"很多行":    {line + strings.Repeat("{毀損\n", 30), "第 2、3、4、5、6 行等 30 行無法解析或格式不符"},
+		"檔尾也沒寫完": {line + "{毀損\n" + `{"type":"user","message":`, "第 2 行無法解析或格式不符"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newChats(t, false)
+			c.put("one", x.text)
+			out := c.unfinished(1)
+			wantContains(t, out, x.want)
+			wantLacks(t, out, "毀損")
+		})
+	}
 }
 
 // D10、A5、第二次設計審查第 8 項：範圍只會變窄。
@@ -1075,7 +1231,8 @@ func TestDevicesDoNotRewriteEachOther(t *testing.T) {
 	}
 }
 
-// B-5：舊版由對話取得的索引標題不能留下，使用者改過的須保留，無法分辨的不提供。
+// B-5、B10、B12：舊版索引的標題無法證明是誰寫的，因此不改寫、不提供，由使用者確認。
+// 舊紀錄的摘要也不能證明：平台後來採用使用者寫的標題時，舊版會記下相同的摘要。只有對話確實有未提供的內容時才先移除。
 func TestOldIndexesAreRecognized(t *testing.T) {
 	old := func(id, title string) string {
 		return "## " + title + "\n<!-- munin {\"id\":\"" + id + "\",\"kind\":\"history\",\"scope\":[\"global\"],\"sources\":[\"" + chatItem("claude", conversation(1)) +
@@ -1087,11 +1244,13 @@ func TestOldIndexesAreRecognized(t *testing.T) {
 		title, known, source, want string
 		unsure                     bool
 	}{
-		"與舊紀錄相同":      {title: echo, known: titleHash(echo), source: open, want: generic},
+		"與舊紀錄相同":      {title: echo, known: titleHash(echo), source: open, want: echo, unsure: true},
 		"與舊紀錄相同，後來遮蔽": {title: echo, known: titleHash(echo), source: open + titleLine("資料庫密碼"), want: generic},
-		"與舊紀錄相同，沒有來源": {title: echo, known: titleHash(echo), want: generic},
-		"使用者改過":       {title: "我的標題", known: titleHash(echo), source: open, want: "我的標題"},
-		"沒有紀錄，與來源相同":  {title: echo, source: open, want: generic},
+		"與舊紀錄相同，沒有來源": {title: echo, known: titleHash(echo), want: echo, unsure: true},
+		"與舊紀錄相同，讀取失敗": {title: echo, known: titleHash(echo), source: open + "{毀損\n", want: echo, unsure: true},
+		"與舊紀錄不同":      {title: "我的標題", known: titleHash(echo), source: open, want: "我的標題", unsure: true},
+		"與舊紀錄不同，後來遮蔽": {title: echo, known: titleHash("其他"), source: open + titleLine("資料庫密碼"), want: echo, unsure: true},
+		"沒有紀錄，與來源相同":  {title: echo, source: open, want: echo, unsure: true},
 		"沒有紀錄，與來源不同":  {title: "ExampleOnlyOther", source: open, want: "ExampleOnlyOther", unsure: true},
 		"沒有紀錄也沒有來源":   {title: echo, want: echo, unsure: true},
 		"已是通用標題":      {title: generic, source: open, want: generic},
@@ -1105,7 +1264,7 @@ func TestOldIndexesAreRecognized(t *testing.T) {
 			if x.known != "" {
 				write(t, c.path(".munin", "import-record.json"), jsonLine(map[string]any{c.item: map[string]any{"indexed": "999", "stamp": "0", "title": x.known}}))
 			}
-			if x.known == "" && x.title != generic { // 沒有紀錄的設備在匯入前也不提供
+			if x.title != generic { // 匯入前也不提供
 				wantContains(t, c.search(x.title), "沒有找到")
 			}
 			out := munin(t, exitOK, "memory-import")
@@ -1114,16 +1273,29 @@ func TestOldIndexesAreRecognized(t *testing.T) {
 				t.Errorf("標題應為 %q：%+v", x.want, entry)
 			}
 			if x.unsure {
-				wantContains(t, out, "舊版索引", id, `"index":2`)
-				wantContains(t, c.search(x.title), "沒有找到")
-				wantLacks(t, c.search(c.item), x.title+"\n")
+				wantContains(t, out, "舊版索引", id, `"index":2`, "清空標題", "照常同步", "只需在一台")
+				wantLacks(t, readFile(t, c.indexFile()), `"index"`)
+				wantLacks(t, c.search(c.item), "\n"+x.title+"\n")
+				if record := c.path(".munin", "import-record.json"); x.source != "" || x.known != "" {
+					if topic := c.record()["topic"]; topic != x.title { // 這台電腦的主題恰好相同時仍可搜尋
+						wantContains(t, c.search(x.title), "沒有找到")
+					}
+					if err := os.Rename(record, record+".bak"); err != nil {
+						t.Fatal(err)
+					}
+					wantContains(t, c.search(x.title), "沒有找到") // 沒有紀錄的設備也不提供
+					if err := os.Rename(record+".bak", record); err != nil {
+						t.Fatal(err)
+					}
+				}
 				// 清空標題就改為通用標題。
-				write(t, c.indexFile(), strings.Replace(readFile(t, c.indexFile()), "## "+x.title, "## ", 1))
-				if x.source != "" {
+				c.retitle("")
+				if x.source != "" || x.known != "" {
 					wantLacks(t, munin(t, exitOK, "memory-import"), "舊版索引")
 					if c.title() != generic {
 						t.Errorf("清空後的標題是 %q", c.title())
 					}
+					wantContains(t, readFile(t, c.indexFile()), `"index":2`)
 				}
 			} else {
 				wantLacks(t, out, "舊版索引")
@@ -1133,21 +1305,42 @@ func TestOldIndexesAreRecognized(t *testing.T) {
 		})
 	}
 
-	// 已處理完之後，才由同步取得舊版索引。
-	c := newChats(t, false)
-	c.put("one", open)
-	c.visible()
-	write(t, c.indexFile(), old(id, echo))
-	c.visible()
-	if c.title() != generic {
-		t.Errorf("取自對話的標題應改為 %q：%q", generic, c.title())
+	// 已處理完之後，才由同步取得舊版索引。版本值不正確的也是舊版。
+	for _, mark := range []string{"", `,"index":1`, `,"index":"2"`, `,"index":null`} {
+		c := newChats(t, false)
+		c.put("one", open)
+		c.visible()
+		synced := strings.Replace(old(id, "ExampleOnlyOther"), `"status":"active"`, `"status":"active"`+mark, 1)
+		write(t, c.indexFile(), synced)
+		for range 2 {
+			out := munin(t, exitOK, "memory-import")
+			wantContains(t, out, "舊版索引", id)
+			wantContains(t, c.search("ExampleOnlyOther"), "沒有找到")
+			wantContains(t, c.search(echo), generic+"："+echo) // 主題取自這台電腦的紀錄，不受影響
+			if text := readFile(t, c.indexFile()); text != synced {
+				t.Fatalf("確認以前不應改寫：\n%s", text)
+			}
+		}
 	}
 
-	// 使用者依說明標記後，標題照常顯示。
-	c = newChats(t, false)
-	write(t, c.indexFile(), strings.Replace(old(id, "我的標題"), `"status":"active"`, `"status":"active","index":2`, 1))
+	// 確認以前，同步到沒有紀錄的設備時同樣不顯示。在任何一台確認後，標題隨檔案同步，不再改寫。
+	c := newChats(t, false)
+	c.put("one", open)
+	a, b := c.device("a"), c.device("b")
+	c.on(a)
+	write(t, c.indexFile(), old(id, "我的標題"))
+	c.update()
+	c.on(b)
+	wantContains(t, c.search("我的標題"), "沒有找到")
+	write(t, c.indexFile(), strings.Replace(readFile(t, c.indexFile()), `"status":"active"`, `"status":"active","index":2`, 1))
 	wantContains(t, c.search("我的標題"), "我的標題\n")
+	c.on(a)
+	c.put("one", open+claudeLines("", said{"user", "2026-02-02", "續談"}))
 	wantLacks(t, munin(t, exitOK, "memory-import"), "舊版索引")
+	wantContains(t, c.search("我的標題"), "我的標題\n")
+	if c.title() != "我的標題" {
+		t.Errorf("確認後的標題變成 %q", c.title())
+	}
 }
 
 // A-1 與第 5 節：不明物件只停止有依據的對話，新設備與分批匯入都能完成。
@@ -1810,4 +2003,43 @@ func TestOtherInputsAreCheckedAgain(t *testing.T) {
 			t.Errorf("結果隨來源的順序改變：\n%s\n%s", results[0], results[1])
 		}
 	})
+}
+
+// 不替換任何函式：排程以編譯後的程式喚醒，時區與寫入都用實際的環境。
+// 登記排程會變更使用者的系統，因此只在啟用時替換，各種排程由 keeper 的測試以替身程式核對。
+func TestTheBuiltProgramImportsWhenWoken(t *testing.T) {
+	builds, err := buildMunin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := time.LoadLocation("Asia/Taipei"); err != nil {
+		t.Skip("沒有時區資料")
+	}
+	c := newChats(t, true)
+	c.put("one", jsonLine(map[string]any{"type": "user", "timestamp": "2026-02-01T20:00:00Z", "message": map[string]any{"content": echo}}))
+	original := keeperSchedulers
+	keeperSchedulers = func() []keeper.Scheduler { return []keeper.Scheduler{noScheduler{}} }
+	k, err := newKeeper(c.path(".munin"))
+	keeperSchedulers = original
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := k.Apply(keeper.Settings{Enabled: true, Custom: map[string]string{"import": "1h"}}); err != nil {
+		t.Fatal(err)
+	}
+	built := func(want int, args ...string) string {
+		t.Helper()
+		cmd := exec.Command(filepath.Join(builds, "v1.0.0"), args...)
+		cmd.Dir, cmd.Env = c.home, []string{"HOME=" + c.home, "PATH=" + os.Getenv("PATH"), "TZ=Asia/Taipei"}
+		out, _ := cmd.CombinedOutput()
+		if code := cmd.ProcessState.ExitCode(); code != want {
+			t.Fatalf("%v 結束碼 %d，預期 %d：%s", args, code, want, out)
+		}
+		return string(out)
+	}
+	built(exitFailed, "keeper-run", "--scheduler", "orca", "--runtime-root", c.path(".munin")) // 沒有工作需要 AI
+	if title := c.title(); title != "Claude Code 對話 2026-02-02" {
+		t.Errorf("喚醒後的索引標題是 %q", title)
+	}
+	wantContains(t, built(exitOK, "memory-search", "--project", "none", "--deep", echo), "Claude Code 對話 2026-02-02："+echo)
 }
