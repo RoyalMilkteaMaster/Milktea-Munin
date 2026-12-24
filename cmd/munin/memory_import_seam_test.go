@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -57,16 +58,79 @@ func narrow(text string) string {
 	}, text)
 }
 
+var unicodeEscape = regexp.MustCompile(`\\+[uU]([0-9a-fA-F]{4})`)
+
+// readable 解開 JSON 與 Unicode 的跳脫，並統一全形與大小寫。使用者看得懂的寫法都算說出識別，不只看原樣的字元。
+func readable(text string) string {
+	for {
+		next := unicodeEscape.ReplaceAllStringFunc(text, func(found string) string {
+			c, _ := strconv.ParseUint(found[len(found)-4:], 16, 32)
+			return string(rune(c))
+		})
+		if next == text {
+			return strings.ToLower(narrow(text))
+		}
+		text = next
+	}
+}
+
 // namesProject 表示輸出含乙的識別。變體夾入的文字最多把識別分成兩段，因此前後八位出現任何一段都算。
 func namesProject(out, id string) bool {
-	plain := regexp.MustCompile(`[^a-z0-9]+`).ReplaceAllString(strings.ToLower(narrow(out)), "")
-	return strings.Contains(plain, id[2:10]) || strings.Contains(plain, id[10:])
+	for _, between := range []string{`[^a-z0-9]+`, `(?:\\+[a-z]|[^a-z0-9\\]|\\)+`} { // 反斜線之後可能是跳脫，也可能是識別本身
+		plain := regexp.MustCompile(between).ReplaceAllString(readable(out), "")
+		if strings.Contains(plain, id[2:10]) || strings.Contains(plain, id[10:]) {
+			return true
+		}
+	}
+	return false
 }
 
 // wholeProject 只認完整的識別：字元之間只能夾入跳脫與字母、數字以外的文字。主題只取第一行與開頭的一段，
 // 留下的片段本來就不是識別，讀取也照常提供，因此主題的位置用這一項判斷。
 func wholeProject(out, id string) bool {
-	return regexp.MustCompile(strings.Join(strings.Split(id[2:], ""), `(?:\\+u[0-9a-f]{4}|\\+[a-z]|[^a-z0-9])*`)).MatchString(strings.ToLower(narrow(out)))
+	return regexp.MustCompile(strings.Join(strings.Split(id[2:], ""), `(?:\\+[a-z]|[^a-z0-9])*`)).MatchString(readable(out))
+}
+
+// 判準本身也要驗證：看不到某種寫法時，生成測試會把說出識別當成通過。
+func TestIdentityCriteriaSeeEveryForm(t *testing.T) {
+	const own, other, third = "p-0123456789abcdef", "p-a1b2c3d4e5f60718", "p-9f8e7d6c5b4a3021"
+	escape := func(text string) (out string) {
+		for _, c := range text {
+			out += fmt.Sprintf(`\u%04X`, c)
+		}
+		return out
+	}
+	quote := func(text string) string { data, _ := json.Marshal(text); return string(data) }
+	forms, different := identityForms(own, other), identityForms(own, third)
+	named := 0
+	for i, form := range forms {
+		want := form != different[i] // 換一個專案時文字會改變，才是含有乙的識別
+		if want {
+			named++
+		}
+		for at, text := range map[string]string{"原樣": form, "放在 JSON 中": quote(form), "放在 JSON 中兩次": quote(quote(form)), "在一段文字中": "條目「" + form + "」未更新"} {
+			if namesProject(text, other) != want || wholeProject(text, other) != want {
+				t.Errorf("第 %d 種%s %q：namesProject %v、wholeProject %v，預期 %v", i, at, text, namesProject(text, other), wholeProject(text, other), want)
+			}
+			if namesProject(text, third) || wholeProject(text, third) {
+				t.Errorf("第 %d 種%s %q：當成另一個專案", i, at, text)
+			}
+		}
+	}
+	if len(forms) != 122 || named < 60 {
+		t.Errorf("%d 種寫法中有 %d 種含有識別", len(forms), named)
+	}
+	for _, text := range []string{other, strings.ToUpper(other), escape(other), strings.ToLower(escape(other)), escape(escape(other)), escape("project:" + other), strings.ReplaceAll(escape(other), `\`, `\\\\`), "p" + other[2:], other[2:]} {
+		if !namesProject(text, other) || !wholeProject(text, other) {
+			t.Errorf("看不到 %q", text)
+		}
+	}
+	for _, text := range []string{"", other[:10], other[11:], "內容 " + own, escape(own)} {
+		if wholeProject(text, other) {
+			t.Errorf("%q 不是完整的識別", text)
+		}
+	}
+	t.Logf("%d 種寫法，%d 種含有識別", len(forms), named)
 }
 
 // oneLine 用在標題與主題，它們只有一行，換行之後的部分不會留下。

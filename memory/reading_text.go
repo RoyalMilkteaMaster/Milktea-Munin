@@ -176,7 +176,7 @@ func (r *ReadResult) describe(f Found) string {
 	}
 
 	var scope, sources []string
-	for _, tag := range f.Scope {
+	for _, tag := range f.scope {
 		switch kind, id := splitTag(tag); {
 		case kind == "global":
 			scope = append(scope, "全域")
@@ -196,7 +196,7 @@ func (r *ReadResult) describe(f Found) string {
 	}
 	field := func(label, value string) { b.WriteString("；" + label + " " + cmp.Or(value, "未記錄")) }
 	b.WriteString("（範圍 " + cmp.Or(strings.Join(scope, "、"), "全域"))
-	if f.ID == "" {
+	if f.id == "" {
 		b.WriteString("；手寫，未標示來源")
 	} else {
 		field("來源", strings.Join(sources, "、"))
@@ -207,7 +207,7 @@ func (r *ReadResult) describe(f Found) string {
 	if f.superseded {
 		b.WriteString("；同主題以本機限定的內容優先")
 	}
-	if f.ID != "" && (f.Kind == "lesson" || f.Level != "") {
+	if f.id != "" && (f.Kind == "lesson" || f.Level != "") {
 		field("原因", f.Reason)
 		field("時間", f.Time)
 		field("例外", cmp.Or(strings.Join(f.Exceptions, "、"), "無"))
@@ -218,8 +218,8 @@ func (r *ReadResult) describe(f Found) string {
 	version := f.Version()
 	if r.stage == Lookup { // 寫入須附識別與完整版本
 		field("檔案", f.place)
-		if f.ID != "" {
-			field("識別", f.ID)
+		if f.id != "" {
+			field("識別", f.id)
 		}
 	} else {
 		version = version[:8]
@@ -279,7 +279,7 @@ func (f Found) excerpt(q ReadRequest, terms []string, fits func(Found) bool) (Fo
 
 // isDefaultIndex 表示索引仍是空白範本，沒有值得載入的內容。
 func (f Found) isDefaultIndex() bool {
-	if f.Kind != "index" || f.ID != "" || f.barred != "" {
+	if f.Kind != "index" || f.id != "" || f.barred != "" {
 		return false
 	}
 	data, _ := fs.ReadFile(templates.AgentsMemory, "agents-memory/MEMORY.md")

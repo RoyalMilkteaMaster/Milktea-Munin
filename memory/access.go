@@ -365,7 +365,8 @@ func (s AccessSettings) known(name string) string {
 	return name
 }
 
-// names 表示文字含隔離專案的識別，不論夾了什麼字元或用什麼寫法，與 identity 相同。
+// names 表示文字含隔離專案的識別，不論夾了什麼字元或用什麼寫法。識別已知，因此只看 16 位的部分，
+// 前面的 project:、p 與橫線不在或被隔開時也算，與只憑格式辨識的 identity 不同。
 func (s AccessSettings) names(text string) bool {
 	folded := ""
 	for target, level := range s.Limits {
@@ -379,7 +380,7 @@ func (s AccessSettings) names(text string) bool {
 		if formalProject.MatchString(id) {
 			rule, ok := projectSpellings.Load(id)
 			if !ok {
-				rule, _ = projectSpellings.LoadOrStore(id, regexp.MustCompile(spell(skip, "p"+id[len("p-"):])))
+				rule, _ = projectSpellings.LoadOrStore(id, regexp.MustCompile(spell(skip, id[len("p-"):])))
 			}
 			if folded = cmp.Or(folded, foldComment(text)); rule.(*regexp.Regexp).MatchString(folded) {
 				return true
@@ -419,10 +420,32 @@ func (s AccessSettings) tags(scope []string) []string {
 	return shown
 }
 
-// shown 是供顯示的條目，須已確認可以提供給這次對話。
+// withheld 是原始條目不能提供的原因，判定見 StoredEntry.Withheld，其中的識別換成可以顯示的。
+func (s AccessSettings) withheld(e StoredEntry) string {
+	reason := e.Withheld()
+	if rest, ok := strings.CutPrefix(reason, "條目 "+e.ID+" "); ok {
+		return "條目 " + s.id(e.ID) + " " + rest
+	}
+	return reason
+}
+
+// Barred 是不能輸出這筆內容的原因，可以輸出時為空字串。顯示用的條目沿用換掉識別與位置以前的判定。
+func (e StoredEntry) Barred() string {
+	if e.verdict != nil {
+		return *e.verdict
+	}
+	return e.Withheld()
+}
+
+// shown 是供顯示的條目，須已確認可以提供給這次對話。能不能輸出在換掉識別與位置以前判定，由 Barred 取得。
 func (s AccessSettings) shown(e StoredEntry) StoredEntry {
-	e.Path, e.ID, e.Scope = s.known(e.Path), s.id(e.ID), s.tags(e.Scope)
-	return e
+	shown := e
+	if e.verdict == nil {
+		reason := s.withheld(e)
+		shown.verdict = &reason
+	}
+	shown.Path, shown.ID, shown.Scope = s.known(e.Path), s.id(e.ID), s.tags(e.Scope)
+	return shown
 }
 
 // strictSettings 供沒有授權檢查的命令決定能否說出位置。設定無效時當成設有隔離對象，不因此停止。

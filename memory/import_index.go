@@ -248,8 +248,8 @@ func (s *importScan) revise(e Entry, items map[string]importedItem) (next Entry,
 	return next, true
 }
 
-// unreadIndexes 列出 history/ 中有內容不能提供的檔案。只使用讀取的判定：檔案能不能讀取、ParseDocument 的 broken 與起始標記，以及 serve。
-// 不另外計算，否則讀取不提供的內容會沒有任何說明。只有這次對話能讀取的條目才列入。
+// unreadIndexes 列出 history/ 中有內容不能提供的檔案。只使用讀取的判定：檔案能不能讀取、pieces 列舉的每一段，以及 serve。
+// 不另外計算，否則讀取不提供的內容會沒有任何說明。只有這次對話能讀取的內容才列入。
 func (s *importScan) unreadIndexes() (places []string) {
 	files, unreadable, blocked := markdownFiles(s.dataRoot)
 	add := func(name string) {
@@ -268,13 +268,12 @@ func (s *importScan) unreadIndexes() (places []string) {
 			add(f.name)
 			continue
 		}
-		doc := ParseDocument(data)
-		if doc.Broken() || doc.masked() != nil {
-			add(f.name)
-			continue
-		}
-		for _, e := range doc.Entries() {
-			e = judge(f, e)
+		for _, p := range pieces(f, data) {
+			if p.hidden || p.broken != intact {
+				add(f.name)
+				continue
+			}
+			e := p.judged
 			e.Scope = topics.scope(e)
 			if s.access.Check(Read, Resource{Path: filepath.FromSlash(f.name), Scope: e.Scope}) == nil &&
 				serve(e, f.name, s.fits(e.Scope, s.Context), topics, s.access).barred != "" {

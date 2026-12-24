@@ -1150,7 +1150,7 @@ func (s *importScan) related(id, text string, about origin) []StoredEntry {
 // 設有隔離對象時，還須適用這次對話或這一項原本的情境，因為寫錯的範圍可能只是看起來屬於別的對象。
 // 沒有隔離對象時，其他專案的條目照常列出，才不會重複保存。
 func (s *importScan) offered(e StoredEntry, about origin) bool {
-	if s.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) != nil || s.fits(e.Scope, s.Context) == matchHidden {
+	if s.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) != nil || unrecognized(e.Scope) {
 		return false
 	}
 	return !s.access.settings.isolates() || slices.ContainsFunc(append([]Context{s.Context}, about.contexts...), func(c Context) bool {

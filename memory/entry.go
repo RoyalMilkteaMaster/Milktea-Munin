@@ -160,11 +160,12 @@ type Entry struct {
 	twice []string                   // 註解中出現不只一次的欄位，見 parseEntry。任何文字都是合法的欄名，包含空字串
 	raw   string
 
-	past     bool   // 位於歷史目錄，由 judge 判定
-	unclear  string // judge 無法辨識的欄位
-	afterPEM bool   // 代表一個檔案中起始標記之後的內容，只有位置與範圍，見 maskedIn
-	fresh    bool   // 專案識別剛產生的概覽，記憶庫不可能已有另一份，見 guardOverviews
-	shared   string // 有多筆條目使用這個識別時，各筆的位置，由 load 填入
+	past     bool    // 位於歷史目錄，由 judge 判定
+	unclear  string  // judge 無法辨識的欄位
+	afterPEM bool    // 代表一個檔案中起始標記之後的內容，只有位置與範圍，見 maskedIn
+	fresh    bool    // 專案識別剛產生的概覽，記憶庫不可能已有另一份，見 guardOverviews
+	verdict  *string // 顯示用的條目不能輸出的原因，見 AccessSettings.shown。原始條目為 nil
+	shared   string  // 有多筆條目使用這個識別時，各筆的位置，由 load 填入
 }
 
 // Version 回傳讀取當時的版本，之後修改欄位不影響結果。不是由檔案讀出的條目為空字串。

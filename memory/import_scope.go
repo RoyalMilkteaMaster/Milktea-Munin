@@ -83,7 +83,7 @@ func SetChatScope(d ImportDecision) (err error) {
 			}
 		}
 		// 寫錯的範圍看不出原本限制給誰，改寫會讓讀取開始提供這一筆。
-		if w.access.settings.isolates() && (s.fits(e.Scope, s.Context) == matchHidden || slices.ContainsFunc(e.Scope, w.access.settings.names)) {
+		if w.access.settings.isolates() && (unrecognized(e.Scope) || slices.ContainsFunc(e.Scope, w.access.settings.names)) {
 			return &Restricted{"索引的適用範圍無法辨識，不能由這次對話改寫。請使用者開啟 history/ 的檔案修正"}
 		}
 		for _, scope := range [][]string{e.Scope, wanted.Scope} {

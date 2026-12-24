@@ -166,7 +166,9 @@ func (t *indexTopics) title(e Entry, a *Access) string {
 			continue
 		}
 		// 加上主題的標題沒有經過 ParseDocument，因此以相同的規則判斷。須連同先前的主題與正文一起看，各自正常的文字接起來可能是另一個專案的識別。
-		if next := title + mark + item.Topic; !misread(next+"\n"+e.Body, e.Scope) {
+		// 隔離專案的識別已知，因此另以 names 核對：拆開或截短後少了 project: 或橫線時，misread 認不出來。
+		next := title + mark + item.Topic
+		if whole := next + "\n" + e.Body; !misread(whole, e.Scope) && !a.settings.names(next) && (!a.settings.names(whole) || a.settings.names(e.Body)) {
 			title, mark = next, "、"
 		}
 	}

@@ -48,7 +48,11 @@ type Found struct {
 	Entry
 	Path    string // 相對於記憶庫，以 / 分隔
 	Excerpt bool   // Body 只是節錄，不可直接存回
-	place   string // 顯示的位置，見 AccessSettings.known
+
+	// 輸出一律用這三個欄位，Entry 與 Path 保留原文供判定，見 serve。
+	id    string   // 見 AccessSettings.id，不能列出時為空字串
+	scope []string // 見 AccessSettings.tags
+	place string   // 見 AccessSettings.known
 
 	barred  string // 整筆不能提供的原因，見 serve
 	topic   string // 有效條目的主題，供 preferLocal 配對
@@ -166,13 +170,12 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 			unreadable = append(unreadable, name)
 			continue
 		}
-		sections := ParseDocument(data).sections
 		place, marked := placeOf(file), "" // marked 指出標記所在的條目
 		faults := map[string]*faultCount{}
-		for _, section := range sections {
+		for _, section := range pieces(file, data) {
 			if section.hidden { // 沒有種類與等級可以判斷，因此視為可能是必讀的紅燈。不論後面有什麼，每個檔案只列一次
 				fits := matchNo
-				for _, e := range maskedOwners(file, section) {
+				for _, e := range maskedOwners(file, section.section) {
 					if access.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: e.Scope}) == nil {
 						fits = max(fits, match(ownerScope(e.Scope), q.Context, nil))
 					}
@@ -190,9 +193,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				continue
 			}
 			masked := hasPEM(section.raw) // 由標記之後的那一項一起說明
-			e := Entry{raw: section.raw, Status: place.Status, Level: place.Level, Scope: place.Scope}
-			switch {
-			case section.broken != intact:
+			if section.broken != intact {
 				// 條目的範圍可知時不說出位置，但另一個註解可能屬於這個專案，因此仍列為缺口。
 				if at, ok := access.tell(name, section.ownScope(file), q.Domains); !masked && (ok || section.scope != nil) {
 					if faults[at] == nil {
@@ -204,20 +205,8 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 					}
 				}
 				continue
-			case section.entry != nil:
-				e = *section.entry
-			default:
-				depth := 0
-				depth, e.Title, e.Body = handwritten(section.raw)
-				// 只有檔案標題時沒有內容，但整個教訓檔只有一行標題時，標題就是教訓。
-				if e.Body == "" && (e.Title == "" || depth == 1 && (place.Kind != "lesson" || len(sections) > 1)) {
-					continue
-				}
 			}
-			own := judgeAt(file, e) // 缺口由各個名稱自己說明，不重複
-			if e = own; section.entry != nil {
-				e = judge(file, *section.entry)
-			}
+			e, own := section.judged, section.own
 			e.Scope = topics.scope(e) // 判定之後才加上這台電腦已知的限制，只會更嚴
 			if access.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: e.Scope}) != nil {
 				continue
@@ -234,11 +223,11 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 			}
 			// 以上只判定原始條目，這裡決定最終的形式。之後的比對、缺口與輸出只使用 f。
 			f := serve(e, name, fits, topics, access)
-			f.local, f.stale, f.place = file.local(), place.deep(), access.settings.known(name)
+			f.local, f.stale = file.local(), place.deep()
 			switch {
 			case masked:
-				if f.ID != "" && (!f.deep() || q.Deep) {
-					marked = "標記在條目 " + f.ID + " 內，"
+				if f.id != "" && (!f.deep() || q.Deep) {
+					marked = "標記在條目 " + f.id + " 內，"
 				}
 			case own.unclear == unclearStatus:
 				problem(access.settings.place(name), strings.TrimSuffix("條目的狀態無法辨識，未當成有效內容："+f.label(access), "："))
@@ -348,18 +337,17 @@ func (n faultCount) String() string {
 // serve 決定一筆已授權、範圍相符的條目在這次對話中最終的形式：可以提供的完整條目，或不提供與固定的原因。
 // 原始條目與換上標題後的完整條目都須通過憑證檢查，憑證可能由兩個欄位合起來才成立。
 // 不提供時只留下可以列出的識別，以及決定優先順序與版本所需的欄位，因此之後無法比對或輸出其他文字。
+// 判定只看原文，顯示用的識別、範圍與位置另存在 f，不改寫原文：先換掉識別再判定時，識別中的憑證會查不到。
 func serve(e Entry, name string, fits int, topics *indexTopics, access *Access) Found {
-	topic := ""
+	f := Found{Entry: e, Path: name, fits: fits}
 	if e.ID != "" && !e.deep() {
-		topic = StoredEntry{e, name}.topic()
+		f.topic = StoredEntry{e, name}.topic()
 	}
-	e.ID, e.Scope = access.settings.id(e.ID), access.settings.tags(e.Scope) // 之後的訊息與輸出都由這裡取得
-	f := Found{Entry: e, Path: name, fits: fits, topic: topic}
 	if fits == matchHidden {
 		f.barred = "因專案或適用範圍無法辨識而未提供"
-	} else if f.barred = (StoredEntry{e, name}).Withheld(); f.barred == "" && isImportedIndex(e) {
+	} else if f.barred = access.settings.withheld(StoredEntry{e, name}); f.barred == "" && isImportedIndex(e) {
 		if f.Title = topics.title(e, access); f.Title != e.Title {
-			f.barred = StoredEntry{f.Entry, name}.Withheld()
+			f.barred = access.settings.withheld(StoredEntry{f.Entry, name})
 		}
 	}
 	if f.barred != "" {
@@ -368,6 +356,7 @@ func serve(e Entry, name string, fits int, topics *indexTopics, access *Access) 
 			f.ID = ""
 		}
 	}
+	f.id, f.scope, f.place = access.settings.id(f.ID), access.settings.tags(e.Scope), access.settings.known(name)
 	return f
 }
 
@@ -387,8 +376,8 @@ func (r *ReadResult) addSecretGaps(secrets []Found, stage ReadStage) {
 			group = append(group, f)
 			if v := f.ID + f.Version(); !slices.Contains(versions, v) { // 同一筆可能由多個名稱讀到
 				versions = append(versions, v)
-				if f.ID != "" {
-					ids = append(ids, f.ID)
+				if f.id != "" {
+					ids = append(ids, f.id)
 				}
 			}
 			if name := safeName(f.place); !slices.Contains(files, name) {
@@ -613,8 +602,20 @@ const (
 	matchYes
 )
 
+// unrecognized 表示範圍含無法辨識的種類，可能是寫錯的專案限制。只看寫法，不受其他範圍適不適用影響。
+// 讀取、相關候選、調整範圍與匯入列出的缺口都以此為準。
+func unrecognized(scope []string) bool {
+	return slices.ContainsFunc(scope, func(tag string) bool {
+		kind, _ := splitTag(tag)
+		return kind != "global" && kind != "domain" && !slices.Contains(limitKinds, kind)
+	})
+}
+
 // match 判斷 scope 是否適用，須全部符合。
 func match(scope []string, c Context, domains []string) int {
+	if unrecognized(scope) {
+		return matchHidden
+	}
 	result := matchYes
 	for _, tag := range scope {
 		kind, id := splitTag(tag)
@@ -650,7 +651,10 @@ func match(scope []string, c Context, domains []string) int {
 
 // ownerScope 只留下專案與無法辨識的範圍，用來核對能否告知檔案位置。其他範圍不構成授權，計入時會透露標記之後的內容。
 func ownerScope(scope []string) []string {
-	return slices.DeleteFunc(slices.Clone(scope), func(tag string) bool { return match([]string{tag}, Context{}, nil) != matchHidden })
+	return slices.DeleteFunc(slices.Clone(scope), func(tag string) bool {
+		kind, _ := splitTag(tag)
+		return kind != "project" && !unrecognized([]string{tag})
+	})
 }
 
 // name 是列出這筆時使用的文字。
@@ -718,12 +722,12 @@ func handwritten(raw string) (depth int, title, body string) {
 // 設有隔離對象時標題與識別都可能含有它，因此只列 Munin 產生的識別，與 AccessSettings.place 相同。
 func (f Found) label(a *Access) string {
 	if a.settings.isolates() {
-		return formalID.FindString(f.ID)
+		return formalID.FindString(f.id)
 	}
 	if f.Kind == "history" || f.past {
-		return f.ID
+		return f.id
 	}
-	return cmp.Or(f.Title, f.ID)
+	return cmp.Or(f.Title, f.id)
 }
 
 // wanted 判斷內容是否屬於這次讀取時機。

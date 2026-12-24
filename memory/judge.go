@@ -77,6 +77,39 @@ func placeOf(file markdown) Entry {
 	return place
 }
 
+// piece 是讀取列舉的一段內容。hidden 或 broken 時沒有判定結果。
+type piece struct {
+	section
+	judged Entry // 判定後的內容，見 judge
+	own    Entry // 只依這個名稱判定，供說明缺口
+}
+
+// pieces 列出檔案中讀取會提供或列為缺口的每一段，包含沒有條目註解的手寫內容，略過沒有內容的段落。
+// 讀取與匯入判斷「有沒有缺口」時都用它，只看 Document.Entries 會漏掉手寫內容。
+func pieces(file markdown, data []byte) (list []piece) {
+	sections, place := ParseDocument(data).sections, placeOf(file)
+	for _, s := range sections {
+		p := piece{section: s}
+		switch {
+		case s.hidden || s.broken != intact:
+		case s.entry != nil:
+			p.judged, p.own = judge(file, *s.entry), judgeAt(file, *s.entry)
+		default:
+			e := Entry{raw: s.raw, Status: place.Status, Level: place.Level, Scope: place.Scope}
+			depth := 0
+			depth, e.Title, e.Body = handwritten(s.raw)
+			// 只有檔案標題時沒有內容，但整個教訓檔只有一行標題時，標題就是教訓。
+			if e.Body == "" && (e.Title == "" || depth == 1 && (place.Kind != "lesson" || len(sections) > 1)) {
+				continue
+			}
+			p.own = judgeAt(file, e) // 由呼叫端對每個名稱各列舉一次
+			p.judged = p.own
+		}
+		list = append(list, p)
+	}
+	return list
+}
+
 // maskedOwners 是標記所在與之後各筆的範圍，以及由位置決定的種類與狀態。內容沒有讀取，只供核對授權。
 func maskedOwners(file markdown, hidden section) []Entry {
 	var owners []Entry
