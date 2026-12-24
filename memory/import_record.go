@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -39,8 +40,25 @@ type importedItem struct {
 	Lifted []string `json:"lifted,omitempty"` // 使用者在這台電腦確認移除的限制，其他設備加回時不再採用
 	Notice bool     `json:"notice,omitempty"` // 既有索引加上了限制，尚未告知使用者
 
-	Generic string `json:"generic,omitempty"` // 這台電腦最後一次寫入索引的固定標題，只含來源與日期。目前的標題不同時就是使用者的
-	Title   string `json:"title,omitempty"`   // 舊版紀錄的索引標題的雜湊，只用來處理舊版的索引
+	Titles map[string]string `json:"titles,omitempty"` // 各筆索引由這台電腦最後寫入的固定標題，只含來源與日期。看到其他標題後就移除
+	Title  string            `json:"title,omitempty"`  // 舊版紀錄的索引標題的雜湊，只用來處理舊版的索引
+}
+
+// titled 記下這筆索引的標題由這台電腦寫入，空字串表示不再屬於它。
+func (i importedItem) titled(entry, title string) importedItem {
+	if i.Titles[entry] == title {
+		return i
+	}
+	if i.Titles = maps.Clone(i.Titles); i.Titles == nil {
+		i.Titles = map[string]string{}
+	}
+	if i.Titles[entry] = title; title == "" {
+		delete(i.Titles, entry)
+	}
+	if len(i.Titles) == 0 {
+		i.Titles = nil
+	}
+	return i
 }
 
 func (i importedItem) same(other importedItem) bool { return reflect.DeepEqual(i, other) }

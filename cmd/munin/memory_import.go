@@ -152,6 +152,10 @@ func printHiddenFile(r memory.ImportRequest, code string, stdout, stderr io.Writ
 	if strings.ContainsFunc(path, func(c rune) bool { return !unicode.IsPrint(c) }) {
 		path = strconv.Quote(path) // 換行等字元會讓路徑看起來像另一個檔案
 	}
+	if memory.MaskSecrets(path) != path {
+		fmt.Fprintln(stderr, "無法顯示：路徑本身符合明確憑證的格式。請依 munin memory-import --hidden 列出的「依名稱排序第 N 個」，在來源的資料夾中找到檔案")
+		return exitFailed
+	}
 	fmt.Fprintln(stdout, path)
 	return exitOK
 }
@@ -317,11 +321,19 @@ func printIndexNotes(w io.Writer, r *memory.ImportReport) {
 	if len(r.Unshown) > 0 {
 		fmt.Fprintf(w, "%d 筆索引有你修改的標題，因對話有未提供的內容，搜尋時暫不顯示：%s\n", len(r.Unshown), shortList(r.Unshown))
 	}
+	if len(r.Retitled) > 0 {
+		fmt.Fprintf(w, "%d 筆索引先前的標題因對話有未提供的內容而移除，改為來源與日期：%s\n", len(r.Retitled), shortList(r.Retitled))
+	}
+	if len(r.Unread) > 0 {
+		fmt.Fprintf(w, "有條目的註解無法解析，或標題前的「## 」已刪除，修正以前查不到也不更新：%s\n", shortList(r.Unread))
+	}
 	if len(r.Unsure) > 0 {
 		fmt.Fprintf(w, "舊版索引 %d 筆無法確認標題取自對話還是由你修改。確認以前不改寫標題，檔案照常同步，各設備搜尋時都不顯示這個標題：%s\n", len(r.Unsure), shortList(r.Unsure))
 		fmt.Fprintln(w, `  請開啟 history/ 的檔案，找出註解中沒有 "index":2 的條目逐筆決定。結果隨檔案同步，只需在一台設備處理：`)
 		fmt.Fprintln(w, `    保留為自己的標題：在註解加上 "index":2，已有 index 時將值改為 2。標題會同步到其他設備`)
-		fmt.Fprintln(w, `    換成來源與日期：清空標題，保留「## 」，下次匯入時改寫`)
+		fmt.Fprintln(w, `      修改前：<!-- munin {…,"status":"active"} -->`)
+		fmt.Fprintln(w, `      修改後：<!-- munin {…,"status":"active","index":2} -->，逗號不能省略`)
+		fmt.Fprintln(w, `    換成來源與日期：清空標題，保留「## 」，下次匯入時改寫。例如「## 原本的標題」改為「## 」`)
 	}
 }
 

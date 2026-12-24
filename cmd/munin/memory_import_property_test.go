@@ -1,7 +1,10 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"math/rand/v2"
@@ -20,7 +23,7 @@ import (
 // 匯入來源任意改變之後都要成立的性質，以固定的 seed 產生，失敗時輸出 seed、來源格式與操作序列：
 //
 //	P1 目前判定遮蔽的內容，不出現在任何輸出、記憶庫與增量紀錄的主題。記憶庫從不包含取自對話的文字。
-//	P2 逐次更新的結果，與全新的記憶庫一次讀取目前來源相同，不受歷程與來源順序影響。
+//	P2 逐次更新的結果，與全新的記憶庫一次讀取目前來源相同，不受歷程與來源順序影響。每一種來源只有一種正確的結果。
 //	P3 Keeper 的預檢不寫入任何檔案，而且只在實際執行會寫入或有待分類內容時回報有變動。
 //	P4 檔案大小、修改時間、訊息數與最後訊息的位置都相同時，內容的改變仍會被發現。
 //	P5 來源沒有完整讀取時不提供內容，並列為未完成。恢復後重新處理。
@@ -802,20 +805,39 @@ func (c talk) whole(f chatFormat) bool {
 	})
 }
 
-// model 依文件的規則推算結果，採用內容最多的一份。兩份一樣多時，採用哪一份只須與順序無關，因此回傳兩種完整的結果，
-// 實際的結果須與其中一種完全相同。兩種都不含另一份遮蔽的內容。
-func model(f chatFormat, copies ...talk) (list []expected) {
-	longest, masked := 0, false
-	for _, c := range copies {
-		_, state := c.hides(f)
-		longest, masked = max(longest, len(c.messages)), masked || state != 'U'
-	}
-	for _, c := range copies {
-		if len(c.messages) == longest {
-			list = append(list, c.expect(f, masked, copies))
+// model 依文件的規則推算結果。採用則數最多的一份，則數相同時依序採用有私鑰標記的、遮蔽的行最多的、最後一則位置較後的，
+// 以及內容的摘要較大的一份。這些條件都與檔名、路徑、列舉的順序無關，因此只有一種結果。
+func model(f chatFormat, copies ...talk) expected {
+	masked := slices.ContainsFunc(copies, func(c talk) bool { _, state := c.hides(f); return state != 'U' })
+	latest := slices.MaxFunc(copies, func(a, b talk) int {
+		return slices.Compare(a.rank(f), b.rank(f))
+	})
+	return latest.expect(f, masked, copies)
+}
+
+// rank 是決定採用哪一份副本的各項條件，依序比較，都以較大的為準。
+func (c talk) rank(f chatFormat) []string {
+	number := func(n int) string { return fmt.Sprintf("%020d", n) }
+	masked, _ := c.hides(f)
+	hidden := 0
+	for i, m := range c.messages {
+		if masked[i] {
+			hidden += 1 + strings.Count(m.text, "\n")
+		} else if m.mark {
+			hidden++
 		}
 	}
-	return list
+	text, last := f.render(c, c.times()), c.times()[len(c.messages)-1]
+	sum := sha256.Sum256([]byte(text))
+	stamp := hex.EncodeToString(sum[:])
+	end := last // 匯出檔的位置是時間
+	if strings.HasSuffix(f.name, "-export") {
+		sum = sha256.Sum256([]byte(strings.TrimSuffix(strings.TrimPrefix(text, "["), "]\n")))
+		stamp = hex.EncodeToString(sum[:8])
+	} else {
+		end = number(strings.LastIndex(text, last) + strings.Index(text[strings.LastIndex(text, last):], "\n"))
+	}
+	return []string{number(len(c.messages)), strconv.FormatBool(c.sealed()), number(hidden), end, stamp}
 }
 
 // expect 是採用 c 時的結果。任何一份整體遮蔽，或有遮蔽而另一份不是它的前段、遮蔽了它提供的內容時，全部不提供。
@@ -896,8 +918,7 @@ var failures = map[string]func(s *scene) []talk{
 // verify 處理一次目前的來源並檢查所有性質。readable 是無法完整讀取時仍讀得到的副本。
 func (s *scene) verify(update string, readable []talk) {
 	s.Helper()
-	choices := model(s.format, s.copies()...)
-	want := choices[0]
+	want := model(s.format, s.copies()...)
 	var fresh result
 	if s.failure == "" {
 		fresh = s.newly()
@@ -946,13 +967,8 @@ func (s *scene) verify(update string, readable []talk) {
 	texts["紀錄的主題"] = record[s.itemID()].Topic
 	if s.failure == "" {
 		got := s.result(filepath.Join(s.home, "agents-memory"), out)
-		// 兩種結果都可以接受時，須與其中一種完全相同，不能各取一部分。
-		if i := slices.IndexFunc(choices, func(x expected) bool {
-			return x.topic == token.FindString(record[s.itemID()].Topic) && strings.Contains(e.Body, x.period) && slices.Equal(x.shown, token.FindAllString(got.history, -1))
-		}); i >= 0 {
-			want = choices[i]
-		} else {
-			s.broken("P2", "主題 %q、索引與原文須與下列其中一種相同：%+v\n%s\n%s", texts["紀錄的主題"], choices, e.Body, got.history)
+		if want.topic != token.FindString(record[s.itemID()].Topic) || !strings.Contains(e.Body, want.period) || !slices.Equal(want.shown, token.FindAllString(got.history, -1)) {
+			s.broken("P2", "主題 %q、索引與原文須與這個結果相同：%+v\n%s\n%s", texts["紀錄的主題"], want, e.Body, got.history)
 		}
 		if s.human == "" && !strings.HasSuffix(e.Title, " "+want.day) {
 			s.broken("P2", "索引的標題應是 %s：%q", want.day, e.Title)
@@ -1033,8 +1049,7 @@ func (s *scene) verify(update string, readable []talk) {
 			s.skipped = true
 		}
 	}
-	// 兩種結果的狀態不同時，採用哪一種取決於來源的位置，不能用來決定下一步。
-	if s.states += string(want.state); s.failure != "" || slices.ContainsFunc(choices, func(x expected) bool { return x.state != choices[0].state }) {
+	if s.states += string(want.state); s.failure != "" {
 		s.states = ""
 	}
 	if n := len(s.states); n >= 3 {
@@ -1112,7 +1127,7 @@ func (s *scene) run(updates []string) {
 			s.Fatalf("產生的狀態是 %c，應為 %c：%+v", got, state, s.now)
 		}
 		// 另一份副本使整個對話改變狀態時，大多移除它，才能涵蓋所有組合。
-		if s.copied != nil && model(s.format, s.copies()...)[0].state != state && s.IntN(3) > 0 {
+		if s.copied != nil && model(s.format, s.copies()...).state != state && s.IntN(3) > 0 {
 			s.copied = nil
 		}
 		if s.now.still = s.IntN(4) > 0; s.now.still && i > 0 && s.earlier != nil && s.earlier[len(s.earlier)-1].still {
@@ -1155,7 +1170,7 @@ func (s *scene) run(updates []string) {
 		_, changed := s.check(updates[0])
 		after := snapshot(s.T, s.home)
 		if i == 0 && s.skipped { // 剛處理完最後一項時，補記一次已全部處理，其他內容都不變
-			before, after = s.withoutDone(before), s.withoutDone(after)
+			before = s.nowDone(before, after)
 		} else if changed && !s.full {
 			s.broken("P3", "沒有變動，預檢卻回報有變動")
 		}
@@ -1165,16 +1180,18 @@ func (s *scene) run(updates []string) {
 	}
 }
 
-// withoutDone 去除紀錄中這個對話是否已全部處理的欄位。
-func (s *scene) withoutDone(files map[string]string) map[string]string {
+// nowDone 是只把這個對話由未完成改為完成的內容。原本就已完成，或改為未完成時不改變。
+func (s *scene) nowDone(before, after map[string]string) map[string]string {
 	const name = ".munin/import-record.json"
-	var record map[string]map[string]any
-	if err := json.Unmarshal([]byte(files[name]), &record); err != nil {
+	var old, now map[string]map[string]any
+	if err := errors.Join(json.Unmarshal([]byte(before[name]), &old), json.Unmarshal([]byte(after[name]), &now)); err != nil {
 		s.Fatal(err)
 	}
-	delete(record[s.itemID()], "done")
-	files[name] = jsonLine(record)
-	return files
+	if old[s.itemID()]["done"] == nil && now[s.itemID()]["done"] == true {
+		old[s.itemID()]["done"] = true
+	}
+	before[name], after[name] = jsonLine(old), jsonLine(now)
+	return before
 }
 
 const unchangedMeta = "大小、時間、則數與最後位置都與前一次相同"
@@ -1187,25 +1204,7 @@ func TestImportedHistoryDependsOnlyOnTheCurrentSources(t *testing.T) {
 			path := strings.Join(updates, "與")
 			t.Run(f.name+"/"+path, func(t *testing.T) {
 				rng := rand.New(rand.NewPCG(seed, uint64(n)))
-				s := &scene{T: t, world: &world{Rand: rng}, format: f, seed: seed, path: path, seen: map[string]int{}, applied: map[string]int{}, triples: map[string]bool{}}
-				sources := t.TempDir()
-				s.roots = [2]string{filepath.Join(sources, "one"), filepath.Join(sources, "two")}
-				for _, root := range s.roots {
-					f.put(t, root, nil)
-				}
-				s.full = len(updates) > 1 // 交替執行時使用完整分析
-				prepare := func() string {
-					home := filepath.Dir(newMemory(t))
-					if s.full {
-						prefer(t, "history_import=full")
-					}
-					return home
-				}
-				s.fresh = prepare()
-				s.pristine = snapshot(t, s.fresh)
-				s.home = prepare()
-				t.Chdir(s.home)
-				s.allow(false)
+				s := newScene(t, f, rng, seed, path, len(updates) > 1) // 交替執行時使用完整分析
 				s.run(updates)
 				ran++
 				var steps []string

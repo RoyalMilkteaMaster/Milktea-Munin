@@ -79,6 +79,20 @@ func TestWhereFindsOnlyWhatIsStillListed(t *testing.T) {
 			t.Errorf("不可列印的字元應跳脫 %q：%q", want[1], got)
 		}
 	})
+	t.Run("名稱含有明確的憑證", func(t *testing.T) {
+		f, path, _ := setup(t)
+		name := "ghp_" + strings.Repeat("x", 20) + ".md"
+		if err := os.Rename(path, filepath.Join(filepath.Dir(path), name)); err != nil {
+			t.Fatal(err)
+		}
+		var out, problems strings.Builder
+		if got := run([]string{"memory-import", "--where", codes(t)[0]}, &out, &problems); got != exitFailed || out.Len() > 0 {
+			t.Errorf("結束碼 %d：%s", got, out.String())
+		}
+		wantContains(t, problems.String(), "無法顯示", "依名稱排序第 N 個")
+		wantLacks(t, problems.String(), "ghp_", f.path())
+		wantContains(t, munin(t, exitOK, "memory-import", "--hidden"), "依名稱排序第 1 個")
+	})
 	t.Run("不是終端機", func(t *testing.T) {
 		_, path, code := setup(t)
 		useTerminal(t, false)

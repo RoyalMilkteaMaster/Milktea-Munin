@@ -2,7 +2,6 @@ package memory
 
 import (
 	"cmp"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -121,7 +120,9 @@ type ImportReport struct {
 	Unfinished []Unfinished  // 沒有完成的安全核對
 	Notices    []ScopeNotice // 加上範圍限制的既有索引，告知後以 ClearScopeNotices 清除
 	Unsure     []string      // 無法確認標題來源的舊版索引
+	Retitled   []string      // 舊版標題因對話有未提供的內容而移除的索引
 	Unshown    []string      // 使用者的標題因對話有未提供的內容，暫不由搜尋顯示的索引
+	Unread     []string      // history/ 中有條目讀不出來的檔案，由使用者修正
 	NoKey      bool          // 還沒有匯入過，不能產生找到檔案的命令
 
 	HiddenParts []HiddenPart // 這次讀取的部分。沒有改變而不重讀的對話只計入 Hidden
@@ -369,7 +370,8 @@ func Import(r ImportRequest) (*ImportReport, error) {
 		err = s.commit()
 	}
 	found.Indexed, found.Restricted = len(s.planned.indexed), found.Restricted+len(s.planned.barred)
-	found.Notices, found.Unsure, found.Unshown = s.planned.notices, s.planned.unsure, s.planned.withheld
+	found.Notices, found.Unsure, found.Retitled, found.Unshown = s.planned.notices, s.planned.unsure, s.planned.retitled, s.planned.withheld
+	found.Unread = unreadIndexes(s.dataRoot)
 	return s.report, err
 }
 
@@ -470,7 +472,7 @@ func (s *importScan) survey() (gaps map[string]*surveyed, err error) {
 			}
 			content := ""
 			if known.Done && known.Source != "" && !s.Locate {
-				content = s.copyStamp(src, item.conversation, stamp())
+				content = s.copyStamp(src, item, stamp())
 			}
 			if here[item.id] == nil {
 				here[item.id] = map[string]bool{}
@@ -493,9 +495,15 @@ func (s *importScan) survey() (gaps map[string]*surveyed, err error) {
 		}
 		asked[f.item.id] = asked[f.item.id] || f.asked
 	}
+	waiting := map[string]bool{} // 舊版索引的標題須在這次完整讀取後才能決定
+	for _, e := range s.entries {
+		for _, id := range chatsOf(e.Entry) {
+			waiting[id] = waiting[id] || s.retitles(id, e.Entry) && !s.record[id].Open
+		}
+	}
 	for _, id := range s.order {
 		known := s.record[id]
-		s.due[id] = asked[id] && (!known.Done || known.Source == "" || known.Source != s.version(stamps[id], known.dirs(), nil) || len(s.affecting(id, here[id], false)) > 0 ||
+		s.due[id] = asked[id] && (!known.Done || waiting[id] || known.Source == "" || known.Source != s.version(stamps[id], known.dirs(), nil) || len(s.affecting(id, here[id], false)) > 0 ||
 			s.Locate || s.filtered() && known.Hidden > 0)
 		if s.due[id] {
 			for at := range here[id] {
@@ -529,15 +537,20 @@ func (s *importScan) current(conversation string) bool {
 	return slices.ContainsFunc(s.Context.chain(), func(c Context) bool { return c.Conversation != "" && c.Conversation == conversation })
 }
 
-func (s *importScan) copyStamp(src ImportSource, conversation, content string) string {
-	return shortHash(content, src.ID(), s.account(src), src.ImportRange.String(), s.ephemeral[chatHash(conversation)])
+// copyStamp 含檔案的位置，因此互換兩份副本的內容時也會重新核對。
+func (s *importScan) copyStamp(src ImportSource, item *sourceItem, content string) string {
+	return shortHash(content, item.path, src.ID(), s.account(src), src.ImportRange.String(), s.ephemeral[chatHash(item.conversation)])
 }
 
-// version 是來源的內容與所有判斷依據的摘要，與副本的順序無關。遮蔽或解析的規則改變時須更新開頭的數字。
+// ruleVersion 是解析、去敏、主題與選擇副本的規則版本。改動其中任何一項的結果時必須同時更新，
+// 否則依舊規則處理過的對話不會重新核對，先前提供的內容會留下。TestRuleVersionMatchesTheRules 會檢查。
+const ruleVersion = "2"
+
+// version 是來源的內容、規則與所有判斷依據的摘要，與副本的順序無關。
 // 內容可能含有容易猜中的值，因此以金鑰計算。
 // survey 的 copies 含不在授權範圍內的副本，也不知道 dates，有任何一項時摘要一定不同，因此每次都重新讀取。
 func (s *importScan) version(copies, dirs, dates []string) string {
-	parts := slices.Concat([]string{"1", s.settings, s.zone}, slices.Sorted(slices.Values(copies)), slices.Sorted(slices.Values(dates)))
+	parts := slices.Concat([]string{ruleVersion, s.settings, s.zone}, slices.Sorted(slices.Values(copies)), slices.Sorted(slices.Values(dates)))
 	for _, dir := range slices.Compact(slices.Sorted(slices.Values(dirs))) {
 		if dir != "" {
 			parts = append(parts, dir, s.projectAt(dir))
@@ -829,39 +842,30 @@ func (s *importScan) considerNote(src ImportSource, item sourceItem, o origin) e
 	return nil
 }
 
-// newest 是內容最多的一份的位置，與來源的順序無關。內容一樣多時以有遮蔽的為準，其他情況以可提供的內容與來源識別決定。
-func newest(copies []chatCopy) int {
-	best := 0
-	content := func(c *chatCopy) string {
-		sum := sha256.New()
-		fmt.Fprintln(sum, c.item.title)
-		for _, m := range c.item.messages {
-			fmt.Fprintln(sum, m.user, m.own, m.time.UnixNano(), m.pos, len(m.text), m.text)
+// rank 將要採用的一份排在最前面。則數相同時以私鑰標記與遮蔽較多的優先，否則另一份多出的遮蔽會使整個對話都不提供。
+// 其他條件只須固定。都由內容、來源與對話識別決定，不看檔名、路徑與列舉的次序，因此次序改變或互換內容後結果相同。
+func rank(copies []chatCopy) {
+	sealed := func(i *sourceItem) int {
+		if i.redact.sealed {
+			return 1
 		}
-		return string(sum.Sum(nil))
+		return 0
 	}
-	for i := range copies {
-		a, b := &copies[i], &copies[best]
-		order := cmp.Or(cmp.Compare(len(a.item.said), len(b.item.said)), cmp.Compare(a.item.end(), b.item.end()), cmp.Compare(len(a.item.messages), len(b.item.messages)))
-		if order == 0 && a.item.masked != b.item.masked {
-			order = map[bool]int{true: 1, false: -1}[a.item.masked]
-		}
-		if order == 0 && i != best {
-			order = cmp.Or(strings.Compare(content(a), content(b)), strings.Compare(a.source.ID(), b.source.ID()))
-		}
-		if order > 0 {
-			best = i
-		}
-	}
-	return best
+	slices.SortStableFunc(copies, func(b, a chatCopy) int { // 較大的在前
+		x, y := &a.item, &b.item
+		return cmp.Or(cmp.Compare(len(x.said), len(y.said)), cmp.Compare(sealed(x), sealed(y)), cmp.Compare(x.withheld(), y.withheld()),
+			cmp.Compare(x.end(), y.end()), cmp.Compare(len(x.messages), len(y.messages)), strings.Compare(x.stamp, y.stamp),
+			strings.Compare(b.source.Format, a.source.Format), strings.Compare(a.source.ID(), b.source.ID()), strings.Compare(x.conversation, y.conversation))
+	})
 }
 
 // settle 核對同一個對話的各份副本，回傳最新的一份。其他副本都是它的前段，遮蔽的每一行它也都遮蔽時，才確定它較新。
 // 否則只要其中一份有遮蔽，就整個對話都不提供，不能因為選了另一份而顯示被遮蔽的內容。較舊的一份顯示了最新一份遮蔽的內容時，
 // 那一份也不提供。任何一份的遮蔽及於整個對話時，不一定有訊息可以比較，因此不看其他條件，全部都不提供。
-// 標題沒有經過去敏，有任何遮蔽時就不使用。之後不論選用哪一份，都不會顯示被遮蔽的內容。
+// 標題沒有經過去敏，有任何遮蔽時就不使用。之後不論選用哪一份，都不會顯示被遮蔽的內容。copies 依採用的次序排列。
 func settle(copies []chatCopy) (latest *chatCopy, masked bool) {
-	latest = &copies[newest(copies)]
+	rank(copies)
+	latest = &copies[0]
 	masked = slices.ContainsFunc(copies, func(c chatCopy) bool { return c.item.masked })
 	hidden := slices.ContainsFunc(copies, func(c chatCopy) bool { return c.item.whole || masked && !c.item.startOf(&latest.item) })
 	for i := range copies {
@@ -975,11 +979,7 @@ func (s *importScan) considerChat(id string) error {
 		return nil
 	}
 	whole, masked := settle(copies) // 索引描述最新的一份，列出的內容只取自符合條件的來源
-	c := whole
-	if !c.asked {
-		asked := slices.DeleteFunc(slices.Clone(copies), func(c chatCopy) bool { return !c.asked })
-		c = &asked[newest(asked)]
-	}
+	c := &copies[slices.IndexFunc(copies, func(c chatCopy) bool { return c.asked })]
 	src, item, o := c.source, c.item, c.origin
 	known, recorded := s.record[id]
 	if !recorded {
@@ -990,7 +990,7 @@ func (s *importScan) considerChat(id string) error {
 	for _, c := range copies {
 		v.tags = append(v.tags, c.origin.tags()...)
 		from, dates = append(from, c.source.ID()), append(dates, c.item.dates...)
-		stamps = append(stamps, s.copyStamp(c.source, c.item.conversation, c.item.stamp))
+		stamps = append(stamps, s.copyStamp(c.source, &c.item, c.item.stamp))
 	}
 	known.Open, known.From = !masked, slices.Compact(slices.Sorted(slices.Values(from)))
 	known.Topic, known.Basis, known.Chat = "", basisOf(copies), chatHash(item.conversation)

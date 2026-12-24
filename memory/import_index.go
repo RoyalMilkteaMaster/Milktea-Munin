@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -38,6 +39,7 @@ type indexPlan struct {
 
 	notices  []ScopeNotice
 	unsure   []string
+	retitled []string
 	withheld []string
 }
 
@@ -104,12 +106,13 @@ func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
 					p.edits[e.Path] = map[string][]string{}
 				}
 				p.edits[e.Path][e.ID] = chats
+				if next.Title != e.Title && strings.TrimSpace(e.Title) != "" && !isCurrentIndex(e.Entry) && readable {
+					p.retitled = append(p.retitled, e.ID)
+				}
 				for _, id := range chats {
 					if item, ok := p.items[id]; ok {
 						p.indexed[id] = true
-						if item.Notice = item.Notice || !narrower(e.Scope, next.Scope); next.Title != e.Title {
-							item.Generic = next.Title
-						}
+						item.Notice = item.Notice || !narrower(e.Scope, next.Scope)
 						p.items[id] = item
 					}
 				}
@@ -125,6 +128,13 @@ func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
 			p.withheld = append(p.withheld, e.ID)
 		}
 		for _, id := range chats {
+			if item, ok := p.items[id]; ok {
+				title := next.Title
+				if title == e.Title && title != item.Titles[e.ID] {
+					title = "" // 已由使用者或其他設備改寫
+				}
+				p.items[id] = item.titled(e.ID, title)
+			}
 			if p.items[id].Notice && readable {
 				p.notices = append(p.notices, ScopeNotice{Entry: e.ID, Item: id, Scope: next.Scope})
 			}
@@ -152,7 +162,8 @@ func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
 				if a.Check(Write, Resource{Path: path, Scope: e.Scope}) == nil {
 					p.created[path] = append(p.created[path], e)
 					p.indexed[id] = true
-					item.Indexed, item.Title, item.Generic = withIndexed(item.Indexed, end), "", e.Title
+					item.Indexed, item.Title = withIndexed(item.Indexed, end), ""
+					item = item.titled(e.ID, e.Title)
 				} else {
 					p.bar([]string{id})
 				}
@@ -178,7 +189,7 @@ func (p *indexPlan) bar(chats []string) {
 
 // incomplete 是索引寫入以前的紀錄：保護與範圍已是最後的內容，其他仍保留先前的狀態，中斷後會重新核對。
 func incomplete(before, item importedItem) importedItem {
-	item.Source, item.Done, item.Indexed, item.Title, item.Generic = "", false, before.Indexed, before.Title, before.Generic
+	item.Source, item.Done, item.Indexed, item.Title, item.Titles = "", false, before.Indexed, before.Title, before.Titles
 	item.From = slices.Compact(slices.Sorted(slices.Values(slices.Concat(before.From, item.From))))
 	if len(item.From) == 0 {
 		item.From = nil
@@ -187,7 +198,7 @@ func incomplete(before, item importedItem) importedItem {
 }
 
 // revise 是一筆索引應有的內容，保留其他欄位。sure 為 false 表示舊版的標題無法確認是誰寫的，須由使用者決定。
-// 只有空白的標題，以及與這台電腦最後一次寫入的相同的標題，才確定屬於程式。
+// 標題空白，或與這台電腦最後寫入這一筆的標題相同時，才確定屬於程式。
 func (s *importScan) revise(e Entry, items map[string]importedItem) (next Entry, sure bool) {
 	chats := chatsOf(e)
 	next = e
@@ -198,7 +209,7 @@ func (s *importScan) revise(e Entry, items map[string]importedItem) (next Entry,
 			next.Body = setField(next.Body, "來源", v.latest.source.Name())
 			next.Body = setField(next.Body, "期間", fmt.Sprintf("%s 至 %s，%d 則訊息", cmp.Or(day(spoken[0].time), "不明"), cmp.Or(day(spoken[len(spoken)-1].time), "不明"), count))
 			next.Body = setField(next.Body, "原文", "munin memory-history "+v.id)
-			if isCurrentIndex(e) && next.Title == s.record[v.id].Generic {
+			if isCurrentIndex(e) && next.Title == s.record[v.id].Titles[e.ID] {
 				next.Title = genericTitle(next)
 			}
 		}
@@ -218,8 +229,9 @@ func (s *importScan) revise(e Entry, items map[string]importedItem) (next Entry,
 		next.Title = genericTitle(next)
 	case isCurrentIndex(e) || isGenericTitle(e.Title):
 	case slices.ContainsFunc(chats, func(id string) bool {
-		// 舊版程式與使用者寫過相同的標題時，紀錄的摘要也相同，因此只在對話確實有未提供的內容時先移除它。
-		return s.record[id].Title == shortHash(e.Title) && items[id].Source != "" && !items[id].Open
+		// 舊版程式與使用者寫過相同的標題時，紀錄的摘要也相同，因此只在這次完整讀取後，確認對話有未提供的內容時先移除它。
+		v := s.views[id]
+		return s.retitles(id, e) && v != nil && v.latest != nil && !v.item.Open
 	}):
 		next.Title = genericTitle(next)
 	default:
@@ -232,6 +244,32 @@ func (s *importScan) revise(e Entry, items map[string]importedItem) (next Entry,
 		next.extra[indexMark] = currentIndex
 	}
 	return next, true
+}
+
+// unreadIndexes 列出 history/ 中有條目讀不出來的檔案：註解無法解析，或標題連「## 」一起刪除，註解因此併入前一段。
+func unreadIndexes(dataRoot string) (names []string) {
+	files, _, _ := markdownFiles(dataRoot)
+	for _, f := range files {
+		if !strings.HasPrefix(f.name, "history/") {
+			continue
+		}
+		data, _ := os.ReadFile(filepath.Join(dataRoot, filepath.FromSlash(f.name)))
+		comments := 0
+		for line := range strings.Lines(string(data)) {
+			if strings.HasPrefix(strings.TrimSpace(line), commentStart) {
+				comments++
+			}
+		}
+		if comments > len(ParseDocument(data).Entries()) {
+			names = append(names, f.name)
+		}
+	}
+	return names
+}
+
+// retitles 表示這是舊版索引，而且標題與這個對話的紀錄的摘要相符。
+func (s *importScan) retitles(id string, e Entry) bool {
+	return e.Kind == "history" && !isCurrentIndex(e) && !isGenericTitle(e.Title) && s.record[id].Title == shortHash(e.Title)
 }
 
 func sameIndex(a, b Entry) bool {

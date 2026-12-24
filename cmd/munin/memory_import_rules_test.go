@@ -559,6 +559,39 @@ func TestHiddenContentStaysHidden(t *testing.T) {
 	}
 }
 
+// B10：同一個來源內的兩份副本只差結尾的私鑰標記，互換內容後結果相同，並重新核對一次。
+func TestExchangedCopiesGiveTheSameResult(t *testing.T) {
+	for _, keeper := range []bool{false, true} {
+		c := newChats(t, keeper)
+		talk := claudeLines("", said{"user", "2026-02-01", echo}, said{"assistant", "2026-02-01", "密碼是什麼"})
+		files := []string{c.path("one", "a", conversation(1)+".jsonl"), c.path("one", "b", conversation(1)+".jsonl")}
+		write(t, files[0], talk+pemLines)
+		write(t, files[1], talk)
+		c.visible()
+		first := c.record()
+		write(t, files[0], talk)
+		write(t, files[1], talk+pemLines)
+		if !checkJob(t, "history-index") {
+			t.Error("預檢應發現內容已互換")
+		}
+		c.visible()
+		second := c.record()
+		if first["source"] == second["source"] {
+			t.Error("處理摘要應改變")
+		}
+		c.editRecord(func(record map[string]map[string]any) { delete(record[c.item], "done") })
+		c.visible()
+		if forced := c.record(); fmt.Sprint(forced) != fmt.Sprint(second) {
+			t.Errorf("強制重算的結果不同：\n%v\n%v", second, forced)
+		}
+		delete(first, "source")
+		delete(second, "source")
+		if fmt.Sprint(first) != fmt.Sprint(second) {
+			t.Errorf("互換後的結果不同：\n%v\n%v", first, second)
+		}
+	}
+}
+
 // 相關來源完整之後，遮蔽依目前的來源解除，不受無關來源影響。
 func TestProtectionEndsWhenTheSourcesAreComplete(t *testing.T) {
 	day := "2026-02-01"
@@ -718,6 +751,47 @@ func TestGenericTitlesWrittenByTheUserAreKept(t *testing.T) {
 		t.Errorf("沒有紀錄時不應改寫標題：%q", c.title())
 	}
 	wantContains(t, readFile(t, c.indexFile()), "2026-02-01 至 2026-02-02，2 則訊息")
+}
+
+// B12：同一個對話有多筆索引時，標題各自歸屬，補上其中一筆不能成為改寫另一筆的依據。
+func TestEachIndexKeepsItsOwnTitle(t *testing.T) {
+	const mine = "Claude Code 對話 2025-12-31"
+	open := claudeLines("", said{"user", "2026-02-01", "開始"})
+	c := newChats(t, false)
+	c.put("one", open)
+	c.update()
+	other := entryID.ReplaceAllString(readFile(t, c.indexFile()), "m-00000000000000bb") // 另一台設備的對話開始得較早
+	other = strings.Replace(strings.Replace(other, "## "+generic, "## ", 1), "期間：2026-02-01", "期間：2025-12-31", 1)
+	c.retitle(mine)
+	write(t, c.path("agents-memory", "history", "2025-12.md"), other)
+	titles := func() string {
+		second := memory.ParseDocument([]byte(readFile(t, c.path("agents-memory", "history", "2025-12.md")))).Entries()[0].Title
+		return c.title() + "、" + second
+	}
+	c.update()
+	if got := titles(); got != mine+"、"+mine {
+		t.Fatalf("應補上空白的標題：%s", got)
+	}
+	for i, text := range []string{open + claudeLines("", said{"user", "2026-02-02", "續談"}), claudeLines("", said{"user", "2026-01-31", "較早的開頭"}) + open} {
+		c.put("one", text)
+		c.update()
+		if want := mine + "、Claude Code 對話 " + []string{"2026-02-01", "2026-01-31"}[i]; titles() != want {
+			t.Errorf("標題應為 %s：%s", want, titles())
+		}
+	}
+
+	// 看到其他標題之後，恢復成相同的文字也是使用者的。
+	c = newChats(t, false)
+	c.put("one", open)
+	c.update()
+	c.retitle("我的標題")
+	c.update()
+	c.retitle(generic)
+	c.put("one", claudeLines("", said{"user", "2026-01-31", "較早的開頭"})+open)
+	c.update()
+	if c.title() != generic {
+		t.Errorf("使用者改回的標題變成 %q", c.title())
+	}
 }
 
 // 主題只由讀取結果提供，封存、更正與合併等寫入流程都重新讀取檔案。
@@ -1302,6 +1376,61 @@ func TestOldIndexesAreRecognized(t *testing.T) {
 				wantContains(t, readFile(t, c.indexFile()), `"index":2`)
 			}
 			wantContains(t, munin(t, exitOK, "memory-import"), "新增或更新 0 個對話")
+		})
+	}
+
+	// 有未提供的內容必須是這次完整讀取的結果。來源不見後不能依先前的紀錄移除標題，恢復後才處理。
+	const other = "ExampleOnlyOther"
+	for _, keeper := range []bool{false, true} {
+		c := newChats(t, keeper)
+		hidden := open + titleLine("資料庫密碼")
+		c.put("one", hidden)
+		write(t, c.indexFile(), old(id, other))
+		write(t, c.path(".munin", "import-record.json"), jsonLine(map[string]any{c.item: map[string]any{"indexed": "999", "stamp": "0", "title": titleHash(echo)}}))
+		c.update()
+		if c.title() != other {
+			t.Fatalf("摘要不同的標題應保留：%q", c.title())
+		}
+		if err := os.Remove(c.file("one")); err != nil {
+			t.Fatal(err)
+		}
+		c.retitle(echo)
+		synced := readFile(t, c.indexFile())
+		c.update()
+		if text := readFile(t, c.indexFile()); text != synced {
+			t.Errorf("來源不存在時不應改寫：\n%s", text)
+		}
+		wantContains(t, munin(t, exitOK, "memory-import"), "舊版索引 1 筆", id)
+		c.put("one", hidden)
+		c.update()
+		if c.title() != generic {
+			t.Errorf("恢復來源並完整讀取後應移除：%q", c.title())
+		}
+		if !keeper {
+			wantContains(t, c.out, "1 筆索引先前的標題", "移除", id)
+		}
+		wantLacks(t, munin(t, exitOK, "memory-import"), "先前的標題", "舊版索引")
+	}
+
+	// 編輯時出錯的條目讀不出來，匯入時列出所在的檔案，修正後恢復。
+	for name, edit := range map[string][2]string{
+		"漏掉逗號":      {`"status":"active"`, `"status":"active" "index":2`},
+		"連標題符號一起刪除": {"## " + other + "\n", "\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newChats(t, false)
+			c.put("one", open)
+			second := strings.ReplaceAll(old("m-00000000000000bb", "另一筆"), c.item, chatItem("claude", conversation(2)))
+			text := second + "\n" + old(id, other)
+			write(t, c.indexFile(), text)
+			out := munin(t, exitOK, "memory-import")
+			wantContains(t, out, `<!-- munin {…,"status":"active"} -->`, `<!-- munin {…,"status":"active","index":2} -->`)
+			wantLacks(t, out, "無法解析")
+			at := strings.LastIndex(text, edit[0])
+			write(t, c.indexFile(), text[:at]+edit[1]+text[at+len(edit[0]):])
+			wantContains(t, munin(t, exitOK, "memory-import"), "註解無法解析", "history/2026-02.md")
+			write(t, c.indexFile(), text)
+			wantLacks(t, munin(t, exitOK, "memory-import"), "無法解析")
 		})
 	}
 

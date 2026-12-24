@@ -590,6 +590,18 @@ func (i *sourceItem) end() int64 {
 	return i.messages[len(i.messages)-1].pos
 }
 
+// withheld 是有遮蔽時沒有提供的行數。空行也算，只有原文相同的副本之間才需要比較。
+func (i *sourceItem) withheld() (lines int) {
+	for _, u := range i.said {
+		for _, shown := range u.shown {
+			if i.masked && !shown {
+				lines++
+			}
+		}
+	}
+	return lines
+}
+
 func (i *sourceItem) setTitle(title string) {
 	if title != i.title {
 		i.title, i.named = title, i.named || SecretWords(title) != "" || SecretWords(plainText(title)) != ""
