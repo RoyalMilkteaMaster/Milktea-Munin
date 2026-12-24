@@ -611,8 +611,15 @@ func TestProjectUpdateWritesNothingWhenAnyCheckFails(t *testing.T) {
 			}
 			wantLacks(t, munin(t, exitOK, "memory-search", "--project", f.idA, "next"), "- next")
 			if name == "概覽編碼錯誤" { // 與 memory-read 相同，不提供其中的內容
-				wantContains(t, munin(t, exitOK, "memory-read", "--project", f.idA), f.idA+".md：無法讀取")
+				unknown := munin(t, exitOK, "memory-read", "--project", f.idA)
+				wantLacks(t, unknown, f.idA) // 專案不明時不採用宣告，也不提其他專案的檔案
+				wantContains(t, unknown, "未提供")
 				wantLacks(t, munin(t, exitUsage, "project-show", "--project", f.idA), "甲簡介", "甲進度")
+				if err := os.Rename(moved, f.a); err != nil { // 移回登記的位置
+					t.Fatal(err)
+				}
+				t.Chdir(f.a)
+				wantContains(t, munin(t, exitOK, "memory-read", "--project", f.idA), f.idA+".md：無法讀取")
 			}
 		})
 	}

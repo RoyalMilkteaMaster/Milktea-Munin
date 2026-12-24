@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"cmp"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -291,14 +293,9 @@ func TestRenamedCopyWithoutGitIsNoWiderThanUnregistered(t *testing.T) {
 	wantLacks(t, outside, append([]string{f.idA}, secretWords...)...)
 	inside := reads(named)
 	wantLacks(t, inside, append([]string{f.idA}, secretWords...)...)
-	found := func(out string) []string { // 標題與缺口會說明專案是否確定，其餘是取得的內容
-		return slices.DeleteFunc(strings.Split(out, "\n"), func(line string) bool {
-			return strings.Contains(line, "本專案：") || strings.HasPrefix(line, "- 缺口")
-		})
-	}
-	if a, b := found(inside), found(outside); !strings.Contains(outside, "舊聊天") || !slices.Equal(a, b) {
-		t.Errorf("與另一個專案同名的複本可讀 %v，沒有登記過的名稱可讀 %v", a, b)
-	}
+	wantContains(t, outside, "舊聊天")
+	// 完整輸出的比較見 TestAmbiguousDirectoryShowsNoMoreThanUnregistered。
+	wantContains(t, inside, "舊聊天")
 	for _, args := range [][]string{{"--project", f.idA}, {"--dir", f.a, "--summary", "新"}} { // 不能由此連接或改寫甲
 		wantContains(t, munin(t, exitFailed, append([]string{"project-update"}, args...)...), "受限")
 	}
@@ -318,6 +315,305 @@ func TestRenamedCopyWithoutGitIsNoWiderThanUnregistered(t *testing.T) {
 		t.Chdir(dir)
 		wantContains(t, munin(t, exitFailed, "memory-read"), "受限")
 		wantContains(t, munin(t, exitFailed, "project-update", "--new"), "受限")
+	}
+}
+
+// 只有名稱可比對的目錄（可能是乙），與改成沒有登記過的名稱比較。除了說明專案不明的固定文字與筆數，
+// 每個命令的完整輸出逐位元相同，因此不會多提供其他專案的檔案、標題、識別或內容。
+func TestAmbiguousDirectoryShowsNoMoreThanUnregistered(t *testing.T) {
+	f := newReadFixture(t)
+	t.Setenv(memory.EphemeralEnv, "0")
+	third := newProject(t, filepath.Join(f.home, "丙"), "丙")
+	idC := idIn(t, munin(t, exitOK, "project-update", "--dir", third, "--summary", "丙簡介"))
+	named, renamed := copyDir(t, f.a, filepath.Join(f.home, "別處", "乙")), copyDir(t, f.a, filepath.Join(f.home, "沒有登記過的名稱"))
+
+	// 每種範圍各有每一種正常與異常的條目，各自一個檔案。標題、正文、檔名都有唯一的記號。
+	begin := "-----BEGIN PRIVATE" + " KEY-----"
+	var marks, versions, ids []string
+	for _, scope := range []string{`"global"`, `"project:` + f.idA + `"`, `"project:` + f.idB + `"`, `"project:` + idC + `"`,
+		`"project:` + idC + `","ai:codex"`, `"project:` + idC + `","domain:web"`, `"projct:` + idC + `"`, `"domain:web"`} {
+		for _, c := range []struct{ dir, kind, status, extra, body string }{
+			{"decisions", "decision", "active", "", "正文"},
+			{"decisions", "decision", "typo", "", "正文"},
+			{"decisions", "decision", "", "", "正文"},
+			{"雜記", "typo", "active", "", "正文"},
+			{"雜記", "rule", "active", `,"level":"typo"`, "正文"},
+			{"lessons", "lesson", "active", `,"level":"typo"`, "正文"},
+			{"lessons/red", "lesson", "active", `,"level":"typo"`, "正文"},
+			{"lessons/red", "lesson", "active", `,"level":"red","reason":"原因"`, "正文"},
+			{"lessons/orange", "lesson", "active", `,"level":"orange","reason":"原因"`, "正文"},
+			{"lessons/red", "lesson", "typo", `,"level":"red"`, "正文"},
+			{"rules", "rule", "active", "", "正文"},
+			{"preferences", "preference", "active", "", "正文"},
+			{"private/decisions", "decision", "typo", "", "正文"},
+			{"archive", "decision", "active", "", "正文"},
+			{"archive", "decision", "typo", "", "正文"},
+			{"history", "history", "active", "", "正文"},
+			{"decisions", "decision", "pending", "", "正文"},
+			{"rules", "rule", "active", "", "password=synthetic-value"},
+			{"rules", "rule", "active", "", begin},
+			{"decisions", "decision", "typo", "", begin},
+		} {
+			mark, id := fmt.Sprintf("記號%03d號", len(marks)), 0x1000+len(marks)
+			text := item(id, "共通詞"+mark, c.kind, scope, c.status, c.extra, c.body+mark)
+			write(t, filepath.Join(f.library, filepath.FromSlash(c.dir), mark+".md"), text)
+			marks, ids = append(marks, mark), append(ids, fmt.Sprintf("m-%016x", id))
+			versions = append(versions, memory.ParseDocument([]byte(text)).Entries()[0].Version())
+		}
+	}
+	write(t, filepath.Join(f.library, "decisions", "記號壞.md"), "## 壞\n<!-- munin {\"id\": -->\n")
+	write(t, filepath.Join(f.library, "decisions", "記號編碼.md"), "\xff\xfe")
+	os.Symlink(filepath.Join(f.home, "沒有"), filepath.Join(f.library, "decisions", "記號連結.md"))
+	backup := copyDir(t, f.library, filepath.Join(f.home, "備份"))
+	const perScope = 20
+	inC := 3 * perScope // 只限丙的第一筆
+
+	// 專案不明時才有，而且只有固定文字與筆數的部分。整行相符才移除，其他缺口都留著比較。
+	expected := regexp.MustCompile(`(?m)^(- 缺口：無法辨識目前專案，未載入專案限定的記憶。可執行 munin project-show 確認歸屬|` +
+		`- 缺口：另有 \d+ 筆因專案或適用範圍無法辨識而未提供|另有 \d+ 筆在封存、待確認或歷史索引中相符，需要追溯時加上 --deep)\n`)
+	header := strings.NewReplacer("（本專案：無法辨識）", "（本專案：無）", "專案：未指定或無法辨識\n", "專案：無\n")
+	random := regexp.MustCompile(`m-[0-9a-f]{16}|[0-9a-f]{64}`)
+	seenMarks := regexp.MustCompile(`記號[^.：，、\s]*|p-[0-9a-f]{16}|m-[0-9a-f]{16}`)
+	in := func(dir string, args []string) (int, string) {
+		t.Helper()
+		t.Chdir(dir)
+		code, out := call(args...)
+		return code, strings.TrimRight(header.Replace(expected.ReplaceAllString(out, "")), "\n") // 筆數以外沒有其他說明時，前面還有一個空行
+	}
+
+	var reads [][]string
+	for _, budget := range []string{"100000", ""} {
+		for _, more := range [][]string{
+			{"memory-read"}, {"memory-read", "--domain", "web"}, {"memory-read", "--domain", "other"}, {"memory-check"}, {"memory-check", "共通詞"}, {"memory-check", "--domain", "other", "共通詞"},
+			{"memory-search", "共通詞"}, {"memory-search", "--deep", "共通詞"}, {"memory-search", "--deep", "--domain", "web", "共通詞", "正文"},
+			{"memory-search", "--deep", marks[inC]}, {"memory-search", marks[inC+1]}, {"memory-search", "--deep", idC}, {"memory-search", marks[inC+13]},
+			{"memory-search", "--continue", versions[inC] + ":0"}, {"memory-search", "--continue", versions[inC+1] + ":0"}, {"memory-search", "--deep", "--continue", versions[inC+13] + ":0"},
+			{"memory-search", "--known", versions[0], "共通詞"},
+		} {
+			if budget != "" {
+				more = slices.Insert(slices.Clone(more), 1, "--budget", budget)
+			}
+			reads = append(reads, more)
+		}
+	}
+	limits := map[string]func(*memory.AccessSettings){"沒有限制": func(*memory.AccessSettings) {}}
+	for _, target := range []string{"project:" + f.idA, "project:" + idC, "ai:codex"} {
+		limits[target+"=隔離"], limits[target+"=唯讀"] = limit(target, memory.Isolated), limit(target, memory.ReadOnly)
+	}
+	limits["project:"+f.idB+"=唯讀"] = limit("project:"+f.idB, memory.ReadOnly)
+	compared := 0
+	for _, name := range slices.Sorted(maps.Keys(limits)) {
+		setLimits(t, f.home, limits[name])
+		for _, args := range reads {
+			wantCode, want := in(renamed, slices.Insert(slices.Clone(args), 1, "--project", "none"))
+			if small := !slices.Contains(args, "--budget"); small { // 說明占用額度，放得下的筆數可能不同，因此與不受額度限制時比較
+				_, want = in(renamed, slices.Insert(slices.Clone(args), 1, "--project", "none", "--budget", "100000"))
+			}
+			for _, claim := range [][]string{nil, {"--project", "none"}, {"--project", idC}} {
+				full := slices.Concat(args[:1], claim, args[1:])
+				code, got := in(named, full)
+				compared++
+				if code != wantCode {
+					t.Fatalf("%s、%v 結束碼 %d，未登記的目錄為 %d\n%s", name, full, code, wantCode, got)
+				}
+				if slices.Contains(args, "--budget") && got != want {
+					t.Fatalf("%s、%v 的輸出不同\n未登記：\n%s\n歸屬不明：\n%s", name, full, want, got)
+				}
+				for _, mark := range seenMarks.FindAllString(got, -1) {
+					if !strings.Contains(want, mark) {
+						t.Fatalf("%s、%v 多提供 %s\n%s", name, full, mark, got)
+					}
+				}
+			}
+		}
+	}
+	if _, out := in(renamed, []string{"memory-search", "--deep", "--budget", "100000", "共通詞"}); strings.Count(out, "記號") < 20 || !strings.Contains(out, "狀態無法辨識") {
+		t.Errorf("比較的輸出沒有足夠的內容與缺口：\n%s", out)
+	}
+
+	// 寫入、待確認、設定，以及指定其他專案的命令。每次都由相同的記憶庫開始。
+	idOf := func(n int, more ...string) []string { return append([]string{"--id", ids[n]}, more...) }
+	writes := [][]string{
+		append([]string{"memory-write"}, preference("新偏好", "內容")...), append([]string{"memory-write"}, preference("共通詞"+marks[11], "其他內容")...),
+		{"memory-write", "--basis", "requested", "--kind", "decision", "--scope", "project:" + idC, "--title", "共通詞" + marks[inC], "--body", "其他內容"},
+		{"memory-write", "--basis", "requested", "--kind", "decision", "--scope", "project:" + f.idA, "--title", "共通詞", "--body", "其他內容"},
+		{"memory-write", "--basis", "inferred", "--kind", "decision", "--scope", "global", "--title", "推測", "--body", "內容"},
+		append([]string{"memory-write", "--basis", "requested", "--body", "改"}, idOf(inC, "--seen", "x")...),
+		append([]string{"memory-write", "--basis", "requested", "--body", "改"}, idOf(inC, "--seen", versions[inC])...),
+		append([]string{"memory-write", "--basis", "requested", "--body", "改"}, idOf(inC+1, "--seen", versions[inC+1])...),
+		{"memory-write", "--basis", "requested", "--body", "改", "--id", "m-ffffffffffffffff", "--seen", "x"},
+		{"memory-pending"}, append([]string{"memory-pending"}, idOf(inC+16, "--seen", "x", "--accept")...),
+		append([]string{"memory-pending"}, idOf(inC+16, "--seen", versions[inC+16], "--accept")...), append([]string{"memory-pending"}, idOf(inC+16, "--seen", versions[inC+16], "--discard")...),
+		{"memory-policy"}, {"memory-policy", "--strategy", "manual"}, {"memory-policy", "--strategy", "manual", "--layer", "project"},
+		{"memory-access"}, {"settings"}, {"settings", "--set", "notify_mode=quiet"}, {"settings", "--set", "notify_mode=quiet", "--layer", "project"}, {"notices"},
+		{"project-show", "--project", f.idA}, {"project-show", "--project", f.idB}, {"project-show", "--project", idC}, {"project-show", "--dir", f.a}, {"project-show", "--dir", third},
+		{"project-update", "--dir", f.a, "--summary", "新"}, {"project-update", "--dir", third, "--summary", "新"},
+	}
+	restore := func() {
+		t.Helper()
+		t.Chdir(f.home)
+		if err := os.RemoveAll(f.library); err != nil {
+			t.Fatal(err)
+		}
+		copyDir(t, backup, f.library)
+		os.Remove(filepath.Join(f.home, ".munin", "notices.json"))
+	}
+	config := readFile(t, filepath.Join(f.home, ".munin", "config.json"))
+	for _, name := range []string{"沒有限制", "project:" + f.idA + "=隔離", "project:" + idC + "=隔離", "project:" + f.idB + "=唯讀"} {
+		for _, args := range writes {
+			write(t, filepath.Join(f.home, ".munin", "config.json"), config)
+			setLimits(t, f.home, limits[name])
+			outside := args
+			if !strings.HasPrefix(args[0], "project-") { // 在專案命令中是操作的對象
+				outside = slices.Insert(slices.Clone(args), 1, "--project", "none")
+			}
+			restore()
+			wantCode, want := in(renamed, outside)
+			restore()
+			code, got := in(named, args)
+			compared++
+			if name == "project:"+f.idB+"=唯讀" && (code == exitFailed && strings.Contains(got, "受限") || args[0] == "memory-access") { // 可能的專案受限時更嚴，只有固定文字
+				if marks := seenMarks.FindAllString(got, -1); len(marks) > 0 {
+					t.Errorf("%s、%v 被拒時提供 %v\n%s", name, args, marks, got)
+				}
+				continue
+			}
+			if want, got = random.ReplaceAllString(want, "識別"), random.ReplaceAllString(got, "識別"); code != wantCode || got != want {
+				t.Errorf("%s、%v 的輸出不同\n未登記（%d）：\n%s\n歸屬不明（%d）：\n%s", name, args, wantCode, want, code, got)
+			}
+		}
+	}
+	t.Logf("共比較 %d 組輸出", compared)
+
+	// 可能的專案隔離時什麼也不提供。
+	restore()
+	setLimits(t, f.home, limit("project:"+f.idB, memory.Isolated))
+	for _, args := range reads {
+		if code, got := in(named, args); code != exitFailed || seenMarks.MatchString(got) {
+			t.Errorf("%v 結束碼 %d\n%s", args, code, got)
+		}
+	}
+}
+
+// 看不出屬於誰的概覽讓每個未登記的目錄都歸屬不明。其他專案的概覽損壞時，讀取只計入筆數，不提識別。
+func TestAmbiguousReadingDoesNotNameOtherOverviews(t *testing.T) {
+	f := newReadFixture(t)
+	t.Setenv(memory.EphemeralEnv, "0")
+	for name, spoil := range map[string]func(path string){
+		"註解損壞":  func(path string) { write(t, path, "## 壞\n<!-- munin {\"id\": -->\n") },
+		"編碼錯誤":  func(path string) { write(t, path, "\xff\xfe") },
+		"失效的連結": func(path string) { os.Remove(path); os.Symlink(filepath.Join(f.home, "沒有"), path) },
+		"無法讀取":  func(path string) { os.Chmod(path, 0) },
+	} {
+		path := filepath.Join(f.library, "project-overviews", f.idB+".md")
+		original := readFile(t, path)
+		spoil(path)
+		t.Chdir(t.TempDir())
+		for _, args := range [][]string{{"memory-read"}, {"memory-check"}, {"memory-search", "資料庫"}} {
+			out := munin(t, exitOK, args...)
+			wantLacks(t, out, f.idA, f.idB, "project-overviews")
+			if name != "失效的連結" { // 連結不算概覽，目錄仍是未登記
+				wantContains(t, out, "無法辨識目前專案", "筆因專案或適用範圍無法辨識而未提供", memory.RulesCaution)
+			}
+		}
+		os.Remove(path)
+		write(t, path, original)
+	}
+}
+
+// 沒有提交也沒有遠端的 Git 專案沒有可比對的紀錄，複本與沒有 Git 時相同，只以名稱辨識。
+func TestCopyOfEmptyRepositoryIsJudgedByName(t *testing.T) {
+	f := newReadFixture(t)
+	t.Setenv(memory.EphemeralEnv, "0")
+	repo := newProject(t, filepath.Join(f.home, "丙"), "丙")
+	gitIn(t, repo, "init", "-q")
+	id := idIn(t, munin(t, exitOK, "project-update", "--dir", repo, "--summary", "丙機密"))
+	setLimits(t, f.home, limit("project:"+id, memory.Isolated))
+	named, same := copyDir(t, repo, filepath.Join(f.home, "別處", "乙")), copyDir(t, repo, filepath.Join(f.home, "別處", "丙"))
+	t.Chdir(same)
+	wantContains(t, munin(t, exitFailed, "memory-read"), "受限")
+	t.Chdir(named)
+	wantLacks(t, munin(t, exitOK, "memory-search", "--deep", "--budget", "4000", "丙機密"), "丙機密\n", id)
+	wantContains(t, munin(t, exitFailed, "project-update", "--project", id), "受限") // 不能連接或改寫隔離的專案
+	munin(t, exitOK, "project-update", "--new", "--name", "另一個", "--summary", "新")
+	gitIn(t, repo, "add", ".") // 有提交並重新登記後，改名的複本也辨識得出
+	gitIn(t, repo, "commit", "-qm", "丙")
+	setLimits(t, f.home, func(*memory.AccessSettings) {})
+	munin(t, exitOK, "project-update", "--dir", repo, "--seen", seen(t, repo), "--progress", "有提交")
+	setLimits(t, f.home, limit("project:"+id, memory.Isolated))
+	t.Chdir(copyDir(t, repo, filepath.Join(f.home, "再一處", "乙")))
+	wantContains(t, munin(t, exitFailed, "memory-read"), "受限")
+}
+
+// 等待 config.json 的鎖時，目錄登記為另一個專案。兩個命令的結束碼與事先發現時相同，也都不寫入。
+func TestDeclaredProjectChangedWhileWaiting(t *testing.T) {
+	for _, args := range [][]string{
+		{"memory-policy", "--layer", "project", "--strategy", "manual"},
+		{"settings", "--layer", "project", "--set", "write_strategy=manual"},
+	} {
+		t.Run(args[0], func(t *testing.T) {
+			f := newReadFixture(t)
+			t.Setenv(memory.EphemeralEnv, "1") // 取得授權時會留下紀錄，見 TestProjectUpdateChecksAccessAfterWaiting
+			setLimits(t, f.home, func(s *memory.AccessSettings) { s.Ephemeral = memory.ReadWrite })
+			config := filepath.Join(f.home, ".munin", "config.json")
+			dir := newProject(t, filepath.Join(f.home, "稍後登記"), "x")
+			t.Chdir(dir)
+			var before, after map[string]any
+			decode := func(target *map[string]any) {
+				if err := json.Unmarshal([]byte(readFile(t, config)), target); err != nil {
+					t.Fatal(err)
+				}
+			}
+			decode(&before)
+			at := map[string]any{"root": dir, "project": f.idA}
+			decode(&after)
+			if known := after["project_locations"].([]any); len(known) > 0 { // 沿用既有的欄位名稱
+				at = map[string]any{}
+				for key, value := range known[0].(map[string]any) {
+					switch value {
+					case any(f.a):
+						value = dir
+					case any(f.idB):
+						value = f.idA
+					}
+					at[key] = value
+				}
+				after["project_locations"] = append(known, at)
+			}
+			unlock, err := memory.Lock(config + ".lock")
+			if err != nil {
+				t.Fatal(err)
+			}
+			type result struct {
+				code int
+				out  string
+			}
+			done := make(chan result, 1)
+			go func() {
+				code, out := call(append(args, "--conversation", "等待中", "--project", f.idB)...)
+				done <- result{code, out}
+			}()
+			for deadline := time.Now().Add(9 * time.Second); ; time.Sleep(time.Millisecond) {
+				if records, _ := filepath.Glob(filepath.Join(f.home, ".munin", "ephemeral-chats", "*.read-write")); len(records) > 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					unlock()
+					t.Fatal("命令沒有取得授權")
+				}
+			}
+			data, _ := json.Marshal(after)
+			if err := memory.WriteFileAtomic(config, data); err != nil {
+				t.Error(err)
+			}
+			unlock()
+			if r := <-done; r.code != exitUsage || !strings.Contains(r.out, "沒有採用") {
+				t.Errorf("結束碼 %d，預期 %d：%s", r.code, exitUsage, r.out)
+			}
+			if _, err := os.Stat(filepath.Join(f.library, "settings.json")); err == nil {
+				t.Error("已寫入專案偏好")
+			}
+		})
 	}
 }
 

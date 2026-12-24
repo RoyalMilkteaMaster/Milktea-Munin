@@ -119,17 +119,28 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 		r.addGap(name, reason)
 		r.RulesMissing = true
 	}
+	// 專案不明的內容可能屬於任何專案，有問題時也只計入筆數，不提檔案、標題與識別。
+	hide := func() {
+		withheld++
+		r.RulesMissing = true
+	}
 	// 隔離或其他專案的檔案，連損壞也不提。
-	relevant := func(name string, scope []string) bool {
-		return access.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: scope}) == nil &&
-			match(scope, q.Context, q.Domains) != matchNo
+	unusable := func(name string, scope []string, reason string) {
+		if access.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: scope}) != nil {
+			return
+		}
+		switch match(scope, q.Context, q.Domains) {
+		case matchNo:
+		case matchHidden:
+			hide()
+		default:
+			problem(name, reason)
+		}
 	}
 
 	files, unreadable, blocked := markdownFiles(r.dataRoot)
 	for _, name := range blocked {
-		if relevant(name, locate(name).Scope) {
-			problem(name, "連結指向記憶庫以外或不供讀取的位置，內容未提供")
-		}
+		unusable(name, locate(name).Scope, "連結指向記憶庫以外或不供讀取的位置，內容未提供")
 	}
 	if !slices.ContainsFunc(files, func(f markdown) bool { return f.name == "RULES.md" }) {
 		problem("RULES.md", "找不到共同規則")
@@ -167,8 +178,8 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 			e := Entry{raw: section.raw, Status: place.Status, Level: place.Level, Scope: place.Scope}
 			switch {
 			case section.broken:
-				if !masked && relevant(name, place.Scope) {
-					problem(name, "條目註解無法解析，內容未提供")
+				if !masked {
+					unusable(name, place.Scope, "條目註解無法解析，內容未提供")
 				}
 				continue
 			case section.entry != nil:
@@ -190,8 +201,14 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 			}
 			fits := match(e.Scope, q.Context, q.Domains)
 			if fits == matchNo {
-				if !masked && e.Level == "red" && !e.deep() && q.Stage != Lookup && match(e.Scope, q.Context, nil) != matchNo {
-					otherDomain++
+				if !masked && e.Level == "red" && !e.deep() && q.Stage != Lookup {
+					switch match(e.Scope, q.Context, nil) {
+					case matchNo:
+					case matchHidden:
+						withheld++
+					default:
+						otherDomain++
+					}
 				}
 				continue
 			}
@@ -200,6 +217,9 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				if e.ID != "" && explicitSecret(e.ID, "") == nil && fits != matchHidden && (!e.deep() || q.Deep) {
 					marked = "標記在條目 " + e.ID + " 內，"
 				}
+			case fits == matchHidden && own.unclear != "" && (own.unclear == unclearStatus || !own.deep()):
+				hide()
+				continue
 			case own.unclear == unclearStatus:
 				problem(name, "條目的狀態無法辨識，未當成有效內容："+cmp.Or(e.Title, e.ID))
 			case own.deep(): // 不是有效內容，種類與等級不影響現在的規則
@@ -252,9 +272,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 		}
 	}
 	for _, name := range unreadable {
-		if relevant(name, locate(name).Scope) {
-			problem(name, "無法讀取")
-		}
+		unusable(name, locate(name).Scope, "無法讀取")
 	}
 	if r.Project == "" {
 		r.Gaps = append(r.Gaps, "無法辨識目前專案，未載入專案限定的記憶。可執行 munin project-show 確認歸屬")

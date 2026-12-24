@@ -314,8 +314,13 @@ func (s *settingsCenter) change(changes map[string]string, confirmed bool) int {
 		if rest := len(changes) - applied - len(keys); rest > 0 {
 			fmt.Fprintf(s.stdout, "另有 %d 項尚未處理，沒有變更\n", rest)
 		}
-		if question != nil && applied == 0 {
+		invalid := memory.InvalidInput("")
+		switch {
+		case applied > 0: // 已有部分套用，不能只當成輸入不符或待決
+		case question != nil:
 			return exitNeedsConfirm
+		case errors.As(err, &invalid): // 等待鎖的期間才發現宣告的專案不同，與事先發現時相同
+			return exitUsage
 		}
 		return exitFailed
 	}
