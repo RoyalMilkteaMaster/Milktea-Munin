@@ -41,10 +41,11 @@ const (
 	end        = "<!-- munin:end -->"
 	entryMark  = "<!-- munin:entry"
 	memoryInit = "munin-memory-init"
+	newPC      = "munin-newpc-requirement-setup"
 )
 
 // Entries 是公開的四個管理入口。
-var Entries = []string{memoryInit, "munin-make-a-requirement-backup", "munin-newpc-requirement-setup", "munin-settings"}
+var Entries = []string{memoryInit, "munin-make-a-requirement-backup", newPC, "munin-settings"}
 
 // Options 指定要安裝的 Codex 帳號。路徑必須是絕對路徑。
 type Options struct {
@@ -151,7 +152,7 @@ func Install(o Options) (*Report, error) {
 				"已有同名或無法確認名稱的 Skill：%s。Codex 不會合併同名項目，會列出兩份。請本人確認後移走或改名，再重新安裝。", strings.Join(others, "、"))}
 		}
 		body := entry
-		if name == memoryInit {
+		if name == memoryInit || name == newPC { // 兩者都可能啟用 Memory
 			body += connectStep
 		}
 		err = errors.Join(

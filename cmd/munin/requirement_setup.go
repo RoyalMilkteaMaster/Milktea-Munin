@@ -70,7 +70,7 @@ func runRequirementSetup(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return nil, err
 		}
-		if features, err = previousFeatures(root, o.Location.RuntimeRoot); err != nil {
+		if features, err = previousFeatures(o.Location.Home, root, o.Location.RuntimeRoot); err != nil {
 			return nil, err
 		}
 		if o.Confirmation != nil {
@@ -128,7 +128,7 @@ type feature struct {
 
 // previousFeatures 依私人資料與本機設定判斷原先啟用的功能，不變更任何資料。
 // 這台電腦的明確設定優先，使用者停用過的功能不接回。
-func previousFeatures(dataRoot, runtimeRoot string) ([]feature, error) {
+func previousFeatures(home, dataRoot, runtimeRoot string) ([]feature, error) {
 	exists := func(name string) (bool, error) {
 		_, err := os.Stat(filepath.Join(dataRoot, name))
 		if errors.Is(err, fs.ErrNotExist) {
@@ -149,6 +149,11 @@ func previousFeatures(dataRoot, runtimeRoot string) ([]feature, error) {
 		return nil, err
 	case enabled != nil && *enabled:
 		m.active, m.detail = true, "已接入，不重建"
+		report, err := memory.Inspect(home, runtimeRoot)
+		if err != nil {
+			return nil, err
+		}
+		m.detail += describeMemory(report)
 	case enabled != nil:
 		m.detail = disabled
 	case used:
@@ -189,6 +194,11 @@ func previousFeatures(dataRoot, runtimeRoot string) ([]feature, error) {
 	return []feature{m, s}, nil
 }
 
+// describeMemory 列出同步、已接入的 AI 與缺口，使用者才知道接回後哪些帳號還不能使用。
+func describeMemory(r *memory.InitReport) string {
+	return "。同步狀態：" + r.Sync + "。已接入 AI：" + strings.Join(append([]string{listOrNone(r.Connected)}, r.Gaps...), "\n    - ")
+}
+
 // apply 接回使用者勾選的功能，已啟用的不再處理。
 func (f *feature) apply(o environment.SetupOptions, dataRoot string) {
 	if !f.restore {
@@ -207,8 +217,8 @@ func (f *feature) apply(o environment.SetupOptions, dataRoot string) {
 			if err != nil {
 				return err
 			}
-			f.detail = "已接回 " + report.DataRoot + "。同步狀態：" + report.Sync + "。已接入 AI：" + listOrNone(report.Connected)
-			notes = report.Gaps
+			f.detail = "已接回 " + report.DataRoot + describeMemory(report)
+			notes = []string{"舊電腦的帳號、專案與隨拋聊天限制只存在該電腦，沒有帶來。需要限制時以 munin memory-access 重新設定"}
 			return nil
 		}
 		k, err := newKeeper(o.Location.RuntimeRoot)

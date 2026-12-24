@@ -60,8 +60,8 @@ func TestScanMachine(t *testing.T) {
 	fakeTool(t, bin, "cargo", "install", "!2")
 	fakeTool(t, bin, "go", "version", "go version go1.27.5 linux/amd64")
 	fakeTool(t, bin, "git", "config", "init.defaultbranch main\npull.rebase true", "--version", "git version 2.50.1")
-	fakeTool(t, bin, "orca",
-		"automations list", `{"id":"1","ok":true,"result":{"automations":[{"name":"每週整理","agentId":"codex","rrule":"FREQ=WEEKLY","prompt":"SECRET 指示","once":null},{"name":"等待","agentId":"codex","once":{"by":1}}]}}`,
+	fakeTool(t, bin, "orca-ide",
+		"automations list", `{"id":"1","ok":true,"result":{"automations":[{"name":"每週整理","agentId":"codex","rrule":"FREQ=WEEKLY","prompt":"SECRET 指示","once":null},{"name":"Munin Keeper d-0123456789abcdef","agentId":"codex","rrule":"FREQ=HOURLY","once":null},{"name":"等待","agentId":"codex","once":{"by":1}}]}}`,
 		"bot list", `{"id":"1","ok":true,"result":{"bots":[{"name":"Keeper","agent":"codex","slack":"SECRET"}]}}`)
 	fakeTool(t, bin, "powershell.exe",
 		"USERPROFILE", windowsHome,

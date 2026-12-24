@@ -440,6 +440,9 @@ func (s *setup) judge(step *Step) {
 		for _, source := range []string{sourceOf(r.ID), sourceOf(target), env} {
 			if s.status(env, source) == Failed {
 				set(Manual, source+" 無法盤點，不能確認是否已安裝")
+				if target == "" {
+					step.Detail += "。" + manualHint(r, env, "")
+				}
 				return
 			}
 		}
