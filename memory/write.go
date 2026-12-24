@@ -88,7 +88,8 @@ type writer struct {
 }
 
 // Remember 新增或更正一筆記憶。與所見版本不同時不覆蓋，另存為待確認條目以保留雙方。
-func Remember(r WriteRequest) (*WriteResult, error) {
+func Remember(r WriteRequest) (_ *WriteResult, err error) {
+	defer conceal(r.RuntimeRoot, &err)
 	// 先檢查所有輸入，之後的錯誤與提示才能引用它們。
 	e := r.Entry
 	input := strings.Join(slices.Concat([]string{e.Title, e.Body, e.Reason, e.Time, e.Level, e.Kind, e.ID, r.Seen, string(r.Basis)}, e.Exceptions, e.Sources, e.Scope), "\n")

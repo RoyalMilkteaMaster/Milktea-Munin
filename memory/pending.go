@@ -15,7 +15,8 @@ type PendingEntry struct {
 
 // Pending 列出目前對話可讀的待確認內容，不變更任何資料。
 // PEM 起始標記之後可能還有候選，無法得知有幾筆，因此每個檔案列為一項，只有位置。
-func Pending(runtimeRoot string, c Context) ([]PendingEntry, error) {
+func Pending(runtimeRoot string, c Context) (pending []PendingEntry, err error) {
+	defer conceal(runtimeRoot, &err)
 	_, dataRoot, err := openLibrary(runtimeRoot)
 	if err != nil {
 		return nil, err
@@ -30,13 +31,13 @@ func Pending(runtimeRoot string, c Context) ([]PendingEntry, error) {
 	if err := w.load(); err != nil {
 		return nil, err
 	}
-	var pending []PendingEntry
 	for _, e := range w.entries {
 		// 正文含標記的候選不能採用也不能捨棄，由所在的檔案代表。
 		if e.Status == "pending" && !hasPEM(e.raw) && w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
 			locked := e.duplicated()
 			if locked == nil {
 				locked = w.lockedOverview(e)
+				conceal(runtimeRoot, &locked)
 			}
 			pending = append(pending, PendingEntry{*w.shown(&e), w.shown(w.currentOf(e)), locked})
 		}
@@ -109,6 +110,7 @@ func (w *writer) lockedOverview(e StoredEntry) error {
 
 // Decide 採用或捨棄待確認內容。顯示後任一方又有變更時不執行，回傳雙方的現況。
 func Decide(d Decision) (result *WriteResult, err error) {
+	defer conceal(d.RuntimeRoot, &err)
 	if err := CheckSecret(d.ID, false); err != nil {
 		return nil, err
 	}

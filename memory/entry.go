@@ -26,23 +26,55 @@ const (
 	blank        = " \t\r\n"
 )
 
-// 看得出是條目註解的寫法，界線見 docs/memory-format.md。三者之間的標點、空白與看不見的字元不影響判斷，
-// 開頭、munin 或欄位名稱寫壞時，仍能由帶範圍的欄位認出。沒有欄位也沒有「{」的說明文字與平台標記不帶範圍，不算。
+// 看得出是條目註解的寫法，界線見 docs/memory-format.md。比對前先經過 foldComment，標點、空白與看不見的字元不影響判斷。
+// 一般 JSON 也有 scope、id 或以 project: 開頭的文字，因此不能只憑其中一項認定。
 var (
-	entryScope   = `["'“”„‟‘’](?:scope["'“”„‟‘’]|[^\pL\pN]*:[^\pL\pN]*\[)[^\pL\pN]*(?:global[^\pL\pN]*)*(?:project|account|environment|ai|domain)[^\pL\pN]*:`
-	scopeTag     = regexp.MustCompile(`["'](?:project|account|environment|ai|domain)[^\pL\pN]*:`)
-	entryComment = regexp.MustCompile(`<[^\pL\pN]*munin[^\pL\pN>]*\{` +
-		`|munin[^\pL\pN]*[{"'“”„‟‘’][^\pL\pN]*(?:id|kind|scope|sources|status|level|reason|time|exceptions|replaces)[^\pL\pN]*:|` + entryScope)
+	quote    = "[\"'“”„‟‘’]"
+	gap      = `[^\pL\pN]*`
+	field    = quote + `(id|kind|scope|sources|status)` + quote + gap + `:`
+	scopeTag = quote + gap + `(?:project|account|environment|ai|domain)` + gap + `:`
+
+	markedComment = regexp.MustCompile(`<[^\pL\pN<]*[!\-–—][^\pL\pN<]*munin` + gap + `(?:\{|` + field + `)`)
+	bareComment   = regexp.MustCompile(`munin` + gap + `\{`)
+	ownProject    = regexp.MustCompile(`[:\[,{]` + gap + quote + gap + `project` + gap + `:` + gap + `p-[0-9a-f]{16}`)
+	ownID         = regexp.MustCompile(`[:\[,{]` + gap + quote + gap + `m-[0-9a-f]{16}`)
+	ownKind       = regexp.MustCompile(quote + `kind` + quote + gap + `:` + gap + quote + gap + `(?:profile|preference|rule|decision|lesson|overview|daily|history)` + gap + quote)
+	entryField    = regexp.MustCompile(field)
+	anyScope      = regexp.MustCompile(scopeTag)
+	blankLine     = regexp.MustCompile(`\n *\n`)
+	jsonEscape    = regexp.MustCompile(`\\\\|(?:\\u[0-9a-fA-F]{4})+|\\[/"bfnrt]`)
 )
 
 // hasEntryComment 表示文字含條目註解。所有判斷註解是否存在的地方都以此為準。
 func hasEntryComment(text string) bool {
 	text = foldComment(text)
-	return (strings.Contains(text, "munin") || strings.Contains(text, "scope") || strings.Contains(text, "[")) && entryComment.MatchString(text)
+	return strings.Contains(text, "munin") && markedComment.MatchString(text) || strings.Contains(text, ":") && slices.ContainsFunc(blankLine.Split(text, -1), entryJSON)
 }
 
-// foldComment 沿用憑證檢查的正規化，另移除屬於字母但看不見的字元，例如 U+3164。
+// entryJSON 表示相連的文字含條目的欄位。寫壞的註解通常只壞一兩處，其餘部分仍足以辨識。
+func entryJSON(text string) bool {
+	if ownProject.MatchString(text) { // 隨機產生的專案識別不會出現在一般 JSON 的範圍中
+		return true
+	}
+	fields := map[string]bool{}
+	for _, m := range entryField.FindAllStringSubmatch(text, -1) {
+		fields[m[1]] = true
+	}
+	if len(fields) >= 2 && ownID.MatchString(text) {
+		return true
+	}
+	return len(fields) >= 3 && ownKind.MatchString(text) && (anyScope.MatchString(text) || bareComment.MatchString(text))
+}
+
+// foldComment 先解開 JSON 的跳脫，再沿用憑證檢查的正規化，另移除屬於字母但看不見的字元，例如 U+3164。
 func foldComment(text string) string {
+	if strings.Contains(text, `\`) {
+		text = jsonEscape.ReplaceAllStringFunc(text, func(escaped string) string {
+			var plain string
+			json.Unmarshal([]byte(`"`+escaped+`"`), &plain) // 樣式只收合法的跳脫
+			return plain
+		})
+	}
 	return strings.ToLower(strings.Map(func(c rune) rune {
 		if c > unicode.MaxLatin1 && unicode.Is(unicode.Other_Default_Ignorable_Code_Point, c) {
 			return -1
@@ -197,20 +229,44 @@ func (d *Document) add(raw string) {
 func parseEntry(raw, heading, comment string) *Entry {
 	content, closed := strings.CutSuffix(comment[len(commentStart):], commentEnd)
 	e := &Entry{raw: raw, Title: strings.TrimSpace(heading[2:])}
-	if !closed || json.Unmarshal([]byte(content), e) != nil || e.ID == "" || json.Unmarshal([]byte(content), &e.extra) != nil {
+	if !closed || json.Unmarshal([]byte(content), e) != nil || e.ID == "" {
+		return nil
+	}
+	extra, scopes := entryFields(content)
+	if e.extra = extra; scopes > 1 { // 只有最後一個生效
 		return nil
 	}
 	for _, key := range []string{"id", "kind", "scope", "sources", "status", "level", "reason", "time", "exceptions", "replaces"} {
 		delete(e.extra, key)
 	}
 	for _, value := range e.extra { // 欄位名稱打錯時讀不到範圍，不能當成全域
-		if len(e.Scope) == 0 && scopeTag.MatchString(foldComment(string(value))) {
+		if len(e.Scope) == 0 && anyScope.MatchString(foldComment(string(value))) {
 			return nil
 		}
 	}
 	_, body, _ := strings.Cut(raw, comment)
 	e.Body = strings.Trim(toLF(body), blank)
 	return e
+}
+
+// entryFields 列出註解的所有欄位，並計算 scope 寫了幾次，包含大小寫不同與跳脫的寫法。content 已確認是 JSON 物件。
+func entryFields(content string) (fields map[string]json.RawMessage, scopes int) {
+	fields = map[string]json.RawMessage{}
+	decoder := json.NewDecoder(strings.NewReader(content))
+	decoder.Token() // 開頭的「{」
+	for decoder.More() {
+		key, _ := decoder.Token()
+		var value json.RawMessage
+		if decoder.Decode(&value) != nil {
+			return fields, scopes
+		}
+		name, _ := key.(string)
+		if strings.EqualFold(name, "scope") { // 與 encoding/json 對應欄位的規則相同
+			scopes++
+		}
+		fields[name] = value
+	}
+	return fields, scopes
 }
 
 func isHeading(line string) bool {
@@ -370,7 +426,8 @@ func (e Entry) markdown() (string, error) {
 
 // SaveEntry 在記憶庫鎖內將一筆條目寫入檔案，檔案不存在時建立。path 須在已接入的記憶庫內。
 // seen 是呼叫端讀到的版本，新增條目時為空字串，與現況不符時回傳 ErrVersionChanged。
-func SaveEntry(runtimeRoot, path, seen string, e Entry) error {
+func SaveEntry(runtimeRoot, path, seen string, e Entry) (err error) {
+	defer conceal(runtimeRoot, &err)
 	_, dataRoot, err := openLibrary(runtimeRoot)
 	if err != nil {
 		return err
@@ -543,9 +600,13 @@ func writeFiles(edits []*fileEdit, ready func() error) (err error) {
 // maskedIn 代表檔案中起始標記之後的內容。內容不能讀取，因此只有位置。
 func maskedIn(path string) StoredEntry { return StoredEntry{Entry{afterPEM: true}, path} }
 
-// maskedError 表示寫入會用到或影響起始標記之後的內容。
+// maskedError 表示寫入會用到或影響起始標記之後的內容。path 不是完整路徑時，已由呼叫端決定能說到哪一層。
 func maskedError(path string) error {
-	return fmt.Errorf("檔案內有 PEM 的起始標記，讀取不提供標記之後的內容，未變更。%s：%s", maskedAdvice, path)
+	text := "檔案內有 PEM 的起始標記，讀取不提供標記之後的內容，未變更。" + maskedAdvice + "：" + path
+	if !filepath.IsAbs(path) {
+		return errors.New(text)
+	}
+	return &fileError{path, text}
 }
 
 // checkMasked 拒絕含起始標記的檔案。讀不到的檔案由之後的步驟回報。
@@ -578,7 +639,7 @@ func checkPrivatePath(dataRoot, path string) error {
 			return err
 		}
 		if !info.IsDir() && !info.Mode().IsRegular() {
-			return fmt.Errorf("%s 是連結或特殊檔案，本機限定內容可能因此被同步，未寫入。private/ 內請使用真正的目錄與檔案", at)
+			return &fileError{at, at + " 是連結或特殊檔案，本機限定內容可能因此被同步，未寫入。private/ 內請使用真正的目錄與檔案"}
 		}
 	}
 	return nil

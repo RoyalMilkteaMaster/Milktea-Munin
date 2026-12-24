@@ -142,14 +142,14 @@ func printProject(w io.Writer, p *memory.Project) {
 		fmt.Fprintf(w, "位置：%s\n", p.Root)
 	}
 	if withheld != "" {
-		fmt.Fprintf(w, "概覽：%s\n", p.Overview.Path)
+		fmt.Fprintf(w, "概覽：%s\n", p.OverviewPlace())
 		if version := p.Overview.Version(); version != "" {
 			fmt.Fprintf(w, "版本：%s\n", version)
 		}
 		fmt.Fprintln(w, withheld)
 		return
 	}
-	fmt.Fprintf(w, "概覽：%s\n版本：%s\n%s\n", p.Overview.Path, p.Overview.Version(), p.Overview.Body)
+	fmt.Fprintf(w, "概覽：%s\n版本：%s\n%s\n", p.OverviewPlace(), p.Overview.Version(), p.Overview.Body)
 	fmt.Fprintln(w, "來源（技術細節與正式決策以原專案文件為準）：")
 	for _, source := range p.Overview.Sources {
 		if strings.HasPrefix(source, "git-") {

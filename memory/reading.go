@@ -80,7 +80,8 @@ type ReadResult struct {
 }
 
 // ReadMemory 依目前授權與本機最新內容取得記憶，不寫入記憶庫。
-func ReadMemory(r ReadRequest) (*ReadResult, error) {
+func ReadMemory(r ReadRequest) (_ *ReadResult, err error) {
+	defer conceal(r.RuntimeRoot, &err)
 	_, dataRoot, err := openLibrary(r.RuntimeRoot)
 	if err != nil {
 		return nil, err
@@ -300,7 +301,7 @@ func (n faultCount) String() string {
 	for kind, text := range []string{unparsed: "條目註解無法解析", misplaced: "條目註解不在二級標題的下一行",
 		extraComment: "條目自己的註解正確，但標題或正文另有條目註解，無法分辨是範例還是另一筆"} {
 		if n[kind] > 1 {
-			text += fmt.Sprintf("（%d 處）", n[kind])
+			text += fmt.Sprintf("（%d 段）", n[kind])
 		}
 		if n[kind] > 0 {
 			parts = append(parts, text+"，內容未提供")
@@ -309,7 +310,7 @@ func (n faultCount) String() string {
 	if n[afterStray] > 0 {
 		parts = append(parts, fmt.Sprintf("之後沒有註解的 %d 段內容可能屬於它，一併未提供", n[afterStray]))
 	}
-	return strings.Join(parts, "；") + "。請使用者開啟檔案，將註解移到所屬二級標題的下一行並修正格式。若是範例，請移除，或把其中的 < 與 \" 寫成 &lt; 與 &quot;"
+	return strings.Join(parts, "；") + "。請使用者開啟檔案，將註解移到所屬二級標題的下一行並修正格式。若是範例，請移除，或把其中的 < 與所有引號（含單引號與彎引號）改成 HTML 寫法，例如 &lt;、&quot;、&#39;"
 }
 
 func (r *ReadResult) addGap(name, reason string) {

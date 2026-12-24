@@ -60,11 +60,23 @@ type Project struct {
 
 	at     location // 目前位置，尚未寫入設定
 	mapped bool     // ID 來自本機對照
+
+	settings AccessSettings // 只供決定怎麼說出位置
+	dataRoot string
+}
+
+// OverviewPlace 是供顯示的概覽位置，見 AccessSettings.known。
+func (p *Project) OverviewPlace() string {
+	if name, err := filepath.Rel(p.dataRoot, p.Overview.Path); err == nil && p.settings.names(name) {
+		return p.settings.place(name)
+	}
+	return p.Overview.Path
 }
 
 // IdentifyProject 判斷 dir 屬於哪個專案，不變更任何資料，不判斷存取授權。
 // 其他模組一律由此取得專案識別。名稱與位置都由路徑衍生，拆開後就認不出憑證，因此路徑含明確的憑證時為 *SecretError。
-func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
+func IdentifyProject(runtimeRoot, dir string) (_ *Project, err error) {
+	defer conceal(runtimeRoot, &err)
 	const next = "它在專案目錄的路徑中，請使用者更改目錄名稱後再執行"
 	entered, err := EnteredPath("", dir, next)
 	if err != nil {
@@ -108,7 +120,7 @@ func identifyProject(runtimeRoot, dir string) (*Project, error) {
 		return nil, fmt.Errorf("%s 不是目錄", dir)
 	}
 
-	p := &Project{}
+	p := &Project{settings: settings, dataRoot: dataRoot}
 	if p.Root, p.at, err = findRoot(dir, locations); err != nil {
 		return nil, err
 	}
@@ -171,7 +183,8 @@ func identifyProject(runtimeRoot, dir string) (*Project, error) {
 }
 
 // FindProject 以識別取得概覽，並找出它在本機的位置。
-func FindProject(runtimeRoot, id string) (*Project, error) {
+func FindProject(runtimeRoot, id string) (_ *Project, err error) {
+	defer conceal(runtimeRoot, &err)
 	config, dataRoot, err := openLibrary(runtimeRoot)
 	if err != nil {
 		return nil, err
@@ -197,7 +210,7 @@ func FindProject(runtimeRoot, id string) (*Project, error) {
 	if o == nil {
 		return nil, InvalidInput("找不到專案 " + id)
 	}
-	return &Project{ID: id, Name: o.Title, Overview: o}, nil
+	return &Project{ID: id, Name: o.Title, Overview: o, settings: strictSettings(config), dataRoot: dataRoot}, nil
 }
 
 // DocumentPath 將本專案的文件來源轉成本機路徑，不屬於本專案或本機沒有位置時為空字串。

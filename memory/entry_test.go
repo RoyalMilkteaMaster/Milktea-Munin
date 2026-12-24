@@ -137,9 +137,10 @@ func TestNewEntryIsAppendedAfterUnterminatedText(t *testing.T) {
 func TestEntryCommentIsRecognizedByEachPart(t *testing.T) {
 	broken := func(text string) bool { return memory.ParseDocument([]byte("前言\n" + text + "\n")).Broken() }
 	for _, text := range []string{
-		"<!-- munin {}", "<!--munin{", "<!-\tMunin\u3000:\n{", "＜！－－　ＭＵＮＩＮ｛", "<!-- mu\u200bnin\u00a0{", "<!--\u3164munin\u115f{", "<!-- mun\u034fin {",
-		`munin {"id":`, `-- munin　“kind” ：`, `munin "Sources" :`,
-		`"scope":["project:x"]`, `'scope' : ['global', 'account:x']`, `"scop":["domain:x"]`, `＂範圍＂：［＂ai:x＂］`,
+		"<!-- munin {}", "<!--munin{", "<!-\tMunin\u3000:\n{", "＜！－－　ＭＵＮＩＮ｛", "<!-- mu\u200bnin\u00a0{", "<!--\u3164munin\u115f{", "<!-- mun\u034fin {", `<!-- munin "id":"x"`,
+		`"scope":["project:p-0123456789abcdef"]`, `'範圍' : ['global', ' Project ： p-0123456789ABCDEF']`, `{"a":"\u0070roject\u003ap-0123456789abcdef"}`, // 專案的正式識別
+		`"id":"m-0123456789abcdef","scop":["account:x"],"kind":"x"`, `“id”：“m-0123456789abcdef”，“status”：“active”`, // 條目的正式識別與另一個欄位
+		`"id":"x","kind":"Rule","status":"a","scop":["ai:x"]`, `munin {"id":"x","kind":"lesson","sources":[]}`, // 種類與三個欄位，另有範圍或 munin
 	} {
 		if !broken(text) {
 			t.Errorf("沒有認出 %q", text)
@@ -147,10 +148,32 @@ func TestEntryCommentIsRecognizedByEachPart(t *testing.T) {
 	}
 	for _, text := range []string{
 		"<!-- munin 請勿刪除 -->", "<!-- munin:begin -->", "<!-- munin:end --> {}", "munin {", `munin "說明"：`, `"scope":["global"]`, `"scope" 以 project:x 表示`,
+		`munin {"id":`, `munin "Sources" :`, `"scope":["project:x"]`, `"scop":["domain:x"]`, `"id":"m-0123456789abcdef"`, `以 project:p-0123456789abcdef 表示`,
+		"\"id\":\"x\",\"kind\":\"rule\"\n\n\"status\":\"a\",\"scope\":[\"ai:x\"]", // 不相連
 		`&lt;!-- munin {&quot;id&quot;:`, "[munin](https://example.invalid/{id})",
 	} {
 		if broken(text) {
 			t.Errorf("誤認 %q", text)
+		}
+	}
+}
+
+// 位置正確的註解寫了範圍但沒有生效時，不能當成全域的條目。
+func TestScopeThatDoesNotTakeEffectIsDamage(t *testing.T) {
+	broken := func(scope string) bool {
+		return memory.ParseDocument([]byte("## 標題\n<!-- munin {\"id\":\"m-1\",\"kind\":\"rule\"," + scope + `"status":"active"} -->` + "\n正文\n")).Broken()
+	}
+	for _, scope := range []string{
+		`"scope":["account:x"],"scope":["global"],`, `"scope":["account:x"],"Scope":["global"],`, `"\u0073cope":["account:x"],"scope":[],`,
+		`"scop":["account:x"],`, `"scop":[" account:x"],`, `"scop":["\u0061ccount\u003ax"],`, `"scop":"account:x",`,
+	} {
+		if !broken(scope) {
+			t.Errorf("當成有效條目：%s", scope)
+		}
+	}
+	for _, scope := range []string{`"scope":["global"],"note":"account:x",`, `"scope":["account:x"],"link":"\/scope",`, `"note":"說明",`} {
+		if broken(scope) {
+			t.Errorf("誤認為損壞：%s", scope)
 		}
 	}
 }

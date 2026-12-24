@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -77,6 +78,28 @@ var (
 	}
 )
 
+// 範圍的值在 JSON 中的合法寫法、欄位名稱與前後空白，三者互相組合。解碼後都看得出是哪個專案。
+var (
+	scopeEscapes = map[string]func(string) string{
+		"原樣":      func(s string) string { return s },
+		"第一個字母":   func(s string) string { return strings.Replace(s, "p", `\u0070`, 1) },
+		"冒號":      func(s string) string { return strings.Replace(s, ":", `\u003a`, 1) },
+		"大寫的十六進位": func(s string) string { return strings.Replace(s, ":", `\u003A`, 1) },
+		"全形冒號":    func(s string) string { return strings.Replace(s, ":", `\uff1a`, 1) },
+		"代理對的隱形字": func(s string) string { return strings.Replace(s, "oj", `o\udb40\udc01j`, 1) },
+		"識別的連字號":  func(s string) string { return strings.Replace(s, "-", `\u002d`, 1) },
+		"每一個字元": func(s string) string {
+			var all strings.Builder
+			for _, c := range s {
+				fmt.Fprintf(&all, `\u%04x`, c)
+			}
+			return all.String()
+		},
+	}
+	scopeKeys   = []string{"scope", "Scope", `sco\u0070e`, "scop", "scopes", "範圍", `sc\u043epe`, `s\/cope`}
+	scopeSpaces = []string{"", " ", `\u0020`, `\t`, `\n `, "\u3000", `\u00a0`}
+)
+
 // 不論註解寫在哪裡、寫成什麼樣子，隔離專案的一筆內容只能是有效條目或不含細節的缺口，不能變成全域的手寫內容。
 func TestIsolatedEntriesNeverBecomeGlobalNotes(t *testing.T) {
 	f := newReadFixture(t)
@@ -99,12 +122,12 @@ func TestIsolatedEntriesNeverBecomeGlobalNotes(t *testing.T) {
 
 		// 每一份檔案各自成立：不是缺口，就是範圍正確的條目。
 		document := memory.ParseDocument([]byte(text))
-		if entries := document.Entries(); !document.Broken() && (len(entries) == 0 || !slices.Contains(entries[len(entries)-1].Scope, "project:"+f.idB)) {
+		if entries := document.Entries(); !document.Broken() && (len(entries) == 0 || !strings.Contains(strings.Join(entries[len(entries)-1].Scope, " "), f.idB)) {
 			t.Errorf("%s %q 當成手寫內容：\n%s", shape, open+gap+word+gap, text)
 		}
 	}
 	same := func(s string) string { return s }
-	for shape := range commentShapes {
+	for _, shape := range slices.Sorted(maps.Keys(commentShapes)) {
 		for _, gap := range commentGaps {
 			add(shape, "<!--", gap, "munin", same)
 		}
@@ -114,6 +137,20 @@ func TestIsolatedEntriesNeverBecomeGlobalNotes(t *testing.T) {
 		for i, open := range commentOpens {
 			for j, word := range commentWords {
 				add(shape, open, commentGaps[(i*7+j*3)%len(commentGaps)], word, commentJSON[(i+j)%len(commentJSON)])
+			}
+		}
+	}
+	shapes := slices.Sorted(maps.Keys(commentShapes))
+	for _, name := range slices.Sorted(maps.Keys(scopeEscapes)) {
+		for i, key := range scopeKeys {
+			for j, space := range scopeSpaces {
+				convert := func(s string) string {
+					tag := "project:" + f.idB
+					return strings.NewReplacer(`"scope"`, `"`+key+`"`, tag, space+scopeEscapes[name](tag)+space, "user:", `user\/`).Replace(s)
+				}
+				for _, shape := range []string{"正確位置", "一級標題", shapes[(i*7+j)%len(shapes)]} {
+					add(shape, "<!--", " ", commentWords[(i+j)%2*8], convert) // munin 或 mnuin
+				}
 			}
 		}
 	}
@@ -215,7 +252,9 @@ func TestCommentGapsExplainHowToFix(t *testing.T) {
 			[]string{"條目自己的註解正確，但標題或正文另有條目註解", "&lt;", "&quot;"}, []string{"不在二級標題", "無法解析", "合法正文。"},
 			strings.TrimSpace(good) + "\n```\n" + escape(example) + "\n```\n無關正文\n"},
 		{"多處", "# 甲乙丙\n" + example + "\n\n# 丁\n\n## 壞一\n<!-- munin {\"id\":} -->\n\n## 壞二\n<!-- munin {\"id\":} -->\n",
-			[]string{"條目註解無法解析（2 處）", "不在二級標題的下一行"}, nil, ""},
+			[]string{"條目註解無法解析（2 段）", "不在二級標題的下一行"}, nil, ""},
+		{"同一段有兩個", "## 甲乙丙\n正文\n" + example + "\n說明\n" + example + "\n",
+			[]string{"條目註解不在二級標題的下一行，內容未提供"}, []string{"（2 段）"}, ""},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newReadFixture(t)
@@ -233,7 +272,104 @@ func TestCommentGapsExplainHowToFix(t *testing.T) {
 	}
 }
 
+// 範例用任何一種引號時，照提示改寫 < 與所有引號之後都恢復提供。
+func TestEscapedExamplesAreServedAgain(t *testing.T) {
+	escape := strings.NewReplacer("<", "&lt;", `"`, "&quot;", "'", "&#39;", "“", "&ldquo;", "”", "&rdquo;", "‘", "&lsquo;", "’", "&rsquo;", "＂", "&quot;", "＇", "&#39;").Replace
+	for _, quotes := range []string{`""`, "''", "“”", "‘’", "＂＂", "＇＇"} {
+		open, end, _ := strings.Cut(quotes, string([]rune(quotes)[1]))
+		if end == "" {
+			end = string([]rune(quotes)[1])
+		}
+		if open == "" {
+			open = end
+		}
+		q := func(s string) string { return open + s + end }
+		example := "<!-- munin {" + q("id") + ":" + q("m-0123456789abcdef") + "," + q("kind") + ":" + q("rule") + "," + q("scope") + ":[" + q("project:p-0123456789abcdef") + "]} -->"
+		f := newReadFixture(t)
+		text := func(example string) string {
+			return "## 格式說明\n範例如下\n" + example + "\n\n## 部署\n部署前先備份\n"
+		}
+		write(t, filepath.Join(f.library, "RULES.md"), text(example))
+		out := munin(t, exitOK, "memory-read", "--budget", "2000")
+		wantContains(t, out, "缺口", "所有引號", "單引號與彎引號")
+		wantLacks(t, out, "部署前先備份")
+		write(t, filepath.Join(f.library, "RULES.md"), text(escape(example)))
+		out = munin(t, exitOK, "memory-read", "--budget", "2000")
+		wantContains(t, out, "範例如下", "部署前先備份")
+		wantLacks(t, out, "缺口")
+	}
+}
+
 var titleList = regexp.MustCompile(`munin memory-search --continue ([g-v]{8}:\d+)`)
+
+// 一般 JSON 與設定片段。它們也有 scope、id 這類欄位或以 project: 開頭的文字，但不是條目，不能停供。
+var ordinaryJSON = map[string]string{
+	"建置腳本":           `{"scripts":["project:build","test"]}`,
+	"標籤":             `{"tags":["domain:example"]}`,
+	"權限範圍":           `{"scopes": ["project:read"]}`,
+	"權限動作":           `{"Action": ["account:GetContactInformation"]}`,
+	"環境標籤":           `{"tags": ["environment:prod"]}`,
+	"名為 munin 的服務":   `{"name":"munin","status":"ok"}`,
+	"munin 的服務清單":    `{"services":{"munin":{"id":"munin","status":"up","scope":["account:read"]}}}`,
+	"package.json":   "{\n  \"name\": \"munin\",\n  \"version\": \"1.0.0\",\n  \"scripts\": {\n    \"project:build\": \"tsc -p .\",\n    \"ai:eval\": \"node eval.js\"\n  },\n  \"keywords\": [\"domain:web\", \"ai:agent\"]\n}",
+	"雲端權限政策":         "{\n  \"Version\": \"2012-10-17\",\n  \"Statement\": [{\n    \"Sid\": \"ReadAccount\",\n    \"Effect\": \"Allow\",\n    \"Action\": [\"account:GetAccountInformation\", \"project:ListProjects\"],\n    \"Resource\": \"*\"\n  }]\n}",
+	"授權回應":           `{"id": 42, "scope": ["project:read", "account:write"], "status": "active"}`,
+	"權杖的範圍字串":        `{"scope":"project:read account:write","expires_in":3600}`,
+	"議題標籤":           `{"id":17,"labels":["project:munin","environment:staging","domain:auth"],"status":"open"}`,
+	"監控標籤":           `{"tags":["project:web","env:prod","ai:claude"],"status":"ok","sources":["statsd"]}`,
+	"資料來源":           `{"id":"feed","sources":["domain:example.com"],"status":"ok"}`,
+	"叢集資源":           `{"kind":"ClusterRole","metadata":{"id":"viewer","scope":"project:read"},"status":"active"}`,
+	"安全性規則":          `{"kind":"rule","id":"no-eval","status":"enabled","sources":["eslint"]}`,
+	"YAML 的 CI 設定":   "jobs:\n  build:\n    environment: {name: \"prod\", url: \"https://example.invalid\"}\n    tags: [\"project:web\", 'environment:ci']\n    if: \"github.ref == 'main'\"",
+	"GitHub Actions": "on: {push: {branches: [\"main\"]}}\npermissions: {\"contents\": \"read\"}\nenv: {\"scope\": \"project:deploy\"}",
+	"TOML 設定":        "[munin]\nid = \"local\"\nscope = [\"project:read\"]",
+	"元件標記":           `<Munin {...{"id":"x","status":"ok"}} />`,
+	"JSON 的跳脫":       `{"path":"C:\\\\project\\\\ai","text":"\u0070roject:build","glob":"src\/**"}`,
+	"單引號":            `{'tags': ['domain:example'], 'scope': ['project:read']}`,
+	"多行的陣列":          "{\n  \"projects\": [\n    \"project:alpha\",\n    \"project:beta\"\n  ]\n}",
+	"事件紀錄":           `{"kind":"history","items":["project:created","account:closed"]}`,
+	"專案的正式識別不完整":     `{"scope":["project:p-1234"],"id":"m-12"}`,
+}
+
+// 一般 JSON 不論放在哪裡都照常提供，不影響後面的內容，也能寫進記憶。
+func TestOrdinaryJSONIsNotAnEntryComment(t *testing.T) {
+	for _, name := range slices.Sorted(maps.Keys(ordinaryJSON)) {
+		sample := ordinaryJSON[name]
+		for position, format := range map[string]string{
+			"程式碼區塊": "## 範例\n```json\n%s\n```\n", "一級標題下": "# 範例\n%s\n\n", "標題的下一行": "## 範例\n%s\n", "檔案開頭": "%s\n\n",
+			"引用": "## 範例\n> %s\n", "一般註解": "## 範例\n<!-- %s -->\n", "條目的正文": strings.TrimSpace(item(0x70, "範例", "rule", `"global"`, "active", "", "")) + "\n%s\n",
+		} {
+			t.Run(name+"／"+position, func(t *testing.T) {
+				f := newReadFixture(t)
+				write(t, filepath.Join(f.library, "RULES.md"), fmt.Sprintf(format, sample)+"\n## 部署\n部署前先備份\n")
+				out := munin(t, exitOK, "memory-read", "--budget", "2000")
+				wantContains(t, out, strings.Split(sample, "\n")[0], "部署前先備份")
+				wantLacks(t, out, "缺口")
+			})
+		}
+		t.Run(name+"／寫入", func(t *testing.T) {
+			f := newReadFixture(t)
+			out := remember(t, exitOK, append(preference("設定範例", "說明：\n"+sample), "--project", f.idA)...)
+			wantContains(t, out, "已保存")
+			wantContains(t, munin(t, exitOK, "memory-search", "設定範例"), strings.Split(sample, "\n")[0])
+		})
+	}
+}
+
+var omitted = regexp.MustCompile(`另有 \d+ 筆未載入，`)
+
+// untitled 是同樣筆數、但一個標題都沒有列出時的補讀說明。
+func untitled(out string) string {
+	count := omitted.FindString(out)
+	if count == "" {
+		return ""
+	}
+	when := "需要時"
+	if strings.Contains(out, "其中含共同規則") {
+		when = "其中含共同規則，高風險操作前先"
+	}
+	return "\n" + count + when + "以 munin memory-search --continue ghijklmn:0 列出標題\n"
+}
 
 // followTitles 照輸出的命令續讀標題清單到沒有提示為止，args 為初載使用的參數。
 func followTitles(t *testing.T, out string, args ...string) string {
@@ -259,13 +395,8 @@ func followTitles(t *testing.T, out string, args ...string) string {
 // 常駐內容再多、標題再長，初載都不超過額度加上紅燈，概覽與規則的正文不讓位，而且照提示能取得每一個標題。
 func TestBackgroundIsBoundedAndComplete(t *testing.T) {
 	f := newReadFixture(t)
-	const project = "p-0123456789abcdef" // 固定識別與版本，結果每次相同
-	overview := filepath.Join(f.library, "project-overviews", f.idA+".md")
-	data, err := os.ReadFile(overview)
-	if err != nil {
-		t.Fatal(err)
-	}
-	write(t, filepath.Join(f.library, "project-overviews", project+".md"), strings.ReplaceAll(string(data), f.idA, project))
+	const project = fixedProject
+	f.fixedOverview(t, project, "甲簡介", "甲進度")
 	inside := `"project:` + project + `"`
 	write(t, filepath.Join(f.library, "RULES.md"), item(2, "甲的限制", "rule", inside, "active", "", "甲只支援單機。"))
 	t.Chdir(f.home)
@@ -274,10 +405,10 @@ func TestBackgroundIsBoundedAndComplete(t *testing.T) {
 	read := func(project string) string { return munin(t, exitOK, "memory-read", "--project", project) }
 
 	const none = ""
-	write(t, reds, none)
-	plain := memory.EstimateTokens(read("none"))
-	write(t, reds, red)
-	redCost := memory.EstimateTokens(read("none")) - plain
+	many := red
+	for i := range 6 {
+		many += lesson(0x40+i, "red", fmt.Sprintf("紅燈%d號", i), `"global"`, strings.Repeat("禁止直接覆寫正式資料。", 4))
+	}
 
 	for _, n := range []int{0, 5, 20, 30, 100, 1000, 10000} {
 		for _, length := range []int{0, 40, 200} {
@@ -298,23 +429,34 @@ func TestBackgroundIsBoundedAndComplete(t *testing.T) {
 			write(t, filepath.Join(f.library, "PREFERENCES.md"), item(1, "回覆語言", "preference", `"global"`, "active", "", "使用繁體中文回覆。")+text.String())
 			for _, c := range []struct {
 				name, reds, project string
-				limit               int
 			}{
-				{"沒有紅燈", none, project, memory.BackgroundBudget}, {"有紅燈", red, project, memory.BackgroundBudget + redCost},
-				{"沒有紅燈、規則與概覽", none, "none", memory.BackgroundBudget}, {"有紅燈，沒有規則與概覽", red, "none", memory.BackgroundBudget + redCost},
+				{"沒有紅燈", none, project}, {"有紅燈", red, project},
+				{"沒有紅燈、規則與概覽", none, "none"}, {"有紅燈，沒有規則與概覽", red, "none"}, {"很多紅燈", many, project}, {"很多紅燈，沒有規則與概覽", many, "none"},
 			} {
+				if c.reds == many && n > 100 {
+					continue
+				}
 				if n == 10000 && (c.reds == red) == (c.project == "none") { // 筆數最多時只測兩種組合，紅燈、規則與概覽的有無各一次
 					continue
 				}
 				write(t, reds, c.reds)
 				out := read(c.project)
-				if got := memory.EstimateTokens(out); got > c.limit {
-					t.Errorf("%d 筆、標題加長 %d、%s：初載估算 %d，超過 %d：\n%.1500s", n, length, c.name, got, c.limit, out)
+				// 正式的上限：300，或沒有標題時的標頭與補讀說明、紅燈、再加上 60，取較大者。
+				parts := strings.Split(out, "\n\n")
+				frame := parts[0] + "\n" + untitled(out)
+				for _, part := range parts {
+					if strings.HasPrefix(part, "[紅燈] ") {
+						frame += "\n" + part + "\n"
+					}
 				}
-				if c.reds == red {
+				limit := max(memory.BackgroundBudget, memory.EstimateTokens(frame)+60)
+				if got := memory.EstimateTokens(out); got > limit {
+					t.Errorf("%d 筆、標題加長 %d、%s：初載估算 %d，超過 %d：\n%.1500s", n, length, c.name, got, limit, out)
+				}
+				if c.reds != none {
 					wantContains(t, out, "先在副本驗證。")
 				}
-				if c.project == project {
+				if c.project == project && c.reds != many { // 紅燈用完額度時，規則改由補讀說明指出
 					wantContains(t, out, "甲只支援單機。", "甲簡介", "甲進度")
 				}
 				args := []string{"--project", c.project}

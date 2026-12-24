@@ -2,7 +2,6 @@ package memory
 
 import (
 	"cmp"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -144,7 +143,7 @@ func fileAt(dataRoot, path string) (file markdown, err error) {
 		file.name = file.real
 	}
 	if !readable {
-		return file, fmt.Errorf("實際位置在記憶庫以外或不供讀取，保存後讀不到，未變更。請使用者檢查連結：%s", file.name)
+		return file, &fileError{file.name, "實際位置在記憶庫以外或不供讀取，保存後讀不到，未變更。請使用者檢查連結：" + file.name}
 	}
 	if file.info, err = os.Stat(path); err == nil {
 		files, _, _ := markdownFiles(dataRoot)
@@ -168,7 +167,7 @@ func checkPlace(dataRoot, path string, e Entry) error {
 		return InvalidInput(reason)
 	}
 	if got.Status != want.Status || got.past != want.past || !slices.Equal(got.Scope, want.Scope) {
-		return fmt.Errorf("這個位置連結到封存、歷史或專案概覽，保存後會變成另一種內容，未變更。請使用者檢查連結：%s", file.name)
+		return &fileError{file.name, "這個位置連結到封存、歷史或專案概覽，保存後會變成另一種內容，未變更。請使用者檢查連結：" + file.name}
 	}
 	return nil
 }
@@ -176,7 +175,7 @@ func checkPlace(dataRoot, path string, e Entry) error {
 // parseText 解析記憶檔案。讀取不提供編碼錯誤的檔案，因此也不能寫入。
 func parseText(path string, data []byte) (*Document, error) {
 	if !utf8.Valid(data) {
-		return nil, fmt.Errorf("檔案不是有效的 UTF-8 文字，讀取不提供其中的內容，未變更。請使用者先修正：%s", path)
+		return nil, &fileError{path, "檔案不是有效的 UTF-8 文字，讀取不提供其中的內容，未變更。請使用者先修正：" + path}
 	}
 	return ParseDocument(data), nil
 }
