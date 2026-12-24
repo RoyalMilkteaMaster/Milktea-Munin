@@ -224,7 +224,7 @@ func (s setAside) splits(file markdown) bool {
 var errDamaged = errors.New("復原紀錄已損壞，無法確認放回後的內容，未變更任何資料。" + DamagedHelp)
 
 // DamagedHelp 說明損壞的紀錄在哪裡與下一步。Runtime Root 可以另外指定，因此不寫死完整路徑。
-const DamagedHelp = "也可能只是較舊版本寫入、目前無法讀取的格式，內容不一定已毀損。紀錄原樣保留在本機狀態目錄（預設 ~/.munin）的 " + forgottenFile + "。確定不需要其中任何復原內容時，可自行刪除該檔案"
+const DamagedHelp = "可能是驗證用的 " + forgottenKeyFile + " 遺失或換過，請先找回原本的檔案放回同一目錄，紀錄就能恢復。也可能只是較舊版本寫入、目前無法讀取的格式，內容不一定已毀損。紀錄原樣保留在本機狀態目錄（預設 ~/.munin）的 " + forgottenFile + "。確定不需要其中任何復原內容時，可自行刪除該檔案"
 
 // join 把內容接回剩下的部分 rest，並確認再移出一次會得到相同的紀錄。不符時回傳錯誤，不猜測位置。
 // file 是移出時所在的檔案，條目沒有寫明的種類與狀態由此補上。
@@ -361,11 +361,12 @@ func (e StoredEntry) emptied() bool {
 func readForgotten(data json.RawMessage, key []byte) (f forgotten) {
 	err := json.Unmarshal(data, &f)
 	f.At = f.At.UTC() // 寫入時一律為 UTC
-	again, _ := json.Marshal(f.signed(key))
+	genuine := err == nil && hmac.Equal([]byte(f.MAC), []byte(f.signed(key).MAC))
+	again, _ := json.Marshal(f)
 	var plain bytes.Buffer
 	_ = json.Compact(&plain, data)
-	// 重新編碼後逐位元組相同，才沒有重複、缺漏、改名、型別不同或不認得的欄位，鑑別碼也相符。
-	if err == nil && bytes.Equal(again, plain.Bytes()) && f.sound() {
+	// 重新編碼後逐位元組相同，才沒有重複、缺漏、改名、型別不同或不認得的欄位。
+	if genuine && bytes.Equal(again, plain.Bytes()) && f.sound() {
 		f.raw = data
 		return f
 	}
@@ -397,6 +398,12 @@ func (f forgotten) check(dataRoot string, docs map[string]*Document, before map[
 }
 
 func (f forgotten) until() time.Time { return f.At.Add(RecoveryPeriod) }
+
+// alone 表示這一次只含單獨的一筆，與其他遺忘無關。另一批損壞時，只有這種能確定可以復原。
+func (f forgotten) alone() bool {
+	e := f.Items[0].entry()
+	return len(f.Items) == 1 && len(f.Excluded) == 0 && e.Kind != "history" && e.Replaces == "" && len(e.Progress) == 0
+}
 
 // expired 不含損壞的紀錄，它的時間無法確認。
 func (f forgotten) expired(now time.Time) bool { return f.damaged == nil && !now.Before(f.until()) }
@@ -459,6 +466,10 @@ func loadForgotten(runtimeRoot string, now time.Time) (list []forgotten, changed
 	return list, changed, nil
 }
 
+func saveKey(runtimeRoot string, key []byte) error {
+	return WriteFileAtomic(filepath.Join(runtimeRoot, forgottenKeyFile), []byte(hex.EncodeToString(key)+"\n"))
+}
+
 // saveForgotten 須持有記憶庫鎖。
 func saveForgotten(runtimeRoot string, list []forgotten) error {
 	path := filepath.Join(runtimeRoot, forgottenFile)
@@ -469,12 +480,14 @@ func saveForgotten(runtimeRoot string, list []forgotten) error {
 		_ = os.Remove(filepath.Join(runtimeRoot, forgottenKeyFile)) // 沒有紀錄時已無用途。紀錄已經移除，留下金鑰不算失敗
 		return nil
 	}
-	key, fresh, err := recoveryKey(runtimeRoot)
-	if err != nil {
-		return err
-	}
-	if fresh { // 先保存金鑰，中斷時才不會留下無法驗證的紀錄
-		if err := WriteFileAtomic(filepath.Join(runtimeRoot, forgottenKeyFile), []byte(hex.EncodeToString(key)+"\n")); err != nil {
+	var key []byte
+	if slices.ContainsFunc(list, func(f forgotten) bool { return f.damaged == nil }) { // 全部損壞時不產生金鑰，原本的那一把可能還找得回來
+		var fresh bool
+		var err error
+		if key, fresh, err = recoveryKey(runtimeRoot); err == nil && fresh { // 先保存金鑰，中斷時才不會留下無法驗證的紀錄
+			err = saveKey(runtimeRoot, key)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -539,6 +552,8 @@ type ForgetResult struct {
 
 	Entry      StoredEntry
 	Until      time.Time // 可復原的期限
+	Waits      string    // 衍生自仍在遺忘中的另一筆，須先復原它
+	Partly     bool      // 一併停用的內容有些也來自仍在遺忘中的另一筆，到那一筆復原時才放回
 	Proposals  int       // 一併停用的待確認內容
 	Indexes    int       // 一併停用的歷史索引
 	Dailies    int       // 一併停用相同進度的每日摘要
@@ -620,6 +635,10 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	key, fresh, err := recoveryKey(r.RuntimeRoot)
+	if err != nil {
+		return nil, err
+	}
 	for _, x := range w.entries {
 		if x.ID != e.ID && sameUse(x, *e) {
 			f.Beside = append(f.Beside, x.ID)
@@ -637,13 +656,22 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 		list = slices.Delete(list, i, i+1)
 	}
 	sources := itemsOf(contents(pieces))
+	// 有損壞的紀錄時，只接受確定能復原的一筆。沒有任何紀錄與金鑰相符時，也不能確認金鑰是不是原本那一把，以它保存會讓兩邊無法同時復原。
+	damaged := func(f forgotten) bool { return f.damaged != nil }
+	if slices.ContainsFunc(old, damaged) && (!f.alone() || len(sources) > 0 || !slices.ContainsFunc(old, func(f forgotten) bool { return !damaged(f) })) {
+		return nil, errors.New("隔離中有無法確認的復原紀錄，現在遺忘不能保證之後可以復原，未變更任何資料。請先處理那些紀錄再遺忘。" + DamagedHelp)
+	}
 	added, err := exclude(r.RuntimeRoot, sources, true)
 	if err != nil {
 		return nil, err
 	}
 	undo := func(err error) error {
 		_, undone := exclude(r.RuntimeRoot, added, false)
-		return errors.Join(err, undone, saveForgotten(r.RuntimeRoot, old))
+		err = errors.Join(err, undone, saveForgotten(r.RuntimeRoot, old))
+		if len(old) == 0 && !fresh { // 沒有紀錄時金鑰會一併移除，原本就有的要留下
+			err = errors.Join(err, saveKey(r.RuntimeRoot, key))
+		}
+		return err
 	}
 	f.Excluded = mergeSources(f.Excluded, added...)
 	if err := saveForgotten(r.RuntimeRoot, append(list, f)); err != nil {
@@ -653,7 +681,12 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 		return nil, undo(err)
 	}
 	w.reload()
-	result := &ForgetResult{Entry: pieces[0].StoredEntry, Until: f.until(), Restricted: restricted, Sources: len(sources),
+	var waits string
+	if j := holder(list, f.ID, f.Items[0].entry()); j >= 0 {
+		waits = w.named(list[j].Items[0].entry())
+	}
+	partly := slices.ContainsFunc(f.entries()[1:], func(e StoredEntry) bool { return holder(list, f.ID, e) >= 0 })
+	result := &ForgetResult{Entry: pieces[0].StoredEntry, Until: f.until(), Waits: waits, Partly: partly, Restricted: restricted, Sources: len(sources),
 		Remaining: w.remaining(pieces, pieces), Remote: w.remote(pieces[0].Path, true)}
 	for _, p := range pieces[1:] {
 		switch {
@@ -968,8 +1001,7 @@ func Restore(r LifecycleRequest) (*WriteResult, error) {
 		return nil, InvalidInput("這筆衍生自仍在遺忘中的" + w.named(rest[j].Items[0].entry()) + "，放回會讓那筆內容重新出現，未變更。請先復原那一筆")
 	}
 	// 另一批損壞時，不能確認這一批是否也依據它的內容，只復原確定無關的一筆。
-	if alone := len(f.Items) == 1 && len(f.Excluded) == 0 && e.Kind != "history" && e.Replaces == "" && len(e.Progress) == 0; !alone &&
-		slices.ContainsFunc(rest, func(other forgotten) bool { return other.damaged != nil }) {
+	if !f.alone() && slices.ContainsFunc(rest, func(other forgotten) bool { return other.damaged != nil }) {
 		return nil, fmt.Errorf("%w。損壞的是另一次遺忘，無法確認這一筆是否與它有關", errDamaged)
 	}
 	if !e.deep() {

@@ -108,7 +108,14 @@ func printForgotten(w io.Writer, r *memory.ForgetResult) {
 	if r.Proposals+r.Indexes+r.Dailies > 0 {
 		fmt.Fprintf(w, "一併停用：待確認內容 %d 筆、歷史索引 %d 筆、相同進度的每日摘要 %d 筆\n", r.Proposals, r.Indexes, r.Dailies)
 	}
-	fmt.Fprintf(w, "復原：%s 以前可執行 munin memory-restore --id %s，期滿移除內容\n", localTime(r.Until, ""), visible(r.Entry.ID, false))
+	first := ""
+	if r.Waits != "" {
+		first = "這筆衍生自仍在遺忘中的" + visible(r.Waits, false) + "，須先復原那一筆。"
+	}
+	fmt.Fprintf(w, "復原：%s%s 以前可執行 munin memory-restore --id %s，期滿移除內容\n", first, localTime(r.Until, ""), visible(r.Entry.ID, false))
+	if r.Partly {
+		fmt.Fprintln(w, "注意：一併停用的索引或摘要也來自另一筆仍在遺忘中的內容，到那一筆也復原時才放回")
+	}
 	if r.Sources > 0 {
 		fmt.Fprintf(w, "來源：%d 個來源項目不再匯入，同一來源的其他項目不受影響。項目是整個對話時，之後的新訊息也不匯入\n", r.Sources)
 	}

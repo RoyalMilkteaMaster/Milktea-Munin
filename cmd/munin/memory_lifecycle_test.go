@@ -484,6 +484,11 @@ func TestFailedForgetOrRestoreChangesNothing(t *testing.T) {
 	lifecycle(t, exitOK, "memory-forget", target)
 	locked(func() { wantContains(t, munin(t, exitFailed, "memory-restore", "--id", target[1]), "失敗") })
 	munin(t, exitOK, "memory-restore", "--id", target[1])
+	write(t, keyFile(f.library), strings.Repeat("0f", 32)+"\n") // 紀錄不在而留下的金鑰
+	locked(func() { lifecycle(t, exitFailed, "memory-forget", target) })
+	if err := os.Remove(keyFile(f.library)); err != nil {
+		t.Fatal(err)
+	}
 
 	// 復原內容損壞時停止，不覆寫其他可復原的內容。
 	write(t, forgottenFile(f.library), "損壞")
@@ -2417,7 +2422,13 @@ func TestRecoveryRecordsNeedTheKeyOfThisDevice(t *testing.T) {
 	}
 	before := snapshot(t, home)
 	wantContains(t, munin(t, exitFailed, "memory-restore", "--id", first[1]), "紀錄已損壞")
-	wantContains(t, munin(t, exitOK, "memory-restore"), "另有 1 筆的復原紀錄已損壞")
+	wantContains(t, munin(t, exitOK, "memory-restore"), "另有 1 筆的復原紀錄已損壞", "找回原本的檔案")
+	wantSame(t, before, snapshot(t, home))
+	text := readFile(t, filepath.Join(library, "PREFERENCES.md"))
+	third := saved(t, "偏好丙", "內容丙") // 徹底刪除會改寫紀錄檔，但不能因此換一把金鑰
+	out := lifecycle(t, exitNeedsConfirm, "memory-purge", third[:2])
+	lifecycle(t, exitOK, "memory-purge", third[:2], "--confirm", field(t, out, "範圍代碼："))
+	write(t, filepath.Join(library, "PREFERENCES.md"), text)
 	wantSame(t, before, snapshot(t, home))
 	write(t, path, key)
 	munin(t, exitOK, "memory-restore", "--id", first[1])
@@ -2425,6 +2436,175 @@ func TestRecoveryRecordsNeedTheKeyOfThisDevice(t *testing.T) {
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Error("最後一筆紀錄移除後不應留下金鑰", err)
 	}
+}
+
+// 說到做到：隔離區與金鑰不論原本是什麼狀態，遺忘成功後緊接著復原一定成功，而且逐位元組相同。
+// 不能保證時在移出以前拒絕，任何檔案都不變。照訊息處理以後，遺忘與復原都恢復正常。
+func TestForgottenContentCanAlwaysComeBack(t *testing.T) {
+	f, _ := chatDecision(t)
+	f.document(t, "notes.md", "2026-01-02", "- 偏好深色主題\n") // 只有來源，沒有索引
+	_, items := wantWaiting(t, 1)
+	apply(t, exitOK, items[0], "--kind", "decision", "--scope", "global", "--title", "主題", "--body", "偏好深色主題")
+	progress(t, f, "已完成")
+	munin(t, exitOK, "project-update", "--dir", f.b, "--seen", overviewOf(t, f, f.idB)[3], "--progress", "進行中")
+	first := saved(t, "隔離的偏好", "先遺忘的正文。")
+	saved(t, "偏好", "留下的正文。")
+	remember(t, exitNeedsConfirm, preference("偏好", "待確認的正文。")...)
+	remember(t, exitOK, "--basis", "requested", "--confirm", "--kind", "lesson", "--level", "red", "--scope", "global", "--reason", "測試原因", "--title", "教訓", "--body", "教訓的正文。")
+	daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+	write(t, daily, readFile(t, daily)+"- 使用者的記錄\n")
+	lifecycle(t, exitOK, "memory-forget", first)
+	lifecycle(t, exitOK, "memory-forget", overviewOf(t, f, f.idA))
+	var records []json.RawMessage
+	if err := json.Unmarshal([]byte(readFile(t, forgottenFile(f.library))), &records); err != nil || len(records) != 2 {
+		t.Fatal("無法讀取復原內容", err)
+	}
+	key := readFile(t, keyFile(f.library))
+
+	base := snapshot(t, f.home)
+	delete(base, recordName)
+	delete(base, keyName)
+	var targets []memory.Entry
+	kinds := map[string]bool{}
+	for _, name := range names(base) {
+		if strings.HasPrefix(name, libraryDir) && strings.HasSuffix(name, ".md") {
+			for _, e := range memory.ParseDocument([]byte(base[name])).Entries() {
+				targets = append(targets, e)
+				kinds[e.Kind+" "+e.Status] = true
+			}
+		}
+	}
+	for _, kind := range []string{"preference active", "preference pending", "lesson active", "overview active", "daily active", "decision active", "history active"} {
+		if !kinds[kind] {
+			t.Fatalf("測試的對象缺少 %s：%v", kind, kinds)
+		}
+	}
+
+	forms := map[string]func(record string) string{
+		"沒有": nil,
+		"正常": func(record string) string { return record },
+		"舊格式": func(record string) string {
+			return regexp.MustCompile(`"mac":"\w+"`).ReplaceAllString(record, `"sum":"0123456789abcdef"`)
+		},
+		"損壞": func(record string) string { return strings.Replace(record, `"path":"`, `"path":"x/`, 1) },
+	}
+	keys := map[string]string{"原本的": key, "遺失": "", "另一把": strings.Repeat("0f", 32) + "\n", "截斷": key[:20]}
+	now := snapshot(t, f.home)
+	to := func(files map[string]string) {
+		put(t, f.home, now, files)
+		now = maps.Clone(files)
+	}
+	act := func(args ...string) (int, string) {
+		code, out := safely(append(args, "--confirm")...)
+		now = snapshot(t, f.home)
+		return code, out
+	}
+	accepted, refused := 0, 0
+	for a, formA := range forms {
+		for b, formB := range forms {
+			for k, key := range keys {
+				t.Run(a+"、"+b+"／金鑰"+k, func(t *testing.T) {
+					start := maps.Clone(base)
+					var kept []string
+					intact, broken := 0, 0
+					for i, form := range []func(string) string{formA, formB} {
+						if form == nil {
+							continue
+						}
+						record := string(records[i])
+						changed := form(record)
+						if kept = append(kept, changed); changed == record && k == "原本的" {
+							intact++
+						} else {
+							broken++
+						}
+					}
+					if len(kept) > 0 {
+						start[recordName] = "[" + strings.Join(kept, ",") + "]\n"
+					}
+					if key != "" {
+						start[keyName] = key
+					}
+					for _, e := range targets {
+						// again 遺忘後立即復原，回傳遺忘是否接受。
+						again := func(when string, start map[string]string) bool {
+							t.Helper()
+							to(start)
+							code, out := act("memory-forget", "--id", e.ID, "--seen", e.Version())
+							if code != exitOK {
+								if !maps.Equal(now, start) {
+									t.Errorf("%s，%s %s：拒絕時不應變更：%s", when, e.Kind, e.Status, firstDifference(start, now))
+								}
+								wantContains(t, out, "未變更", "forgotten.key")
+								return false
+							}
+							if !strings.HasPrefix(now[recordName], strings.TrimSuffix(start[recordName], "]\n")) || start[keyName] != "" && now[keyName] != start[keyName] {
+								t.Errorf("%s，%s %s：原有的紀錄與金鑰應原樣保留", when, e.Kind, e.Status)
+							}
+							if code, out := act("memory-restore", "--id", e.ID); code != exitOK {
+								t.Errorf("%s，%s %s：遺忘成功後立即復原，結束碼 %d：%s", when, e.Kind, e.Status, code, out)
+							}
+							want, got := maps.Clone(start), maps.Clone(now)
+							if start[recordName] == "" { // 沒有紀錄時金鑰一併移除
+								delete(want, keyName)
+							}
+							if !maps.Equal(want, got) {
+								t.Errorf("%s，%s %s：立即復原應逐位元組相同：%s", when, e.Kind, e.Status, firstDifference(want, got))
+							}
+							return true
+						}
+						ok := again("遺忘", start)
+						if ok {
+							accepted++
+						} else {
+							refused++
+						}
+						// 有損壞的紀錄時，要另有一筆能確認金鑰，而且對象沒有來源、索引、候選或進度。
+						if want := k != "截斷" && (broken == 0 || intact > 0 && e.Kind == "lesson"); ok != want {
+							t.Errorf("%s %s：是否接受遺忘應為 %v", e.Kind, e.Status, want)
+						}
+						if ok {
+							continue
+						}
+						// 找回原本的紀錄與金鑰。
+						fixed := maps.Clone(start)
+						fixed[keyName] = keys["原本的"]
+						fixed[recordName] = "[" + string(records[0]) + "," + string(records[1]) + "]\n"
+						if !again("放回金鑰與紀錄", fixed) {
+							t.Errorf("%s %s：放回以後應能遺忘", e.Kind, e.Status)
+						}
+						// 確定不要那些紀錄，照訊息刪除檔案。
+						gone := maps.Clone(start)
+						if delete(gone, recordName); k == "截斷" {
+							delete(gone, keyName)
+						}
+						if !again("刪除紀錄", gone) {
+							t.Errorf("%s %s：刪除以後應能遺忘", e.Kind, e.Status)
+						}
+					}
+				})
+			}
+		}
+	}
+	t.Logf("對象 %d 種，接受 %d 次，拒絕 %d 次", len(targets), accepted, refused)
+}
+
+// 緊接著不能復原，或只能復原一部分時，遺忘的當下就要說明，不能只說可以復原。
+func TestForgetSaysWhatMustComeBackFirst(t *testing.T) {
+	f := newImport(t)
+	progress(t, f, "已完成")
+	first := overviewOf(t, f, f.idA)
+	wantLacks(t, lifecycle(t, exitOK, "memory-forget", first), "須先復原", "才放回")
+	munin(t, exitOK, "project-update", "--dir", f.a, "--progress", "已完成")
+	second := overviewOf(t, f, f.idA)
+	wantContains(t, lifecycle(t, exitOK, "memory-forget", second), "到那一筆也復原時才放回")
+	wantContains(t, munin(t, exitOK, "memory-restore", "--id", second[1]), "到那一筆也復原時才放回")
+	lifecycle(t, exitOK, "memory-forget", overviewOf(t, f, f.idA))
+
+	munin(t, exitOK, "project-update", "--dir", f.a, "--progress", "已完成")
+	daily := only(t, dailies(t, f))
+	wantContains(t, munin(t, exitOK, "memory-forget", "--id", daily.ID, "--seen", daily.Version()), "須先復原那一筆", first[1])
+	wantContains(t, munin(t, exitUsage, "memory-restore", "--id", daily.ID), "請先復原那一筆", first[1])
 }
 
 // 後面的檔案寫入失敗時，已放回的部分也要還原，復原內容留著。

@@ -1595,8 +1595,12 @@ func (w *life) stopUsing(e *lifeEntry, c int) bool {
 	b.after = w.files()
 	w.batches = append(w.batches, b)
 	w.always()
-	if now {
-		w.bringBack(b)
+	if now { // 說到做到：緊接著復原一定成功而且完整，除非遺忘時已說明要先復原哪一筆
+		if back := w.bringBack(b); back == strings.Contains(out, "須先復原那一筆") {
+			w.fail("P3", "遺忘時的說明與立即復原的結果不符，已復原 %v：\n%s", back, out)
+		} else if back && !maps.Equal(w.files(), b.before) && !strings.Contains(out, "到那一筆也復原時才放回") {
+			w.fail("P3", "立即復原後與遺忘前不同，遺忘時沒有說明：\n%s", out)
+		}
 	}
 	return true
 }
@@ -1647,7 +1651,8 @@ func namesake(a, b *lifeEntry) bool {
 	return a.id != b.id && a.status == "active" && b.status == "active" && a.kind == b.kind && a.title == b.title && filepath.Base(a.path) == filepath.Base(b.path)
 }
 
-func (w *life) bringBack(b *lifeBatch) {
+// bringBack 復原 b，回傳是否接受。
+func (w *life) bringBack(b *lifeBatch) bool {
 	w.before = w.files()
 	record := w.quarantine()
 	target := b.entries[0]
@@ -1665,7 +1670,7 @@ func (w *life) bringBack(b *lifeBatch) {
 		if w.quarantine() != record {
 			w.fail("P6", "拒絕復原時不應變更復原內容")
 		}
-		return
+		return false
 	}
 	if sure || second {
 		w.fail("P3", "這筆仍依據遺忘中的內容，或專案已有另一份概覽，不應放回：\n%s", out)
@@ -1692,7 +1697,7 @@ func (w *life) bringBack(b *lifeBatch) {
 		w.sameFiles("P3", "立即復原", b.before)
 		w.entries = b.model
 		_, w.written = w.sections()
-		return
+		return true
 	}
 
 	// 期間另有變動。整筆的內容以原本的識別放回，移出的一行可以回到原處或自成一筆。
@@ -1794,6 +1799,7 @@ func (w *life) bringBack(b *lifeBatch) {
 			w.fail("P3", "進度 %q 沒有放回", line)
 		}
 	}
+	return true
 }
 
 func (w *life) purge(a, b, c int) bool {
