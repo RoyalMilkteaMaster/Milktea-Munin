@@ -73,6 +73,9 @@ func (a *Access) preference(key, productDefault string, skipRestricted bool, lay
 
 // SetPreference 設定目前專案、本機或全域的偏好，空字串表示清除，改由下一層決定。
 func (a *Access) SetPreference(layer PreferenceLayer, key, value string) error {
+	if err := explicitSecret(a.context.Project, "它在專案識別中，請改用正確的識別"); layer == ProjectPreference && err != nil {
+		return err
+	}
 	if err := a.checkPreference(Write, layer, settingsFile); err != nil {
 		return err
 	}

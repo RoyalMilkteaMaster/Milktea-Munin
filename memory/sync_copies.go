@@ -127,7 +127,7 @@ func (p *syncPolicy) copies(repo *repository, tips []string, moved map[string]bo
 	for _, f := range files {
 		data := repo.contents[f.id]
 		if classify(f.path).markdown() {
-			for _, s := range ParseDocument(data).sections {
+			for _, s := range parseSections(string(data)).sections {
 				switch same := p.privateText[sectionText(s)]; {
 				case s.entry != nil && (same || p.privateIDs[s.entry.ID]):
 					entries[f.path] = true

@@ -34,16 +34,10 @@ func runMemoryInit(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "失敗：", err)
 		return exitFailed
 	}
-	options := memory.InitOptions{Home: home, RuntimeRoot: runtimeRoot, Confirmed: *confirm}
-	if *dataRoot != "" {
-		if strings.HasPrefix(*dataRoot, "~") {
-			fmt.Fprintln(stderr, "請提供完整路徑，~ 未被展開：", *dataRoot)
-			return exitUsage
-		}
-		if options.DataRoot, err = filepath.Abs(*dataRoot); err != nil {
-			fmt.Fprintln(stderr, "失敗：", err)
-			return exitFailed
-		}
+	options := memory.InitOptions{Home: home, RuntimeRoot: runtimeRoot, DataRoot: *dataRoot, Confirmed: *confirm}
+	if strings.HasPrefix(*dataRoot, "~") {
+		fmt.Fprintln(stderr, "請提供完整路徑，~ 未被展開：", *dataRoot)
+		return exitUsage
 	}
 
 	report, err := memory.Init(options)
@@ -52,6 +46,11 @@ func runMemoryInit(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "需要確認，尚未變更任何資料\n%s\n", question.Question)
 		fmt.Fprintln(stdout, "使用者決定後執行：munin memory-init --data-root <路徑> --confirm")
 		return exitNeedsConfirm
+	}
+	var secret *memory.SecretError
+	if errors.As(err, &secret) {
+		fmt.Fprintln(stderr, "輸入不符，未變更任何資料：", err)
+		return exitUsage
 	}
 	if err != nil {
 		fmt.Fprintf(stderr, "初始化未完成：%v\n既有內容未被覆寫，排除問題後可重新執行。\n", err)

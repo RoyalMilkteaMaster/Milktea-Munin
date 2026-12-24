@@ -99,7 +99,8 @@ type side struct {
 func readSide(files map[string][]byte, names []string) side {
 	s := side{map[string]*block{}, map[string][]string{}}
 	for _, name := range names {
-		doc := ParseDocument([]byte(strings.TrimPrefix(toLF(string(files[name])), "\ufeff")))
+		// 用完整的解析，否則起始標記之後的條目會被當成已刪除。含標記的結果由 verdict 擋下。
+		doc := parseSections(strings.TrimPrefix(toLF(string(files[name])), "\ufeff"))
 		for _, section := range doc.sections {
 			b := &block{path: name, raw: strings.TrimRight(section.raw, blank), entry: section.entry}
 			if b.raw == "" {
@@ -300,7 +301,7 @@ func (m *merged) mergeBlock(b, o, t *block) ([]*block, error) {
 	return []*block{winner, kept}, nil
 }
 
-func judged(b *block) Entry { return judge(markdown{b.path, b.path}, *b.entry) }
+func judged(b *block) Entry { return judge(markdown{name: b.path, real: b.path}, *b.entry) }
 
 // outranks 決定矛盾時是否改以這台的內容為現值：已封存的不因另一方的修改恢復，重大禁止不因另一方降級而失效。
 func outranks(o, t *block) bool {
@@ -399,7 +400,7 @@ func (m *merged) mergeHandwritten(b, o, t *block) ([]*block, error) {
 		}
 		return []*block{&c}, nil
 	}
-	place := placeOf(markdown{o.path, o.path})
+	place := placeOf(markdown{name: o.path, real: o.path})
 	e := Entry{Kind: cmp.Or(place.Kind, "decision"), Level: place.Level, Scope: place.Scope, Status: "active"}
 	if e.Kind == "overview" { // 概覽由 project-update 維護，另一份概覽會擋住更新
 		e.Kind = "decision"

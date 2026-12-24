@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -75,6 +76,7 @@ type SyncResult struct {
 	Question  string       // 須由使用者決定才能繼續
 	Conflicts int          // 這次新增的待確認衝突
 	Decisions int          // 尚待使用者決定的事項總數
+	Memories  int          // 其中屬於記憶的衝突，也列在 munin memory-pending
 	Held      []Held
 	Notes     []string
 }
@@ -94,6 +96,7 @@ type SyncState struct {
 	Pushed    time.Time `json:"pushed,omitzero"`    // 遠端收到新的提交
 	Error     string    `json:"error,omitempty"`
 	Decisions int       `json:"decisions,omitempty"`
+	Memories  int       `json:"memories,omitempty"` // Decisions 中由待確認記憶依授權告知的
 	Reported  int       `json:"reported,omitempty"` // 已交給 Keeper 的數量
 	Held      int       `json:"held,omitempty"`     // 沒有同步的檔案數，包含沒有套用的
 	Behind    bool      `json:"behind,omitempty"`   // 遠端有尚未合併的內容
@@ -1088,7 +1091,7 @@ func (s *syncRun) catchUp() error {
 // arrival 是其他設備的變更寫進這台電腦後的實際結果。
 type arrival struct {
 	work    map[string]workFile
-	files   map[string][]byte      // 通過判定且與目前不同的內容，nil 表示刪除
+	files   map[string]*fileEdit   // 通過判定且與目前不同的內容，已通過共用寫入處的檢查
 	refused map[string]*heldReason // 沒有通過判定，工作檔維持原狀
 }
 
@@ -1103,7 +1106,7 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 	if err != nil {
 		return nil, err
 	}
-	a := &arrival{work, map[string][]byte{}, map[string]*heldReason{}}
+	a := &arrival{work, map[string]*fileEdit{}, map[string]*heldReason{}}
 	base, ours, theirs := map[string][]byte{}, map[string][]byte{}, map[string][]byte{}
 	for name := range all {
 		b, t := from[name], to[name]
@@ -1122,7 +1125,7 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 					return nil, err
 				}
 				if work[name] = (workFile{data: current}); !linked && before != nil && same(current, before) {
-					a.files[name] = after
+					a.files[name] = s.replaceFile(name, current, after)
 				}
 			}
 		}
@@ -1136,6 +1139,10 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 	for name, file := range work {
 		if !classify(name).syncable() {
 			continue
+		}
+		if file.held == nil && classify(name).markdown() && hasPEM(string(file.data)) { // 標記之後的內容不能參與合併，也不能搬到別處
+			file.held = cmp.Or(s.policy.change(name, nil, file.data, base[name], theirs[name]), held("檔案內有 PEM 的起始標記，不改寫。"+maskedAdvice))
+			work[name] = file
 		}
 		if ours[name] = file.data; file.held != nil {
 			if ours[name] = base[name]; !same(base[name], theirs[name]) {
@@ -1160,7 +1167,11 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 			reason = s.policy.change(name, result, base[name], ours[name], theirs[name])
 		}
 		if reason == nil {
-			a.files[name] = result
+			if edit, reason := s.edit(name, ours[name], result); reason == nil {
+				a.files[name] = edit
+			} else {
+				a.refused[name] = reason
+			}
 			continue
 		}
 		if merged && !reason.restricted && !reason.outside && s.policy.change(name, theirs[name], base[name], ours[name]) == nil {
@@ -1212,16 +1223,15 @@ func (s *syncRun) apply(from, to gitTree) (left map[string]gitFile, err error) {
 		if again { // 其他檔案以合併後的設定判定
 			names = []string{settingsFile}
 		}
+		written, err := s.write(names, a)
+		if err != nil {
+			return nil, fmt.Errorf("無法寫入記憶庫，遠端的變更尚未套用，重新同步即可續做：%w", err)
+		}
+		if !written { // 使用者可能正在編輯，判定後有變動就重新計算
+			again, names = true, nil
+		}
 		for _, name := range names {
-			current, data := a.work[name].data, a.files[name]
-			written, err := s.write(name, current, data)
-			if err != nil {
-				return nil, fmt.Errorf("無法寫入 %s，遠端的變更尚未全部套用，重新同步即可續做：%w", name, err)
-			}
-			if !written { // 使用者可能正在編輯，判定後有變動就重新計算
-				again = true
-				break
-			}
+			current, data := a.work[name].data, a.files[name].content()
 			arrived := max(0, countConflicts(name, s.repo.content(to, name))-countConflicts(name, s.repo.content(from, name)))
 			s.result.Conflicts += max(0, countConflicts(name, data)-countConflicts(name, current)-arrived)
 			if delete(from, name); to[name].id != "" {
@@ -1244,34 +1254,87 @@ func (s *syncRun) apply(from, to gitTree) (left map[string]gitFile, err error) {
 	}
 }
 
-// write 只在工作檔仍是判定時的 current 才寫入。
-func (s *syncRun) write(name string, current, data []byte) (written bool, err error) {
+// replaceFile 是以 data 取代整個檔案的改寫，data 為 nil 表示刪除。只供不是記憶條目的檔案直接使用。
+func (s *syncRun) replaceFile(name string, current, data []byte) *fileEdit {
 	full := filepath.Join(s.repo.root, filepath.FromSlash(name))
-	if name == settingsFile { // 一般偏好的寫入以 config.json 的鎖協調
+	return &fileEdit{path: full, real: full, before: current, after: &Document{[]section{{raw: string(data)}}}, exists: current != nil, remove: data == nil, whole: true}
+}
+
+// edit 是接收一個檔案的改寫。記憶檔案先通過共用寫入處的全部檢查，沒有通過的不套用，其他檔案照常。
+// shortcut: 每個改寫的既有檔案都重新列舉記憶庫，概覽還會重讀全部檔案，記憶庫很大而變慢時改為一次檢查全部改寫。
+func (s *syncRun) edit(name string, current, data []byte) (*fileEdit, *heldReason) {
+	e := s.replaceFile(name, current, data)
+	if !classify(name).markdown() {
+		return e, nil
+	}
+	checked, err := prepareEdits(s.repo.root, fileChange{e.path, func(doc *Document) error {
+		*doc = *ParseDocument(data)
+		return nil
+	}})
+	if err != nil {
+		return nil, held(strings.ReplaceAll(err.Error(), s.repo.root+string(filepath.Separator), ""))
+	}
+	e.after = checked[0].after
+	return e, nil
+}
+
+// content 是改寫後的內容，nil 表示刪除。
+func (e *fileEdit) content() []byte {
+	if e.remove {
+		return nil
+	}
+	return e.after.Bytes()
+}
+
+var errWorkChanged = errors.New("工作檔在判定後有變動")
+
+// write 一次寫入 names 的全部改寫，任何一個失敗都還原。只在每個工作檔仍是判定時的內容才寫入。
+func (s *syncRun) write(names []string, a *arrival) (written bool, err error) {
+	if slices.Contains(names, settingsFile) { // 一般偏好的寫入以 config.json 的鎖協調
 		unlock, err := Lock(filepath.Join(s.RuntimeRoot, configFile+".lock"))
 		if err != nil {
 			return false, err
 		}
 		defer unlock()
 	}
-	if latest, err := readOptional(full); err != nil || !same(latest, current) || realPath(full) != full {
-		return false, err
+	var edits []*fileEdit
+	for _, name := range names {
+		edits = append(edits, a.files[name])
 	}
-	if data != nil {
-		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
-			return false, err
+	unchanged := func() error {
+		for _, e := range edits {
+			if latest, err := readOptional(e.path); err != nil {
+				return err
+			} else if !same(latest, e.before) || realPath(e.path) != e.path {
+				return errWorkChanged
+			}
 		}
-		return true, WriteFileAtomic(full, data)
+		return nil
 	}
-	if err := os.Remove(full); err != nil {
+	if err = unchanged(); err == nil { // 建立暫存檔以前也要確認位置不是連結
+		err = writeFiles(edits, unchanged)
+	}
+	if errors.Is(err, errWorkChanged) && !errors.Is(err, ErrNotRestored) {
+		return false, nil
+	}
+	if err != nil {
 		return false, err
 	}
-	for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
-		if os.Remove(filepath.Join(s.repo.root, filepath.FromSlash(dir))) != nil {
-			break // 還有其他內容
+	for _, name := range names {
+		if a.files[name].remove {
+			s.removeEmptyFolders(path.Dir(name))
 		}
 	}
 	return true, nil
+}
+
+// removeEmptyFolders 移除刪除檔案後留下的空目錄。
+func (s *syncRun) removeEmptyFolders(dir string) {
+	for ; dir != "."; dir = path.Dir(dir) {
+		if os.Remove(filepath.Join(s.repo.root, filepath.FromSlash(dir))) != nil {
+			return // 還有其他內容
+		}
+	}
 }
 
 // publishable 以目前的設定與授權檢查尚未送出的每一個提交，不只最新內容。推送會連同整段歷史一起送出。
@@ -1417,15 +1480,18 @@ func (s *syncRun) count() error {
 	if err == nil {
 		err = s.repo.load(tree)
 	}
-	s.result.Decisions = 0
+	s.result.Decisions, s.result.Memories = 0, 0
 	for name := range tree {
-		s.result.Decisions += countConflicts(name, s.repo.content(tree, name))
+		n := countConflicts(name, s.repo.content(tree, name))
+		if s.result.Decisions += n; classify(name).markdown() {
+			s.result.Memories += n
+		}
 	}
 	return err
 }
 
 func (s *syncRun) saveState(state SyncState, failed error) error {
-	state.Decisions, state.Behind = s.result.Decisions, s.result.Behind
+	state.Decisions, state.Memories, state.Behind = s.result.Decisions, s.result.Memories, s.result.Behind
 	if !s.retried { // 沒有嘗試連線時不延後下次重試
 		state.Time = s.Now
 	}

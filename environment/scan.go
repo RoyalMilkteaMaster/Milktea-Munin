@@ -164,7 +164,7 @@ func (s *scanner) unix(env, home string) {
 		config = filepath.Join(home, "Library", "Application Support")
 	}
 	s.files(env, home, config, os.Getenv("CLAUDE_CONFIG_DIR"), os.Getenv("CODEX_HOME"))
-	s.orca(env, filepath.Join(config, "orca"), func(args ...string) ([]byte, error) { return execute("orca", args...) })
+	s.orca(env, filepath.Join(config, "orca"), func(args ...string) ([]byte, error) { return execute(OrcaCLI(), args...) })
 }
 
 func (s *scanner) windows(home string) {
@@ -260,10 +260,13 @@ func powershell(script string) ([]byte, error) {
 	return bytes.TrimPrefix(out, []byte("\ufeff")), err
 }
 
+// windowsPowerShell 供測試替換，避免執行真實的 Windows。
+var windowsPowerShell = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+
 func powershellCommand(ctx context.Context, script string) (*exec.Cmd, error) {
 	name := "powershell.exe"
 	if _, err := exec.LookPath(name); err != nil {
-		name = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" // WSL 可設定不帶入 Windows 的 PATH
+		name = windowsPowerShell // WSL 可設定不帶入 Windows 的 PATH
 	}
 	path, err := exec.LookPath(name)
 	if err != nil {
@@ -676,6 +679,31 @@ var orcaSettings = []string{
 	"sourceControlViewMode", "ctrlTabOrderMode", "botsEnabled", "keepComputerAwakeWhileAgentsRun",
 }
 
+// Keeper 登記在排程平台的名稱是 KeeperTitle 後接設備識別，盤點與 Keeper 共用同一份規則。
+const (
+	KeeperTitle    = "Munin Keeper "
+	KeeperDeviceID = "d-[0-9a-f]{16}" // 正規表示式
+)
+
+var keeperWake = regexp.MustCompile("^" + KeeperTitle + KeeperDeviceID + "$")
+
+// OrcaCLI 回傳這個執行環境的 ORCA 指令，盤點與 Keeper 的排程共用。
+func OrcaCLI() string {
+	program := os.Getenv("ORCA_CLI_COMMAND")
+	if program == "" {
+		program = "orca"
+		if runtime.GOOS == "linux" {
+			program = "orca-ide" // Linux 的 PATH 中，orca 通常是 GNOME 螢幕閱讀器
+			if home, err := os.UserHomeDir(); err == nil {
+				if _, err := exec.LookPath(program); err != nil {
+					program = filepath.Join(home, ".orca", "cli", "bin", "orca") // WSL 的安裝位置
+				}
+			}
+		}
+	}
+	return program
+}
+
 var profileID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
 // orca 盤點可攜的 ORCA 設定。自動化與 Bot 只取名稱、排程與 AI，指示內容可能含私人資訊，不複製。
@@ -702,8 +730,8 @@ func (s *scanner) orca(env, folder string, run func(args ...string) ([]byte, err
 	items = nil
 	if err == nil {
 		for _, a := range automations.Result.Automations {
-			// 一次性等待與外掛自行建立的項目不需重建。
-			if a.Once == nil && a.CreatedBy == nil {
+			// 一次性等待與外掛自行建立的項目不需重建，Keeper 的喚醒由建置時接回。
+			if a.Once == nil && a.CreatedBy == nil && !keeperWake.MatchString(a.Name) {
 				items = append(items, Item{ID: a.Name, Kind: "orca", Value: strings.TrimSpace(a.Rrule + " " + a.AgentID)})
 			}
 		}

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -95,6 +97,8 @@ func checkLocalState(runtimeRoot string, c memory.Context, op memory.Operation) 
 type health struct {
 	library    *memory.InitReport
 	libraryErr error
+	pending    []memory.PendingEntry // 這次對話可讀的待確認記憶
+	pendingErr error
 	keeper     *keeper.Status
 	keeperErr  error
 	update     release.State
@@ -102,8 +106,12 @@ type health struct {
 	sync       memory.SyncState
 }
 
-func inspect(home, runtimeRoot string) (h health) {
+func inspect(home, runtimeRoot string, c memory.Context) (h health) {
 	h.library, h.libraryErr = memory.Inspect(home, runtimeRoot)
+	var enabled bool
+	if h.pendingErr = memory.ReadConfigKey(runtimeRoot, "memory_enabled", &enabled); h.pendingErr == nil && enabled {
+		h.pending, h.pendingErr = memory.Pending(runtimeRoot, c)
+	}
 	k, err := newKeeper(runtimeRoot)
 	if err == nil {
 		h.keeper, err = k.Status()
@@ -112,6 +120,15 @@ func inspect(home, runtimeRoot string) (h health) {
 	h.update, h.updateErr = release.LoadState(runtimeRoot)
 	h.sync, _ = memory.CurrentSyncState(context.Background(), runtimeRoot) // 可重建，下次同步會重寫
 	return h
+}
+
+// pendingKey 是待確認記憶的通知鍵開頭。無法列出時，已告知的紀錄須保留，否則其他對話會重複告知。
+const pendingKey = "memory-pending:"
+
+// pendingHidden 表示這次對話無權查看待確認的記憶，不能據此說沒有。
+func (h health) pendingHidden() bool {
+	var restricted *memory.Restricted
+	return errors.As(h.pendingErr, &restricted)
 }
 
 // updateStale 表示紀錄屬於另一個版本，例如使用者已自行換過版本。
@@ -137,6 +154,15 @@ func (h health) notices() (list []notice) {
 		if h.library.Exposed {
 			add("private", urgent, "隱私：本機限定內容已被 Git 追蹤，可能隨同步離開這台電腦")
 		}
+	}
+
+	for _, p := range h.pending {
+		// 每項各有一個鍵，才能分辨解決一項又新增一項。文字相同，顯示時合併為一行。
+		id := sha256.Sum256([]byte(cmp.Or(p.Proposal.ID, p.Proposal.Path)))
+		add(fmt.Sprintf("%s%x", pendingKey, id), ordinary, "待決：記憶待確認 %d 項，執行 munin memory-pending 查看並決定", len(h.pending))
+	}
+	if h.pendingErr != nil && !h.pendingHidden() && h.libraryErr == nil && !h.library.Unwritable {
+		add(pendingKey+"error", ordinary, "記憶：無法確認有沒有待確認內容，執行 munin memory-pending 查看原因")
 	}
 
 	switch {
@@ -179,8 +205,8 @@ func (h health) notices() (list []notice) {
 	if h.keeper == nil || !slices.ContainsFunc(h.keeper.Tasks, func(t keeper.TaskStatus) bool {
 		return t.Name == "git-sync" && !t.LastRun.IsZero() && !h.synced(t)
 	}) {
-		if h.sync.Decisions > 0 {
-			list = append(list, notice{"decisions:git-sync", ordinary, h.sync.Decisions, fmt.Sprintf("待決：同步 %d 項，執行 munin memory-sync 查看", h.sync.Decisions)})
+		if n := h.sync.Decisions - h.sync.Memories; n > 0 { // 記憶的衝突由待確認記憶告知
+			list = append(list, notice{"decisions:git-sync", ordinary, n, fmt.Sprintf("待決：同步 %d 項，執行 munin memory-sync 查看", n)})
 		}
 		switch h.sync.Error {
 		case "":
@@ -254,8 +280,8 @@ func runNotices(args []string, stdout, stderr io.Writer) int {
 	} else if err != nil {
 		return exitOK // 隔離的對話不取得任何 Munin 狀態，留給其他對話告知
 	}
-	mode, notices := noticeMode(runtimeRoot, *context), inspect(home, runtimeRoot).notices()
-	if err := tellOnce(filepath.Join(runtimeRoot, "notices.json"), mode, notices, stdout); err != nil {
+	mode, h := noticeMode(runtimeRoot, *context), inspect(home, runtimeRoot, *context)
+	if err := tellOnce(filepath.Join(runtimeRoot, "notices.json"), mode, h, stdout); err != nil {
 		fmt.Fprintln(stderr, "未能記錄已告知的事項，下次會再列出：", err)
 		return exitFailed
 	}
@@ -263,7 +289,8 @@ func runNotices(args []string, stdout, stderr io.Writer) int {
 }
 
 // tellOnce 輸出尚未告知的事項。已解決的事項從紀錄移除，再次發生時重新告知。
-func tellOnce(path, mode string, notices []notice, w io.Writer) error {
+func tellOnce(path, mode string, h health, w io.Writer) error {
+	notices := h.notices()
 	unlock, err := memory.Lock(path + ".lock")
 	if err != nil {
 		return errors.Join(err, printNotices(w, mode, notices, nil, nil))
@@ -280,6 +307,11 @@ func tellOnce(path, mode string, notices []notice, w io.Writer) error {
 	if err := printNotices(w, mode, notices, told, next); err != nil {
 		return err
 	}
+	for key, count := range told {
+		if h.pendingErr != nil && strings.HasPrefix(key, pendingKey) {
+			next[key] = count
+		}
+	}
 	if maps.Equal(told, next) {
 		return nil
 	}
@@ -295,7 +327,10 @@ func printNotices(w io.Writer, mode string, notices []notice, told, next map[str
 	for _, n := range notices {
 		count := min(n.count, told[n.key])
 		if n.count > told[n.key] && tells(mode, n.weight) {
-			lines, count = append(lines, "  - "+n.text+"\n"), n.count
+			count = n.count
+			if line := "  - " + n.text + "\n"; !slices.Contains(lines, line) {
+				lines = append(lines, line)
+			}
 		}
 		if count > 0 && next != nil {
 			next[n.key] = count

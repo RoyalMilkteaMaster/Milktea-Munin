@@ -53,7 +53,7 @@ func init() {
 			if err != nil {
 				return keeper.Outcome{}, keeperFailure(err)
 			}
-			return keeper.Outcome{Decisions: result.Decisions}, nil
+			return keeper.Outcome{Decisions: result.Decisions - result.Memories}, nil // 記憶的衝突由待確認記憶告知
 		},
 	}
 }
@@ -108,6 +108,9 @@ func syncLibrary(runtimeRoot string, c memory.Context, event memory.SyncEvent) (
 
 // syncChange 在寫入成功後執行，結果只影響同步，不改變寫入命令的結束碼。
 func syncChange(args []string, stdout io.Writer) {
+	var out maskedOutput // requirement-backup 的輸出不經過遮蔽
+	defer out.flush()
+	stdout = out.stream(stdout)
 	_, runtimeRoot, err := localRoots()
 	if err != nil {
 		return

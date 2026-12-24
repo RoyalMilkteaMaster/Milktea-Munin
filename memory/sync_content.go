@@ -209,7 +209,7 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 		if !utf8.Valid(data) {
 			return fail(f.name, errors.New("不是 UTF-8 文字"))
 		}
-		doc := ParseDocument(data)
+		doc := parseSections(string(data)) // 起始標記之後的內容也是本機限定，只用來擋下，不輸出
 		if strayComments(doc, string(data)) != nil {
 			return fail(f.name, errors.New("條目註解無法解析"))
 		}
@@ -359,7 +359,7 @@ func (p *syncPolicy) restricted(name string, data []byte) *heldReason {
 			scopes = append(scopes, []string{scopeProject + id})
 		}
 	} else {
-		doc := ParseDocument(data)
+		doc := parseSections(string(data)) // 起始標記之後的範圍也決定能不能說出檔名
 		for _, s := range doc.sections {
 			scopes = append(scopes, sectionOf(name, s).Scope)
 		}
@@ -391,7 +391,7 @@ func strayComments(doc *Document, text string) []string {
 
 // sectionOf 以讀取與寫入共用的判定，說明一段內容是什麼。
 func sectionOf(name string, s section) Entry {
-	if file := (markdown{name, name}); s.entry != nil {
+	if file := (markdown{name: name, real: name}); s.entry != nil {
 		return judge(file, *s.entry)
 	} else {
 		return placeOf(file)
@@ -487,7 +487,7 @@ func (p *syncPolicy) outside(name string, data []byte) *heldReason {
 		chosen = more
 	case class.markdown():
 		chosen = p.memoryEnabled && (more || class == classFormal)
-		for _, s := range ParseDocument(data).sections {
+		for _, s := range parseSections(string(data)).sections {
 			if e := sectionOf(name, s); e.Kind == "daily" {
 				chosen = chosen && more
 			} else if e.Kind == "history" || e.past {

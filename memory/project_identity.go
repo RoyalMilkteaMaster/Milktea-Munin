@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -61,8 +62,26 @@ type Project struct {
 }
 
 // IdentifyProject 判斷 dir 屬於哪個專案，不變更任何資料，不判斷存取授權。
-// 其他模組一律由此取得專案識別。
+// 其他模組一律由此取得專案識別。名稱與位置都由路徑衍生，拆開後就認不出憑證，因此路徑含明確的憑證時為 *SecretError。
 func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
+	const next = "它在專案目錄的路徑中，請使用者更改目錄名稱後再執行"
+	entered, err := EnteredPath("", dir, next)
+	if err != nil {
+		return nil, err
+	}
+	p, err := identifyProject(runtimeRoot, entered)
+	if err != nil {
+		return nil, err
+	}
+	// 工作樹的主要位置由 Git 提供，不在輸入的路徑中。
+	if err := explicitSecret(p.at.Git, next); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// identifyProject 不檢查路徑，只供不使用名稱與位置的讀取，必讀的規則才不會因目錄名稱而缺少。
+func identifyProject(runtimeRoot, dir string) (*Project, error) {
 	config, dataRoot, err := openLibrary(runtimeRoot)
 	if err != nil {
 		return nil, err
@@ -105,6 +124,10 @@ func IdentifyProject(runtimeRoot, dir string) (*Project, error) {
 	current := p.evidence()
 	var matches []string
 	for _, o := range overviews {
+		if o.afterPEM {
+			p.Candidates = append(p.Candidates, "檔案內有 PEM 的起始標記，不能排除標記之後是同一專案。"+maskedAdvice+"："+o.Path)
+			continue
+		}
 		id := projectOf(o.Entry)
 		reason := ""
 		evidence := compareEvidence(o.Sources, current)
@@ -411,6 +434,7 @@ func overlaps(a, b []string) bool {
 }
 
 // loadOverviews 讀取共用與本機限定的概覽，檔案的列舉與判定都和 ReadMemory 相同。
+// 概覽在 PEM 起始標記之後時只有檔案位置，歸屬由檔名而來，只供說明與拒絕寫入。
 // broken 是含有無法解析註解、不是 UTF-8 文字、無法讀取或連到不供讀取位置的檔案與目錄。
 func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err error) {
 	dirs := []string{"project-overviews", "private/project-overviews"}
@@ -429,7 +453,7 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 		}
 		data, err := os.ReadFile(full(file.name))
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, unreadableOverview(err)
 		}
 		doc, err := parseText(file.name, data)
 		if err != nil || doc.Broken() {
@@ -444,8 +468,32 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 				overviews = append(overviews, Overview{e, full(file.name)})
 			}
 		}
+		if doc.masked() != nil { // 即使有可讀的概覽，後面仍可能有同名或 Git 紀錄相符的另一筆
+			e := placeOf(file)
+			e.afterPEM = true
+			overviews = append(overviews, Overview{e, full(file.name)})
+		}
 	}
 	return overviews, broken, nil
+}
+
+// overviewFile 是概覽的標準位置，識別的格式見 NewID。
+var overviewFile = regexp.MustCompile(`^(?:private/)?project-overviews/(p-[0-9a-f]{16})\.md$`)
+
+// otherProject 表示檔名證明這是 id 以外的專案。不在標準位置、識別不完整，或另有名稱是這個專案時不能證明。
+func (f markdown) otherProject(id string) bool {
+	named := func(name string) string {
+		if m := overviewFile.FindStringSubmatch(name); m != nil {
+			return m[1]
+		}
+		return ""
+	}
+	return named(f.real) != "" && named(f.real) != id && !slices.ContainsFunc(f.names(), func(a markdown) bool { return named(a.name) == id })
+}
+
+// unreadableOverview 說明因讀取失敗而停止的原因與下一步。
+func unreadableOverview(err error) error {
+	return fmt.Errorf("無法確認這個專案是否已有概覽，未變更任何資料。請使用者檢查下列檔案或目錄的讀取權限，修正後再執行：%w", err)
 }
 
 func overviewOf(overviews []Overview, id string) *Overview {
