@@ -809,15 +809,27 @@ func unreadable(list []forgotten, access *Access) (found []Unreadable) {
 	return found
 }
 
+const gap = `[\pZ\pC]*` // 空白、換行、控制字元與零寬字元
+
+// 以下比對的文字都已轉成小寫，與 splitTag 相同。
 var (
-	overviewPath = regexp.MustCompile(`(?i)project-overviews[/\\]+`)
-	limitTag     = regexp.MustCompile(`(?i)\b(` + strings.Join(limitKinds, "|") + `)\s*:\s*`)
-	jsonEscapes  = regexp.MustCompile(`(?:\\u[0-9a-fA-F]{4})+|\\["\\/nrt]`)
+	limitNames  = `(` + strings.Join(limitKinds, "|") + `)`
+	jsonEscapes = regexp.MustCompile(`(?:\\u[0-9a-fA-F]{4})+|\\["\\/bfnrt]`)
+	projectID   = regexp.MustCompile(`\bp-[0-9a-f]{16}\b`) // NewID 的結果
+	projectNext = regexp.MustCompile(`^` + gap + `(p-[0-9a-f]{16})(?:[^\pL\pN_-]|$)`)
+	// 概覽的目錄名稱，在結尾處可以是截斷的。
+	overviewName = regexp.MustCompile(`\bproject-(?:overviews|[overiw]*(?:$|["\\\r\n]))[/\\]*`)
+	// 類型名稱後接冒號。
+	limitTag = regexp.MustCompile(`\b` + limitNames + gap + `[:：]`)
+	// 類型名稱之後就截斷：在文字結尾，或是字串只有它，也可能停在跳脫的中間。
+	limitCut = regexp.MustCompile(`\b` + limitNames + gap + `(?:\\+(?:u[0-9a-f]{0,3})?)?$` +
+		`|"` + gap + limitNames + `(?:` + gap + `(?:\\+u?[0-9a-f]{0,3})?"|\pZ*[\r\n])`)
+	quoteBefore = regexp.MustCompile(`[\[,]` + gap + `(\\*)"` + gap + `$`)
+	quotedValue = regexp.MustCompile(`^` + gap + `([^\pZ\pC",\[\]{}]*[^\pZ\pC",\[\]{}\\])` + gap + `(\\*)"` + gap + `(?:[,\]}:\\]|$)`)
 )
 
 // scopesIn 是讀不懂的紀錄仍看得出的適用範圍，取聯集，寧可多不可少。它的結構不可靠，因此檢查其中每一段文字，
-// 包含重複與改名的欄位、多層跳脫的內容：概覽的路徑，以及 scope 與 sources 使用的 類型:識別。
-// 識別不完整時只回傳類型，limitOf 會套用這一類最嚴的限制。
+// 包含重複與改名的欄位、多層跳脫的內容。
 func scopesIn(record json.RawMessage) (scope []string) {
 	d := json.NewDecoder(bytes.NewReader(record))
 	for {
@@ -836,40 +848,47 @@ func scopesIn(record json.RawMessage) (scope []string) {
 	}
 }
 
+// scopesInText 的結果都由 splitTag 解讀：整段文字與其中每個引號內的字串原樣交給它，它認得的寫法這裡一定認得。
+// 其他位置只補上兩件事：文字中任何一個完整的專案識別，以及看得出類型而看不出完整的識別時的 類型:，limitOf 會套用這一類最嚴的限制。
 func scopesInText(text string) (scope []string) {
-	// value 是 at 之後到引號或換行為止的文字，ended 表示由引號結束。
-	value := func(at int) (value string, ended bool) {
-		end := strings.IndexAny(text[at:], "\"\n")
-		if end < 0 {
-			return text[at:], false
-		}
-		return text[at : at+end], text[at+end] == '"'
+	scope = append(strings.Split(text, `"`), text)
+	text = strings.ToLower(text)
+	for _, id := range projectID.FindAllString(text, -1) {
+		scope = append(scope, scopeProject+id)
 	}
-	for _, m := range overviewPath.FindAllStringIndex(text, -1) {
-		path, _ := value(m[1])
-		for _, name := range strings.FieldsFunc(path, func(c rune) bool { return c == '/' || c == '\\' }) {
-			id, _, whole := strings.Cut(strings.ToLower(name), ".md")
-			if scope = append(scope, scopeProject+id); !whole {
-				scope = append(scope, scopeProject)
-			}
+	for _, m := range overviewName.FindAllStringIndex(text, -1) {
+		if !projectNext.MatchString(text[m[1]:]) {
+			scope = append(scope, scopeProject)
 		}
+	}
+	for _, m := range limitCut.FindAllStringSubmatch(text, -1) {
+		scope = append(scope, m[1]+m[2]+":")
 	}
 	for _, m := range limitTag.FindAllStringSubmatchIndex(text, -1) {
-		kind := text[m[2]:m[3]] + ":"
-		id, ended := value(m[1])
-		quoted := strings.HasSuffix(strings.TrimRight(text[:m[0]], blank), `"`)
-		if quoted && (!ended || id == "") {
-			scope = append(scope, kind)
-		}
-		short, _, _ := strings.Cut(id, "/") // 來源在專案識別後接檔案位置，帳號識別則本來就含有斜線
-		first, _, _ := strings.Cut(strings.NewReplacer(",", " ", "]", " ").Replace(id), " ")
-		for _, id := range []string{id, short, first} {
-			if id != "" {
-				scope = append(scope, kind+id)
-			}
+		if name := text[m[2]:m[3]]; !wholeID(name, text, m[0], m[1]) {
+			scope = append(scope, name+":")
 		}
 	}
 	return scope
+}
+
+// wholeID 表示 text[start:end] 的 類型: 之後是完整的識別，而且 splitTag 也認得。專案的識別有固定的格式。
+// 其他類型沒有，截斷後看不出來，因此只接受清單中前後引號成對的一個字串，與 scope、sources 的寫法相同。
+func wholeID(name, text string, start, end int) bool {
+	after := text[end:]
+	value := projectNext.FindStringSubmatchIndex(after)
+	if name+":" != scopeProject {
+		open := quoteBefore.FindStringSubmatch(text[:start])
+		value = quotedValue.FindStringSubmatchIndex(after)
+		if open == nil || value != nil && open[1] != after[value[4]:value[5]] { // 跳脫的層數不同時，後面的引號屬於外層
+			return false
+		}
+	}
+	if value == nil {
+		return false
+	}
+	kind, id := splitTag(text[start:end] + after[:value[3]])
+	return kind == name && id == after[value[2]:value[3]]
 }
 
 // RecordRemoval 是移除一筆讀不懂的紀錄的預覽，或執行後的結果。

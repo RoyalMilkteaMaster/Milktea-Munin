@@ -3606,6 +3606,27 @@ func TestUnreadableRecordsKeepTheirLimits(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) { check(t, one, "project:"+id, "read-only") })
 	}
+	// 寫法不同或識別不完整。識別不完整時，同一類的另一個對象受限也要拒絕。
+	const another = "project:p-fedcba9876543210"
+	for _, c := range []struct{ name, limit, record string }{
+		{"冒號兩側是全形空白", "project:" + id, record("MEMORY.md", "## KEEP\n"+comment("project　:　"+id)+"\nKEEP\n")},
+		{"路徑截斷到目錄名稱", another, record("project-overviews/", "KEEP")},
+		{"路徑截斷到目錄名稱，沒有斜線", another, record("private/project-overviews", "KEEP")},
+		{"獨立的字串中截斷", another, `{"items":["project:` + id[:7] + `","KEEP"]}`},
+		{"識別中間有空白", another, record("MEMORY.md", "## KEEP\n"+comment("project:"+id[:7]+" "+id[7:])+"\nKEEP\n")},
+		{"識別中間有換行", another, record("MEMORY.md", "## KEEP\n"+comment("project:"+id[:7]+"\n"+id[7:])+"\nKEEP\n")},
+		{"截斷到類型名稱", another, record("MEMORY.md", "## KEEP\n<!-- munin {\"scope\":[\"project")},
+		{"帳號截斷", "account:codex/home", record("MEMORY.md", "## KEEP\n<!-- munin {\"scope\":[\"account:claude/wo")},
+	} {
+		for _, level := range []string{"read-only", "isolated"} {
+			t.Run(c.name+"／"+level, func(t *testing.T) { check(t, c.record, c.limit, level) })
+		}
+	}
+	t.Run("識別完整時不受另一個專案影響", func(t *testing.T) {
+		munin(t, exitOK, "memory-access", "--limit", another+"=isolated")
+		defer munin(t, exitOK, "memory-access", "--limit", another+"=read-write", "--confirm")
+		check(t, damages[1].make(scopes[0].path, scopes[0].tag), "", "")
+	})
 	t.Run("唯讀的對話", func(t *testing.T) { // 紀錄本身看不出範圍，也要註明目前不能移除
 		write(t, forgottenFile(f.library), "["+other+"]\n")
 		t.Setenv("MUNIN_EPHEMERAL", "1")

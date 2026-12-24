@@ -671,7 +671,7 @@ func (e *lifeEntry) progressLine() string {
 }
 
 // settle 讀取這一步之後的記憶庫並更新紀錄。gone 必須消失，changed 可以改變並由函式核對，
-// fresh 接受新出現的條目，其他條目與手寫段落都必須逐位元組不變。
+// fresh 接受新出現的條目，其他條目與手寫段落都必須逐位元組不變，包含結尾的換行，唯一的例外見 separated。
 func (w *life) settle(gone []string, changed map[string]func(e *lifeEntry, s lifeSection), fresh func(s lifeSection) *lifeEntry) {
 	found, hand := w.sections()
 	if !maps.Equal(hand, w.written) {
@@ -694,7 +694,7 @@ func (w *life) settle(gone []string, changed map[string]func(e *lifeEntry, s lif
 			if s.title == e.title && headingOf(s.raw) != headingOf(e.raw) {
 				w.fail("P2", "%s 沒有要修改標題，標題行應不變：%q → %q", e.name(), headingOf(e.raw), headingOf(s.raw))
 			}
-			w.fields(e, s)
+			w.fields(e, s, gone)
 			check(e, s)
 			if e.see(s); strings.TrimRight(before, "\r\n") != strings.TrimRight(e.raw, "\r\n") { // 改寫過，不相同的從此是使用者的
 				if !was || !e.mine() {
@@ -702,7 +702,7 @@ func (w *life) settle(gone []string, changed map[string]func(e *lifeEntry, s lif
 				}
 				e.marked = e.wrote != nil
 			}
-		case strings.TrimRight(s.raw, "\r\n") != strings.TrimRight(e.raw, "\r\n") || s.path != e.path:
+		case s.path != e.path || s.raw != e.raw && !w.separated(e.path, e.raw, s.raw):
 			w.fail("P2", "%s 不應改變：\n前 %s\n%s\n後 %s\n%s", e.name(), e.path, e.raw, s.path, s.raw)
 		default:
 			e.raw = s.raw
@@ -722,10 +722,31 @@ func (w *life) settle(gone []string, changed map[string]func(e *lifeEntry, s lif
 	}
 }
 
-// fields 要求改寫 e 以後，沒有宣稱要改的欄位都不變：來源可以增加，狀態與歸屬資訊另外核對。已知欄位的空值與沒有這一欄相同。
-// 標題行由 settle 核對，正文的每一行由各操作核對，其他條目與手寫段落逐位元組相同。
-func (w *life) fields(e *lifeEntry, s lifeSection) {
+// separated 表示 now 只比 raw 多了換行，而且 raw 原本在檔案結尾：在後面加入另一筆時會補上分隔的空行。
+func (w *life) separated(path, raw, now string) bool {
+	added, ok := strings.CutPrefix(now, raw)
+	return ok && strings.Trim(added, "\r\n") == "" && strings.HasSuffix(w.before[path], raw)
+}
+
+// fields 核對改寫的這一筆 e 的註解：沒有宣稱要改的欄位值都不變，多出的欄位只能來自採用的候選。來源可以增加，狀態與歸屬資訊另外核對，
+// 已知欄位的空值與沒有這一欄相同。註解會重新編碼，因此這裡只核對值，不核對空白、欄位順序與跳脫的寫法，也不核對這一筆結尾的換行。
+// 標題行由 settle 逐位元組核對，正文由各操作逐行核對。
+func (w *life) fields(e *lifeEntry, s lifeSection, gone []string) {
 	found, _ := parseSections(e.path, e.raw)
+	adopted := func(name string, value json.RawMessage) bool {
+		return slices.ContainsFunc(gone, func(id string) bool {
+			from, _ := parseSections(e.path, w.byID(id).raw)
+			var old, now bytes.Buffer
+			_ = json.Compact(&old, from[0].fields[name])
+			_ = json.Compact(&now, value)
+			return old.String() == now.String()
+		})
+	}
+	for name, value := range s.fields {
+		if name != "progress_sum" && found[0].fields[name] == nil && !adopted(name, value) {
+			w.fail("P2", "%s 多出欄位 %q：%s", e.name(), name, value)
+		}
+	}
 	for name, value := range found[0].fields {
 		var old, now bytes.Buffer
 		_ = json.Compact(&old, value)
