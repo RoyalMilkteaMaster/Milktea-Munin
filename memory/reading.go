@@ -2,6 +2,7 @@ package memory
 
 import (
 	"cmp"
+	"fmt"
 	"io/fs"
 	"os"
 	"path"
@@ -47,11 +48,11 @@ type Found struct {
 	Path    string // 相對於記憶庫，以 / 分隔
 	Excerpt bool   // Body 只是節錄，不可直接存回
 
-	withheld string // 已判定整筆含明確憑證時的原因
-	barred   bool   // 匯入的歷史索引整筆不能提供。文字不參與比對，查找時一律列出或計入，否則可以由此確認猜測的內容
-	hits     int
-	inTitle  bool
-	fits     int // 適用程度，見 match
+	barred  string // 整筆不能提供的原因，見 serve
+	topic   string // 有效條目的主題，供 preferLocal 配對
+	hits    int
+	inTitle bool
+	fits    int // 適用程度，見 match
 
 	local      bool // 本機限定
 	stale      bool // 名稱或實際位置在封存或歷史目錄
@@ -72,10 +73,12 @@ type ReadResult struct {
 	stage                  ReadStage
 	dataRoot               string
 	known, partial, hidden int
-	barred                 int     // 沒有要求追溯時，不能提供的匯入索引
-	continued, cramped     bool    // 續讀，以及續讀時額度放不下
-	left                   int     // 還沒供應的筆數
-	first                  []Found // 其中最優先的幾筆，供列出標題
+	barred                 int      // 沒有要求追溯時，不能提供的封存、待確認與歷史內容。不論關鍵詞是否相符都計入
+	free                   []string // Gaps 中不占額度的幾項，見 collect
+	freeCaution            bool     // RulesMissing 只由不能提供的條目造成
+	continued, cramped     bool     // 續讀，以及續讀時額度放不下
+	left                   int      // 還沒供應的筆數
+	first                  []Found  // 其中最優先的幾筆，供列出標題
 }
 
 // ReadMemory 依目前授權與本機最新內容取得記憶，不寫入記憶庫。
@@ -213,23 +216,16 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				}
 				continue
 			}
-			// 一、判定：以上的授權、範圍與種類，加上憑證，都只看原始條目。憑證檢查較慢，只在比對或缺口需要時執行，其他條目在供應以前檢查。
-			f := Found{Entry: e, Path: name, fits: fits, local: file.local(), stale: place.deep()}
-			indexed := isImportedIndex(e)
-			if indexed && q.Stage == Lookup || own.unclear == unclearStatus {
-				f.withheld = StoredEntry{e, name}.Withheld()
+			if q.Stage != Lookup && e.deep() && own.deep() && own.unclear != unclearStatus {
+				continue // 只有查找會用到
 			}
-			// 二、可用的文字：之後的比對、缺口與輸出都只使用 f，不再使用原始條目。
-			if indexed {
-				f.Title = topics.title(e, access)
-				f.barred = f.withheld != "" || fits == matchHidden ||
-					q.Stage == Lookup && f.Title != e.Title && explicitSecret(f.Title, "") != nil // 這台電腦的主題也要檢查
-			}
-			// 三、缺口與比對。
+			// 以上只判定原始條目，這裡決定最終的形式。之後的比對、缺口與輸出只使用 f。
+			f := serve(e, name, fits, topics, access)
+			f.local, f.stale = file.local(), place.deep()
 			switch {
 			case masked:
-				if e.ID != "" && explicitSecret(e.ID, "") == nil && fits != matchHidden && (!e.deep() || q.Deep) {
-					marked = "標記在條目 " + e.ID + " 內，"
+				if f.ID != "" && (!f.deep() || q.Deep) {
+					marked = "標記在條目 " + f.ID + " 內，"
 				}
 			case own.unclear == unclearStatus:
 				problem(name, strings.TrimSuffix("條目的狀態無法辨識，未當成有效內容："+f.label(), "："))
@@ -242,14 +238,14 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				problem(name, "種類無法辨識，也無法由位置判斷，可能是必要規則")
 			}
 
-			if !f.barred {
-				f.countHits(terms)
-			}
+			f.countHits(terms)
 			all = append(all, f)
 		}
 	}
 	preferLocal(all, q)
 	seen := map[string]int{}
+	var secrets []Found
+	barredRules := false
 	for _, f := range all {
 		// 紅燈必讀，即使本機限定的內容優先也不略過。查找須能追溯兩筆。
 		if !f.wanted(q) || f.superseded && f.Level != "red" && q.Stage != Lookup {
@@ -260,17 +256,13 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 		}
 		// 封存、待確認與歷史內容不是現在的規則。沒有要求追溯時由 choose 計入筆數，不說明細節。
 		if required := !f.deep() && (f.Kind == "rule" || f.Level == "red" || f.Level == "orange"); !f.deep() || q.Deep {
-			if f.fits == matchHidden {
-				withheld++
-				r.RulesMissing = r.RulesMissing || required
-				continue
-			}
-			if reason := cmp.Or(f.withheld, StoredEntry{f.Entry, f.Path}.Withheld()); reason != "" {
-				if required && f.Level == "red" {
-					reason = "必讀的紅燈教訓未提供，" + reason
+			if f.barred != "" {
+				if f.fits == matchHidden {
+					withheld++
+				} else {
+					secrets = append(secrets, f)
 				}
-				r.addGap(f.Path, reason) // 隔離時也列出檔名：這筆已授權給目前對話，查找本來就會列出位置
-				r.RulesMissing = r.RulesMissing || required
+				barredRules = barredRules || required
 				continue
 			}
 		}
@@ -283,6 +275,9 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 			found[i] = f // 封存與歷史目錄內的副本或名稱不可取代日常內容
 		}
 	}
+	before := len(r.Gaps)
+	r.addSecretGaps(secrets, q.Stage)
+	free := slices.Clone(r.Gaps[before:])
 	for _, name := range unreadable {
 		if relevant(name, locate(name).Scope) {
 			problem(name, "無法讀取")
@@ -295,18 +290,106 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 		r.Gaps = append(r.Gaps, "無法辨識目前專案，未載入專案限定的記憶。可執行 munin project-show 確認歸屬")
 	}
 	if withheld > 0 {
-		r.Gaps = append(r.Gaps, plural(withheld, "因專案或適用範圍無法辨識而未提供"))
+		gap := plural(withheld, "因專案或適用範圍無法辨識而未提供")
+		r.Gaps, free = append(r.Gaps, gap), append(free, gap)
 	}
+	if q.Stage != Background { // 這些說明與關鍵詞無關，不占相符內容的額度
+		r.free, r.freeCaution = free, barredRules && !r.RulesMissing
+	}
+	r.RulesMissing = r.RulesMissing || barredRules
 	if otherDomain > 0 {
 		r.Gaps = append(r.Gaps, plural(otherDomain, "紅燈限定其他領域，工作涉及時以 --domain 重讀"))
 	}
 	return found
 }
 
-func (r *ReadResult) addGap(name, reason string) {
-	if explicitSecret(name, "") != nil {
-		name = "（檔名疑似含憑證，未顯示）"
+// serve 決定一筆已授權、範圍相符的條目在這次對話中最終的形式：可以提供的完整條目，或不提供與固定的原因。
+// 原始條目與換上標題後的完整條目都須通過憑證檢查，憑證可能由兩個欄位合起來才成立。
+// 不提供時只留下可以列出的識別，以及決定優先順序與版本所需的欄位，因此之後無法比對或輸出其他文字。
+func serve(e Entry, name string, fits int, topics *indexTopics, access *Access) Found {
+	f := Found{Entry: e, Path: name, fits: fits}
+	if e.ID != "" && !e.deep() {
+		f.topic = StoredEntry{e, name}.topic()
 	}
+	if fits == matchHidden {
+		f.barred = "因專案或適用範圍無法辨識而未提供"
+	} else if f.barred = (StoredEntry{e, name}).Withheld(); f.barred == "" && isImportedIndex(e) {
+		if f.Title = topics.title(e, access); f.Title != e.Title {
+			f.barred = StoredEntry{f.Entry, name}.Withheld()
+		}
+	}
+	if f.barred != "" {
+		f.Entry = Entry{ID: e.ID, Kind: e.Kind, Level: e.Level, Status: e.Status, Scope: e.Scope, past: e.past, unclear: e.unclear, raw: e.raw}
+		if fits == matchHidden || explicitSecret(e.ID, "") != nil {
+			f.ID = ""
+		}
+	}
+	return f
+}
+
+// secretsShown 是合併的缺口最多列出的識別與檔案數，紅燈不限。
+const secretsShown = 3
+
+// addSecretGaps 列出含明確憑證的條目。初載逐筆列出。其他時機不論關鍵詞是否相符都會列出，因此合併，紅燈另列一項。
+// 隔離時也列出檔名：這些已授權給目前對話，查找本來就會列出位置。
+func (r *ReadResult) addSecretGaps(secrets []Found, stage ReadStage) {
+	for _, red := range []bool{true, false} {
+		var ids, files, versions []string
+		var group []Found
+		for _, f := range secrets {
+			if red != (f.Level == "red" && !f.deep()) {
+				continue
+			}
+			group = append(group, f)
+			if v := f.ID + f.Version(); !slices.Contains(versions, v) { // 同一筆可能由多個名稱讀到
+				versions = append(versions, v)
+				if f.ID != "" {
+					ids = append(ids, f.ID)
+				}
+			}
+			if name := safeName(f.Path); !slices.Contains(files, name) {
+				files = append(files, name)
+			}
+		}
+		note := ""
+		if red {
+			note = "必讀的紅燈教訓未提供，"
+		}
+		if stage == Background || len(versions) < 2 {
+			for _, f := range group {
+				r.addGap(f.Path, note+f.barred)
+			}
+			continue
+		}
+		rest := ""
+		if !red && len(ids) > secretsShown {
+			ids, rest = ids[:secretsShown], "。移除後以相同命令重讀，會列出其餘條目"
+		}
+		where := strings.Join(files, "、")
+		if !red && len(files) > secretsShown {
+			where = fmt.Sprintf("%s 等 %d 個檔案", strings.Join(files[:secretsShown], "、"), len(files))
+		}
+		what := ""
+		if len(ids) > 0 {
+			what = "條目 " + strings.Join(ids, "、")
+			if len(ids) < len(versions) {
+				what += " 等"
+			}
+			what += "，"
+		}
+		r.Gaps = append(r.Gaps, fmt.Sprintf("%s：%s%s共 %d 筆有內容含明確的憑證，任何參數都不能放行，未提供。請告知使用者自行開啟檔案移除，不要代為開啟或轉述%s", where, note, what, len(versions), rest))
+	}
+}
+
+func safeName(name string) string {
+	if explicitSecret(name, "") != nil {
+		return "（檔名疑似含憑證，未顯示）"
+	}
+	return name
+}
+
+func (r *ReadResult) addGap(name, reason string) {
+	name = safeName(name)
 	if gap := name + "：" + reason; !slices.Contains(r.Gaps, gap) {
 		r.Gaps = append(r.Gaps, gap)
 	}
@@ -317,9 +400,8 @@ func (r *ReadResult) addGap(name, reason string) {
 func preferLocal(all []Found, q ReadRequest) {
 	local := map[string][]int{}
 	for i, f := range all {
-		if f.local && f.ID != "" && !f.deep() {
-			topic := StoredEntry{f.Entry, f.Path}.topic()
-			local[topic] = append(local[topic], i)
+		if f.local && f.topic != "" {
+			local[f.topic] = append(local[f.topic], i)
 		}
 	}
 	if len(local) == 0 {
@@ -327,10 +409,10 @@ func preferLocal(all []Found, q ReadRequest) {
 	}
 	for i := range all {
 		f := &all[i]
-		if f.local || f.ID == "" || f.deep() {
+		if f.local || f.topic == "" {
 			continue
 		}
-		for _, j := range local[StoredEntry{f.Entry, f.Path}.topic()] {
+		for _, j := range local[f.topic] {
 			winner := &all[j]
 			f.superseded = true
 			// 只有可同步的那筆符合這次讀取時，也要帶出優先的那筆。
@@ -352,7 +434,7 @@ func (r *ReadResult) choose(found []Found, q ReadRequest, terms []string, budget
 		found = slices.DeleteFunc(found, func(f Found) bool {
 			switch {
 			case f.deep() && !q.Deep:
-				if f.barred {
+				if f.barred != "" {
 					r.barred++
 				} else if f.hits >= best {
 					r.hidden++
@@ -380,6 +462,7 @@ func (r *ReadResult) choose(found []Found, q ReadRequest, terms []string, budget
 		found = found[:min(1, len(found))] // 同一版本就是同一份內容
 	}
 
+	counted := slices.DeleteFunc(slices.Clone(r.Gaps), func(gap string) bool { return slices.Contains(r.free, gap) })
 	// 項目以換行結尾，估算值可以逐筆相加，不必每次重算全文。
 	used := 0
 	kinds := map[string]bool{}
@@ -390,7 +473,9 @@ func (r *ReadResult) choose(found []Found, q ReadRequest, terms []string, budget
 		trial.left = len(skipped) + len(rest)
 		trial.first = slices.Concat(skipped[:min(titlesShown, len(skipped))], rest[:min(titlesShown, len(rest))])
 		trial.Items = append(r.Items, f)
-		frame := EstimateTokens(trial.header() + trial.notes())
+		bare := trial
+		bare.Gaps, bare.RulesMissing, bare.barred = counted, r.RulesMissing && !r.freeCaution, 0
+		frame := EstimateTokens(bare.header() + bare.notes())
 		cost := func(f Found) int { return EstimateTokens("\n" + r.describe(f)) }
 		fits := func(f Found) bool { return used+frame+cost(f) <= budget }
 
@@ -524,12 +609,9 @@ func handwritten(raw string) (depth int, title, body string) {
 	return 0, "", body
 }
 
-// label 是缺口指出這一筆的文字，不能提供時為空字串。歷史內容的標題只在追溯時提供，因此只列識別。
+// label 是缺口指出這一筆的文字。歷史內容的標題只在追溯時提供，因此只列識別。
 func (f Found) label() string {
-	switch {
-	case f.fits == matchHidden || explicitSecret(f.ID, "") != nil:
-		return ""
-	case f.withheld != "" || f.Kind == "history" || f.past:
+	if f.Kind == "history" || f.past {
 		return f.ID
 	}
 	return cmp.Or(f.Title, f.ID)
@@ -542,13 +624,13 @@ func (f Found) wanted(q ReadRequest) bool {
 	case q.Continue != "":
 		return strings.HasPrefix(f.Version(), q.Continue)
 	case q.Stage == Lookup:
-		return f.hits > 0 || f.barred
+		return f.hits > 0 || f.barred != "" // 不能提供的不論是否相符都列出，否則可以由此確認猜測的內容
 	case f.deep():
 		return false
 	case f.leads:
 		return true
 	case q.Stage == BeforeAction:
-		return red || f.Level == "orange" || f.Kind == "rule" && f.hits > 0
+		return red || f.Level == "orange" || f.Kind == "rule" && (f.hits > 0 || f.barred != "")
 	}
 	return red || slices.Contains([]string{"rule", "overview", "preference", "profile", "index"}, f.Kind) && !f.isDefaultIndex()
 }
@@ -597,6 +679,9 @@ func (f Found) date() string {
 }
 
 func (f *Found) countHits(terms []string) {
+	if f.barred != "" {
+		return
+	}
 	title := strings.ToLower(f.Title + " " + f.ID)
 	text := strings.ToLower(strings.Join([]string{title, f.Body, f.Reason, strings.Join(f.Exceptions, " "),
 		strings.Join(f.Sources, " "), strings.Join(f.Scope, " "), f.Path}, "\n"))

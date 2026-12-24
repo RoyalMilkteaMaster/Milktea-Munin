@@ -110,6 +110,8 @@ func (r *ReadResult) notes() string {
 			notes = append(notes, plural(n, "未載入，其中含共同規則，高風險操作前先以 munin memory-search 補讀："+list))
 		} else if r.stage == Background {
 			notes = append(notes, plural(n, "未載入，需要時以 munin memory-search 查找："+list))
+		} else if len(r.Items) == 0 { // 沒有列出任何版本，無法用 --known 續讀
+			notes = append(notes, plural(n, "未顯示，額度放不下任何一筆。請改用較精確的關鍵詞，或以相同命令加上較大的 --budget 重讀："+list))
 		} else if r.stage == BeforeAction {
 			notes = append(notes, plural(n, "未顯示，操作前以相同命令加上 --known <版本> 續讀完："+list))
 		} else {
@@ -122,11 +124,12 @@ func (r *ReadResult) notes() string {
 	if r.partial > 0 {
 		notes = append(notes, plural(r.partial, "只符合部分關鍵詞，未顯示"))
 	}
-	if r.hidden > 0 {
-		notes = append(notes, plural(r.hidden, "在封存、待確認或歷史索引中相符，需要追溯時加上 --deep"))
-	}
-	if r.barred > 0 {
-		notes = append(notes, plural(r.barred, "匯入的歷史索引不能提供，也沒有比對關鍵詞，加上 --deep 查看原因"))
+	if n := r.hidden + r.barred; n > 0 {
+		how := "相符"
+		if r.barred > 0 {
+			how = "相符或不能提供"
+		}
+		notes = append(notes, plural(n, "在封存、待確認或歷史索引中"+how+"，需要追溯時加上 --deep"))
 	}
 	if len(notes) == 0 {
 		return ""
@@ -273,7 +276,7 @@ func (f Found) excerpt(q ReadRequest, terms []string, fits func(Found) bool) (Fo
 
 // isDefaultIndex 表示索引仍是空白範本，沒有值得載入的內容。
 func (f Found) isDefaultIndex() bool {
-	if f.Kind != "index" || f.ID != "" {
+	if f.Kind != "index" || f.ID != "" || f.barred != "" {
 		return false
 	}
 	data, _ := fs.ReadFile(templates.AgentsMemory, "agents-memory/MEMORY.md")

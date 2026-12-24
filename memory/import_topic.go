@@ -144,7 +144,7 @@ func (t *indexTopics) scope(e Entry) []string {
 	return withTags(e.Scope, tags)
 }
 
-// title 是匯入的索引可以顯示與比對的標題。使用者的標題可能引用對話，因此對話有未提供的內容時不顯示。
+// title 是匯入的索引可以顯示與比對的標題，只由 serve 呼叫。使用者的標題可能引用對話，因此對話有未提供的內容時不顯示。
 // 主題須由目前的授權與限制重新核對，與讀取原文使用同一個檢查。
 func (t *indexTopics) title(e Entry, a *Access) string {
 	chats := chatsOf(e)
