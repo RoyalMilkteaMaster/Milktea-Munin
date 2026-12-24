@@ -8,27 +8,12 @@ import (
 	"io"
 	"os"
 	"slices"
-	"strings"
 	"time"
 
 	"milktea-munin/environment"
 	"milktea-munin/keeper"
 	"milktea-munin/memory"
 )
-
-// syncAfter 是成功後屬於「重要變更」的命令。值是代表寫入的參數，沒有這些參數時命令只是查看，不觸發同步。
-var syncAfter = map[string][]string{"memory-write": nil, "project-update": nil, "memory-pending": {"accept", "discard"}, "requirement-backup": {"apply"}}
-
-func changesLibrary(name string, args []string) bool {
-	flags, ok := syncAfter[name]
-	return ok && (flags == nil || slices.ContainsFunc(args, func(arg string) bool {
-		flag, value, _ := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-		return strings.HasPrefix(arg, "-") && value != "false" && slices.Contains(flags, flag)
-	}))
-}
-
-// contextNames 是 contextFlags 登記的參數。
-var contextNames = []string{"ai", "account", "project", "environment", "conversation"}
 
 func init() {
 	commands["memory-sync"] = command{"保存記憶庫的版本到本機 Git，已設定私人遠端時與其他設備同步", runMemorySync}
@@ -106,28 +91,12 @@ func syncLibrary(runtimeRoot string, c memory.Context, event memory.SyncEvent) (
 	return memory.SyncLibrary(context.Background(), r)
 }
 
-// syncChange 在寫入成功後執行，結果只影響同步，不改變寫入命令的結束碼。
-func syncChange(args []string, stdout io.Writer) {
+// syncChange 由寫入命令在成功後呼叫，結果只影響同步，不改變寫入命令的結束碼。c 是該命令實際採用的情境。
+func syncChange(stdout io.Writer, runtimeRoot string, c memory.Context) {
 	var out maskedOutput // requirement-backup 的輸出不經過遮蔽
 	defer out.flush()
 	stdout = out.stream(stdout)
-	_, runtimeRoot, err := localRoots()
-	if err != nil {
-		return
-	}
-	flags := flag.NewFlagSet("memory-sync", flag.ContinueOnError)
-	c := contextFlags(flags)
-	for i, arg := range args {
-		name, value, joined := strings.Cut(strings.TrimLeft(arg, "-"), "=")
-		if !strings.HasPrefix(arg, "-") || !slices.Contains(contextNames, name) {
-			continue
-		}
-		if !joined && i+1 < len(args) {
-			value = args[i+1]
-		}
-		flags.Set(name, value)
-	}
-	result, err := syncLibrary(runtimeRoot, *c, memory.SyncChange)
+	result, err := syncLibrary(runtimeRoot, c, memory.SyncChange)
 	var restricted *memory.Restricted
 	switch {
 	case errors.As(err, &restricted):
@@ -243,6 +212,10 @@ func printSyncResult(w io.Writer, r *memory.SyncResult) int {
 			continue
 		}
 		fmt.Fprintf(w, "未納入同步：%s，%s。內容只在這台電腦\n", held.Path, held.Reason)
+	}
+	if slices.ContainsFunc(r.Held, func(h memory.Held) bool { return h.Incoming && h.Path != "" }) {
+		// 不通過的原因可能是憑證，因此由使用者本人查看。
+		fmt.Fprintln(w, "下一步：請使用者在記憶庫執行 git show HEAD:<檔案> 查看其他設備的版本，找不到檔案表示對方已刪除。依上列原因修正這台或對方的檔案後，再執行 munin memory-sync")
 	}
 	if restricted > 0 {
 		fmt.Fprintf(w, "未納入同步：另有 %d 個檔案受授權限制\n", restricted)

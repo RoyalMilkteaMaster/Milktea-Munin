@@ -81,6 +81,9 @@ func runRequirementBackup(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintf(stdout, "缺口：需求已保存，但 Keeper 的啟用紀錄未能更新，換機時可能無法正確判斷是否接回：%v\n", err)
 	}
+	if _, runtimeRoot, err := localRoots(); err == nil && *apply != "" {
+		syncChange(stdout, runtimeRoot, *contextFlags(flag.NewFlagSet("requirement-backup", flag.ContinueOnError)))
+	}
 	return exitOK
 }
 

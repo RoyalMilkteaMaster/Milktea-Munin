@@ -194,6 +194,14 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (*SyncResult, error) {
 	if errors.As(err, &question) {
 		s.result.Question, err = question.Question, nil
 	}
+	var stopped *syncStopped
+	if errors.As(err, &stopped) {
+		if err = nil; s.result.Checked {
+			s.note(stopped.reason + "，沒有繼續同步")
+		} else {
+			s.result.Skipped = stopped.reason
+		}
+	}
 	if told := s.tell(state); r.Event == SyncManual && err == nil { // 只有使用者要求的同步確定有人看到結果
 		state = told
 	} else {
@@ -441,22 +449,46 @@ func (s *syncRun) execute(state SyncState) error {
 	}
 	err = s.exchange(remote, branch)
 	var question *NeedsConfirmation
-	if err != nil && !errors.As(err, &question) {
+	var stopped *syncStopped
+	if err != nil && !errors.As(err, &question) && !errors.As(err, &stopped) {
 		s.result.Failure, err = &SyncFailure{failureKind(err), err}, nil
 	}
 	return errors.Join(err, s.count())
 }
 
-// lock 取得記憶庫的寫入鎖，並以當下的設定重新核對授權與內容選擇。
+// syncStopped 表示等待鎖的期間已改為不由這次同步處理，不是失敗。
+type syncStopped struct{ reason string }
+
+func (e *syncStopped) Error() string { return e.reason }
+
+// lock 取得記憶庫的寫入鎖，並以當下的設定重新核對授權、內容選擇、保存方式與執行者。
 func (s *syncRun) lock() (unlock func(), err error) {
 	if unlock, err = lockLibrary(s.RuntimeRoot); err != nil {
 		return nil, err
 	}
-	if err := s.reload(); err != nil {
+	if err = s.reload(); err == nil {
+		err = s.stillWanted()
+	}
+	if err != nil {
 		unlock()
 		return nil, err
 	}
 	return unlock, nil
+}
+
+func (s *syncRun) stillWanted() error {
+	mine, err := claimExecutor(s.repo.dir, s.Device, false)
+	switch {
+	case err != nil:
+		return err
+	case !mine:
+		return &syncStopped{"已改由另一個執行環境負責 Git"}
+	case s.policy.storage == "local":
+		return &syncStopped{"已設為純本機，不使用 Git"}
+	case s.policy.timing == "manual" && s.Event != SyncManual:
+		return &syncStopped{"已設為只在使用者要求時同步"}
+	}
+	return nil
 }
 
 func (s *syncRun) reload() error {
@@ -670,6 +702,7 @@ func (s *syncRun) plan() (*localPlan, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.policy.learn(s.repo.texts(p.tree), s.repo.texts(seen), texts(work))
 	if len(p.waiting) > 0 {
 		a, err := s.arrive(seen, p.tree)
 		if err != nil {
@@ -875,6 +908,10 @@ func (s *syncRun) exchange(remote, branch string) (err error) {
 			s.unsent = head != theirs
 		}
 		if s.unsent { // 整理後可能與遠端相同，沒有東西要送
+			// 等鎖期間使用者可能改了遠端，只推送到確認過的位址。
+			if name, err := s.confirmedRemote(); err != nil || name != remote {
+				return cmp.Or(err, errors.New("遠端在同步期間已改變，請重新執行"))
+			}
 			if _, err = s.repo.run(nil, "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", remote, head+":refs/heads/"+target); overtaken(err) {
 				s.result.Fetched = false // 遠端又有新的提交
 				continue
@@ -1106,6 +1143,7 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 	if err != nil {
 		return nil, err
 	}
+	s.policy.learn(s.repo.texts(from), s.repo.texts(to), texts(work))
 	a := &arrival{work, map[string]*fileEdit{}, map[string]*heldReason{}}
 	base, ours, theirs := map[string][]byte{}, map[string][]byte{}, map[string][]byte{}
 	for name := range all {
@@ -1218,25 +1256,14 @@ func (s *syncRun) apply(from, to gitTree) (left map[string]gitFile, err error) {
 		if err != nil {
 			return nil, err
 		}
-		names := slices.Sorted(maps.Keys(a.files))
-		_, again := a.files[settingsFile]
+		again := a.files[settingsFile] != nil
 		if again { // 其他檔案以合併後的設定判定
-			names = []string{settingsFile}
+			err = s.applySettings(from, to)
+		} else {
+			again, err = s.write(slices.Sorted(maps.Keys(a.files)), a, from, to)
 		}
-		written, err := s.write(names, a)
 		if err != nil {
 			return nil, fmt.Errorf("無法寫入記憶庫，遠端的變更尚未套用，重新同步即可續做：%w", err)
-		}
-		if !written { // 使用者可能正在編輯，判定後有變動就重新計算
-			again, names = true, nil
-		}
-		for _, name := range names {
-			current, data := a.work[name].data, a.files[name].content()
-			arrived := max(0, countConflicts(name, s.repo.content(to, name))-countConflicts(name, s.repo.content(from, name)))
-			s.result.Conflicts += max(0, countConflicts(name, data)-countConflicts(name, current)-arrived)
-			if delete(from, name); to[name].id != "" {
-				from[name] = to[name]
-			}
 		}
 		if again {
 			if err := s.reload(); err != nil {
@@ -1286,17 +1313,29 @@ func (e *fileEdit) content() []byte {
 	return e.after.Bytes()
 }
 
+// applySettings 寫入一般偏好。授權與偏好以 config.json 的鎖協調，等待期間授權可能收緊，因此取得鎖以後才判定。
+func (s *syncRun) applySettings(from, to gitTree) error {
+	unlock, err := Lock(filepath.Join(s.RuntimeRoot, configFile+".lock"))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := s.reload(); err != nil {
+		return err
+	}
+	a, err := s.arrive(from, to)
+	if err != nil || a.files[settingsFile] == nil {
+		return err
+	}
+	_, err = s.write([]string{settingsFile}, a, from, to)
+	return err
+}
+
 var errWorkChanged = errors.New("工作檔在判定後有變動")
 
-// write 一次寫入 names 的全部改寫，任何一個失敗都還原。只在每個工作檔仍是判定時的內容才寫入。
-func (s *syncRun) write(names []string, a *arrival) (written bool, err error) {
-	if slices.Contains(names, settingsFile) { // 一般偏好的寫入以 config.json 的鎖協調
-		unlock, err := Lock(filepath.Join(s.RuntimeRoot, configFile+".lock"))
-		if err != nil {
-			return false, err
-		}
-		defer unlock()
-	}
+// write 一次寫入 names 的全部改寫並更新 from，任何一個失敗都還原。
+// 只在每個工作檔仍是判定時的內容才寫入，使用者可能正在編輯，有變動時 changed 為 true，須重新計算。
+func (s *syncRun) write(names []string, a *arrival, from, to gitTree) (changed bool, err error) {
 	var edits []*fileEdit
 	for _, name := range names {
 		edits = append(edits, a.files[name])
@@ -1315,7 +1354,7 @@ func (s *syncRun) write(names []string, a *arrival) (written bool, err error) {
 		err = writeFiles(edits, unchanged)
 	}
 	if errors.Is(err, errWorkChanged) && !errors.Is(err, ErrNotRestored) {
-		return false, nil
+		return true, nil
 	}
 	if err != nil {
 		return false, err
@@ -1324,8 +1363,14 @@ func (s *syncRun) write(names []string, a *arrival) (written bool, err error) {
 		if a.files[name].remove {
 			s.removeEmptyFolders(path.Dir(name))
 		}
+		current, data := a.work[name].data, a.files[name].content()
+		arrived := max(0, countConflicts(name, s.repo.content(to, name))-countConflicts(name, s.repo.content(from, name)))
+		s.result.Conflicts += max(0, countConflicts(name, data)-countConflicts(name, current)-arrived)
+		if delete(from, name); to[name].id != "" {
+			from[name] = to[name]
+		}
 	}
-	return true, nil
+	return false, nil
 }
 
 // removeEmptyFolders 移除刪除檔案後留下的空目錄。
@@ -1341,14 +1386,15 @@ func (s *syncRun) removeEmptyFolders(dir string) {
 // 其他設備已改為不同步時回傳空字串。
 func (s *syncRun) publishable(head, theirs string) (string, error) {
 	unlock, err := s.lock()
+	var stopped *syncStopped
+	if errors.As(err, &stopped) { // 可能來自剛取得的設定
+		s.note(stopped.reason + "，因此沒有推送")
+		return "", nil
+	}
 	if err != nil {
 		return "", err
 	}
 	defer unlock()
-	if s.policy.storage == "local" || s.policy.timing == "manual" && s.Event != SyncManual {
-		s.note("取得其他設備的設定後，已改為純本機或只在使用者要求時同步，因此沒有推送")
-		return "", nil
-	}
 	unsafe, err := s.unsafe(head, theirs)
 	if err != nil || len(unsafe) == 0 {
 		return head, err
@@ -1446,9 +1492,24 @@ func (s *syncRun) unsafe(head, theirs string) (found []string, err error) {
 			all[version.id] = version
 		}
 	}
-	if err := s.repo.load(all); err != nil {
+	tree, err := s.repo.tree(head)
+	if err != nil {
 		return nil, err
 	}
+	if err := s.repo.load(all, tree); err != nil {
+		return nil, err
+	}
+	work, _, err := readWork(s.repo.root, nil)
+	if err != nil {
+		return nil, err
+	}
+	seen := []map[string][]byte{s.repo.texts(tree), texts(work)}
+	for _, file := range files {
+		for _, version := range append(file.before, file.gitFile) {
+			seen = append(seen, s.repo.texts(gitTree{file.path: version}))
+		}
+	}
+	s.policy.learn(seen...)
 	for _, file := range files {
 		reason := s.judge(file)
 		if reason == nil {
@@ -1549,6 +1610,10 @@ func SyncNeeded(ctx context.Context, r SyncRequest) (bool, error) {
 		return true, nil
 	}
 	unlock, err := s.lock()
+	var stopped *syncStopped
+	if errors.As(err, &stopped) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}

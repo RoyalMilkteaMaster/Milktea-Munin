@@ -37,11 +37,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 			stdout, stderr = out.stream(stdout), out.stream(stderr)
 		}
 		if c, ok := commands[args[0]]; ok {
-			code := c.run(args[1:], stdout, stderr)
-			if code == exitOK && changesLibrary(args[0], args[1:]) {
-				syncChange(args[1:], stdout)
-			}
-			return code
+			return c.run(args[1:], stdout, stderr)
 		}
 		fmt.Fprintf(stderr, "未知命令：%s\n", args[0])
 	}

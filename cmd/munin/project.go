@@ -94,6 +94,9 @@ func runProjectUpdate(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "無變化，未寫入概覽或每日摘要")
 	}
 	printProject(stdout, p)
+	c := *contextFlags(flag.NewFlagSet("project-update", flag.ContinueOnError)) // 沒有情境參數，只由環境偵測
+	c.Project = p.ID
+	syncChange(stdout, u.RuntimeRoot, c)
 	return exitOK
 }
 

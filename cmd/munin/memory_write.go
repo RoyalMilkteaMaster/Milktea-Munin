@@ -85,6 +85,9 @@ func runMemoryWrite(args []string, stdout, stderr io.Writer) int {
 	}
 	code := printWriteResult(stdout, result, r.NotSecret)
 	printSavedNotice(stdout, r.RuntimeRoot, r.Context, r.Basis == memory.Requested, result.State == memory.Saved)
+	if code == exitOK {
+		syncChange(stdout, r.RuntimeRoot, r.Context)
+	}
 	return code
 }
 
@@ -120,6 +123,9 @@ func runMemoryPending(args []string, stdout, stderr io.Writer) int {
 		saved := result.State == memory.Saved                           // 捨棄不是保存
 		code := printWriteResult(stdout, result, d.NotSecret && saved)  // 其他結果的雙方不一定是所見的版本
 		printSavedNotice(stdout, d.RuntimeRoot, d.Context, true, saved) // 採用由使用者本人決定，視為明確要求
+		if code == exitOK {
+			syncChange(stdout, d.RuntimeRoot, d.Context)
+		}
 		return code
 	}
 	pending, err := memory.Pending(d.RuntimeRoot, d.Context)
