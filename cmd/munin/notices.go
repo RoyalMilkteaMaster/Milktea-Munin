@@ -235,7 +235,7 @@ func runNotices(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
-// tellOnce 輸出尚未告知的事項。已解決的事項從紀錄移除，再次發生時重新告知。
+// tellOnce 輸出尚未告知的事項，確實送出後才記為已告知。已解決的事項從紀錄移除，再次發生時重新告知。
 func tellOnce(path, mode string, notices []notice, w io.Writer) error {
 	unlock, err := memory.Lock(path + ".lock")
 	if err != nil {
@@ -262,13 +262,17 @@ func tellOnce(path, mode string, notices []notice, w io.Writer) error {
 	return memory.WriteFileAtomic(path, append(data, '\n'))
 }
 
-// printNotices 合併輸出比 told 新的事項，next 不是 nil 時記下目前已告知的數量。
+// printNotices 合併輸出比 told 新的事項，next 不是 nil 時記下目前已告知的數量。回傳 nil 表示內容已送出。
 func printNotices(w io.Writer, mode string, notices []notice, told, next map[string]int) error {
 	var lines []string
 	for _, n := range notices {
 		count := min(n.count, told[n.key])
 		if n.count > told[n.key] && tells(mode, n.weight) {
-			lines, count = append(lines, "  - "+n.text+"\n"), n.count
+			text := memory.MaskSecrets(n.text)
+			lines, count = append(lines, "  - "+text+"\n"), n.count
+			if text != n.text { // 使用者只看得到有這一項，看不到完整內容，不算已告知
+				count = 0
+			}
 		}
 		if count > 0 && next != nil {
 			next[n.key] = count
@@ -277,6 +281,7 @@ func printNotices(w io.Writer, mode string, notices []notice, told, next map[str
 	if len(lines) == 0 {
 		return nil
 	}
+	deliver(w) // 與前面的背景分開遮蔽，背景中的起始標記才不會連通知一起遮住。背景的錯誤由出口回報
 	_, err := fmt.Fprintf(w, "需要告知使用者：\n%s詳情可執行 munin settings 查看。\n", strings.Join(lines, ""))
-	return err
+	return errors.Join(err, deliver(w))
 }

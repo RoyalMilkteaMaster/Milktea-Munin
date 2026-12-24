@@ -1,6 +1,8 @@
 package main
 
 import (
+	"cmp"
+	"errors"
 	"io"
 	"strings"
 
@@ -13,6 +15,7 @@ import (
 type maskedOutput struct {
 	to   []io.Writer
 	text []string
+	err  error // 第一次無法送出的原因
 }
 
 // maskSecrets 表示命令的輸出須經過 maskedOutput，未知命令的提示也算。
@@ -25,10 +28,22 @@ func maskSecrets(name string) bool {
 
 func (m *maskedOutput) stream(to io.Writer) io.Writer { return maskedStream{m, to} }
 
-func (m *maskedOutput) flush() {
+// flush 遮蔽並送出目前的輸出，只回傳這一次的錯誤。之後的輸出另外遮蔽。
+func (m *maskedOutput) flush() (err error) {
 	for i, text := range m.text {
-		io.WriteString(m.to[i], memory.MaskSecrets(text))
+		_, failed := io.WriteString(m.to[i], memory.MaskSecrets(text))
+		err = errors.Join(err, failed)
 	}
+	m.to, m.text, m.err = nil, nil, cmp.Or(m.err, err)
+	return err
+}
+
+// deliver 確認寫入 w 的內容已實際送出。寫入 maskedStream 成功只表示已暫存，要記下「已告知」的命令須先呼叫。
+func deliver(w io.Writer) error {
+	if s, ok := w.(maskedStream); ok {
+		return s.flush()
+	}
+	return nil
 }
 
 type maskedStream struct {
