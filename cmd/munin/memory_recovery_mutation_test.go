@@ -20,13 +20,14 @@ import (
 	"milktea-munin/memory"
 )
 
-// 復原紀錄的變異測試。由正常操作產生的紀錄出發，對每一個欄位與陣列元素各施加一種變異並重算摘要，
-// 在原處未變與已變時各執行復原、列出與徹底刪除。結果只能是下列之一，與變異的種類無關：
-//   - 拒絕，紀錄與所有檔案逐位元組不變。
-//   - 接受。這時每一項都要能由 memory-forget 再寫出相同的內容（見 rewritten），復原的結果也須與紀錄所寫的完全相同
+// 復原紀錄的變異測試。由正常操作產生的紀錄出發，對每一個欄位與陣列元素各施加一種變異並重算鑑別碼，
+// 在原處未變與已變時各執行復原、列出與徹底刪除。分成兩組：
+//   - 不持有金鑰：以另一把金鑰重算。內容改寫過的一批一律拒絕，與變異的種類無關。
+//   - 持有金鑰：這在防護的界線以外（見 docs/memory-lifecycle.md），用來測試第二層的重新切除。結果只能是拒絕，或接受。
+//     接受時每一項都要能由 memory-forget 再寫出相同的內容（見 rewritten），復原的結果也須與紀錄所寫的完全相同
 //     （見 expected）。原處未變時，復原後再遺忘一次要得到相同的紀錄。
 //
-// 摘要有兩種重算方式：只重算整次的 sum，或各項的 sum 也重算。後者只有重新切除能發現，無法與真的紀錄區分的則會接受。
+// 拒絕時，紀錄與整個家目錄都逐位元組不變。
 //
 // 預設在每段文字的開頭、中間與結尾變異。全部位置與字元：MUNIN_MUTATIONS=all go test ./cmd/munin -run TestMutated。
 
@@ -36,7 +37,7 @@ type jnode struct {
 	text string // 純量的原文
 	open string // 物件為 {，陣列為 [，純量為空字串
 	kids []*jnode
-	kept bool // 摘要本身受到變異，不重算
+	kept bool // 鑑別碼本身受到變異，不重算
 }
 
 func parseNode(d *json.Decoder) *jnode {
@@ -102,30 +103,17 @@ func (n *jnode) all(name string) (found []*jnode) {
 	return found
 }
 
-// sign 重算各次遺忘的摘要。each 為否時只重算整次的摘要，各項的摘要維持原樣。
-func (n *jnode) sign(each bool) {
-	set := func(sums []*jnode, text string) {
-		for _, sum := range sums {
-			if !sum.kept {
-				sum.text = quoted(text)
-			}
-		}
-	}
+// sign 以 key 重算各次遺忘的鑑別碼。
+func (n *jnode) sign(key []byte) {
 	for _, batch := range n.kids {
-		var items []*jnode
-		for _, list := range batch.all("items") {
-			items = append(items, list.kids...)
-		}
-		if set(batch.all("sum"), ""); each {
-			for _, item := range items {
-				set(item.all("sum"), "")
-			}
-			all := batch.String()
-			for i, item := range items {
-				set(item.all("sum"), shortSum(fmt.Sprintf("%s\n%d", all, i)))
+		for _, text := range []func() string{func() string { return "" }, func() string { return macOf(key, batch.String()) }} {
+			text := text()
+			for _, mac := range batch.all("mac") {
+				if !mac.kept {
+					mac.text = quoted(text)
+				}
 			}
 		}
-		set(batch.all("sum"), shortSum(batch.String()))
 	}
 }
 
@@ -163,7 +151,7 @@ func mutants(root *jnode) (list []mutant) {
 				for _, step := range path {
 					parent = parent.kids[step]
 				}
-				if kid.name == "sum" {
+				if kid.name == "mac" {
 					parent.kids[i].kept = true
 				}
 				edit(parent, i)
@@ -203,6 +191,27 @@ func mutants(root *jnode) (list []mutant) {
 				}
 			}
 			insert("複製", kid.name)
+			if kid.name == "rest" {
+				replace("剩下的內容改為空", quoted(shortSum("")))
+			}
+			if len(kid.all("from")) > 0 { // 換掉自成一筆的識別，標記隨之換算
+				renamed := func(id string) *jnode {
+					again := kid.clone()
+					for _, node := range again.all("text") {
+						var text string
+						_ = json.Unmarshal([]byte(node.text), &text)
+						_, body, _ := strings.Cut(text, " -->\n")
+						line, _, _ := strings.Cut(body, "\n")
+						text = markSum.ReplaceAllString(text, `"`+shortSum(id+"\n"+line)+`"`)
+						node.text = quoted(itemID.ReplaceAllString(text, `"id":"`+id+`"`))
+					}
+					return again
+				}
+				for _, id := range []string{"x", "m-1", "m-ABCDEF0123456789", "m-1234567890abcdef"} {
+					change("換識別", func(p *jnode, i int) { p.kids[i] = renamed(id) })
+					change("以另一個識別複製", func(p *jnode, i int) { p.kids = append(p.kids, renamed(id)) })
+				}
+			}
 			change("複製三次", func(p *jnode, i int) {
 				p.kids = slices.Insert(p.kids, i, p.kids[i].clone(), p.kids[i].clone(), p.kids[i].clone())
 			})
@@ -283,6 +292,7 @@ type result struct {
 
 const (
 	recordName = ".munin/forgotten.json"
+	keyName    = ".munin/forgotten.key" // 隨最後一批一併移除
 	importName = ".munin/import-record.json"
 	libraryDir = "agents-memory/"
 	maxPlace   = 1 << 30 // 位置的合理上限，遠大於任何記憶檔案
@@ -440,12 +450,10 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 	if again := root.String() + "\n"; again != record {
 		t.Fatalf("測試的 JSON 與實際不同：\n%s\n%s", again, record)
 	}
-	for _, each := range []bool{false, true} {
-		if copied := root.clone(); true {
-			if copied.sign(each); copied.String()+"\n" != record {
-				t.Fatalf("測試的摘要與實際不同：\n%s\n%s", copied, record)
-			}
-		}
+	key := recoveryKey(t, f.library)
+	copied := root.clone()
+	if copied.sign(key); copied.String()+"\n" != record {
+		t.Fatalf("測試的鑑別碼與實際不同：\n%s\n%s", copied, record)
 	}
 	var stored []lifeStored
 	if err := json.Unmarshal([]byte(record), &stored); err != nil {
@@ -512,7 +520,7 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 	known := map[string]string{}
 	reason := func(batch string) string { // 不可能由程式寫出的原因，沒有時為空字串
 		if _, ok := known[batch]; !ok {
-			known[batch] = rewritten(t, batch, func(files map[string]string, id string) (recovery, bool) {
+			known[batch] = rewritten(t, batch, key, func(files map[string]string, id string) (recovery, bool) {
 				lab := maps.Clone(base)
 				maps.Copy(lab, files)
 				return again(lab, id)
@@ -548,8 +556,18 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 		}
 	}
 
-	tried, refused, same, other, round, seen := 0, 0, 0, map[string]int{}, 0, map[string]bool{record: true}
-	check := func(m mutant, each bool, text string) {
+	refused, other, seen := map[bool]int{}, map[string]int{}, map[string]bool{record: true}
+	tried, untouched, same, round := map[bool]int{}, 0, 0, 0
+	check := func(m mutant, owned bool, text string) {
+		reason := reason
+		if !owned { // 沒有金鑰時，只接受逐位元組不變的一批
+			reason = func(batch string) string {
+				if originals[batch] {
+					return ""
+				}
+				return "沒有金鑰，內容已改寫"
+			}
+		}
 		kind := m.where + " " + m.how
 		var target string // 對象所在的一批
 		good, copies := map[string]bool{}, map[string]int{}
@@ -565,7 +583,7 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 		}
 		for _, s := range trials {
 			for _, what := range doing {
-				tried++
+				tried[owned]++
 				before, got := try(s, text, what)
 				want, why := s.want[what], ""
 				switch {
@@ -576,26 +594,30 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 						break
 					}
 					if got.code != exitOK && strings.Contains(got.out, "無法讀取") && strings.Contains(got.out, "較舊版本") {
-						refused++
+						refused[owned]++
 						continue
 					}
 					for raw := range copies { // 列出的只能是程式寫得出來的
 						good[raw] = originals[raw]
 					}
 					if got.code == exitOK && got.out == listing(text, good) {
-						refused++
+						refused[owned]++
 						continue
 					}
 					for raw := range copies {
 						good[raw] = reason(raw) == ""
 					}
 					if got.code == exitOK && got.out == listing(text, good) {
-						other[kind]++
+						if owned {
+							other[kind]++
+						} else {
+							untouched++
+						}
 						continue
 					}
 					why = "應列出：" + listing(text, good)
 				case got.code != exitOK && maps.Equal(got.files, before):
-					refused++
+					refused[owned]++
 					continue
 				case got.code == exitOK:
 					if why = reason(target); copies[target] > 1 {
@@ -641,13 +663,15 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 							break
 						}
 					}
-					if other[kind]++; got.out == want.out && maps.Equal(got.files, want.files) {
+					if !owned {
+						untouched++
+					} else if other[kind]++; got.out == want.out && maps.Equal(got.files, want.files) {
 						other[kind]--
 						same++
 					}
 					continue
 				}
-				t.Errorf("%s，%s，%s（各項的摘要重算 %v）：結束碼 %d，%s\n%s\n紀錄 %s", s.name, what, kind, each, got.code, why, got.out, text)
+				t.Errorf("%s，%s，%s（持有金鑰 %v）：結束碼 %d，%s\n%s\n紀錄 %s", s.name, what, kind, owned, got.code, why, got.out, text)
 			}
 		}
 	}
@@ -655,17 +679,19 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 		check(mutant{"", "頂層改型別", nil}, false, text)
 	}
 	for _, m := range mutants(root) {
-		for _, each := range []bool{true, false} {
-			if !each && strings.HasSuffix(m.how, "空白或控制字元") && os.Getenv("MUNIN_MUTATIONS") != "all" {
-				continue // 各項的摘要沒有重算，只看摘要就會拒絕，其他變異已涵蓋
+		for _, owned := range []bool{true, false} {
+			with := otherKey
+			if owned {
+				with = key
 			}
-			if m.root.sign(each); !seen[m.root.String()+"\n"] {
+			if m.root.sign(with); !seen[m.root.String()+"\n"] {
 				seen[m.root.String()+"\n"] = true
-				check(m, each, m.root.String()+"\n")
+				check(m, owned, m.root.String()+"\n")
 			}
 		}
 	}
-	t.Logf("%d 次：拒絕 %d，與未變異相同 %d，復原後再遺忘 %d", tried, refused, same, round)
+	t.Logf("不持有金鑰 %d 次：拒絕 %d，這一批沒有改寫 %d", tried[false], refused[false], untouched)
+	t.Logf("持有金鑰 %d 次：拒絕 %d，與未變異相同 %d，復原後再遺忘 %d", tried[true], refused[true], same, round)
 	for kind, n := range other {
 		if n == 0 {
 			delete(other, kind)
@@ -679,7 +705,11 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 // onlyExpired 表示列出時最多只移除期滿的批次，其他批次與檔案都逐位元組不變。
 func onlyExpired(before, after map[string]string, record string) bool {
 	rest := maps.Clone(after)
-	if rest[recordName] = record; !maps.Equal(rest, before) {
+	_, stored := after[recordName]
+	if _, left := after[keyName]; left != stored {
+		return false
+	}
+	if rest[recordName], rest[keyName] = record, before[keyName]; !maps.Equal(rest, before) {
 		return false
 	}
 	if after[recordName] == record {
@@ -713,23 +743,28 @@ var (
 	markSum = regexp.MustCompile(`"[0-9a-f]{16}"`)
 )
 
-// sameItem 逐一比較兩項的內容，不含摘要。自成一筆的一行每次使用新的識別，標記也隨之不同。
+var madeID = regexp.MustCompile(`"id":"m-[0-9a-f]{16}"`)
+
+// sameItem 逐一比較兩項的內容。自成一筆的一行每次使用新的識別，標記也隨之不同，因此先確認兩邊的識別都由 Munin 產生，再忽略它們。
 func sameItem(a, b recoveryItem) bool {
 	fixed := func(i recoveryItem) string {
-		if i.Sum = ""; i.From != "" {
-			i.Text = itemID.ReplaceAllString(markSum.ReplaceAllString(i.Text, `"標記"`), `"id":"識別"`)
+		if i.From != "" {
+			i.Text = madeID.ReplaceAllString(markSum.ReplaceAllString(i.Text, `"標記"`), `"id":"識別"`)
 		}
 		return quoted(i)
 	}
-	return fixed(a) == fixed(b)
+	made := func(i recoveryItem) bool {
+		return i.From == "" || madeID.MatchString(i.Text) && !strings.Contains(i.Text, `"id":`+quoted(i.From))
+	}
+	return made(a) && made(b) && fixed(a) == fixed(b)
 }
 
 // rewritten 回傳這一批不可能由程式寫出的原因，沒有時為空字串。每一項都放回一份原文，再以 forget 實際遺忘一次來比較。
 // 紀錄只有剩下內容的摘要，原文的其他部分由測試補上，因此不比較 rest，只有「沒有剩下任何內容」可以核對。
-func rewritten(t *testing.T, batch string, forget func(files map[string]string, id string) (recovery, bool)) string {
+func rewritten(t *testing.T, batch string, key []byte, forget func(files map[string]string, id string) (recovery, bool)) string {
 	t.Helper()
 	var r recovery
-	if json.Unmarshal([]byte(batch), &r) != nil || r.signed(t) != batch {
+	if json.Unmarshal([]byte(batch), &r) != nil || r.signed(t, key) != batch {
 		return "重新編碼後不同"
 	}
 	var at time.Time
@@ -757,6 +792,9 @@ func rewritten(t *testing.T, batch string, forget func(files map[string]string, 
 		}
 		if !hexSum.MatchString(item.Rest) {
 			return "剩下部分的摘要格式不符"
+		}
+		if item.From != "" && item.Rest == shortSum("") {
+			return "原條目應留下，剩下的內容不可能是空的"
 		}
 		if item.From == "" {
 			if item.At < 0 || item.At > maxPlace || item.At > 0 && item.Rest == shortSum("") {
@@ -969,6 +1007,7 @@ func expected(before map[string]string, record, id, what string, normal result, 
 		files = maps.Clone(normal.files)
 	}
 	delete(files, recordName)
+	delete(files, keyName)
 	var kept []string
 	var batch lifeStored
 	for _, node := range parseNode(json.NewDecoder(strings.NewReader(record))).kids {
@@ -981,7 +1020,7 @@ func expected(before map[string]string, record, id, what string, normal result, 
 		}
 	}
 	if len(kept) > 0 {
-		files[recordName] = "[" + strings.Join(kept, ",") + "]\n"
+		files[recordName], files[keyName] = "["+strings.Join(kept, ",")+"]\n", before[keyName]
 	}
 	if what == "徹底刪除" {
 		var imports map[string]map[string]any // 清除的對話不再匯入，以紀錄中的來源為準

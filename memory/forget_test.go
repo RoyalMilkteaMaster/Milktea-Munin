@@ -1,11 +1,14 @@
 package memory
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strings"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 )
 
 // 使用者可能手寫或格式化的各種摘要，以正式的切除程式移出一行後，紀錄都要能通過讀取時的驗證，不能誤拒。
@@ -35,14 +38,14 @@ func TestEveryRecordTheCutterWritesIsSound(t *testing.T) {
 			fields = append(fields, `"kind":`+pick(`"daily"`, `"Daily"`))
 		}
 		if !strings.HasPrefix(name, "archive") || r.IntN(3) > 0 {
-			fields = append(fields, `"status":`+pick(`"active"`, `"ACTIVE "`, `"pending"`))
+			fields = append(fields, `"status":`+pick(`"active"`, `"ACTIVE "`, `"pending"`, `"Ⱥ"`))
 		}
 		scope := r.IntN(3)
 		if scope != 0 {
 			fields = append(fields, `"scope":[`+pick(`"project:p"`, `"project:p","global"`, `"project:<&>"`)+"]")
 		}
 		if scope != 1 {
-			fields = append(fields, `"sources":[`+pick(`"project:p"`, `"user:2026-01-01","project:p"`, `"project:p","project:p/文件&<x>.md"`)+"]")
+			fields = append(fields, `"sources":[`+pick(`"project:p"`, `"user:2026-01-01","project:p"`, `"project:p","project:p/文件&<x>.md"`, "\"project:p/\u2028\u2029\"", `"project:p/\\u2028"`)+"]")
 		}
 		for _, more := range []string{`"replaces":"m-1"`, `"":0`, `"note":{"a":["` + mark + `"]}`, `"level":"red"`, `"ID":"` + id + `"`} {
 			if r.IntN(5) == 0 {
@@ -73,7 +76,17 @@ func TestEveryRecordTheCutterWritesIsSound(t *testing.T) {
 		if len(doc.sections) != 1 || doc.sections[0].entry == nil {
 			t.Fatalf("測試的摘要有誤：%q", raw)
 		}
-		e := StoredEntry{judge(markdown{name, name}, *doc.sections[0].entry), name}
+		read := name
+		if r.IntN(6) == 0 { // 以連結的名稱讀到，紀錄仍是實際位置
+			read, name = "daily/z.md", pick(name, "archive/daily/z.md", "project-overviews/p.md", "history/z.md", "notes/z.md")
+			if r.IntN(3) == 0 {
+				read, name = pick("archive/daily/z.md", "history/z.md"), "daily/z.md"
+			}
+		}
+		e := StoredEntry{judge(markdown{read, name}, *doc.sections[0].entry), name}
+		if e.past { // 與 loadEntries 相同
+			e.Status = "archived"
+		}
 		p, ok := e.split(mark)
 		if !ok || p.left == nil || e.Kind != "daily" { // 不是每日摘要的不會只移出一行
 			continue
@@ -155,5 +168,32 @@ x
 	}
 	if s, err := p.setAside(text, doc); err != nil || !s.sound() {
 		t.Errorf("合法的摘要被當成損壞：%+v，%v", s, err)
+	}
+}
+
+// 造出的原文若比使用者能寫的更長，就會誤拒合法的摘要。逐一檢查每個字元，跳脫與大小寫都不能變長。
+func TestShortFieldIsTheShortestSpellingOfEveryCharacter(t *testing.T) {
+	for c := range unicode.MaxRune + 1 {
+		if !utf8.ValidRune(c) {
+			continue
+		}
+		want := utf8.RuneLen(c)
+		switch {
+		case strings.ContainsRune("\"\\\b\f\n\r\t", c):
+			want = 2
+		case c < ' ':
+			want = len(`\u0000`)
+		}
+		if got := len(shortField("", string(c))) - len(`"":""`); got != want {
+			t.Errorf("%U 的寫法為 %d 個位元組，最短是 %d", c, got, want)
+		}
+		if folded := foldTag(string(c)); len(shorter.Replace(folded)) > len(string(c)) {
+			t.Errorf("%U 轉成小寫後變長，沒有換回較短的寫法", c)
+		}
+	}
+	const text = "\\u2028\u2028\\\u2029\\\\u2029"
+	var back map[string]string
+	if err := json.Unmarshal([]byte("{"+shortField("值", text)+"}"), &back); err != nil || back["值"] != text {
+		t.Errorf("還原後內容不同：%q，%v", back, err)
 	}
 }

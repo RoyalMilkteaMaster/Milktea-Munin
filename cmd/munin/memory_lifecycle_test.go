@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1951,7 +1953,7 @@ type recovery struct {
 	Items    []recoveryItem  `json:"items"`
 	Excluded []string        `json:"excluded,omitempty"`
 	Beside   []string        `json:"beside,omitempty"`
-	Sum      string          `json:"sum"`
+	MAC      string          `json:"mac"`
 }
 
 type recoveryItem struct {
@@ -1961,7 +1963,6 @@ type recoveryItem struct {
 	At   int           `json:"at"`
 	From string        `json:"from,omitempty"`
 	Cuts []recoveryCut `json:"cuts,omitempty"`
-	Sum  string        `json:"sum"`
 }
 
 type recoveryCut struct {
@@ -1969,27 +1970,36 @@ type recoveryCut struct {
 	Text string `json:"text"`
 }
 
-// signed 重新計算各項與整次的摘要，用來驗證紀錄自洽時的結構檢查。
-func (r recovery) signed(t *testing.T) string {
+// signed 以 key 重新計算鑑別碼，key 為測試中當場產生的金鑰。
+func (r recovery) signed(t *testing.T, key []byte) string {
 	t.Helper()
-	encode := func() string {
-		data, err := json.Marshal(r)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(data)
-	}
-	r.Sum, r.Items = "", slices.Clone(r.Items)
-	for i := range r.Items {
-		r.Items[i].Sum = ""
-	}
-	all := encode()
-	for i := range r.Items {
-		r.Items[i].Sum = shortSum(fmt.Sprintf("%s\n%d", all, i))
-	}
-	r.Sum = shortSum(encode())
-	return encode()
+	r.MAC = ""
+	r.MAC = macOf(key, quoted(r))
+	return quoted(r)
 }
+
+func macOf(key []byte, text string) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(text))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// recoveryKey 是這個暫存家目錄第一次遺忘時產生的金鑰。
+func recoveryKey(t *testing.T, library string) []byte {
+	t.Helper()
+	key, err := hex.DecodeString(strings.TrimSpace(readFile(t, keyFile(library))))
+	if err != nil || len(key) != sha256.Size {
+		t.Fatal("金鑰的格式不符", err)
+	}
+	return key
+}
+
+func keyFile(library string) string {
+	return filepath.Join(filepath.Dir(forgottenFile(library)), "forgotten.key")
+}
+
+// otherKey 不是任何一台設備的金鑰，用來代表沒有金鑰卻重算過的鑑別碼。
+var otherKey = []byte("合成的另一把金鑰，只供測試使用")
 
 func shortSum(text string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(text)))[:16] }
 
@@ -2024,7 +2034,8 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 	if err := json.Unmarshal([]byte(good), &batches); err != nil || json.Unmarshal(batches[2], &batch) != nil || len(batches) != 3 {
 		t.Fatal("無法讀取復原內容", err)
 	}
-	if again := batch.signed(t); again != string(batches[2]) {
+	key := recoveryKey(t, f.library)
+	if again := batch.signed(t, key); again != string(batches[2]) {
 		t.Fatalf("測試的格式與實際不同：\n%s\n%s", again, batches[2])
 	}
 	line := slices.IndexFunc(batch.Items, func(i recoveryItem) bool { return i.From != "" && strings.Contains(i.Text, `"active"`) })
@@ -2071,11 +2082,14 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 		"原條目不同":    func(r *recovery) { r.Items[line].From = "m-00000000000000d2" },
 		"切除位置在另一行": func(r *recovery) { r.Items[line].Cuts[0].At += len("### 介面\n") },
 	}
-	// 即使重新計算過摘要，只要重建結果與紀錄矛盾也要發現。
+	// 即使持有金鑰、重新計算過鑑別碼，只要重建結果與紀錄矛盾也要發現。
 	stale := func(r *recovery) *recoveryItem { // 改成只移出失效的標記，沒有正文
 		i := &r.Items[line]
 		i.Cuts, i.Text = i.Cuts[1:], regexp.MustCompile(`,"progress_marks":\["\w+"\]`).ReplaceAllString(strings.Replace(i.Text, "- 已完成\n", "", 1), "")
 		return i
+	}
+	renamed := func(i *recoveryItem, id string) { // 標記隨識別換算
+		i.Text = itemID.ReplaceAllString(markSum.ReplaceAllString(i.Text, `"`+shortSum(id+"\n- 已完成")+`"`), `"id":"`+id+`"`)
 	}
 	structural := map[string]func(r *recovery){
 		"失效的標記格式不符": func(r *recovery) {
@@ -2165,9 +2179,12 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 		"整筆的摘要另有欄位": func(r *recovery) { // 這種摘要只會移出一行
 			r.Items[whole].Text = strings.Replace(r.Items[whole].Text, `"status"`, `"custom":1,"status"`, 1)
 		},
-		"整筆含憑證":    func(r *recovery) { r.Items[0].Text += "- token=synthetic-value\n" }, // 遺忘時就會拒絕
-		"檔名含 NUL":  func(r *recovery) { r.Items[whole].Path = "daily/\x00" + filepath.Base(r.Items[whole].Path) },
-		"時間不是 UTC": func(r *recovery) { r.At = json.RawMessage(`"2026-01-05T08:00:00+08:00"`) },
+		"整筆含憑證":              func(r *recovery) { r.Items[0].Text += "- token=synthetic-value\n" }, // 遺忘時就會拒絕
+		"檔名含 NUL":            func(r *recovery) { r.Items[whole].Path = "daily/\x00" + filepath.Base(r.Items[whole].Path) },
+		"移出一行卻沒有剩下的內容":       func(r *recovery) { r.Items[line].Rest = shortSum("") }, // 原條目的識別與註解一定留下
+		"移出的一行識別不是 Munin 產生": func(r *recovery) { renamed(&r.Items[line], "x") },
+		"移出的一行與原條目同一識別":      func(r *recovery) { renamed(&r.Items[line], r.Items[line].From) },
+		"時間不是 UTC":           func(r *recovery) { r.At = json.RawMessage(`"2026-01-05T08:00:00+08:00"`) },
 		"來源與原條目不同": func(r *recovery) {
 			r.Items[line].Text = regexp.MustCompile(`"sources":\[[^\]]*\]`).ReplaceAllString(r.Items[line].Text, `"sources":[]`)
 		},
@@ -2180,7 +2197,7 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 		t.Run("自洽/"+name, func(t *testing.T) {
 			r := clone()
 			edit(&r)
-			refused(t, with(r.signed(t)), target[1])
+			refused(t, with(r.signed(t, key)), target[1])
 			if slices.Contains([]string{"切除位置越界", "切除位置差一", "整筆位置為零", "整筆位置差一", "整筆位置越界", "改為切除前面的換行", "來源與原條目不同"}, name) {
 				return
 			}
@@ -2188,15 +2205,16 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 			after, front := readFile(t, daily), readFile(t, yesterday)
 			write(t, daily, strings.Replace(after, "- 使用者的記錄", "- 使用者的新記錄", 1))
 			write(t, yesterday, "期間的手寫內容\n"+front)
-			refused(t, with(r.signed(t)), target[1])
+			refused(t, with(r.signed(t, key)), target[1])
 			write(t, daily, after)
 			write(t, yesterday, front)
 		})
 	}
 	for name, edit := range edits {
-		t.Run("摘要不符/"+name, func(t *testing.T) {
+		t.Run("鑑別碼不符/"+name, func(t *testing.T) {
 			r := clone()
 			edit(&r)
+			refused(t, with(r.signed(t, otherKey)), target[1])
 			data, _ := json.Marshal(r)
 			refused(t, with(string(data)), target[1])
 			damaged := snapshot(t, f.home)
@@ -2220,18 +2238,19 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 	for name, content := range map[string]string{
 		"整個檔案截斷": good[:len(good)/2], "不是 JSON": "損壞", "空檔案": "", "不是清單": string(batches[2]), "整個檔案為 null": "null",
 		"一次為 null": with("null"), "一次為數字": with("1"), "一次為空物件": with("{}"),
-		"項目為 null": with(regexp.MustCompile(`"items":\[.*\],"sum"`).ReplaceAllLiteralString(string(batches[2]), `"items":null,"sum"`)),
-		"位置型別錯誤":   with(regexp.MustCompile(`"cuts":\[\{"at":\d+`).ReplaceAllLiteralString(string(batches[2]), `"cuts":[{"at":"1"`)),
-		"缺少位置":     with(regexp.MustCompile(`"cuts":\[\{"at":\d+,`).ReplaceAllLiteralString(string(batches[2]), `"cuts":[{`)),
-		"項目缺少位置":   with(strings.Replace(string(batches[2]), `"at":0,"from"`, `"from"`, 1)),
-		"項目的位置為空值": with(strings.Replace(string(batches[2]), `"at":0,"from"`, `"at":null,"from"`, 1)),
-		"項目的位置重複":  with(strings.Replace(string(batches[2]), `"at":0,"from"`, `"at":0,"at":0,"from"`, 1)),
-		"遺忘時間為空值":  with(regexp.MustCompile(`"at":"[^"]*"`).ReplaceAllLiteralString(string(batches[2]), `"at":null`)),
-		"不認得的欄位":   with(strings.Replace(string(batches[2]), `"items"`, `"other":1,"items"`, 1)),
-		"同一次遺忘有兩份": with(string(batches[2]) + "," + string(batches[2])),
-		"兩份只差排版":   with(string(batches[2]) + ", " + strings.Replace(string(batches[2]), `"items":`, `"items": `, 1)),
-		"對象的識別不同":  with(func() string { r := clone(); r.ID = "m-00000000000000ee"; return r.signed(t) }()),
-		"缺少摘要":     with(regexp.MustCompile(`,"sum":"[0-9a-f]+"`).ReplaceAllLiteralString(string(batches[2]), "")),
+		"項目為 null":  with(regexp.MustCompile(`"items":\[.*\],"mac"`).ReplaceAllLiteralString(string(batches[2]), `"items":null,"mac"`)),
+		"位置型別錯誤":    with(regexp.MustCompile(`"cuts":\[\{"at":\d+`).ReplaceAllLiteralString(string(batches[2]), `"cuts":[{"at":"1"`)),
+		"缺少位置":      with(regexp.MustCompile(`"cuts":\[\{"at":\d+,`).ReplaceAllLiteralString(string(batches[2]), `"cuts":[{`)),
+		"項目缺少位置":    with(strings.Replace(string(batches[2]), `"at":0,"from"`, `"from"`, 1)),
+		"項目的位置為空值":  with(strings.Replace(string(batches[2]), `"at":0,"from"`, `"at":null,"from"`, 1)),
+		"項目的位置重複":   with(strings.Replace(string(batches[2]), `"at":0,"from"`, `"at":0,"at":0,"from"`, 1)),
+		"遺忘時間為空值":   with(regexp.MustCompile(`"at":"[^"]*"`).ReplaceAllLiteralString(string(batches[2]), `"at":null`)),
+		"不認得的欄位":    with(strings.Replace(string(batches[2]), `"items"`, `"other":1,"items"`, 1)),
+		"同一次遺忘有兩份":  with(string(batches[2]) + "," + string(batches[2])),
+		"兩份只差排版":    with(string(batches[2]) + ", " + strings.Replace(string(batches[2]), `"items":`, `"items": `, 1)),
+		"對象的識別不同":   with(func() string { r := clone(); r.ID = "m-00000000000000ee"; return r.signed(t, key) }()),
+		"缺少鑑別碼":     with(regexp.MustCompile(`,"mac":"[0-9a-f]+"`).ReplaceAllLiteralString(string(batches[2]), "")),
+		"沒有鑑別碼的舊格式": with(regexp.MustCompile(`,"mac":"[0-9a-f]+"`).ReplaceAllLiteralString(string(batches[2]), `,"sum":"0123456789abcdef"`)),
 	} {
 		t.Run("格式/"+name, func(t *testing.T) {
 			write(t, forgottenFile(f.library), content)
@@ -2259,6 +2278,153 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 		munin(t, exitOK, "memory-restore", "--id", id)
 	}
 	wantSame(t, original, snapshot(t, f.library))
+}
+
+// 依固定格式保存的紀錄，之後的版本也要能讀取。內容是第 8 輪的版本實際寫出的紀錄，換成合成的識別，
+// 來源含直接寫在註解中的 U+2028。沒有鑑別碼的原格式則視為損壞並保留。
+func TestStoredRecordsStayReadable(t *testing.T) {
+	const (
+		overview = "## 甲\n<!-- munin {\"id\":\"m-00000000000000a1\",\"kind\":\"overview\",\"scope\":[\"project:p-00000000000000aa\"],\"sources\":[],\"status\":\"active\"} -->\n- 狀態：進行中\n- 進度：Alpha\n"
+		daily    = "## 甲\n<!-- munin {\"id\":\"m-00000000000000a2\",\"scope\":[\"project:p-00000000000000aa\"],\"sources\":[\"project:p-00000000000000aa/a\u2028b\"],\"status\":\"active\",\"progress_marks\":[\"c0a06d8ab9ed251d\"]} -->\n- Alpha\nNote\n"
+		left     = "## 甲\n<!-- munin {\"id\":\"m-00000000000000a2\",\"scope\":[\"project:p-00000000000000aa\"],\"sources\":[\"project:p-00000000000000aa/a\u2028b\"],\"status\":\"active\"} -->\nNote\n"
+		unsigned = `[{"id":"m-00000000000000a1","at":"2026-01-05T00:00:00Z","items":[{"path":"project-overviews/p-00000000000000aa.md","text":"## 甲\n\u003c!-- munin {\"id\":\"m-00000000000000a1\",\"kind\":\"overview\",\"scope\":[\"project:p-00000000000000aa\"],\"sources\":[],\"status\":\"active\"} --\u003e\n- 狀態：進行中\n- 進度：Alpha\n","rest":"e3b0c44298fc1c14","at":0,"sum":"09b0bc18f118850d"},{"path":"daily/2026-01-05.md","text":"## 甲\n\u003c!-- munin {\"id\":\"m-00000000000000a3\",\"kind\":\"daily\",\"scope\":[\"project:p-00000000000000aa\"],\"sources\":[\"project:p-00000000000000aa/a\\u2028b\"],\"status\":\"active\",\"progress_marks\":[\"7fe578fc77ed8b02\"]} --\u003e\n- Alpha\n","rest":"800fd012226b3d1f","at":0,"from":"m-00000000000000a2","cuts":[{"at":192,"text":"- Alpha\n"},{"at":148,"text":",\"progress_marks\":[\"c0a06d8ab9ed251d\"]"}],"sum":"32c9f28325461955"}],"sum":"752da20df9c342b3"}]`
+		record   = `[{"id":"m-00000000000000a1","at":"2026-01-05T00:00:00Z","items":[{"path":"project-overviews/p-00000000000000aa.md","text":"## 甲\n\u003c!-- munin {\"id\":\"m-00000000000000a1\",\"kind\":\"overview\",\"scope\":[\"project:p-00000000000000aa\"],\"sources\":[],\"status\":\"active\"} --\u003e\n- 狀態：進行中\n- 進度：Alpha\n","rest":"e3b0c44298fc1c14","at":0},{"path":"daily/2026-01-05.md","text":"## 甲\n\u003c!-- munin {\"id\":\"m-00000000000000a3\",\"kind\":\"daily\",\"scope\":[\"project:p-00000000000000aa\"],\"sources\":[\"project:p-00000000000000aa/a\\u2028b\"],\"status\":\"active\",\"progress_marks\":[\"7fe578fc77ed8b02\"]} --\u003e\n- Alpha\n","rest":"800fd012226b3d1f","at":0,"from":"m-00000000000000a2","cuts":[{"at":192,"text":"- Alpha\n"},{"at":148,"text":",\"progress_marks\":[\"c0a06d8ab9ed251d\"]"}]}],"mac":"5f898d27c379a6e0eaf1a16758d0e751e60e2089d20751bc007b67f965526ebd"}]`
+	)
+	for name, content := range map[string]string{"有鑑別碼": record, "沒有鑑別碼": unsigned} {
+		t.Run(name, func(t *testing.T) {
+			library := newMemory(t)
+			path := filepath.Join(library, "daily", "2026-01-05.md")
+			write(t, path, left)
+			write(t, keyFile(library), "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f\n")
+			write(t, forgottenFile(library), content+"\n")
+			if name != "有鑑別碼" {
+				wantContains(t, munin(t, exitFailed, "memory-restore", "--id", "m-00000000000000a1"), "紀錄已損壞", "較舊版本")
+				wantText(t, content+"\n", readFile(t, forgottenFile(library)))
+				before := snapshot(t, filepath.Dir(library))
+				wantContains(t, munin(t, exitOK, "memory-restore"), "可復原：0 筆", "另有 1 筆的復原紀錄已損壞")
+				wantSame(t, before, snapshot(t, filepath.Dir(library)))
+				return
+			}
+			munin(t, exitOK, "memory-restore", "--id", "m-00000000000000a1")
+			wantText(t, daily, readFile(t, path))
+			wantText(t, overview, readFile(t, filepath.Join(library, "project-overviews", "p-00000000000000aa.md")))
+		})
+	}
+}
+
+// 合法的寫法重新編碼後可能變長：U+2028、U+2029 會跳脫，狀態轉成小寫後也可能多一個位元組。沒有多餘空間的註解仍要能遺忘並逐位元組復原。
+func TestSummariesThatGrowWhenReencodedCanBeForgotten(t *testing.T) {
+	for name, edit := range map[string]func(text, project string) string{
+		"U+2028": func(text, p string) string {
+			return strings.Replace(text, `"sources":["project:`+p, `"sources":["project:`+p+"/a\u2028b", 1)
+		},
+		"U+2029": func(text, p string) string {
+			return strings.Replace(text, `"sources":["project:`+p, `"sources":["project:`+p+"/a\u2029b", 1)
+		},
+		"反斜線後接 u2028": func(text, p string) string {
+			return strings.Replace(text, `"sources":["project:`+p, `"sources":["project:`+p+`/a\\u2028b`, 1)
+		},
+		"狀態": func(text, _ string) string { return strings.Replace(text, `"status":"active"`, `"status":"Ⱥ"`, 1) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newImport(t)
+			progress(t, f, "已完成")
+			daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+			text := edit(strings.Replace(readFile(t, daily), `"kind":"daily",`, "", 1), f.idA) + "- 手寫\n"
+			write(t, daily, text)
+			target := overviewOf(t, f, f.idA)
+			before := snapshot(t, f.library)
+			lifecycle(t, exitOK, "memory-forget", target)
+			wantLacks(t, readFile(t, daily), "- 已完成")
+			munin(t, exitOK, "memory-restore", "--id", target[1])
+			wantSame(t, before, snapshot(t, f.library))
+		})
+	}
+}
+
+// 每日摘要的檔案可以連結到其他位置，紀錄寫的是實際位置。沒有寫明的種類由連結的名稱補上，仍要能遺忘並逐位元組復原。
+func TestLinkedSummariesCanBeForgotten(t *testing.T) {
+	for name, real := range map[string]string{"封存": "archive/daily/z.md", "其他位置": "notes/z.md", "概覽": "project-overviews/x/%s.md", "概覽，另有專案": "project-overviews/x/%s.md"} {
+		t.Run(name, func(t *testing.T) {
+			f := newImport(t)
+			progress(t, f, "已完成")
+			daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+			text := strings.Replace(readFile(t, daily), `"kind":"daily",`, "", 1)
+			for _, field := range []string{`,"status":"active"`, `,"sources":["project:` + f.idA + `"]`} {
+				if !strings.Contains(text, field) {
+					t.Fatalf("摘要沒有 %s：%s", field, text)
+				}
+				text = strings.Replace(text, field, "", 1)
+			}
+			if name == "概覽，另有專案" { // 自己的專案由位置補上
+				text = strings.Replace(text, `"scope":["project:`+f.idA+`"]`, `"scope":["project:q"]`, 1)
+			}
+			real := filepath.Join(f.library, strings.Replace(real, "%s", f.idA, 1))
+			write(t, real, text+"- 手寫\n")
+			if err := errors.Join(os.Remove(daily), os.Symlink(real, daily)); err != nil {
+				t.Skip("無法建立連結", err)
+			}
+			target := overviewOf(t, f, f.idA)
+			before := snapshot(t, f.library)
+			lifecycle(t, exitOK, "memory-forget", target)
+			munin(t, exitOK, "memory-restore", "--id", target[1])
+			wantSame(t, before, snapshot(t, f.library))
+		})
+	}
+}
+
+// 復原紀錄的金鑰在第一次遺忘時產生。遺失後原有的紀錄視為損壞並保留，放回金鑰就能復原。內容不對時停止，不自行換一把。
+func TestRecoveryRecordsNeedTheKeyOfThisDevice(t *testing.T) {
+	library := newMemory(t)
+	home, path := filepath.Dir(library), keyFile(library)
+	first, second := saved(t, "偏好甲", "內容甲"), saved(t, "偏好乙", "內容乙")
+	original := snapshot(t, library)
+	munin(t, exitOK, "memory-restore")
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("只讀取時不應產生金鑰", err)
+	}
+	lifecycle(t, exitOK, "memory-forget", first)
+	key := readFile(t, path)
+	recoveryKey(t, library)
+	for _, name := range []string{path, forgottenFile(library)} {
+		if info, err := os.Stat(name); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+			t.Errorf("%s 應只有本人可以讀寫：%v %v", name, info.Mode(), err)
+		}
+	}
+	wantLacks(t, munin(t, exitOK, "memory-restore"), strings.TrimSpace(key))
+	if other := newMemory(t); true { // 每台設備各自產生
+		lifecycle(t, exitOK, "memory-forget", saved(t, "偏好甲", "內容甲"))
+		if readFile(t, keyFile(other)) == key {
+			t.Error("兩台設備的金鑰相同")
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	for name, content := range map[string]string{"空檔案": "", "截斷": key[:20], "不是十六進位": strings.Repeat("z", 64), "太長": strings.TrimSpace(key) + "00"} {
+		write(t, path, content)
+		before := snapshot(t, home)
+		wantContains(t, munin(t, exitFailed, "memory-restore", "--id", first[1]), "forgotten.key", "無法讀取")
+		lifecycle(t, exitFailed, "memory-forget", second)
+		munin(t, exitFailed, "memory-purge", "--id", second[1])
+		if after := snapshot(t, home); !maps.Equal(before, after) {
+			t.Errorf("%s：不應變更任何檔案", name)
+		}
+	}
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshot(t, home)
+	wantContains(t, munin(t, exitFailed, "memory-restore", "--id", first[1]), "紀錄已損壞")
+	wantContains(t, munin(t, exitOK, "memory-restore"), "另有 1 筆的復原紀錄已損壞")
+	wantSame(t, before, snapshot(t, home))
+	write(t, path, key)
+	munin(t, exitOK, "memory-restore", "--id", first[1])
+	wantSame(t, original, snapshot(t, library))
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Error("最後一筆紀錄移除後不應留下金鑰", err)
+	}
 }
 
 // 後面的檔案寫入失敗時，已放回的部分也要還原，復原內容留著。
@@ -2745,12 +2911,13 @@ func TestRepeatingAnInterruptedRestore(t *testing.T) {
 		target := overviewOf(t, f, f.idA)
 		lifecycle(t, exitOK, "memory-forget", target)
 		write(t, daily, strings.ReplaceAll(strings.ReplaceAll(readFile(t, daily), "- 使用者的記錄", "- 使用者的新記錄"), "- 使用者的更正", "- 使用者的新更正"))
-		record := readFile(t, forgottenFile(f.library))
+		record, key := readFile(t, forgottenFile(f.library)), readFile(t, keyFile(f.library))
 		munin(t, exitOK, "memory-restore", "--id", target[1])
 		done := snapshot(t, f.library)
 		if n := strings.Count(done["daily/2026-01-05.md"], "- 已完成"+newline); n != 2 {
 			t.Fatalf("摘要與候選的一行應各自放回，實際 %d：%q", n, done["daily/2026-01-05.md"])
 		}
+		write(t, keyFile(f.library), key) // 紀錄移除以後才移除金鑰，中斷時兩者都在
 		write(t, forgottenFile(f.library), record)
 		munin(t, exitOK, "memory-restore", "--id", target[1])
 		wantSame(t, done, snapshot(t, f.library))

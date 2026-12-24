@@ -830,7 +830,7 @@ func (w *life) always() {
 
 // lifeStored 是復原紀錄中的一次遺忘。
 type lifeStored struct {
-	ID, Sum  string
+	ID       string
 	At       time.Time
 	Excluded []string
 	Items    []struct {

@@ -3,6 +3,10 @@ package memory
 import (
 	"bytes"
 	"cmp"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +16,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -28,6 +31,9 @@ const (
 
 	// forgottenFile 位於 Runtime Root，不會被讀取掃描到，也不進 Git。只含期限內的復原內容。
 	forgottenFile = "forgotten.json"
+
+	// forgottenKeyFile 是這台設備為復原紀錄產生的金鑰，同樣只在 Runtime Root。
+	forgottenKeyFile = "forgotten.key"
 )
 
 // forgotten 是一次遺忘移出記憶庫的內容。
@@ -37,7 +43,7 @@ type forgotten struct {
 	Items    []setAside `json:"items"`              // 第一筆是遺忘的條目，其餘是一併停用的候選、索引與進度
 	Excluded []string   `json:"excluded,omitempty"` // 因這次遺忘才排除的來源項目，復原時解除
 	Beside   []string   `json:"beside,omitempty"`   // 遺忘當時就已並存的同主題條目，復原時不算衝突
-	Sum      string     `json:"sum"`                // 以上內容的摘要，見 signed
+	MAC      string     `json:"mac"`                // 以本機金鑰計算的訊息鑑別碼，見 signed
 
 	raw     json.RawMessage // 讀取時的原文，發現與另一批重複時用來原樣保留
 	damaged json.RawMessage // 損壞的紀錄，原樣保留。ID 盡可能讀出，其他欄位為零值
@@ -52,8 +58,6 @@ type setAside struct {
 	At   int    `json:"at"`             // 整筆移出時，在檔案中的位置
 	From string `json:"from,omitempty"` // 只移出部分時，原本所在的條目
 	Cuts []cut  `json:"cuts,omitempty"` // 只移出部分時，由條目原文切除的各段
-
-	Sum string `json:"sum"` // 這一項在這次遺忘中的摘要，見 signed
 }
 
 // same 表示與 x 是同一次移出的內容，例如中斷後重做。
@@ -81,7 +85,8 @@ func (s setAside) sound() bool {
 		return false
 	}
 	if s.From != "" {
-		return s.At == 0 && s.splits()
+		name := filepath.ToSlash(s.Path)
+		return s.At == 0 && slices.ContainsFunc(asRead(markdown{name, name}), s.splits)
 	}
 	before := ""
 	if s.At > 0 { // 前面有任何內容時，條目由新的一行開始
@@ -94,11 +99,36 @@ func (s setAside) sound() bool {
 		(s.At == 0 || s.Rest != shortHash(""))
 }
 
+// asRead 是 file 中的每日摘要可能被讀到的名稱。紀錄只有實際位置，但檔案另有連結時，沒有寫明的種類與狀態可能由連結的名稱補上。
+func asRead(file markdown) []markdown {
+	return []markdown{file, {"daily/x.md", file.real}, {"archive/daily/x.md", file.real}}
+}
+
+var (
+	// literal 還原編碼時一定會跳脫、但 JSON 允許直接寫的字元。成對的反斜線先略過，它後面的文字不是跳脫。
+	literal = strings.NewReplacer(`\\`, `\\`, `\u2028`, "\u2028", `\u2029`, "\u2029")
+	// shorter 是轉成小寫後反而較長的字元，見 foldTag。
+	shorter = strings.NewReplacer("ⱥ", "Ⱥ", "ⱦ", "Ⱦ")
+)
+
+// shortField 是註解中一個欄位最短的合法寫法。
+func shortField(name string, value any) string {
+	var out strings.Builder
+	encoder := json.NewEncoder(&out)
+	encoder.SetEscapeHTML(false) // 使用者手寫時不必跳脫
+	_ = encoder.Encode(map[string]any{name: value})
+	return literal.Replace(strings.TrimSuffix(strings.TrimPrefix(out.String(), "{"), "}\n"))
+}
+
 // splits 表示有一份原文，以 split 移出一行與它的標記後會得到這一項。原文只有必要的欄位，
-// 依序試各欄位在標記之前或之後、標記是整個欄位或陣列中的一個。JSON 可以加入任意空白，
+// 檔案以 file 讀到，依序試各欄位在標記之前或之後、標記是整個欄位或陣列中的一個。JSON 可以加入任意空白，
 // 因此只要位置與間距不小於這份原文，就有一份位置完全相同的原文。
-func (s setAside) splits() bool {
-	e, name := ParseDocument([]byte(s.Text)).Entries()[0], filepath.ToSlash(s.Path)
+func (s setAside) splits(file markdown) bool {
+	e := ParseDocument([]byte(s.Text)).Entries()[0]
+	random, made := strings.CutPrefix(e.ID, "m-")
+	if !made || !hashForm.MatchString(random) || e.ID == s.From || s.Rest == shortHash("") { // 識別一律由 NewID 產生，原條目一定留下
+		return false
+	}
 	if len(s.Cuts) == 0 || len(s.Cuts) > 2 || e.Kind != "daily" ||
 		!slices.ContainsFunc(slices.Concat(e.Scope, e.Sources), func(tag string) bool { return strings.HasPrefix(tag, scopeProject) && tag != scopeProject }) {
 		return false
@@ -116,29 +146,26 @@ func (s setAside) splits() bool {
 		return false
 	}
 
-	item := func(name string, value any) string {
-		var out strings.Builder
-		encoder := json.NewEncoder(&out)
-		encoder.SetEscapeHTML(false) // 使用者手寫時不必跳脫
-		_ = encoder.Encode(map[string]any{name: value})
-		return strings.TrimSuffix(strings.TrimPrefix(out.String(), "{"), "}\n")
-	}
-	fields := []string{item("id", s.From)}
-	place := judge(markdown{name, name}, Entry{ID: s.From}) // 沒有寫明時由位置補上的，原文可以沒有
+	fields := []string{shortField("id", s.From)}
+	place := judge(file, Entry{ID: s.From}) // 沒有寫明時由位置補上的，原文可以沒有
 	if e.Kind != place.Kind {
-		fields = append(fields, item("kind", e.Kind))
+		fields = append(fields, shortField("kind", e.Kind))
 	}
 	if !slices.Equal(e.Scope, place.Scope) {
-		fields = append(fields, item("scope", e.Scope))
+		scope := e.Scope
+		if last := len(scope) - 1; last > 0 && locate(file.real).Kind == "overview" && scope[last] == locate(file.real).Scope[0] {
+			scope = scope[:last] // 概覽檔案的專案由位置加在最後
+		}
+		fields = append(fields, shortField("scope", scope))
 	}
 	if len(e.Sources) > 0 {
-		fields = append(fields, item("sources", e.Sources))
+		fields = append(fields, shortField("sources", e.Sources))
 	}
 	if e.Status != place.Status {
-		fields = append(fields, item("status", e.Status))
+		fields = append(fields, shortField("status", shorter.Replace(e.Status)))
 	}
 	if e.Replaces != "" {
-		fields = append(fields, item("replaces", e.Replaces))
+		fields = append(fields, shortField("replaces", e.Replaces))
 	}
 	heading := strings.TrimSpace("## "+e.Title) + "\n" + commentStart + "{"
 	comma := func(a, b string) string {
@@ -175,7 +202,7 @@ func (s setAside) splits() bool {
 		if len(doc.sections) != 1 || doc.sections[0].entry == nil || doc.sections[0].entry.ID != s.From {
 			return false
 		}
-		p, ok := StoredEntry{judge(markdown{name, name}, *doc.sections[0].entry), s.Path}.split(mark)
+		p, ok := StoredEntry{judge(file, *doc.sections[0].entry), s.Path}.split(mark)
 		if !ok || p.left == nil || !slices.Equal(p.cuts, cuts) {
 			return false
 		}
@@ -224,10 +251,12 @@ func (s setAside) join(rest string, file markdown) (*Document, error) {
 	}
 	if len(doc.sections) == 1 && doc.sections[0].entry != nil && doc.sections[0].entry.ID == s.From {
 		mark := cutMark(s.Cuts[len(s.Cuts)-1].Text)
-		p, ok := StoredEntry{judge(file, *doc.sections[0].entry), s.Path}.split(mark)
-		if _, left := markCut(rest, mark); ok && !left && p.left != nil && p.left.raw == rest && slices.Equal(p.cuts, s.Cuts) {
-			if text, err := p.alone(s.entry().ID); err == nil && text == s.Text {
-				return doc, nil
+		for _, file := range asRead(file) {
+			p, ok := StoredEntry{judge(file, *doc.sections[0].entry), s.Path}.split(mark)
+			if _, left := markCut(rest, mark); ok && !left && p.left != nil && p.left.raw == rest && slices.Equal(p.cuts, s.Cuts) {
+				if text, err := p.alone(s.entry().ID); err == nil && text == s.Text {
+					return doc, nil
+				}
 			}
 		}
 	}
@@ -264,23 +293,35 @@ func (s setAside) entry() StoredEntry {
 	return StoredEntry{judge(markdown{name, name}, e), s.Path}
 }
 
-// signed 填入摘要。每一項的摘要包含整次的內容與自己的順序，因此整次的摘要即使相符，
-// 仍能發現內容被改寫，以及缺少、多出、對調或屬於另一次遺忘的項目。
-func (f forgotten) signed() forgotten {
-	encode := func() string {
-		data, _ := json.Marshal(f) // 只含文字、數字與時間，不會失敗
-		return string(data)
-	}
-	f.Sum, f.Items = "", slices.Clone(f.Items)
-	for i := range f.Items {
-		f.Items[i].Sum = ""
-	}
-	all := encode()
-	for i := range f.Items {
-		f.Items[i].Sum = shortHash(all, strconv.Itoa(i))
-	}
-	f.Sum = shortHash(encode())
+// signed 填入訊息鑑別碼，涵蓋整次的內容與各項的順序。沒有金鑰就算不出來，
+// 因此內容不論怎麼改寫都會發現，不必逐一判斷改寫後是否合理。
+func (f forgotten) signed(key []byte) forgotten {
+	f.MAC = ""
+	data, _ := json.Marshal(f) // 只含文字、數字與時間，不會失敗
+	mac := hmac.New(sha256.New, key)
+	mac.Write(data)
+	f.MAC = hex.EncodeToString(mac.Sum(nil))
 	return f
+}
+
+// recoveryKey 讀取復原紀錄的金鑰。還沒有時產生一把新的，fresh 為真，由 saveForgotten 保存。
+// 新的金鑰與任何現有的紀錄都不相符，因此金鑰遺失時，原有的紀錄會視為損壞並保留。
+func recoveryKey(runtimeRoot string) (key []byte, fresh bool, err error) {
+	data, err := os.ReadFile(filepath.Join(runtimeRoot, forgottenKeyFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		key = make([]byte, sha256.Size)
+		rand.Read(key)
+		return key, true, nil
+	}
+	if err == nil {
+		if key, err = hex.DecodeString(strings.TrimSpace(string(data))); err != nil || len(key) != sha256.Size {
+			err = errors.New("內容不完整或已改動")
+		}
+	}
+	if err != nil { // 不能自行換一把，否則原有的紀錄都不能復原
+		return nil, false, fmt.Errorf("驗證復原紀錄的檔案 %s 無法讀取，未變更：%w。它在本機狀態目錄（預設 ~/.munin）。有備份時請放回，確定不需要現有的復原內容時可自行刪除，之後會重新產生", forgottenKeyFile, err)
+	}
+	return key, false, nil
 }
 
 // sound 檢查不需記憶庫就能判定的結構，不符的紀錄視為損壞。
@@ -316,14 +357,14 @@ func (e StoredEntry) emptied() bool {
 	return false
 }
 
-// readForgotten 讀取一次遺忘，不完整或與摘要不符時只保留原樣。
-func readForgotten(data json.RawMessage) (f forgotten) {
+// readForgotten 讀取一次遺忘，不完整或與鑑別碼不符時只保留原樣。
+func readForgotten(data json.RawMessage, key []byte) (f forgotten) {
 	err := json.Unmarshal(data, &f)
 	f.At = f.At.UTC() // 寫入時一律為 UTC
-	again, _ := json.Marshal(f.signed())
+	again, _ := json.Marshal(f.signed(key))
 	var plain bytes.Buffer
 	_ = json.Compact(&plain, data)
-	// 重新編碼後逐位元組相同，才沒有重複、缺漏、改名、型別不同或不認得的欄位，各項摘要也都相符。
+	// 重新編碼後逐位元組相同，才沒有重複、缺漏、改名、型別不同或不認得的欄位，鑑別碼也相符。
 	if err == nil && bytes.Equal(again, plain.Bytes()) && f.sound() {
 		f.raw = data
 		return f
@@ -335,11 +376,11 @@ func readForgotten(data json.RawMessage) (f forgotten) {
 
 // check 在遺忘變更任何資料以前，確認紀錄能通過讀取時的驗證，並由移出後的 docs 重建出原本的檔案 before。
 func (f forgotten) check(dataRoot string, docs map[string]*Document, before map[string]string) error {
-	data, err := json.Marshal(f.signed())
+	data, err := json.Marshal(f.signed(nil)) // 只檢查內容，還不保存
 	if err != nil {
 		return err
 	}
-	again := readForgotten(data)
+	again := readForgotten(data, nil)
 	ok := again.damaged == nil
 	for _, s := range slices.Backward(again.Items) {
 		file, wrong := fileAt(dataRoot, filepath.Join(dataRoot, s.Path))
@@ -394,20 +435,24 @@ func loadForgotten(runtimeRoot string, now time.Time) (list []forgotten, changed
 	if err != nil { // 不能當成沒有內容，改寫會失去其他復原資料
 		return nil, false, fmt.Errorf("復原內容無法讀取，未變更：%w。%s", err, DamagedHelp)
 	}
+	key, _, err := recoveryKey(runtimeRoot)
+	if err != nil {
+		return nil, false, err
+	}
 	copies := map[string]int{}
 	for _, batch := range batches {
-		f := readForgotten(batch)
+		f := readForgotten(batch, key)
 		if f.expired(now) {
 			changed = true
 			continue
 		}
 		if f.damaged == nil {
-			copies[f.Sum]++
+			copies[f.MAC]++
 		}
 		list = append(list, f)
 	}
 	for i, f := range list {
-		if copies[f.Sum] > 1 { // 同一次遺忘不會有兩份
+		if copies[f.MAC] > 1 { // 同一次遺忘不會有兩份
 			list[i] = forgotten{ID: f.ID, damaged: f.raw}
 		}
 	}
@@ -418,17 +463,27 @@ func loadForgotten(runtimeRoot string, now time.Time) (list []forgotten, changed
 func saveForgotten(runtimeRoot string, list []forgotten) error {
 	path := filepath.Join(runtimeRoot, forgottenFile)
 	if len(list) == 0 {
-		if err := os.Remove(path); !errors.Is(err, fs.ErrNotExist) {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
+		_ = os.Remove(filepath.Join(runtimeRoot, forgottenKeyFile)) // 沒有紀錄時已無用途。紀錄已經移除，留下金鑰不算失敗
 		return nil
+	}
+	key, fresh, err := recoveryKey(runtimeRoot)
+	if err != nil {
+		return err
+	}
+	if fresh { // 先保存金鑰，中斷時才不會留下無法驗證的紀錄
+		if err := WriteFileAtomic(filepath.Join(runtimeRoot, forgottenKeyFile), []byte(hex.EncodeToString(key)+"\n")); err != nil {
+			return err
+		}
 	}
 	batches := make([]json.RawMessage, len(list))
 	for i, f := range list {
 		if batches[i] = f.damaged; f.damaged != nil {
 			continue
 		}
-		data, err := json.Marshal(f.signed())
+		data, err := json.Marshal(f.signed(key))
 		if err != nil {
 			return err
 		}
