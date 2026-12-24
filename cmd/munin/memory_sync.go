@@ -131,11 +131,13 @@ func runMemorySync(args []string, stdout, stderr io.Writer) int {
 	confirm := flags.Bool("confirm", false, "使用者本人已確認輸出的問題")
 	takeOver := flags.Bool("take-over", false, "使用者本人決定改由這個執行環境負責 Git")
 	clean := flags.Bool("clean-history", false, "只送出目前合格的內容，尚未送出的舊提交留在這台電腦，須加上 --confirm")
+	release := flags.Bool("release", false, "預覽受保護（guard）而可以放行的內容，不變更任何內容")
+	code := flags.String("code", "", "放行預覽列出的內容。`代碼`由 --release 的預覽提供，須由使用者本人看過內容後決定")
 	if err := parseFlags(flags, args, stderr); err != nil {
 		return exitUsage
 	}
-	if flags.NArg() > 0 || event != memory.SyncManual && (*remote != "" || *confirm || *takeOver || *clean) {
-		fmt.Fprintln(stderr, "用法：munin memory-sync [--event <時機>]\n設定：munin memory-sync [--remote <私人遠端>] [--take-over] [--clean-history] [--confirm]")
+	if flags.NArg() > 0 || event != memory.SyncManual && (*remote != "" || *confirm || *takeOver || *clean || *release) || *code != "" && !*release {
+		fmt.Fprintln(stderr, "用法：munin memory-sync [--event <時機>]\n設定：munin memory-sync [--remote <私人遠端>] [--take-over] [--clean-history] [--confirm]\n放行受保護的內容：munin memory-sync --release [--code <代碼>]")
 		return exitUsage
 	}
 	_, runtimeRoot, err := localRoots()
@@ -150,6 +152,7 @@ func runMemorySync(args []string, stdout, stderr io.Writer) int {
 	var result *memory.SyncResult
 	if err == nil {
 		r.Remote, r.Confirmed, r.TakeOver, r.CleanHistory = *remote, *confirm, *takeOver, *clean
+		r.Release, r.ReleaseCode = *release, *code
 		result, err = memory.SyncLibrary(context.Background(), r)
 	}
 	if err != nil {

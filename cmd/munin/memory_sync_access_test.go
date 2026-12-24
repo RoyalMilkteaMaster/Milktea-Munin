@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -398,7 +399,14 @@ func TestPropertyRestrictedOriginsNeverSync(t *testing.T) {
 		}
 		// 使用者把來源改成可以同步的依據後恢復。
 		for _, e := range left {
-			put(t, held, map[string]string{e.name: sourcedEntry(e.id, e.body, []string{"global"}, []string{"user:2026-01-06"})})
+			put(t, held, map[string]string{e.name: sourcedEntry(e.id, e.body, []string{"global"}, []string{"user:2026-01-05"})})
+		}
+		syncNow(t, exitOK, self...)
+		for range 3 { // 紀錄遺失後受保護的條目另由使用者放行，引用它們的下一輪才能確認
+			_, out := runMunin(append([]string{"memory-sync", "--release"}, self...)...)
+			if m := releaseCode.FindStringSubmatch(out); m != nil {
+				munin(t, exitOK, append([]string{"memory-sync", "--release", "--code", m[1]}, self...)...)
+			}
 		}
 		syncNow(t, exitOK, self...)
 		history = published(t, remote)
@@ -1025,7 +1033,11 @@ func TestPartlyLostLimitsStillHold(t *testing.T) {
 				"decisions/derived.md": sourcedEntry("m-0c01", "SYNTHETIC_DERIVED", []string{"global"}, []string{"user:2026-01-07"}),
 				"decisions/further.md": sourcedEntry("m-0c02", "SYNTHETIC_FURTHER", []string{"global"}, []string{"memory:m-0c01"}),
 			})
-			syncNow(t, exitOK, "--project", "none")
+			if out := syncNow(t, exitOK, "--project", "none"); strings.Contains(out, "標為 guard") { // 被指出的條目本身由使用者放行
+				wantMissing(t, published(t, remote), "SYNTHETIC_FURTHER", "SYNTHETIC_DERIVED")
+				_, code := previewRelease(t)
+				syncNow(t, exitOK, "--project", "none", "--release", "--code", code)
+			}
 			wantMissing(t, syncNow(t, exitOK, "--project", "none"), "先前確認過受到限制")
 			wantContains(t, published(t, remote), "SYNTHETIC_DERIVED", "SYNTHETIC_FURTHER")
 		})
@@ -1123,6 +1135,7 @@ func TestOrdinaryLibrariesKeepNoLimits(t *testing.T) {
 		put(t, d, extra)
 		put(t, d, map[string]string{"topics/a.md": sourcedEntry("m-0c01", fmt.Sprint("SYNTHETIC_A", len(extra)), []string{"global"}, []string{"user:2026-01-05"})})
 		wantMissing(t, syncNow(t, exitOK), "未納入", "受到限制")
+		wantContains(t, syncNow(t, exitNeedsConfirm, "--release"), "目前沒有受保護的內容")
 		if _, err := os.Stat(filepath.Join(d.home, ".munin", "sync-limits.json")); !os.IsNotExist(err) {
 			t.Error("不應建立限制的紀錄")
 		}
@@ -1663,13 +1676,25 @@ func guardedLibrary(t *testing.T, private bool, b, cite string) (held, other dev
 	}
 	data, _ := json.Marshal(slices.DeleteFunc(records, func(one map[string]any) bool { return one["id"] != "m-0c02" || one["place"] != nil }))
 	write(t, file, string(data))
-	wantContains(t, syncNow(t, exitOK, "--project", "none"), "標為 guard", "user:<日期>")
+	wantContains(t, syncNow(t, exitOK, "--project", "none"), "標為 guard", "munin memory-sync --release")
 	wantContains(t, published(t, remote), "SYNTHETIC_PUBLIC")
 	wantMissing(t, published(t, remote), "SYNTHETIC_B", "SYNTHETIC_C")
 	return held, other, remote
 }
 
-// 已經受到保護之後，內容怎麼改都不解除，只有每個來源都能確認、並加上新的本人依據才解除。每一種都核對遠端與另一台設備取得的內容。
+var releaseCode = regexp.MustCompile(`--release --code (\w+)`)
+
+// previewRelease 預覽可以放行的內容，沒有可以放行的時 code 是空字串。預覽不變更任何內容。
+func previewRelease(t *testing.T) (out, code string) {
+	t.Helper()
+	out = syncNow(t, exitNeedsConfirm, "--project", "none", "--release")
+	if m := releaseCode.FindStringSubmatch(out); m != nil {
+		code = m[1]
+	}
+	return out, code
+}
+
+// 已經受到保護之後，內容、來源與日期怎麼改都不解除，只有使用者本人以預覽的代碼放行才解除，而且每個來源都要能確認。每一種都核對遠端與另一台設備取得的內容。
 func TestGuardsEndOnlyWhenConfirmed(t *testing.T) {
 	const mention = "SYNTHETIC_B 依據 m-0c00"
 	old := "user:2026-01-05"
@@ -1708,19 +1733,27 @@ func TestGuardsEndOnlyWhenConfirmed(t *testing.T) {
 			map[string]string{"decisions/b.md": plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c02", "user:2026-01-07"})}, "m-0c01", "SYNTHETIC_B", false},
 		"引用它的條目已刪除": {false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01",
 			map[string]string{"decisions/c.md": ""}, "m-0c01", "SYNTHETIC_B", true},
+		"無效的日期": {false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01",
+			map[string]string{"decisions/b.md": plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"user:2026-49-99", "user:0000-00-00", "user:2026-02-29"})}, "m-0c01", "SYNTHETIC_B", false},
+		"今天與未來的日期": {false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01",
+			map[string]string{"decisions/b.md": plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"user:2026-01-06", "user:2099-12-31", "memory:m-0c50"})}, "m-0c01", "SYNTHETIC_B", false},
 		"換識別又搬到別的檔案": {false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01",
 			map[string]string{"decisions/b.md": "", "decisions/moved.md": plainEntry("m-0c77", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"})}, "m-0c77", "SYNTHETIC_B", true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			held, other, remote := guardedLibrary(t, c.private, c.before, c.cite)
-			where := "decisions/b.md"
+			where, now := "decisions/b.md", c.before
 			for file, text := range c.after {
 				if text == "" {
 					remove(t, held, file)
 				} else {
-					where = file
+					where, now = file, text
 					put(t, held, map[string]string{file: text})
 				}
+			}
+			// 來源找不到對象或仍受限時，預覽說明原因，不給代碼。
+			if out, code := previewRelease(t); regexp.MustCompile(`memory:m-0c(00|02|99)|origin\.md`).MatchString(now) && (code != "" || !strings.Contains(out, "還不能放行")) {
+				t.Errorf("來源還不能確認，不應給代碼：\n%s", out)
 			}
 			for range 2 {
 				held.use(t)
@@ -1734,13 +1767,28 @@ func TestGuardsEndOnlyWhenConfirmed(t *testing.T) {
 					}
 				}
 			}
-			// 使用者確認：只留下能確認的來源，並加上開始保護時還沒有的日期。
+			// 只留下能確認的來源仍不解除。預覽不變更任何內容，代碼不符或預覽後內容有變動都不放行。
 			held.use(t)
-			put(t, held, map[string]string{where: plainEntry(c.id, "乙", c.body, []string{"memory:m-0c50", "user:2026-01-07"})})
+			put(t, held, map[string]string{where: plainEntry(c.id, "乙", c.body, []string{"memory:m-0c50", "user:2026-01-05"})})
 			syncNow(t, exitOK, "--project", "none")
-			for range 2 { // 確認過的不會因為剩下的紀錄再受保護一次
+			out, code := previewRelease(t)
+			wantContains(t, out, where, "memory:m-0c50（找得到，不受限）", "user:2026-01-05（只記日期）")
+			wantMissing(t, out, "m-0c00", isolatedProject)
+			if code == "" {
+				t.Fatalf("沒有可以放行的內容：\n%s", out)
+			}
+			wantContains(t, syncNow(t, exitNeedsConfirm, "--project", "none", "--release", "--code", "0000000000"), "代碼與目前的內容不符")
+			put(t, held, map[string]string{where: plainEntry(c.id, "乙", c.body, []string{"memory:m-0c50", "user:2026-01-05", "user:2026-01-08"})})
+			wantContains(t, syncNow(t, exitNeedsConfirm, "--project", "none", "--release", "--code", code), "代碼與目前的內容不符")
+			wantContains(t, syncNow(t, exitOK, "--project", "none"), "標為 guard")
+			wantMissing(t, published(t, remote), "SYNTHETIC_B", "SYNTHETIC_C")
+			// 使用者本人看過預覽後放行。
+			_, code = previewRelease(t)
+			wantMissing(t, syncNow(t, exitOK, "--project", "none", "--release", "--code", code), "標為 guard")
+			for range 2 { // 放行過的不會因為剩下的紀錄再受保護一次
 				wantMissing(t, syncNow(t, exitOK, "--project", "none"), "標為 guard")
 			}
+			wantContains(t, syncNow(t, exitNeedsConfirm, "--project", "none", "--release"), "沒有")
 			wantContains(t, published(t, remote), "SYNTHETIC_B")
 			other.use(t)
 			syncNow(t, exitOK)
@@ -1770,67 +1818,105 @@ func (e guardEntry) text() string {
 	return plainEntry(e.id, e.title, e.body, sources)
 }
 
-// confirmed 是測試自己依規則推算的判準：沒有無法確認的來源，而且有開始保護時還沒有的本人依據。
-func (e guardEntry) confirmed(before []string) bool {
-	fresh := false
-	for _, s := range e.sources {
-		if s.kind == "bad" {
-			return false
-		}
-		fresh = fresh || s.kind == "user" && !slices.Contains(before, s.date)
-	}
-	return fresh
+// ready 是測試自己依規則推算的判準：沒有找不到對象或受限的來源。日期不影響。
+func (e guardEntry) ready() bool {
+	return !slices.ContainsFunc(e.sources, func(s guardSource) bool { return s.kind == "bad" })
 }
 
-// 對受保護的條目隨機施加改動，每次改動後同步。沒有正面確認的內容不得進入遠端；全部確認後必須恢復。
+// 對受保護的條目隨機施加改動與一般的寫入命令，每一步之後同步。任何不是專門確認的操作都不解除：
+// 只有使用者以預覽的代碼放行、而且當時每個來源都能確認的條目，才可以進入遠端。最後全部放行，必須恢復。
 func TestPropertyGuardsEndOnlyWhenConfirmed(t *testing.T) {
-	user := func(date string) guardSource { return guardSource{"user", "user:" + date, date} }
+	date := func(text string) guardSource { return guardSource{"neutral", text, ""} }
 	pool := []guardSource{
-		user("2026-01-04"), user("2026-01-05"), user("2026-01-06"), user("2026-02-01"),
-		{"neutral", "assistant:2026-01-05", ""}, {"neutral", "assistant:2026-01-09", ""},
+		date("user:2026-01-04"), date("user:2026-01-05"), date("user:2026-01-06"), date("user:2026-02-01"), // 過去、今天、明天、之後
+		date("user:2099-12-31"), date("user:2026-49-99"), date("user:2026-02-29"), date("user:0000-00-00"), // 未來與無效的日期
+		date("assistant:2026-01-05"), date("assistant:2026-01-09"),
 		{"ok", "memory:m-0c50", ""}, {"ok", "file:topics/x.md", ""},
 		{"bad", "memory:m-0c00", ""}, {"bad", "file:topics/origin.md", ""}, {"bad", "memory:m-0c98", ""}, {"bad", "note:synthetic", ""},
 		{"bad", "user:memory:m-0c00", ""}, {"bad", "user:2026-1-7", ""}, {"bad", "user:someday", ""}, {"bad", "assistant:someday", ""},
 	}
+	kinds := map[string]string{}
+	for _, s := range pool {
+		kinds[s.form] = s.kind
+	}
+	dated := regexp.MustCompile(`^(user|assistant):\d{4}-\d{2}-\d{2}$`)
 	eachSeed(t, 6, func(t *testing.T, r *rand.Rand) {
-		first := guardEntry{id: "m-0c01", name: "decisions/b.md", title: "乙", body: "SYNTHETIC_G0"}
-		first.sources = []guardSource{pick(r, pool[8], pool[9])} // 引用受限的起點，否則一開始就沒有限制
+		first := guardEntry{id: "m-0c01", name: "decisions/b.md", title: "乙", body: "SYNTHETIC_B"}
+		first.sources = []guardSource{pick(r, pool[12], pool[13])} // 引用受限的起點，否則一開始就沒有限制
 		for range r.Intn(4) {
 			first.sources = append(first.sources, pick(r, pool...))
 		}
-		var before []string
-		for _, s := range first.sources {
-			if s.kind == "user" {
-				before = append(before, s.date)
-			}
-		}
-		held, _, remote := guardedLibrary(t, false, strings.Replace(first.text(), "SYNTHETIC_G0", "SYNTHETIC_B", 1), pick(r, "memory:m-0c01", "file:decisions/b.md"))
+		held, _, remote := guardedLibrary(t, false, first.text(), pick(r, "memory:m-0c01", "file:decisions/b.md"))
 		entries, allowed, markers, serial := []*guardEntry{&first}, map[string]bool{}, []string{"SYNTHETIC_B"}, 0
-		first.body = "SYNTHETIC_B"
+		citing := map[string]*guardEntry{} // 另外寫入、引用受保護條目的內容：被引用的那一筆放行後才可以送出
 		next := func() int { serial++; return serial }
 		check := func(step string) {
 			t.Helper()
 			for _, e := range entries {
-				if e.done = e.done || e.confirmed(before); e.done {
+				if e.done {
 					allowed[e.body] = true
 				}
+			}
+			for marker, e := range citing {
+				allowed[marker] = allowed[marker] || e.done
 			}
 			out := syncNow(t, exitOK, "--project", "none")
 			all := published(t, remote)
 			for _, marker := range markers {
 				if !allowed[marker] && strings.Contains(all, marker+"\n") {
-					t.Fatalf("%s 之後，沒有確認的 %s 進入遠端\n%s", step, marker, out)
+					t.Fatalf("%s 之後，沒有放行的 %s 進入遠端\n%s", step, marker, out)
 				}
 			}
 		}
-		for range 3 + r.Intn(6) {
+		// reread 在寫入命令之後，以檔案的實際內容更新條目。命令自動加上的日期不影響判準。
+		reread := func(e *guardEntry) {
+			text, _ := held.text(e.name)
+			for _, found := range memory.ParseDocument([]byte(text)).Entries() {
+				if found.ID != e.id || found.Status != "active" {
+					continue
+				}
+				e.title, e.body, e.sources = found.Title, strings.TrimSpace(found.Body), nil
+				for _, source := range found.Sources {
+					kind := cmp.Or(kinds[source], "bad")
+					if kinds[source] == "" && dated.MatchString(source) {
+						kind = "neutral"
+					}
+					kinds[source] = kind
+					e.sources = append(e.sources, guardSource{kind, source, ""})
+				}
+			}
+			if !slices.Contains(markers, e.body) {
+				markers = append(markers, e.body)
+			}
+		}
+		version := func(e *guardEntry) string {
+			text, _ := held.text(e.name)
+			for _, found := range memory.ParseDocument([]byte(text)).Entries() {
+				if found.ID == e.id {
+					return found.Version()
+				}
+			}
+			return "沒有這一筆"
+		}
+		// release 以預覽的代碼放行。判準只認當時沒有無法確認來源的條目，實際放行的不會比它多。
+		release := func(code string) {
+			if result, _ := runMunin("memory-sync", "--project", "none", "--release", "--code", code); result == exitOK {
+				for _, e := range entries {
+					e.done = e.done || e.ready()
+				}
+			}
+		}
+		for range 4 + r.Intn(7) {
 			e := pick(r, entries...)
-			old, step := e.name, ""
-			switch at := r.Intn(max(1, len(e.sources))); r.Intn(13) {
+			old, step, write := e.name, "", true
+			switch at := r.Intn(max(1, len(e.sources))); r.Intn(21) {
 			case 0, 1: // 等價的寫法
 				if len(e.sources) > 0 {
 					s := &e.sources[at]
 					s.form = pick(r, strings.ToUpper(s.form), s.form+"#x", " "+s.form+" ", strings.Replace(s.form, "/", "/./", 1), strings.Replace(s.form, "/", `\`, 1), s.form+"/.")
+					if kinds[s.form] == "" {
+						kinds[s.form] = s.kind
+					}
 					step = "改寫 " + s.form
 				}
 			case 2, 3:
@@ -1868,6 +1954,36 @@ func TestPropertyGuardsEndOnlyWhenConfirmed(t *testing.T) {
 			case 12:
 				e.sources = slices.DeleteFunc(e.sources, func(s guardSource) bool { return s.kind == "bad" })
 				step = "移除無法確認的來源"
+			case 13, 14: // 一般的更正，命令會自動加上今天的日期
+				field, value := pick(r, "--title", "--body"), fmt.Sprintf("SYNTHETIC_W%d", next())
+				onDay(t, pick(r, "2026-01-05", "2026-01-09", "2026-03-01"))
+				runMunin("memory-write", "--basis", pick(r, "requested", "confirmed", "inferred"), "--id", e.id, "--seen", version(e), field, value, "--project", "none")
+				reread(e)
+				step, write = "memory-write 更正 "+field, false
+			case 15: // 版本不符時成為候選，再由使用者採用
+				value, current := fmt.Sprintf("SYNTHETIC_P%d", next()), version(e)
+				markers = append(markers, value)
+				runMunin("memory-write", "--basis", "requested", "--id", e.id, "--seen", "舊的版本", "--body", value, "--project", "none")
+				for _, pending := range stored(t, held.library, "pending") {
+					runMunin("memory-pending", "--id", pending.ID, "--seen", pending.Version(), "--current", current, "--accept", "--project", "none")
+				}
+				reread(e)
+				step, write = "採用候選", false
+			case 16: // 新增一筆引用它的條目
+				value := fmt.Sprintf("SYNTHETIC_N%d", next())
+				markers, citing[value] = append(markers, value), e
+				runMunin("memory-write", "--basis", "requested", "--kind", "decision", "--scope", "global", "--title", value, "--body", value, "--source", "memory:"+e.id, "--project", "none")
+				step, write = "memory-write 新增引用它的條目", false
+			case 17:
+				runMunin("memory-sync", "--project", "none", "--release")
+				step, write = "只預覽", false
+			case 18:
+				release("0000000000")
+				step, write = "代碼不符", false
+			case 19, 20:
+				_, code := previewRelease(t)
+				release(code)
+				step, write = "以預覽的代碼放行", false
 			}
 			if step == "" {
 				continue
@@ -1875,21 +1991,163 @@ func TestPropertyGuardsEndOnlyWhenConfirmed(t *testing.T) {
 			if old != e.name {
 				remove(t, held, old)
 			}
-			put(t, held, map[string]string{e.name: e.text()})
+			if write {
+				put(t, held, map[string]string{e.name: e.text()})
+			}
 			check(step + "：" + e.text())
 		}
-		// 最後每一筆都確認。
+		// 最後每一筆都改成可以確認，仍須由使用者放行。
 		for _, e := range entries {
-			e.sources = append(slices.DeleteFunc(e.sources, func(s guardSource) bool { return s.kind == "bad" }), user("2026-03-01"))
+			e.sources = slices.DeleteFunc(e.sources, func(s guardSource) bool { return s.kind == "bad" })
 			put(t, held, map[string]string{e.name: e.text()})
 		}
-		check("全部確認")
+		check("全部可以確認，尚未放行")
+		out, code := previewRelease(t)
+		if code == "" && !slices.ContainsFunc(entries, func(e *guardEntry) bool { return !e.done }) {
+			return // 先前已經全部放行
+		}
+		syncNow(t, exitOK, "--project", "none", "--release", "--code", code)
 		syncNow(t, exitOK, "--project", "none")
 		all := published(t, remote)
 		for _, e := range entries {
 			if !strings.Contains(all, e.body+"\n") {
-				t.Errorf("確認後 %s（%s）沒有恢復：\n%s", e.name, e.body, e.text())
+				t.Errorf("放行後 %s（%s）沒有恢復：\n%s\n%s", e.name, e.body, e.text(), out)
 			}
 		}
 	})
+}
+
+// 一般的寫入不是放行：使用者只要求更正標題，或採用一筆候選，受保護的正文都不會因此離開這台電腦。
+// 每一步都核對遠端的全部物件與另一台實際取得的內容，最後由專門的確認放行。
+func TestOrdinaryWritesDoNotReleaseGuards(t *testing.T) {
+	const body = "SYNTHETIC_B 依據 m-0c00"
+	for name, write := range map[string]func(t *testing.T, held device, version string){
+		"更正標題": func(t *testing.T, held device, version string) {
+			wantContains(t, munin(t, exitOK, "memory-write", "--basis", "requested", "--id", "m-0c01", "--seen", version, "--title", "EDITED", "--project", "none"), "munin memory-sync")
+		},
+		"採用候選": func(t *testing.T, held device, version string) {
+			munin(t, exitNeedsConfirm, "memory-write", "--basis", "requested", "--id", "m-0c01", "--seen", "舊的版本", "--title", "EDITED", "--project", "none")
+			pending := only(t, stored(t, held.library, "pending"))
+			munin(t, exitOK, "memory-pending", "--id", pending.ID, "--seen", pending.Version(), "--current", version, "--accept", "--project", "none")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			held, other, remote := guardedLibrary(t, true, plainEntry("m-0c01", "乙", body, []string{"user:2026-01-05"}), "memory:m-0c01")
+			onDay(t, "2026-01-09") // 寫入命令自動加上的日期是新的
+			write(t, held, memory.ParseDocument([]byte(held.read(t, "decisions/b.md"))).Entries()[0].Version())
+			text := held.read(t, "decisions/b.md")
+			wantContains(t, text, "EDITED", "user:2026-01-09", body)
+			for range 2 {
+				held.use(t)
+				wantContains(t, syncNow(t, exitOK, "--project", "none"), "標為 guard")
+				wantMissing(t, published(t, remote), "SYNTHETIC_B", "SYNTHETIC_C")
+				wantMissing(t, readFile(t, filepath.Join(held.home, ".munin", "sync-limits.json")), "confirmed")
+				other.use(t)
+				syncNow(t, exitOK)
+				for _, file := range []string{"decisions/b.md", "decisions/c.md"} {
+					if got, exists := other.text(file); exists {
+						t.Errorf("另一台取得了 %s：\n%s", file, got)
+					}
+				}
+			}
+			held.use(t)
+			out, code := previewRelease(t)
+			wantContains(t, out, "decisions/b.md", "m-0c01")
+			wantMissing(t, syncNow(t, exitOK, "--project", "none", "--release", "--code", code), "標為 guard")
+			wantContains(t, published(t, remote), body)
+			other.use(t)
+			syncNow(t, exitOK)
+			if got, _ := other.text("decisions/b.md"); !strings.Contains(got, body) || !strings.Contains(got, "EDITED") {
+				t.Errorf("放行後另一台沒有取得正文：\n%s", got)
+			}
+		})
+	}
+}
+
+// 檔案受保護時，其中還有不能確認的條目就不放行整個檔案，即使原本的那一筆已經可以確認。
+func TestGuardedFilesAreReleasedWhole(t *testing.T) {
+	held, other, remote := guardedLibrary(t, false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "file:decisions/b.md")
+	ready := plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c50"})
+	put(t, held, map[string]string{"decisions/b.md": ready + "\n" + plainEntry("m-0c03", "新", "SYNTHETIC_NEW", []string{"memory:m-0c00"})})
+	for range 2 {
+		held.use(t)
+		syncNow(t, exitOK, "--project", "none")
+		out, code := previewRelease(t)
+		wantContains(t, out, "還不能放行", "m-0c03", "第 1 個來源找不到對象", "目前沒有可以放行的內容")
+		if code != "" {
+			t.Errorf("還有不能確認的條目，不應給代碼：\n%s", out)
+		}
+		wantMissing(t, published(t, remote), "SYNTHETIC_B", "SYNTHETIC_NEW", "SYNTHETIC_C")
+		other.use(t)
+		syncNow(t, exitOK)
+		if _, exists := other.text("decisions/b.md"); exists {
+			t.Error("另一台取得了整個檔案")
+		}
+	}
+	held.use(t)
+	put(t, held, map[string]string{"decisions/b.md": ready + "\n" + plainEntry("m-0c03", "新", "SYNTHETIC_NEW", []string{"memory:m-0c50"})})
+	syncNow(t, exitOK, "--project", "none")
+	out, code := previewRelease(t)
+	wantContains(t, out, "m-0c01", "m-0c03")
+	syncNow(t, exitOK, "--project", "none", "--release", "--code", code)
+	syncNow(t, exitOK, "--project", "none")
+	wantContains(t, published(t, remote), "SYNTHETIC_B", "SYNTHETIC_NEW", "SYNTHETIC_C")
+}
+
+const readOnlyProject = "p-00000000000000bb"
+
+// 放行需要對內容所屬範圍的寫入權。唯讀、被隔離與隨拋的對話都不能放行，也看不到無權查看的內容在哪裡。
+// 上一版留下的保護紀錄沒有新的欄位，同樣一直受保護，直到放行。
+func TestOnlyAuthorizedConversationsRelease(t *testing.T) {
+	held, _, remote := guardedLibrary(t, false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01")
+	file := filepath.Join(held.home, ".munin", "sync-limits.json")
+	var records []map[string]any
+	if err := json.Unmarshal([]byte(readFile(t, file)), &records); err != nil {
+		t.Fatal(err)
+	}
+	for _, one := range records { // 改成上一版的格式
+		if one["place"] == "guard" {
+			delete(one, "text")
+			one["seen"], one["vouched"] = []string{"0123456789abcdef"}, []string{"2026-01-01"}
+		}
+	}
+	data, _ := json.Marshal(records)
+	write(t, file, string(data))
+	put(t, held, map[string]string{"decisions/b.md": plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c50", "user:2026-01-07"})})
+	wantContains(t, syncNow(t, exitOK, "--project", "none"), "標為 guard")
+	// 對話可以同步，但內容屬於唯讀的專案：看得到，不能放行。
+	memoryAccess(t, exitOK, "--limit", "project:"+readOnlyProject+"=read-only")
+	ready := held.read(t, "decisions/b.md")
+	put(t, held, map[string]string{"decisions/b.md": strings.Replace(ready, `"scope":["global"]`, `"scope":["project:`+readOnlyProject+`"]`, 1)})
+	if out, code := previewRelease(t); code != "" || !strings.Contains(out, "沒有寫入權") {
+		t.Errorf("唯讀範圍的內容不應給代碼：\n%s", out)
+	}
+	put(t, held, map[string]string{"decisions/b.md": ready})
+	_, code := previewRelease(t)
+	if code == "" {
+		t.Fatal("有寫入權的對話應該可以放行")
+	}
+	for name, limit := range map[string][]string{
+		"唯讀的專案":  {readOnlyProject},
+		"被隔離的專案": nil,
+	} {
+		project := isolatedProject
+		if limit != nil {
+			project = readOnlyProject
+		}
+		_, out := runMunin("memory-sync", "--project", project, "--release", "--code", code)
+		wantMissing(t, out, "decisions/b.md", "m-0c01", "--code")
+		wantMissing(t, published(t, remote), "SYNTHETIC_B")
+		if strings.Contains(readFile(t, file), "confirmed") {
+			t.Errorf("%s 的對話放行了內容：\n%s", name, out)
+		}
+	}
+	t.Setenv("MUNIN_EPHEMERAL", "1")
+	_, out := runMunin("memory-sync", "--project", "none", "--release", "--code", code)
+	wantMissing(t, out, "decisions/b.md", "m-0c01")
+	held.use(t)
+	wantMissing(t, published(t, remote), "SYNTHETIC_B")
+	wantMissing(t, readFile(t, file), "confirmed")
+	syncNow(t, exitOK, "--project", "none", "--release", "--code", code)
+	wantContains(t, published(t, remote), "SYNTHETIC_B")
 }

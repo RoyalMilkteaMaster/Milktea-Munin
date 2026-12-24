@@ -50,6 +50,8 @@ type SyncRequest struct {
 	CleanHistory bool   // 只送出目前內容，未送出的舊提交留在本機
 	Confirmed    bool   // 使用者本人已確認上述變更，或確認大量刪除
 	ReceiveOnly  bool   // 只取得其他設備的內容，不提交也不推送，供唯讀命令使用
+	Release      bool   // 預覽受保護、可以放行的內容，見 syncPolicy.release
+	ReleaseCode  string // 使用者本人看過預覽後給的代碼，相符才放行
 
 	Timeout time.Duration // 連線的總時限
 	Now     time.Time
@@ -146,6 +148,7 @@ type syncRun struct {
 	versionsOf []string
 	disk       map[string]*diskFile
 	gone       bool // 尚未送出的歷史有內容引用已經找不到的來源
+	released   bool // 這次已經放行，之後的重新核對不再要求代碼
 }
 
 const remoteMeaning = "接入同一遠端的設備會取得全部已同步內容與歷史，已送出的內容無法收回。"
@@ -205,7 +208,7 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (*SyncResult, error) {
 			s.note(limitsFile + " 缺少部分來源的紀錄，無法得知它們原本的限制，因此視為受限")
 		}
 		if s.policy != nil && len(s.policy.guards) > 0 {
-			s.note("剩下的紀錄指出的條目或檔案本身也不同步，在 " + limitsFile + " 標為 guard，直到使用者確認。下一步：請使用者確認內容可以離開這台電腦後，在該條目的來源加上開始保護時還沒有的 user:<日期>，通常是今天，並移除找不到對象或受限的來源，再執行 munin memory-sync。只改寫文字、搬移、更換識別、清空來源或換一種寫法都不會解除")
+			s.note("剩下的紀錄指出的條目或檔案本身也不同步，在 " + limitsFile + " 標為 guard，直到使用者本人放行。下一步：執行 munin memory-sync --release 預覽可以放行的內容，由使用者本人看過後以輸出的代碼確認。修改內容、來源或日期，以及一般的寫入與更正，都不會解除")
 		}
 	}
 	var question *NeedsConfirmation
@@ -543,6 +546,9 @@ func (s *syncRun) reload() error {
 	}
 	if err == nil {
 		err = s.trace()
+	}
+	if err == nil && s.Release && !s.released { // 沒有任何限制時 trace 提早結束
+		err = &NeedsConfirmation{"目前沒有受保護的內容，不需要放行"}
 	}
 	return err
 }
