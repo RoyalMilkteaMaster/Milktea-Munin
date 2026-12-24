@@ -577,7 +577,7 @@ func (w *writer) save(next Entry, target *StoredEntry, path string) (*WriteResul
 		return nil
 	}
 	settled := func(e StoredEntry) bool {
-		return e.Status == "pending" && e.twice == "" && e.ID != next.ID && sameContent(e.Entry, next) && sameOwner(e.Entry, next) && sameTopic(e, StoredEntry{next, e.Path}) &&
+		return e.Status == "pending" && len(e.twice) == 0 && e.ID != next.ID && sameContent(e.Entry, next) && sameOwner(e.Entry, next) && sameTopic(e, StoredEntry{next, e.Path}) &&
 			(e.Replaces == "" || e.Replaces == next.ID) && len(missingSources(next.Sources, e.Sources)) == 0 && sameExtra(e.Entry, next)
 	}
 	for _, e := range w.entries { // 候選的日期可能由使用者指定，移除候選前先併入

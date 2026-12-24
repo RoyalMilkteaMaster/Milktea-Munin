@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2038,9 +2039,11 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 		before := snapshot(t, f.home)
 		out := munin(t, exitFailed, "memory-restore", "--id", id)
 		wantLacks(t, out, "已復原", "已完成", "KEEP")
-		wantContains(t, out, "紀錄已損壞", "~/.munin", "forgotten.json", "可自行刪除") // 在哪裡與下一步
+		wantContains(t, out, "紀錄已損壞", "~/.munin", "forgotten.json", "可自行刪除", "較舊版本") // 在哪裡與下一步
 		wantSame(t, before, snapshot(t, f.home))
-		munin(t, exitOK, "memory-restore")
+		if out := munin(t, exitOK, "memory-restore"); strings.Contains(out, "已損壞") { // 有些矛盾要對照檔案才能發現，列出時還看不出來
+			wantContains(t, out, "較舊版本")
+		}
 		wantSame(t, before, snapshot(t, f.home))
 	}
 	with := func(third string) string {
@@ -2137,7 +2140,23 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 		"片段多出等級": func(r *recovery) {
 			r.Items[line].Text = strings.Replace(r.Items[line].Text, `"status"`, `"level":"red","status"`, 1)
 		},
-		"整筆位置越界": func(r *recovery) { r.Items[whole].At = 9999 },
+		"整筆位置越界":  func(r *recovery) { r.Items[whole].At = 9999 },
+		"標記片段含換行": func(r *recovery) { c := &r.Items[line].Cuts[1]; c.Text = "\n" + c.Text }, // 註解只有一行
+		"片段的註解有重複欄位": func(r *recovery) {
+			r.Items[line].Text = strings.Replace(r.Items[line].Text, `"kind":"daily"`, `"kind":"daily","kind":"daily"`, 1)
+		},
+		// 加上片段的長度會溢位，或遠超過任何檔案。原處已變時用不到，仍須發現。
+		"標記位置為整數上限":   func(r *recovery) { r.Items[line].Cuts[1].At = math.MaxInt },
+		"標記位置相加剛好溢位":  func(r *recovery) { r.Items[line].Cuts[1].At = math.MaxInt - len(r.Items[line].Cuts[1].Text) },
+		"標記位置為整數下限":   func(r *recovery) { r.Items[line].Cuts[1].At = math.MinInt },
+		"切除位置為整數上限":   func(r *recovery) { r.Items[line].Cuts[0].At = math.MaxInt },
+		"切除位置為整數下限":   func(r *recovery) { r.Items[line].Cuts[0].At = math.MinInt },
+		"兩個位置都是整數上限":  func(r *recovery) { c := r.Items[line].Cuts; c[0].At, c[1].At = math.MaxInt, math.MaxInt },
+		"整筆位置為整數上限":   func(r *recovery) { r.Items[whole].At = math.MaxInt },
+		"整筆位置為整數下限":   func(r *recovery) { r.Items[whole].At = math.MinInt },
+		"整筆位置超過合理範圍":  func(r *recovery) { r.Items[whole].At = 1<<30 + 1 },
+		"失效的標記為整數上限":  func(r *recovery) { stale(r).Cuts[0].At = math.MaxInt },
+		"失效的標記超過合理範圍": func(r *recovery) { stale(r).Cuts[0].At = 1<<30 + 1 },
 		"內容與片段不同": func(r *recovery) {
 			r.Items[line].Text = strings.Replace(r.Items[line].Text, "- 已完成", "- 已取消", 1)
 		},
@@ -2167,7 +2186,7 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 			data, _ := json.Marshal(r)
 			refused(t, with(string(data)), target[1])
 			damaged := snapshot(t, f.home)
-			munin(t, exitFailed, "memory-purge", "--id", target[1]) // 範圍無法確認，也不清除
+			wantContains(t, munin(t, exitFailed, "memory-purge", "--id", target[1]), "較舊版本") // 範圍無法確認，也不清除
 			wantSame(t, damaged, snapshot(t, f.home))
 			// 無關的一筆仍可復原，損壞的紀錄原樣留著。有來源與索引的那一筆不能確認是否有關，不復原。
 			munin(t, exitFailed, "memory-restore", "--id", imported[1])
@@ -2214,7 +2233,7 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 				munin(t, exitFailed, "memory-restore")
 				wantSame(t, before, snapshot(t, f.home))
 			} else if json.Valid([]byte(content)) && content != string(batches[2]) { // 列出時也原樣保留，並說明在哪裡
-				wantContains(t, munin(t, exitOK, "memory-restore"), "復原紀錄已損壞", "forgotten.json", "可自行刪除")
+				wantContains(t, munin(t, exitOK, "memory-restore"), "復原紀錄已損壞", "forgotten.json", "可自行刪除", "較舊版本")
 				wantSame(t, before, snapshot(t, f.home))
 			}
 		})

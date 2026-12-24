@@ -1,7 +1,10 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
 	"maps"
+	"math/rand/v2"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -30,6 +33,7 @@ func TestKnownFieldsHaveOneNameInAnyCase(t *testing.T) {
 		},
 		"更新進度": func(t *testing.T, f importFixture, _, _ memory.Entry) { progress(t, f, "進行中") },
 	}
+	custom := []string{`"Owner":"使用者"`, `"":"空"`, `" ":"空白"`, `"` + strings.Repeat("長", 5000) + `":"很長"`} // 不重複時，任何欄名都保留
 	fields := []string{"id", "kind", "scope", "sources", "status", "progress_marks", "replaces"}
 	for _, command := range slices.Sorted(maps.Keys(commands)) {
 		for _, name := range append(fields, "全部") {
@@ -50,7 +54,7 @@ func TestKnownFieldsHaveOneNameInAnyCase(t *testing.T) {
 						target = only(t, stored(t, f.library, "pending")).ID
 					}
 					raw := rawOf(t, daily, target)
-					comment := strings.Replace(raw, `{"id"`, `{"Owner":"使用者","id"`, 1)
+					comment := strings.Replace(raw, `{"id"`, `{`+strings.Join(custom, ",")+`,"id"`, 1)
 					for _, field := range fields {
 						if name == field || name == "全部" {
 							comment = strings.Replace(comment, `"`+field+`":`, `"`+strings.ToUpper(field)+`":`, 1)
@@ -75,7 +79,7 @@ func TestKnownFieldsHaveOneNameInAnyCase(t *testing.T) {
 							t.Errorf("%s 應只有一個正式名稱的欄位，實際 %q：\n%s", field, found, raw)
 						}
 					}
-					wantContains(t, raw, `"Owner":"使用者"`)
+					wantContains(t, raw, custom...)
 					target2 := overviewOf(t, f, f.idA) // 仍認得自動寫入的進度
 					lifecycle(t, exitOK, "memory-forget", target2)
 					if line := "- " + map[bool]string{true: "進行中", false: "已完成"}[command == "更新進度"]; strings.Contains(readFile(t, daily), line+"\n") {
@@ -96,6 +100,20 @@ func TestEntriesWithARepeatedFieldAreNotRewritten(t *testing.T) {
 		"來源":         `"Sources":["user:2026-01-01"],`,
 		"進度的標記":      `"PROGRESS_MARKS":["0000000000000001"],`,
 		"自訂欄位":       `"owner":"甲","owner":"乙",`,
+		// 任何文字都是合法的欄名，後面的欄位也不能取消前面已發現的重複。
+		"空欄名":         `"":1,"":2,`,
+		"自訂欄位與空欄名":    `"owner":"甲","owner":"乙","":1,"":2,`,
+		"空欄名與自訂欄位":    `"":1,"":2,"owner":"甲","owner":"乙",`,
+		"已知欄位與空欄名":    `"STATUS":"active","status":"active","":1,"":2,`,
+		"重複後還有其他欄位":   `"owner":"甲","owner":"乙","":1,"other":2,`,
+		"只有空白的欄名":     `" ":1," ":2,`,
+		"跳脫寫法不同的欄名":   `"owner":"甲","\u006fwner":"乙",`,
+		"很長的欄名":       `"` + strings.Repeat("長", 5000) + `":1,"` + strings.Repeat("長", 5000) + `":2,`,
+		"三次以上":        `"owner":1,"owner":2,"owner":3,"owner":4,`,
+		"空欄名三次":       `"":1,"":2,"":3,`,
+		"值都相同的空欄名":    `"":1,"":1,`,
+		"已知欄位在最後與空欄名": `,"KIND":"daily","":1,"":2`,
+		"自訂欄位夾著空欄名":   `"owner":"甲","":1,"owner":"乙","":2,`,
 	} {
 		for _, where := range []string{"現值", "候選"} {
 			t.Run(name+"/"+where, func(t *testing.T) {
@@ -108,7 +126,11 @@ func TestEntriesWithARepeatedFieldAreNotRewritten(t *testing.T) {
 				if where == "候選" {
 					raw = rawOf(t, daily, only(t, stored(t, f.library, "pending")).ID)
 				}
-				write(t, daily, strings.Replace(readFile(t, daily), raw, strings.Replace(raw, `{"id"`, "{"+extra+`"id"`, 1), 1))
+				changed := strings.Replace(raw, `{"id"`, "{"+extra+`"id"`, 1)
+				if extra[0] == ',' { // 放在最後，後面沒有原本的欄位
+					changed = strings.Replace(raw, "} -->", extra+"} -->", 1)
+				}
+				write(t, daily, strings.Replace(readFile(t, daily), raw, changed, 1))
 				e = only(t, dailies(t, f))
 				p := only(t, stored(t, f.library, "pending"))
 				before := snapshot(t, f.home)
@@ -130,6 +152,14 @@ func TestEntriesWithARepeatedFieldAreNotRewritten(t *testing.T) {
 					}
 					write(t, daily, file)
 				}
+				// 再寫入進度時另成一筆，或拒絕，原本的條目都不變。
+				var said strings.Builder
+				run([]string{"project-update", "--dir", f.a, "--seen", overviewOf(t, f, f.idA)[3], "--progress", "另一項進度"}, &said, &said)
+				if !strings.Contains(readFile(t, daily), changed) {
+					t.Errorf("寫入進度後，含重複欄位的條目不應改變：%s", said.String())
+				}
+				put(t, f.home, snapshot(t, f.home), before)
+
 				// 遺忘不改寫欄位，可以逐位元組復原。
 				target, all := overviewOf(t, f, f.idA), snapshot(t, f.library)
 				lifecycle(t, exitOK, "memory-forget", target)
@@ -255,4 +285,93 @@ func TestUsersSummariesNeverShareATitleInEitherOrder(t *testing.T) {
 		wantContains(t, munin(t, exitUsage, "memory-archive", "--id", mixed.ID, "--seen", mixed.Version(), "--undo"), "同主題")
 		wantSame(t, before, snapshot(t, f.library))
 	})
+}
+
+// 任意欄名、次數與位置：沒有重複時每個值都保留，有任何一個重複時改寫都拒絕，內容相同的候選也不自動結案。
+func TestGeneratedFieldsAreKeptOrRefused(t *testing.T) {
+	known := []string{"id", "kind", "scope", "sources", "status", "progress_marks", "replaces"}
+	pool := []string{"", "", "", " ", "\t", "\u3000", strings.Repeat("長", 3000), strings.Repeat("長", 3000) + "x", "owner", "Owner", "note", "by", "Status", "progress_Marks", "\x00"}
+	repeated := 0
+	for seed := range 200 {
+		r := rand.New(rand.NewPCG(uint64(seed), 8))
+		f := newImport(t)
+		progress(t, f, "已完成")
+		daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+		e := only(t, dailies(t, f))
+		revise(t, exitNeedsConfirm, e, "0", "--body", "- 已完成\n- 候選")
+		target, where := e.ID, "現值"
+		if seed%2 == 1 {
+			target, where = only(t, stored(t, f.library, "pending")).ID, "候選"
+		}
+		raw := rawOf(t, daily, target)
+		found, _ := parseSections("", raw)
+		comment := parseNode(json.NewDecoder(strings.NewReader(found[0].comment)))
+		var values []string
+		for i := range 1 + r.IntN(3) {
+			name := pool[r.IntN(len(pool))]
+			field := &jnode{name: name, text: fmt.Sprintf(`"值 %d"`, i)}
+			if old := comment.all(strings.ToLower(name)); slices.Contains(known, strings.ToLower(name)) && len(old) > 0 {
+				field = old[0].clone()
+				field.name = name
+			}
+			values = append(values, field.String())
+			for range max(1, r.IntN(10)-5) { // 多半一次，有時重複到四次
+				comment.kids = slices.Insert(comment.kids, r.IntN(len(comment.kids)+1), field)
+			}
+		}
+		count, twice := map[string]int{}, false
+		for _, field := range comment.kids {
+			name := field.name
+			if lower := strings.ToLower(name); slices.Contains(known, lower) {
+				name = lower
+			}
+			count[name]++
+			twice = twice || count[name] > 1
+		}
+		if twice {
+			repeated++
+		}
+		changed := strings.Replace(raw, found[0].comment, comment.String(), 1)
+		write(t, daily, strings.Replace(readFile(t, daily), raw, changed, 1))
+		e, p := only(t, dailies(t, f)), only(t, stored(t, f.library, "pending"))
+		before := snapshot(t, f.home)
+		for _, c := range []struct {
+			name    string
+			rewrite bool // 會改寫含這些欄位的條目
+			args    []string
+		}{
+			{"採用", true, []string{"memory-pending", "--id", p.ID, "--seen", p.Version(), "--current", e.Version(), "--accept"}},
+			{"更正", where == "現值", []string{"memory-write", "--id", e.ID, "--seen", e.Version(), "--basis", "requested", "--confirm", "--body", p.Body}},
+			{"封存", where == "現值", []string{"memory-archive", "--id", e.ID, "--seen", e.Version()}},
+		} {
+			code, out := safely(c.args...)
+			after := snapshot(t, f.home)
+			var text string
+			for _, name := range names(after) {
+				if strings.HasSuffix(name, ".md") {
+					text += after[name]
+				}
+			}
+			switch {
+			case c.rewrite && twice:
+				if code != exitUsage || !strings.Contains(out, "不只一個") || !maps.Equal(before, after) {
+					t.Errorf("種子 %d，%s有重複的欄位，%s應拒絕且不變更，結束碼 %d：%s\n%.600s", seed, where, c.name, code, out, comment)
+				}
+			case code != exitOK:
+				t.Errorf("種子 %d，%s，%s應成功，結束碼 %d：%s\n%.600s", seed, where, c.name, code, out, comment)
+			case c.rewrite:
+				for _, value := range values {
+					if !strings.Contains(text, value) {
+						t.Errorf("種子 %d，%s，%s遺失 %.80s", seed, where, c.name, value)
+					}
+				}
+			case !strings.Contains(text, changed):
+				t.Errorf("種子 %d，%s不應改變%s的條目：%s", seed, c.name, where, out)
+			}
+			put(t, f.home, after, before)
+		}
+	}
+	if repeated < 50 || repeated > 150 {
+		t.Errorf("重複與不重複的情況應都有足夠的數量：%d", repeated)
+	}
 }

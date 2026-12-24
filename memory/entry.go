@@ -44,7 +44,7 @@ type Entry struct {
 	Progress   []string `json:"progress_marks,omitempty"` // project-update 寫入的進度行，見 progressMark
 
 	extra map[string]json.RawMessage // 不認得的欄位，改寫時保留
-	twice string                     // 註解中出現不只一次的欄位，見 parseEntry
+	twice []string                   // 註解中出現不只一次的欄位，見 parseEntry。任何文字都是合法的欄名，包含空字串
 	raw   string
 
 	past    bool   // 位於歷史目錄，由 judge 判定
@@ -134,7 +134,7 @@ func parseEntry(raw, heading, comment string) *Entry {
 	known, seen := map[string]json.RawMessage{}, map[string]bool{}
 	for _, field := range jsonItems(content, 0) {
 		if seen[field.name] {
-			e.twice = field.name
+			e.twice = append(e.twice, field.name)
 		}
 		seen[field.name] = true
 		if value := json.RawMessage(content[field.value:field.end]); slices.Contains(entryFields, field.name) {
@@ -315,8 +315,8 @@ func (d *Document) Remove(id string) {
 // markdown 產生條目文字，並確認重新讀取後仍是同一筆且不影響後面的內容。
 // 所有條目寫入都經過這裡，因此在此拒絕明確的憑證，寫入功能不需各自檢查。待確認的情況由各命令詢問。
 func (e Entry) markdown() (string, error) {
-	if e.twice != "" {
-		return "", InvalidInput("條目 " + e.ID + " 的註解有不只一個 " + e.twice + " 欄位（已知欄位不分大小寫），改寫會遺失其中的值。請使用者開啟檔案，只保留要使用的一個")
+	if len(e.twice) > 0 {
+		return "", InvalidInput(fmt.Sprintf("條目 %s 的註解有不只一個 %.40q 欄位（已知欄位不分大小寫），改寫會遺失其中的值。請使用者開啟檔案，只保留要使用的一個", e.ID, e.twice[0]))
 	}
 	meta := e.meta()
 	if len(e.extra) > 0 {
@@ -404,7 +404,7 @@ func sameOwner(a, b Entry) bool { return slices.Equal(a.progressLines(), b.progr
 
 // bare 表示正文以外沒有 project-update 不會寫入的欄位。以命令更正過的會多出日期來源。
 func (e Entry) bare() bool {
-	return len(e.Scope) == 1 && slices.Equal(e.Scope, e.Sources) && len(e.extra) == 0 && e.twice == "" &&
+	return len(e.Scope) == 1 && slices.Equal(e.Scope, e.Sources) && len(e.extra)+len(e.twice) == 0 &&
 		e.Level+e.Reason+e.Time+e.Replaces == "" && len(e.Exceptions) == 0
 }
 

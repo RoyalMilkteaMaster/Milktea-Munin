@@ -394,7 +394,8 @@ func (s lifeSection) marks() (found []string) {
 			found = append(found, fmt.Sprint(v))
 		}
 	}
-	known := []string{"id", "kind", "scope", "sources", "status", "level", "reason", "time", "exceptions", "replaces", "custom", "note"}
+	known := []string{"id", "kind", "scope", "sources", "status", "level", "reason", "time", "exceptions", "replaces"}
+	known = append(known, lifeCustom...)
 	for _, key := range slices.Sorted(maps.Keys(s.fields)) {
 		if !slices.Contains(known, key) {
 			var value any
@@ -404,6 +405,9 @@ func (s lifeSection) marks() (found []string) {
 	}
 	return found
 }
+
+// lifeCustom 是使用者的自訂欄位。任何文字都是合法的欄名，包含空字串。
+var lifeCustom = []string{"custom", "note", "", " ", strings.Repeat("長", 300)}
 
 // lifeName 是註解中的已知欄位。
 var lifeName = regexp.MustCompile(`"(?:id|kind|scope|sources|status|level|reason|time|exceptions|replaces|progress_marks)"\s*:`)
@@ -826,16 +830,19 @@ func (w *life) always() {
 
 // lifeStored 是復原紀錄中的一次遺忘。
 type lifeStored struct {
-	ID    string
-	At    time.Time
-	Items []struct {
-		Path, Text, From string
-		At               int
-		Cuts             []struct {
-			At   int
-			Text string
-		}
+	ID, Sum  string
+	At       time.Time
+	Excluded []string
+	Items    []struct {
+		Path, Text, From, Rest string
+		At                     int
+		Cuts                   []lifeStoredCut
 	}
+}
+
+type lifeStoredCut struct {
+	At   int
+	Text string
 }
 
 func (w *life) quarantined() (stored []lifeStored) {
@@ -1237,7 +1244,7 @@ func (w *life) decide(a, b, _ int) bool {
 func (e *lifeEntry) extra() map[string]string {
 	found, _ := parseSections(e.path, e.raw)
 	extra := map[string]string{}
-	for _, key := range []string{"custom", "note"} {
+	for _, key := range lifeCustom {
 		if value, ok := found[0].fields[key]; ok {
 			var out bytes.Buffer
 			_ = json.Compact(&out, value)
@@ -1401,6 +1408,9 @@ func shuffled(s lifeSection) string {
 	fields := maps.Clone(s.fields)
 	decoy, _ := json.Marshal(map[string]any{"b": []any{1, "x"}, "a": s.marks(), "progress_marks": s.marks(), "appended": s.marks()})
 	fields["custom"] = decoy
+	for i, name := range lifeCustom[2:] {
+		fields[name] = json.RawMessage(fmt.Sprintf(`"特殊欄名 %d"`, i))
+	}
 	fields["note"], _ = json.Marshal("使用者的欄位 <>& " + strings.Join(s.marks(), ","))
 	var parts []string
 	for _, key := range slices.Backward(slices.Sorted(maps.Keys(fields))) {

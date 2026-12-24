@@ -66,10 +66,16 @@ func (s setAside) same(x setAside) bool {
 
 var hashForm = regexp.MustCompile(`^[0-9a-f]{16}$`) // shortHash 的結果
 
+// maxPlace 是記憶檔案中位置的上限（1 GiB）。紀錄的數字來自檔案，先核對範圍，之後的加減才不會溢位。
+const maxPlace = 1 << 30
+
+func placed(at int) bool { return at >= 0 && at <= maxPlace }
+
 // sound 檢查不需原檔就能判定的結構，原處有沒有改動都適用：位置、片段與移出的內容互相一致。
 func (s setAside) sound() bool {
 	doc := ParseDocument([]byte(s.Text))
-	if len(doc.sections) != 1 || doc.sections[0].entry == nil || !hashForm.MatchString(s.Rest) || s.At < 0 ||
+	if len(doc.sections) != 1 || doc.sections[0].entry == nil || !hashForm.MatchString(s.Rest) || !placed(s.At) ||
+		slices.ContainsFunc(s.Cuts, func(c cut) bool { return !placed(c.At) }) ||
 		!filepath.IsLocal(s.Path) || filepath.Clean(s.Path) != s.Path || !strings.EqualFold(filepath.Ext(s.Path), ".md") {
 		return false
 	}
@@ -78,12 +84,12 @@ func (s setAside) sound() bool {
 	}
 	// 只移出部分時，先切除恰好一行，再切除它的標記。分不出是哪一行時只切除標記，見 split。
 	e := *doc.sections[0].entry
-	if s.At != 0 || len(s.Cuts) != 1+len(e.Progress) || e.Level+e.Reason+e.Time != "" || len(e.Exceptions)+len(e.extra) > 0 {
+	if s.At != 0 || len(s.Cuts) != 1+len(e.Progress) || e.Level+e.Reason+e.Time != "" || len(e.Exceptions)+len(e.extra)+len(e.twice) > 0 {
 		return false
 	}
 	field := s.Cuts[len(s.Cuts)-1]
 	mark, ok := cutMark(field.Text)
-	if !ok || !hashForm.MatchString(mark) || field.At < len("##\n"+commentStart+"{") {
+	if !ok || !hashForm.MatchString(mark) || strings.Contains(field.Text, "\n") || field.At < len("##\n"+commentStart+"{") { // 註解只有一行
 		return false
 	}
 	if e.Body == "" {
@@ -97,7 +103,7 @@ func (s setAside) sound() bool {
 var errDamaged = errors.New("復原紀錄已損壞，無法確認放回後的內容，未變更任何資料。" + DamagedHelp)
 
 // DamagedHelp 說明損壞的紀錄在哪裡與下一步。Runtime Root 可以另外指定，因此不寫死完整路徑。
-const DamagedHelp = "紀錄原樣保留在本機狀態目錄（預設 ~/.munin）的 " + forgottenFile + "。確定不需要其中任何復原內容時，可自行刪除該檔案"
+const DamagedHelp = "也可能只是較舊版本寫入、目前無法讀取的格式，內容不一定已毀損。紀錄原樣保留在本機狀態目錄（預設 ~/.munin）的 " + forgottenFile + "。確定不需要其中任何復原內容時，可自行刪除該檔案"
 
 // join 把內容接回剩下的部分 rest，並確認再移出一次會得到相同的紀錄。不符時回傳錯誤，不猜測位置。
 func (s setAside) join(rest string) (*Document, error) {
