@@ -8,25 +8,41 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 )
 
-// importRecordFile 位於 Runtime Root，是唯一的增量紀錄。只含來源項目的雜湊與版本，不含原文、標題與路徑。
+// importRecordFile 位於 Runtime Root，是唯一的增量紀錄，只有本人可讀，不同步也不進日誌。
+// 對話的主題、工作目錄與專案以原文保存，因此這個檔案外洩時它們也會外洩。其他只含雜湊、版本與數量。
 const importRecordFile = "import-record.json"
 
-// importedItem 是一個來源項目的處理進度。
+// importedItem 是一個來源項目的處理進度。Seen 與 Excluded 以外的欄位只用於對話。
 type importedItem struct {
 	Seen     string `json:"seen,omitempty"`     // 已分類的版本，沒有保存的項目也算。對話是已分類的位置範圍，見 spans
-	Indexed  string `json:"indexed,omitempty"`  // 對話已建索引的版本
-	Stamp    string `json:"stamp,omitempty"`    // 對話各份副本的內容與相關設定的摘要，相同時不需重讀
-	Hidden   int    `json:"hidden,omitempty"`   // 對話中疑似含憑證而沒有提供的訊息數，不重讀時仍能告知
-	Masked   bool   `json:"masked,omitempty"`   // 對話有內容被遮蔽，索引標題只能由程式產生
-	Title    string `json:"title,omitempty"`    // 程式產生的索引標題的雜湊，不同時表示使用者修改過
+	Indexed  string `json:"indexed,omitempty"`  // 已建索引的位置，對話檔與匯出檔各一個，見 indexedAt
+	Hidden   int    `json:"hidden,omitempty"`   // 疑似含憑證而沒有提供的訊息數，不重讀時仍能告知
 	Excluded bool   `json:"excluded,omitempty"` // 不論內容是否改變都不再匯入，遺忘時由此防止同源項目回來
+
+	Open   bool     `json:"open,omitempty"`   // 上次完整判斷沒有任何遮蔽，之後也沒有讀到遮蔽。沒有時都當成可能有
+	From   []string `json:"from,omitempty"`   // 提供過副本，或與未完成的核對有關的來源。沒有時表示不知道
+	Source string   `json:"source,omitempty"` // 上次完整判斷時，來源內容與所有判斷依據的摘要。空字串表示還須重新核對
+	Done   bool     `json:"done,omitempty"`   // 全部處理完畢，Source 相同時不需重讀
+
+	Topic string       `json:"topic,omitempty"` // 上次有效判斷允許提供的主題，見 import_topic.go
+	Basis []topicBasis `json:"basis,omitempty"` // 提供主題前須重新核對的情境
+	Chat  string       `json:"chat,omitempty"`  // 平台對話識別的雜湊，用來核對它是否為隨拋對話
+
+	Scope  []string `json:"scope,omitempty"`  // 已知的範圍限制，只增加。使用者確認後才移除
+	Lifted []string `json:"lifted,omitempty"` // 使用者在這台電腦確認移除的限制，其他設備加回時不再採用
+	Notice bool     `json:"notice,omitempty"` // 既有索引加上了限制，尚未告知使用者
+
+	Title string `json:"title,omitempty"` // 舊版程式產生的索引標題的雜湊，只用來處理舊版的索引
 }
+
+func (i importedItem) same(other importedItem) bool { return reflect.DeepEqual(i, other) }
 
 type importRecord map[string]importedItem
 
@@ -47,6 +63,9 @@ func loadImportRecord(runtimeRoot string) (importRecord, error) {
 	return record, nil
 }
 
+// writeState 寫入這台電腦的匯入狀態，測試以它模擬寫入中斷。
+var writeState = WriteFileAtomic
+
 // updateImportRecord 改寫紀錄，須持有記憶庫鎖。
 func updateImportRecord(runtimeRoot string, change func(importRecord)) error {
 	record, err := loadImportRecord(runtimeRoot)
@@ -54,14 +73,23 @@ func updateImportRecord(runtimeRoot string, change func(importRecord)) error {
 		return err
 	}
 	change(record)
+	for id, item := range record {
+		if item.Excluded { // 不再讀取的對話不留下主題
+			item.Topic, item.Basis, item.Source, item.Done = "", nil, "", false
+			record[id] = item
+		}
+	}
 	data, err := json.Marshal(record)
 	if err != nil {
 		return err
 	}
-	return WriteFileAtomic(filepath.Join(runtimeRoot, importRecordFile), append(data, '\n'))
+	return writeState(filepath.Join(runtimeRoot, importRecordFile), append(data, '\n'))
 }
 
-// importRef 是條目來源與命令使用的代號：項目識別加上當時的版本。
+// itemRef 是命令使用的代號：條目來源的寫法，對話另加上所列內容的短碼。只指明對話時沒有版本。
+var itemRef = regexp.MustCompile(`^([a-z-]+:[0-9a-f]{16})(?:@([0-9a-f]{1,16}|\d+-\d+)(?:/([0-9a-f]{16}))?)?$`)
+
+// importRef 是條目的來源：項目識別加上當時的版本。
 var importRef = regexp.MustCompile(`^([a-z-]+:[0-9a-f]{16})@([0-9a-f]{1,16}|\d+-\d+)$`)
 
 // importedFrom 由有效、待確認與封存條目的來源找出已匯入的版本。紀錄遺失或在另一台設備時，仍能避免重複匯入。
@@ -121,7 +149,11 @@ func parseSpans(text string) (list spans) {
 		if !ranged {
 			from, to = "1", from
 		}
-		if s := (span{position(from), position(to)}); s.to > 0 {
+		s := span{position(from), position(to)}
+		if s.from < exportStart && s.to >= exportStart { // 舊版匯出檔的位置由 1 開始
+			s.from = exportStart
+		}
+		if s.to > 0 {
 			list = list.add(s)
 		}
 	}
@@ -157,4 +189,26 @@ func (l spans) String() string {
 func position(version string) int64 {
 	pos, _ := strconv.ParseInt(version, 10, 64)
 	return pos
+}
+
+// indexedAt 取得與 end 相同格式的位置，沒有時為 0。
+func indexedAt(indexed string, end int64) int64 {
+	for part := range strings.SplitSeq(indexed, ",") {
+		if at := position(part); at >= exportStart == (end >= exportStart) {
+			return at
+		}
+	}
+	return 0
+}
+
+// withIndexed 記下 end，保留另一種格式的位置。
+func withIndexed(indexed string, end int64) string {
+	parts := []string{strconv.FormatInt(end, 10)}
+	for part := range strings.SplitSeq(indexed, ",") {
+		if at := position(part); at > 0 && at >= exportStart != (end >= exportStart) {
+			parts = append(parts, part)
+		}
+	}
+	slices.SortFunc(parts, func(a, b string) int { return cmp.Compare(position(a), position(b)) })
+	return strings.Join(parts, ",")
 }

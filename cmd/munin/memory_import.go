@@ -8,10 +8,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"milktea-munin/environment"
 	"milktea-munin/keeper"
@@ -53,6 +53,9 @@ func importJob(kind memory.ImportKind) keeper.Job {
 	return keeper.Job{
 		Check: func(context.Context) (bool, error) {
 			report, err := read(true)
+			if err == nil && !report.Changed && kind == memory.ImportChats { // 來源恢復後不一定有要寫入的內容，因此另外回報數量
+				err = &keeper.Unchanged{Decisions: len(report.Candidates), Unfinished: len(report.Unfinished)}
+			}
 			return err == nil && report.Changed, err
 		},
 		Run: func(context.Context) (keeper.Outcome, error) {
@@ -60,7 +63,7 @@ func importJob(kind memory.ImportKind) keeper.Job {
 			if err != nil {
 				return keeper.Outcome{}, err
 			}
-			return keeper.Outcome{Decisions: len(report.Candidates)}, nil
+			return keeper.Outcome{Decisions: len(report.Candidates), Unfinished: len(report.Unfinished)}, nil
 		},
 	}
 }
@@ -86,11 +89,12 @@ func runMemoryImport(args []string, stdout, stderr io.Writer) int {
 	flags.StringVar(&r.AI, "only-ai", "", "只讀取這個`平台`的內容，例如 codex")
 	rangeFlags(flags, &r.ImportRange)
 	flags.BoolVar(&r.Locate, "hidden", false, "只列出疑似含憑證而未提供的位置、原因與找到檔案的方法，不匯入也不顯示內容")
+	where := flags.String("where", "", "印出 --hidden 列出的檔案路徑，`短碼`照輸出填寫。只在使用者自己的終端機顯示")
 	if err := parseFlags(flags, args, stderr); err != nil {
 		return exitUsage
 	}
-	if flags.NArg() > 0 {
-		fmt.Fprintln(stderr, "用法：munin memory-import [--hidden] [--from <來源>] [--only-ai <平台>] [--only-project <專案識別>] [--since <日期>] [--until <日期>]")
+	if flags.NArg() > 0 || *where != "" && flagsUsed(flags, "from", "only-ai", "only-project", "since", "until", "hidden") > 0 {
+		fmt.Fprintln(stderr, "用法：munin memory-import [--where <短碼> | --hidden] [--from <來源>] [--only-ai <平台>] [--only-project <專案識別>] [--since <日期>] [--until <日期>]")
 		return exitUsage
 	}
 	r.Context = *context
@@ -99,6 +103,9 @@ func runMemoryImport(args []string, stdout, stderr io.Writer) int {
 		return importFailure(err, stdout, stderr)
 	}
 	r.RuntimeRoot = runtimeRoot
+	if *where != "" {
+		return printHiddenFile(r, *where, stdout, stderr)
+	}
 	report, err := memory.Import(r)
 	if err != nil {
 		return importFailure(err, stdout, stderr)
@@ -115,6 +122,34 @@ func runMemoryImport(args []string, stdout, stderr io.Writer) int {
 		settleImportJobs(runtimeRoot, report)
 	}
 	printImportReport(stdout, report, found)
+	// 已完整顯示才清除。失敗時下次再告知一次，不影響這次的結果。
+	_ = memory.ClearScopeNotices(runtimeRoot, report.Notices)
+	return exitOK
+}
+
+// isTerminal 讓路徑只顯示在使用者自己的畫面，不進入 AI 的對話。它不是安全邊界，AI 能執行的命令仍可讀取相同的檔案。
+var isTerminal = func(w io.Writer) bool {
+	file, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := file.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+func printHiddenFile(r memory.ImportRequest, code string, stdout, stderr io.Writer) int {
+	if !isTerminal(stdout) {
+		fmt.Fprintln(stderr, "未顯示：檔案名稱可能提到不能提供的內容，請使用者在自己的終端機執行這個命令")
+		return exitFailed
+	}
+	path, err := memory.FindHidden(r, code)
+	if err != nil {
+		return importFailure(err, stdout, stderr)
+	}
+	if strings.ContainsFunc(path, func(c rune) bool { return !unicode.IsPrint(c) }) {
+		path = strconv.Quote(path) // 換行等字元會讓路徑看起來像另一個檔案
+	}
+	fmt.Fprintln(stdout, path)
 	return exitOK
 }
 
@@ -137,13 +172,16 @@ func settleImportJobs(runtimeRoot string, r *memory.ImportReport) {
 		return
 	}
 	for name, kind := range importJobs {
-		left := 0
+		left, unfinished := 0, 0
 		for _, c := range r.Candidates {
 			if c.Chat == (kind == memory.ImportChats) {
 				left++
 			}
 		}
-		_ = k.Finish(name, left) // 只影響提醒的數量，下次喚醒會重新計算
+		if kind == memory.ImportChats {
+			unfinished = len(r.Unfinished)
+		}
+		_ = k.Settle(name, left, unfinished) // 只影響提醒的數量，下次喚醒會重新計算
 	}
 }
 
@@ -171,6 +209,7 @@ const findHidden = "位置與原因：munin memory-import --hidden"
 
 // printHiddenParts 讓使用者找到沒有提供的部分。輸出不含內容，也不由 AI 代為開啟。
 func printHiddenParts(w io.Writer, r *memory.ImportReport, found []memory.ImportSource) {
+	printUnfinished(w, r)
 	fmt.Fprintf(w, "疑似含憑證而未提供：%d 處，含先前處理過的\n", r.Hidden)
 	place := ""
 	var finds []string
@@ -180,12 +219,15 @@ func printHiddenParts(w io.Writer, r *memory.ImportReport, found []memory.Import
 			fmt.Fprintf(w, "\n%s\n", at)
 		}
 		fmt.Fprintf(w, "  %s，%s\n", h.At, h.Reason)
+		if strings.Contains(h.Place, "依名稱排序第") && h.Find == "" {
+			finds = append(finds, "")
+		}
 		if h.Find != "" && (i+1 == len(r.HiddenParts) || r.HiddenParts[i+1].Place != h.Place) {
 			finds = append(finds, h.Find)
 			printFind(w, h.Find)
 		}
 	}
-	printOrder(w, finds)
+	printOrder(w, finds, r.NoKey)
 	if len(r.HiddenParts) > 0 {
 		fmt.Fprintln(w, "\n標示詞之後可能是它的值，因此一併不提供。請使用者自行開啟原處查看，確認不含憑證而需要保存的部分，再以 munin memory-write 保存。AI 不要代為開啟或轉述。")
 	}
@@ -195,30 +237,20 @@ func printHiddenParts(w io.Writer, r *memory.ImportReport, found []memory.Import
 	printGaps(w, r, found)
 }
 
-// printFind 與 printOrder 讓使用者不必猜測排序規則就能找到檔案。名稱沒有顯示，因此由使用者自行執行。
-func printFind(w io.Writer, find string) {
-	if runtime.GOOS != "windows" {
-		fmt.Fprintln(w, "  找到檔案："+find)
-	}
-}
+func printFind(w io.Writer, find string) { fmt.Fprintln(w, "  找到檔案："+find) }
 
-func printOrder(w io.Writer, finds []string) {
+// printOrder 說明只有順序的位置怎麼對應到檔案。名稱沒有顯示，因此由使用者自行執行命令。
+func printOrder(w io.Writer, finds []string, noKey bool) {
 	if len(finds) == 0 {
 		return
 	}
 	fmt.Fprintln(w, "\n「依名稱排序第 N 個」含隱藏檔與資料夾，順序與 LC_ALL=C ls -A <資料夾> 相同，和一般 ls 或檔案總管的順序不同。")
-	if runtime.GOOS == "windows" {
-		fmt.Fprintln(w, "請使用者在 PowerShell 逐層執行，將 N 換成數字，會印出完整路徑："+findOnWindows)
-	} else {
-		fmt.Fprintln(w, "請使用者在終端機執行「找到檔案」的整行指令，會印出完整路徑，不開啟檔案。")
+	if noKey {
+		fmt.Fprintln(w, "先執行一次 munin memory-import，再重新執行 munin memory-import --hidden，就會列出找到檔案的命令。")
+		return
 	}
-	if slices.ContainsFunc(finds, func(find string) bool { return strings.Contains(find, memory.UnknownPlace) }) {
-		fmt.Fprintln(w, memory.UnknownPlace+" 換成 munin memory-import-source 列出的位置。")
-	}
+	fmt.Fprintln(w, "請使用者在自己的終端機執行「找到檔案」的整行命令，會印出完整路徑，不開啟檔案。找不到 munin 時改用它的完整路徑。AI 不要代為執行。")
 }
-
-// findOnWindows 依 UTF-8 位元組排序，與其他平台的順序相同。
-const findOnWindows = "@(Get-ChildItem -Force -LiteralPath '<資料夾>' | Sort-Object { [BitConverter]::ToString([Text.Encoding]::UTF8.GetBytes($_.Name)) })[N-1].FullName"
 
 func printGaps(w io.Writer, r *memory.ImportReport, found []memory.ImportSource) {
 	fmt.Fprintln(w, "未取得：")
@@ -231,7 +263,65 @@ func printGaps(w io.Writer, r *memory.ImportReport, found []memory.ImportSource)
 	fmt.Fprintln(w, "  - 網頁與桌面應用程式的對話無法直接讀取，須由使用者匯出後指定檔案。ORCA 管理的對話須指定位置")
 }
 
+const idsShown = 5
+
+// shortList 列出前幾個識別與其餘的數量。
+func shortList(ids []string) string {
+	text := strings.Join(ids[:min(idsShown, len(ids))], "、")
+	if len(ids) > idsShown {
+		text += fmt.Sprintf(" 等 %d 個", len(ids))
+	}
+	return text
+}
+
+// printUnfinished 列出沒有完成的安全核對與結束它的方法，由使用者決定。
+func printUnfinished(w io.Writer, r *memory.ImportReport) {
+	if len(r.Unfinished) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "未完成安全核對：%d 項\n", len(r.Unfinished))
+	for _, u := range r.Unfinished {
+		place := u.Source.Name() + "（" + u.Source.Path + "）"
+		if u.Name != "" {
+			place += "，" + u.Name
+		}
+		fmt.Fprintf(w, "  - %s：%s\n", place, u.Reason)
+		if u.Extra {
+			fmt.Fprintln(w, "    為核對同一個對話的副本而讀取")
+		}
+		fmt.Fprintf(w, "    影響 %d 個對話，先前遮蔽的內容暫不更新，原文也暫不提供\n", u.Total)
+		if len(u.Chats) > 0 {
+			fmt.Fprintln(w, "    對話："+shortList(u.Chats))
+		} else {
+			fmt.Fprintln(w, "    依目前的授權不列出對話")
+		}
+		fmt.Fprintln(w, "    修復或重新匯出來源後會自動結束。無法修復時由使用者選擇：")
+		if len(u.Chats) > 0 && !u.Whole {
+			fmt.Fprintf(w, "      不再匯入這個對話，既有索引保留：munin memory-import-apply --item %s --exclude\n", u.Chats[0])
+		}
+		fmt.Fprintf(w, "      停用整個來源，影響 %d 個對話，已匯入的記憶與索引保留：munin memory-import-source --remove %s\n", u.Total, u.Source.ID())
+	}
+}
+
+func printIndexNotes(w io.Writer, r *memory.ImportReport) {
+	if len(r.Notices) > 0 {
+		fmt.Fprintln(w, "範圍：下列既有索引加上了限制，須同時符合全部標籤才讀得到")
+		for _, n := range r.Notices {
+			fmt.Fprintf(w, "  %s：%s\n", n.Entry, strings.Join(n.Scope, "、"))
+			fmt.Fprintf(w, "    限制已失效時由使用者移除：munin memory-import-apply --item %s --scope <範圍>。直接修改檔案會被加回\n", n.Item)
+		}
+	}
+	if len(r.Unshown) > 0 {
+		fmt.Fprintf(w, "%d 筆索引有你修改的標題，因對話有未提供的內容，搜尋時暫不顯示：%s\n", len(r.Unshown), shortList(r.Unshown))
+	}
+	if len(r.Unsure) > 0 {
+		fmt.Fprintf(w, "舊版索引 %d 筆無法確認標題是否取自對話，搜尋時不顯示：%s\n", len(r.Unsure), shortList(r.Unsure))
+		fmt.Fprintln(w, `  要保留標題時，在條目的註解加上 "index":2。不保留時清空標題，下次匯入改為來源與日期`)
+	}
+}
+
 func printImportReport(w io.Writer, r *memory.ImportReport, found []memory.ImportSource) {
+	printUnfinished(w, r)
 	fmt.Fprintf(w, "已讀取來源：%s\n", listOrNone(r.Sources))
 	fmt.Fprintf(w, "歷史索引：新增或更新 %d 個對話\n", r.Indexed)
 	fmt.Fprintf(w, "未列入分類：已有相同內容 %d 項、Munin 自己的輸出 %d 項、全部疑似含憑證 %d 項、授權不允許或來自隨拋聊天 %d 項\n",
@@ -240,6 +330,7 @@ func printImportReport(w io.Writer, r *memory.ImportReport, found []memory.Impor
 	if r.Hidden > 0 {
 		fmt.Fprintln(w, "  "+findHidden)
 	}
+	printIndexNotes(w, r)
 	printGaps(w, r, found)
 	if len(r.Sources) == 0 {
 		fmt.Fprintln(w, "授權來源：munin memory-import-source -h")
@@ -265,7 +356,7 @@ func printImportReport(w io.Writer, r *memory.ImportReport, found []memory.Impor
 		io.WriteString(w, text)
 		finds = append(finds, slices.DeleteFunc(slices.Clone(c.Finds), func(find string) bool { return find == "" })...)
 	}
-	printOrder(w, finds)
+	printOrder(w, finds, false)
 	fmt.Fprint(w, `
 逐項執行 munin memory-import-apply --item <代號>，並加上這次對話的存取情境參數與其中一種處理方式。同一項有多個代號時全部列出：
   新內容：--kind <種類> --scope <範圍> --title <主題> --body <濃縮後的正文>
@@ -342,6 +433,10 @@ func runMemoryImportApply(args []string, stdout, stderr io.Writer) int {
 	if err := parseFlags(flags, args, stderr); err != nil {
 		return exitUsage
 	}
+	if flagsUsed(flags, "scope") > 0 && flagsUsed(flags, "kind", "into", "title", "body", "skip", "exclude") == 0 && flags.NArg() == 0 &&
+		len(d.Refs) == 1 && !strings.Contains(d.Refs[0], "@") {
+		return setChatScope(d, *context, stdout, stderr)
+	}
 	leaving := d.Skip || d.Exclude
 	if flags.NArg() > 0 || len(d.Refs) == 0 || leaving && flagsUsed(flags, "kind", "scope", "title", "body", "level", "reason", "exception",
 		"private", "into", "seen", "correction", "unsure", "more", "confirm", "not-secret") > 0 {
@@ -359,13 +454,26 @@ func runMemoryImportApply(args []string, stdout, stderr io.Writer) int {
 	}
 	switch {
 	case d.Exclude:
-		fmt.Fprintln(stdout, "已排除：之後不再匯入這一項，既有記憶未變更")
+		fmt.Fprintln(stdout, "已排除：之後不再匯入這一項，既有記憶未變更。目前沒有恢復匯入的命令")
 		return exitOK
 	case d.Skip:
 		fmt.Fprintln(stdout, "已略過：未保存內容，既有記憶未變更")
 		return exitOK
 	}
 	return printWriteResult(stdout, result, d.NotSecret)
+}
+
+func setChatScope(d memory.ImportDecision, context memory.Context, stdout, stderr io.Writer) int {
+	d.Context = context
+	var err error
+	if _, d.RuntimeRoot, err = localRoots(); err == nil {
+		err = memory.SetChatScope(d)
+	}
+	if err != nil {
+		return importFailure(err, stdout, stderr)
+	}
+	fmt.Fprintf(stdout, "已更新範圍：%s。下次匯入會重新核對來源\n其他設備也有這個對話時，須在每一台各確認一次，否則會再加回限制\n", strings.Join(d.Entry.Scope, "、"))
+	return exitOK
 }
 
 func runMemoryImportSource(args []string, stdout, stderr io.Writer) int {
@@ -402,7 +510,7 @@ func runMemoryImportSource(args []string, stdout, stderr io.Writer) int {
 	case err != nil:
 	case *remove != "":
 		if err = memory.RemoveImportSource(runtimeRoot, *remove); err == nil {
-			fmt.Fprintln(stdout, "已撤回授權，之後不再讀取。已匯入的記憶與索引未變更。")
+			fmt.Fprintln(stdout, "已撤回授權，之後不再讀取。已匯入的記憶與索引未變更。下次匯入會依其餘來源重新判斷，搜尋時的主題可能改變。")
 		}
 	case s.Format != "":
 		if s.Path == "" {

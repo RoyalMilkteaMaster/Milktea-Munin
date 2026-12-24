@@ -2,15 +2,17 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -356,8 +358,8 @@ func TestHistoryIsIndexedAndReadOnlyOnDemand(t *testing.T) {
 	out, _ = wantWaiting(t, 0)
 	wantContains(t, out, "新增或更新 1 個對話")
 	index := readFile(t, filepath.Join(f.library, "history", "2025-12.md"))
-	wantContains(t, index, "## 討論快取\n", `"kind":"history"`, `"scope":["project:`+f.idA+`"]`, "期間：2025-12-30 至 2025-12-31，5 則訊息", "munin memory-history claude-chat:")
-	wantLacks(t, index, "第二行細節", "單檔快取", "synthetic-value", f.home)
+	wantContains(t, index, "## Claude Code 對話 2025-12-30\n", `"kind":"history"`, `"scope":["project:`+f.idA+`"]`, "期間：2025-12-30 至 2025-12-31，5 則訊息", "munin memory-history claude-chat:")
+	wantLacks(t, index, "討論快取", "第二行細節", "單檔快取", "synthetic-value", f.home)
 	wantLacks(t, readFile(t, filepath.Join(f.library, "daily", "2026-01-05.md")), "討論快取")
 	wantLacks(t, munin(t, exitOK, "memory-read", "--project", f.idA), "討論快取")
 	wantContains(t, munin(t, exitOK, "memory-search", "--project", f.idA, "--deep", "快取"), "討論快取")
@@ -580,8 +582,8 @@ func TestOldInstructionsTriggerNothing(t *testing.T) {
 		}
 		delete(after, name)
 	}
-	if extra := names(after); !slices.Equal(extra, []string{".munin/import-record.json", "agents-memory/history/", "agents-memory/history/2026-01.md"}) {
-		t.Errorf("只應新增索引與紀錄：%v", extra)
+	if extra := names(after); !slices.Equal(extra, []string{".munin/import-key", ".munin/import-record.json", "agents-memory/history/", "agents-memory/history/2026-01.md"}) {
+		t.Errorf("只應新增索引、紀錄與它的金鑰：%v", extra)
 	}
 }
 
@@ -749,7 +751,10 @@ func TestKeeperIndexesHistoryAndLeavesClassificationToTheUser(t *testing.T) {
 		}
 	}
 	wake()
-	wantContains(t, readFile(t, filepath.Join(f.library, "history", "2026-01.md")), "討論快取")
+	index := readFile(t, filepath.Join(f.library, "history", "2026-01.md"))
+	wantContains(t, index, "## Claude Code 對話 2026-01-02\n")
+	wantLacks(t, index, "快取") // 主題只留在這台電腦，由深入搜尋提供
+	wantContains(t, munin(t, exitOK, "memory-search", "--project", f.idA, "--deep", "快取"), "：討論快取")
 	status := keeperCommand(t, exitOK, "keeper-status")
 	wantContains(t, status, "（2 項）")
 	wantLacks(t, status, "深色", "快取")
@@ -1273,13 +1278,13 @@ func TestIdentifiersOfHiddenContentCannotBeRecomputed(t *testing.T) {
 	if _, other := wantWaiting(t, 1); other[0][0] == first[0][0] {
 		t.Error("換一組金鑰後識別應不同")
 	}
-	// 判斷對話有沒有改變的摘要也不能用來猜出。沒有遮蔽的對話不需要金鑰。
+	// 判斷對話有沒有改變的摘要也不能用來猜出。
 	claudeChat(t, f.path("chats"), 1, "", said{"user", "2026-02-01", "留意 Token 用量"})
 	claudeChat(t, f.path("chats"), 2, "", said{"user", "2026-02-01", "一般討論"})
 	allow(t, "claude-sessions", f.path("chats"))
 	stamps := func() []string {
 		munin(t, exitOK, "memory-import")
-		return regexp.MustCompile(`"stamp":"[0-9a-f]+"`).FindAllString(readFile(t, f.path(".munin", "import-record.json")), -1)
+		return regexp.MustCompile(`"source":"[0-9a-f]+"`).FindAllString(readFile(t, f.path(".munin", "import-record.json")), -1)
 	}
 	before := stamps()
 	if os.Remove(key) != nil {
@@ -1292,8 +1297,8 @@ func TestIdentifiersOfHiddenContentCannotBeRecomputed(t *testing.T) {
 			same++
 		}
 	}
-	if len(before) != 2 || len(after) != 2 || same != 1 {
-		t.Errorf("換一組金鑰後，只有沒有遮蔽的對話摘要應相同：%v %v", before, after)
+	if len(before) != 2 || len(after) != 2 || same != 0 {
+		t.Errorf("換一組金鑰後，摘要應全部不同：%v %v", before, after)
 	}
 	write(t, key, "損壞")
 	wantContains(t, munin(t, exitFailed, "memory-import"), "import-key")
@@ -1489,7 +1494,7 @@ func TestNamesDoNotQuoteHiddenValues(t *testing.T) {
 	})
 }
 
-// B10：建立索引之後才被遮蔽的對話，索引標題一律由目前去敏後的內容重建，由 Keeper 處理時也一樣。
+// B10：建立索引之後才被遮蔽的對話，搜尋時的主題一律由目前去敏後的內容重建，由 Keeper 處理時也一樣。記憶庫從不包含主題。
 func TestIndexesAreRebuiltWhenContentBecomesHidden(t *testing.T) {
 	const value = "ExampleOnlyBeta"
 	title := func(text string) string { return jsonLine(map[string]any{"type": "ai-title", "aiTitle": text}) }
@@ -1497,15 +1502,15 @@ func TestIndexesAreRebuiltWhenContentBecomesHidden(t *testing.T) {
 	opening := claudeLines("", said{"user", "2026-02-01", "開始"})
 	marker := jsonLine(map[string]any{"type": "user", "message": map[string]any{"content": []any{map[string]any{"type": "tool_result", "content": "-----BEGIN " + "PRIVATE KEY-----"}}}})
 	for name, c := range map[string]struct{ before, after, want string }{
-		"後補敏感標題":   {first, first + title("資料庫密碼"), "## Claude Code 對話 2026-02-01\n"},
-		"敏感標題又被改名": {first, first + title("資料庫密碼") + title("一般名稱"), "## Claude Code 對話 2026-02-01\n"},
-		"標題引用後來的值": {opening + title("設定 "+value), opening + title("設定 "+value) + claudeLines("", said{"assistant", "2026-02-01", "密碼是什麼？"}, said{"user", "2026-02-01", value}), "## 開始\n"},
-		"後來才出現私鑰":  {opening + title("設定 "+value), opening + title("設定 "+value) + marker, "## 開始\n"},
+		"後補敏感標題":   {first, first + title("資料庫密碼"), ""},
+		"敏感標題又被改名": {first, first + title("資料庫密碼") + title("一般名稱"), ""},
+		"標題引用後來的值": {opening + title("設定 "+value), opening + title("設定 "+value) + claudeLines("", said{"assistant", "2026-02-01", "密碼是什麼？"}, said{"user", "2026-02-01", value}), "：開始"},
+		"後來才出現私鑰":  {opening + title("設定 "+value), opening + title("設定 "+value) + marker, "：開始"},
 		"部分遮蔽變成整個對話": {first + claudeLines("", said{"assistant", "2026-02-01", "請注意 Token 用量"}),
-			first + claudeLines("", said{"assistant", "2026-02-01", "請注意 Token 用量"}) + title("資料庫密碼"), "## Claude Code 對話 2026-02-01\n"},
-		"等長的標題":   {title(value) + first, title("密碼ExampleXY") + first, "## Claude Code 對話 2026-02-01\n"},
-		"換成較短的副本": {first + claudeLines("", said{"user", "2026-02-02", "後續"}), first + title("資料庫密碼"), "## Claude Code 對話 2026-02-01\n"},
-		"只剩敏感標題":  {first, title("資料庫密碼"), "## Claude Code 對話\n"},
+			first + claudeLines("", said{"assistant", "2026-02-01", "請注意 Token 用量"}) + title("資料庫密碼"), ""},
+		"等長的標題":   {title(value) + first, title("密碼ExampleXY") + first, ""},
+		"換成較短的副本": {first + claudeLines("", said{"user", "2026-02-02", "後續"}), first + title("資料庫密碼"), ""},
+		"只剩敏感標題":  {first, title("資料庫密碼"), ""},
 	} {
 		for _, by := range []string{"使用者", "Keeper"} {
 			t.Run(name+by, func(t *testing.T) {
@@ -1522,7 +1527,17 @@ func TestIndexesAreRebuiltWhenContentBecomesHidden(t *testing.T) {
 				allow(t, "claude-sessions", root)
 				munin(t, exitOK, "memory-import")
 				index := filepath.Join(f.library, "history", "2026-02.md")
-				wantContains(t, readFile(t, index), value)
+				item := chatItem("claude", conversation(1))
+				const name = "Claude Code 對話 2026-02-01"
+				clean := func() {
+					t.Helper()
+					wantContains(t, readFile(t, index), "## "+name+"\n")
+					for name, content := range snapshot(t, f.library) {
+						wantLacks(t, name+content, value)
+					}
+				}
+				clean()
+				wantContains(t, munin(t, exitOK, "memory-search", "--deep", "Beta"), name+"：", value)
 				put(c.after)
 				if by == "Keeper" {
 					job := keeperJobs["history-index"]
@@ -1532,18 +1547,18 @@ func TestIndexesAreRebuiltWhenContentBecomesHidden(t *testing.T) {
 					if _, err := job.Run(t.Context()); err != nil {
 						t.Fatal(err)
 					}
-					if changed, err := job.Check(t.Context()); err != nil || changed {
+					// 沒有變動時另外回報目前的數量，都是 0。
+					var same *keeper.Unchanged
+					if changed, err := job.Check(t.Context()); !errors.As(err, &same) || changed || *same != (keeper.Unchanged{}) {
 						t.Errorf("重建後不應仍有變動：%v %v", changed, err)
 					}
 				} else {
 					munin(t, exitOK, "memory-import")
 				}
-				wantContains(t, readFile(t, index), c.want)
+				clean()
+				wantContains(t, munin(t, exitOK, "memory-search", "--deep", item), "\n"+name+c.want+"\n")
 				if n := strings.Count(readFile(t, index), "munin memory-history claude-chat:"); n != 1 {
 					t.Errorf("應只有一筆索引，共 %d 筆", n)
-				}
-				for name, content := range snapshot(t, f.library) {
-					wantLacks(t, name+content, value)
 				}
 				wantLacks(t, munin(t, exitOK, "memory-search", "--deep", "Beta"), value)
 			})
@@ -1551,7 +1566,7 @@ func TestIndexesAreRebuiltWhenContentBecomesHidden(t *testing.T) {
 	}
 }
 
-// A8：對話沒有遮蔽時，使用者修改的索引標題與補充內容都保留。出現遮蔽後標題改由程式產生，其他欄位不變。
+// A8：使用者修改的索引標題與補充內容一律保留在檔案中。出現遮蔽後，搜尋暫不顯示這個標題，解除後恢復。
 func TestEditedIndexesAreKeptUntilSomethingIsHidden(t *testing.T) {
 	line := func(who, text string) map[string]string {
 		return map[string]string{"sender": map[string]string{"user": "human", "assistant": "assistant"}[who], "text": text, "created_at": "2026-02-01T12:00:00Z"}
@@ -1598,18 +1613,31 @@ func TestEditedIndexesAreKeptUntilSomethingIsHidden(t *testing.T) {
 			wantContains(t, munin(t, exitOK, "memory-import"), "新增或更新 1 個對話")
 			keep("3 則訊息")
 			wantContains(t, readFile(t, path), "## 我改的標題\n")
+			wantContains(t, munin(t, exitOK, "memory-search", "--deep", "我改的標題"), "\n我改的標題\n")
 
 			talk = append(talk, said{"assistant", "2026-02-01", "密碼是什麼？"})
 			put(t, f, talk...)
 			wantContains(t, munin(t, exitOK, "memory-import"), "新增或更新 1 個對話")
 			keep("4 則訊息")
-			wantLacks(t, readFile(t, path), "我改的標題")
-			// 有遮蔽時，之後再修改標題也由程式產生，不論來源有沒有改變。
+			search := func(term string) string { return munin(t, exitOK, "memory-search", "--deep", term) }
+			withheld := func(title string) {
+				t.Helper()
+				wantContains(t, readFile(t, path), "## "+title+"\n")
+				wantContains(t, search(title), "沒有找到")
+				wantLacks(t, search(auto.Sources[0]), title)
+			}
+			withheld("我改的標題")
+			// 有遮蔽時，之後再修改標題也一樣，不論來源有沒有改變。
 			write(t, path, strings.Replace(readFile(t, path), "## "+index().Title, "## 又改的標題", 1))
+			for range 2 {
+				wantContains(t, munin(t, exitOK, "memory-import"), "新增或更新 0 個對話", "搜尋時暫不顯示", auto.ID)
+				keep("4 則訊息")
+				withheld("又改的標題")
+			}
+			put(t, f, talk[:3]...) // 不再有遮蔽
 			wantContains(t, munin(t, exitOK, "memory-import"), "新增或更新 1 個對話")
-			keep("4 則訊息")
-			wantLacks(t, readFile(t, path), "又改的標題")
-			wantContains(t, munin(t, exitOK, "memory-import"), "新增或更新 0 個對話")
+			keep("3 則訊息")
+			wantContains(t, search("又改的標題"), "\n又改的標題\n")
 		})
 	}
 }
@@ -1633,14 +1661,18 @@ func TestIndexesFollowTheScopeAndStayRemoved(t *testing.T) {
 	wantLacks(t, readFile(t, index), "討論")
 	write(t, path, readFile(t, path)+claudeLines(f.a, said{"user", "2026-02-02", "新的內容"}))
 	wantContains(t, munin(t, exitOK, "memory-import"), "新增或更新 1 個對話")
-	wantContains(t, readFile(t, index), "## 討論監控\n")
+	wantContains(t, readFile(t, index), "## Claude Code 對話 2026-02-01\n", f.idA, f.idB)
+	wantLacks(t, readFile(t, index), "討論")
+	wantContains(t, readFile(t, f.path(".munin", "import-record.json")), `"topic":"討論監控"`)
+	wantContains(t, munin(t, exitOK, "memory-search", "--project", f.idA, "--deep", "監控"), "沒有找到") // 須同時符合兩個專案
 }
 
-// A7：含有順序的位置都附上可直接執行的指令，不論名稱的寫法，都印出正確的檔案。
+// A7：含有順序的位置都附上找到檔案的命令，不論名稱的寫法，都印出正確的檔案。
 func TestOrderedPlacesLeadToTheRightFile(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("Windows 顯示 PowerShell 的作法，未在此驗證")
+		t.Skip("部分檔名在 Windows 無效")
 	}
+	useTerminal(t, true)
 	f := newImport(t)
 	root := f.path("來源 it's $HOME", "projects")
 	names := []string{".隱藏", "Zeta", "apple", "work.x", "專案甲", "é", "-n", "a b", "'引號'", "換\n行", "行程", "n10", "n9", "$(false)", "`x`", `反\斜線`}
@@ -1660,17 +1692,33 @@ func TestOrderedPlacesLeadToTheRightFile(t *testing.T) {
 	allow(t, "claude-memory", root)
 	allow(t, "claude-export", f.path("export"))
 	found := func(out string) map[string]bool {
+		commands := regexp.MustCompile(`(?m)^  找到檔案：munin (memory-import --where [0-9a-f]{16})$`).FindAllStringSubmatch(out, -1)
+		printed := make([]string, len(commands))
+		var wait sync.WaitGroup
+		slots := make(chan bool, 8) // 每次都重新掃描全部檔案
+		for i, m := range commands {
+			wait.Go(func() {
+				slots <- true
+				defer func() { <-slots }()
+				var out, problems strings.Builder
+				if code := run(strings.Fields(m[1]), &out, &problems); code != exitOK {
+					t.Errorf("%s：%d %s", m[1], code, problems.String())
+				}
+				printed[i] = strings.TrimSuffix(out.String(), "\n")
+			})
+		}
+		wait.Wait()
 		paths := map[string]bool{}
-		for _, m := range regexp.MustCompile(`(?m)^  找到檔案：(.+)$`).FindAllStringSubmatch(out, -1) {
-			path, err := exec.Command("sh", "-c", m[1]).Output()
-			if err != nil {
-				t.Fatalf("%s：%v", m[1], err)
+		for _, path := range printed {
+			if plain, err := strconv.Unquote(path); err == nil { // 不可列印的字元以跳脫的寫法顯示
+				path = plain
 			}
-			paths[strings.TrimSuffix(string(path), "\n")] = true
+			paths[path] = true
 		}
 		return paths
 	}
 	const rule = "「依名稱排序第 N 個」含隱藏檔與資料夾，順序與 LC_ALL=C ls -A <資料夾> 相同"
+	munin(t, exitOK, "memory-import") // 短碼由第一次匯入產生的金鑰計算
 	out := munin(t, exitOK, "memory-import", "--hidden")
 	if got := found(out); !maps.Equal(got, want) {
 		t.Errorf("找到 %d 個檔案，應為 %d 個：\n%v", len(got), len(want), got)
@@ -1696,8 +1744,12 @@ func TestOrderedPlacesLeadToTheRightFile(t *testing.T) {
 	write(t, filepath.Join(named, "x", "memory", "a.md"), "密碼\n")
 	allow(t, "claude-memory", named)
 	out = munin(t, exitOK, "memory-import", "--hidden")
-	wantContains(t, out, "找到檔案：(cd <來源位置> && ")
 	wantLacks(t, out, "ExampleOnlyBeta")
+	_, out, _ = strings.Cut(out, "（名稱未顯示）")
+	out, _, _ = strings.Cut(out, "\n\n")
+	if got := found(out); !maps.Equal(got, map[string]bool{filepath.Join(named, "x", "memory", "a.md"): true}) {
+		t.Errorf("應找到 %s：%v", named, got)
+	}
 	// 位置本身已足夠時不附上。
 	f = newImport(t)
 	f.document(t, "n.md", "2026-01-02", "- 先備份\n  密碼\n")
@@ -1781,8 +1833,10 @@ func TestUnreadableCopiesLeaveTheUpdateUnfinished(t *testing.T) {
 				t.Fatal(err)
 			}
 			write(t, bad, c.open) // 恢復讀取，兩份都沒有遮蔽
-			wantContains(t, munin(t, exitOK, "memory-import"), "新增或更新 1 個對話")
-			wantLacks(t, index(), "對話 2026-02-01\n", "匯出檔 2026-02-01\n")
+			wantLacks(t, munin(t, exitOK, "memory-search", "--deep", item), " 2026-02-01：")
+			munin(t, exitOK, "memory-import") // 索引的內容相同，因此只有搜尋時的主題恢復
+			wantContains(t, munin(t, exitOK, "memory-search", "--deep", item), " 2026-02-01：")
+			wantLacks(t, index(), value)
 			wantContains(t, munin(t, exitOK, "memory-history", item), value)
 		})
 	}
@@ -1825,15 +1879,15 @@ func TestAnOlderReadDoesNotReplaceANewerIndex(t *testing.T) {
 		done <- out.String()
 	}()
 	time.Sleep(300 * time.Millisecond)
-	write(t, index, strings.NewReplacer("## 開始", "## 較新的內容", "1 則訊息", "5 則訊息").Replace(readFile(t, index)))
-	write(t, record, regexp.MustCompile(`"(stamp|title)":"[0-9a-f]+"`).ReplaceAllString(readFile(t, record), `"$1":"0000000000000000"`))
+	write(t, index, strings.NewReplacer("## Claude Code 對話 2026-02-01", "## 較新的內容", "1 則訊息", "5 則訊息").Replace(readFile(t, index)))
+	write(t, record, regexp.MustCompile(`"(source)":"[0-9a-f]+"`).ReplaceAllString(readFile(t, record), `"$1":"0000000000000000"`))
 	unlock()
 	<-done
 	wantContains(t, readFile(t, index), "## 較新的內容\n", "5 則訊息")
-	wantContains(t, readFile(t, record), `"stamp":"0000000000000000"`)
+	wantContains(t, readFile(t, record), `"source":"0000000000000000"`)
 	munin(t, exitOK, "memory-import") // 之後依目前的來源處理
 	wantContains(t, readFile(t, index), "1 則訊息")
-	if strings.Contains(readFile(t, record), `"stamp":"0000000000000000"`) {
+	if strings.Contains(readFile(t, record), `"source":"0000000000000000"`) {
 		t.Error("應重新處理目前的來源")
 	}
 }

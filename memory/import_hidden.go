@@ -19,7 +19,9 @@ import (
 // HiddenPart 是疑似含憑證而沒有提供的一處，只含位置與原因，不含內容。
 type HiddenPart struct {
 	Source, Place, At, Reason string
-	Find                      string // 印出檔案完整路徑的指令，Place 已足夠時為空字串
+	Find                      string // 印出檔案完整路徑的命令，Place 已足夠時為空字串
+
+	code, file string // 供 FindHidden 比對
 }
 
 // hideReason 是一行或一則訊息被遮蔽的原因，零值表示沒有遮蔽。
@@ -176,53 +178,38 @@ func (s *importScan) locateMessages(src ImportSource, item sourceItem) {
 
 // hiddenIn 回傳記下一處位置的函式，同一個項目的原處只需判斷一次。
 func (s *importScan) hiddenIn(src ImportSource, item sourceItem) func(at, reason string) {
-	place, find := hiddenPlace(src, item)
+	place, code := s.hiddenPlace(src, item)
 	source := fmt.Sprintf("%s（識別 %s）", src.Name(), src.ID())
 	return func(at, reason string) {
-		s.report.HiddenParts = append(s.report.HiddenParts, HiddenPart{source, place, at, reason, find})
+		s.report.HiddenParts = append(s.report.HiddenParts, HiddenPart{source, place, at, reason, s.findCommand(code), code, item.path})
 	}
 }
 
 // chatUUID 是平台產生的隨機識別，其他形式的識別可能是任何文字。
 var chatUUID = regexp.MustCompile(`^` + uuidPattern + `$`)
 
-// UnknownPlace 在找到檔案的指令中代替提到標示詞而不顯示的來源位置。
-const UnknownPlace = "<來源位置>"
-
 // hiddenPlace 是使用者能找到原處的說明。只由使用者授權時指定的位置、平台固定的名稱、UUID 與順序組成，
-// 不引用來源中的其他名稱，因此不需判斷它是否與被遮蔽的內容有關。含有順序時，find 是印出完整路徑的指令。
-func hiddenPlace(src ImportSource, item sourceItem) (place, find string) {
+// 不引用來源中的其他名稱，因此不需判斷它是否與被遮蔽的內容有關。說明不足以找到檔案時，code 是 --where 使用的短碼。
+func (s *importScan) hiddenPlace(src ImportSource, item sourceItem) (place, code string) {
 	place = src.Path
-	root := "'" + strings.ReplaceAll(place, "'", `'\''`) + "'"
+	vague := false
 	if name := filepath.Base(place); CheckSecret(name, false) != nil || CheckSecret(plainText(name), false) != nil {
-		place, root = filepath.Join(filepath.Dir(place), "（名稱未顯示）"), UnknownPlace
+		place, vague = filepath.Join(filepath.Dir(place), "（名稱未顯示）"), true
 	}
 	if importFormats[src.Format].chats && item.order == 0 { // 對話檔的名稱含有對話的 UUID
 		return place + "，對話檔 " + item.conversation + ".jsonl", ""
 	}
-	folder, ordered := realPath(src.Path), false
-	if rel, err := filepath.Rel(folder, realPath(item.path)); err == nil && rel != "." {
-		steps := []string{"cd " + root}
+	folder := realPath(src.Path)
+	rel, err := filepath.Rel(folder, realPath(item.path))
+	if err == nil && rel != "." {
 		for part := range strings.SplitSeq(rel, string(filepath.Separator)) {
-			name, step := part, part
+			name := part
 			if !slices.Contains([]string{"memory", "MEMORY.md", "conversations.json"}, part) {
 				siblings, _ := os.ReadDir(folder)
-				at := slices.IndexFunc(siblings, func(e fs.DirEntry) bool { return e.Name() == part })
-				line := 1 // 名稱可能含有換行，在 ls 的輸出中占多行
-				for _, e := range siblings[:max(at, 0)] {
-					line += 1 + strings.Count(e.Name(), "\n")
-				}
-				name = fmt.Sprintf("（依名稱排序第 %d 個）", at+1)
-				step = fmt.Sprintf(`$(LC_ALL=C command ls -A | sed -n '%d,%dp')`, line, line+strings.Count(part, "\n"))
-				ordered = true
+				name = fmt.Sprintf("（依名稱排序第 %d 個）", slices.IndexFunc(siblings, func(e fs.DirEntry) bool { return e.Name() == part })+1)
+				vague = true
 			}
-			steps = append(steps, `cd "./`+step+`"`)
 			place, folder = filepath.Join(place, name), filepath.Join(folder, part)
-		}
-		if ordered {
-			last := len(steps) - 1
-			steps[last] = `printf '%s\n' "$PWD/` + strings.TrimPrefix(steps[last], `cd "./`)
-			find = "(" + strings.Join(steps, " && ") + ")"
 		}
 	}
 	switch {
@@ -232,7 +219,37 @@ func hiddenPlace(src ImportSource, item sourceItem) (place, find string) {
 	default:
 		place += fmt.Sprintf("，第 %d 個對話", item.order)
 	}
-	return place, find
+	if vague {
+		code = s.digest(src.ID() + "\n" + filepath.ToSlash(rel))
+	}
+	return place, code
+}
+
+// findCommand 是印出檔案路徑的命令。只列出位置時不產生金鑰，因此還沒有匯入過時沒有命令。
+func (s *importScan) findCommand(code string) string {
+	if code == "" || s.keyFresh && s.Locate {
+		return ""
+	}
+	return "munin memory-import --where " + code
+}
+
+// FindHidden 重新核對授權與範圍後，回傳 --hidden 目前仍會列出、短碼相符的檔案。短碼由來源與相對路徑產生，不能證明內容沒有改變。
+func FindHidden(r ImportRequest, code string) (path string, err error) {
+	r.Locate = true
+	report, err := Import(r)
+	if err != nil {
+		return "", err
+	}
+	var paths []string
+	for _, part := range report.HiddenParts {
+		if part.code == code && code != "" && !slices.Contains(paths, part.file) {
+			paths = append(paths, part.file)
+		}
+	}
+	if len(paths) != 1 {
+		return "", InvalidInput("沒有這個位置。來源、名稱、內容或授權可能已改變，請重新執行 munin memory-import --hidden")
+	}
+	return paths[0], nil
 }
 
 // importKeyFile 是這台電腦的隨機金鑰，位於 Runtime Root，不同步。
@@ -274,5 +291,5 @@ func (s *importScan) saveKey() error {
 	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
 		return cmp.Or(err, error(&Restricted{"另一個程序同時執行了匯入，請重新執行"}))
 	}
-	return WriteFileAtomic(path, []byte(hex.EncodeToString(s.key)+"\n"))
+	return writeState(path, []byte(hex.EncodeToString(s.key)+"\n"))
 }

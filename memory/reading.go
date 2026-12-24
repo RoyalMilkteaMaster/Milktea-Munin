@@ -137,6 +137,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 			match(scope, q.Context, q.Domains) != matchNo
 	}
 
+	topics := &indexTopics{runtimeRoot: q.RuntimeRoot}
 	files, unreadable, blocked := markdownFiles(r.dataRoot)
 	for _, name := range blocked {
 		if relevant(name, locate(name).Scope) {
@@ -174,6 +175,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				}
 			}
 			e = judge(file, e)
+			e.Scope = topics.scope(e)
 			if access.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: e.Scope}) != nil {
 				continue
 			}
@@ -184,6 +186,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				}
 				continue
 			}
+			e.Title = topics.title(e, access)
 			switch {
 			case e.unclear == unclearStatus:
 				problem(name, "條目的狀態無法辨識，未當成有效內容："+cmp.Or(e.Title, e.ID))
@@ -237,6 +240,9 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 		if relevant(name, locate(name).Scope) {
 			problem(name, "無法讀取")
 		}
+	}
+	if topics.damaged && q.Deep {
+		r.addGap(importRecordFile, "匯入紀錄無法讀取，歷史索引只顯示來源與日期，也無法用主題查找")
 	}
 	if r.Project == "" {
 		r.Gaps = append(r.Gaps, "無法辨識目前專案，未載入專案限定的記憶。可執行 munin project-show 確認歸屬")

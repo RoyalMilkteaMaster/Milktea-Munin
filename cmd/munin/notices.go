@@ -139,6 +139,9 @@ func (h health) notices() (list []notice) {
 				// shortcut: 只比較數量，同一工作的舊事項換成等量新事項時不會再次告知，Keeper 提供事項識別後改用識別。
 				list = append(list, notice{"decisions:" + t.Name, ordinary, t.Decisions, fmt.Sprintf("待決：%s %d 項", t.Name, t.Decisions)})
 			}
+			if t.Unfinished > 0 {
+				list = append(list, notice{"unfinished:" + t.Name, ordinary, t.Unfinished, fmt.Sprintf("未完成安全核對：%s %d 項", t.Name, t.Unfinished)})
+			}
 			if t.Blocked != "" || !h.keeper.Settings.Enabled {
 				continue
 			}

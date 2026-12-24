@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"maps"
 	"math/rand/v2"
@@ -18,12 +19,14 @@ import (
 
 // 匯入來源任意改變之後都要成立的性質，以固定的 seed 產生，失敗時輸出 seed、來源格式與操作序列：
 //
-//	P1 目前判定遮蔽的內容，不出現在任何輸出與記憶庫。
+//	P1 目前判定遮蔽的內容，不出現在任何輸出、記憶庫與增量紀錄的主題。記憶庫從不包含取自對話的文字。
 //	P2 逐次更新的結果，與全新的記憶庫一次讀取目前來源相同，不受歷程與來源順序影響。
-//	P3 Keeper 的預檢不寫入任何檔案，而且只在實際執行會更新或有待分類內容時回報有變動。
+//	P3 Keeper 的預檢不寫入任何檔案，而且只在實際執行會寫入或有待分類內容時回報有變動。
 //	P4 檔案大小、修改時間、訊息數與最後訊息的位置都相同時，內容的改變仍會被發現。
+//	P5 來源沒有完整讀取時不提供內容，並列為未完成。恢復後重新處理。
 //
-// 狀態 U 沒有遮蔽，P 部分遮蔽，F 整個對話遮蔽。每條序列涵蓋全部 27 種連續三個狀態，共 28 次變動。
+// 狀態 U 沒有遮蔽，P 部分遮蔽，F 整個對話遮蔽。每條序列持續到同一個對話涵蓋全部 27 種連續三個狀態。
+// 每一步由相同的初始狀態分別執行預檢、直接執行與強制重算。預期結果由 model 依文件推算，不使用程式的判斷。
 // 以 MUNIN_IMPORT_SEED=<整數> 重播或改用其他 seed。
 const importSeed = 20260107
 
@@ -308,7 +311,12 @@ type scene struct {
 	earlier       []talk
 	human         string // 使用者修改的索引標題
 	full          bool
-	masked        bool // 這個對話曾有遮蔽。當時沒有提供的部分已記為處理過，之後不再列為待分類
+	failure       string // 這一步無法完整讀取的方式
+	known         bool   // 這個對話曾由第一個來源完整讀取
+	open          bool   // 上次完整判斷沒有遮蔽，之後也沒有讀到遮蔽
+	topic         string // 目前可以顯示的主題中的字
+	states        string // 同一個對話連續的有效狀態
+	triples       map[string]bool
 	steps         []string
 	seen, applied map[string]int
 	seed          uint64
@@ -317,7 +325,7 @@ type scene struct {
 
 func (s *scene) broken(property, format string, args ...any) {
 	s.Helper()
-	s.Fatalf("違反 %s：%s\nseed %d，格式 %s，路徑 %s，操作序列：\n  %s", property, fmt.Sprintf(format, args...), s.seed, s.format.name, s.path, strings.Join(s.steps, "\n  "))
+	s.Fatalf("違反 %s：%s\n目前的來源：%+v\nseed %d，格式 %s，路徑 %s，操作序列：\n  %s", property, fmt.Sprintf(format, args...), s.copies(), s.seed, s.format.name, s.path, strings.Join(s.steps, "\n  "))
 }
 
 func (s *scene) some() int { return s.IntN(len(s.now.messages)) }
@@ -367,7 +375,12 @@ var changes = map[string]func(*scene) bool{
 		m.text = token.ReplaceAllString(m.text, s.token())
 		return true
 	},
-	"新增標題": func(s *scene) bool { s.now.titles = append(s.now.titles, "討論 "+s.value()); return s.format.titles },
+	"新增標題": func(s *scene) bool {
+		if s.format.titles {
+			s.now.titles = append(s.now.titles, "討論 "+s.value())
+		}
+		return s.format.titles
+	},
 	"修改標題": func(s *scene) bool {
 		if len(s.now.titles) == 0 {
 			return false
@@ -422,6 +435,9 @@ var changes = map[string]func(*scene) bool{
 	},
 	// 換了識別就是另一個對話，先前那一個的來源已不存在，因此內容也全部換新。
 	"改變對話識別": func(s *scene) bool {
+		if s.applied["改變對話識別"] > 1 { // 每次都會中斷連續的狀態
+			return false
+		}
 		s.now.id = conversation(s.IntN(1e9))
 		if strings.HasSuffix(s.format.name, "-export") && s.chance() {
 			s.now.id = "對話." + s.token()
@@ -432,7 +448,7 @@ var changes = map[string]func(*scene) bool{
 		for i := range s.now.titles {
 			s.now.titles[i] = token.ReplaceAllString(s.now.titles[i], s.token())
 		}
-		s.now.folder, s.now.file, s.copied, s.earlier, s.human, s.masked = "x", "", nil, nil, "", false
+		s.now.folder, s.now.file, s.copied, s.earlier, s.human, s.known, s.open, s.states = "x", "", nil, nil, "", false, false, ""
 		return true
 	},
 	"換成較舊的內容作為副本": func(s *scene) bool {
@@ -454,14 +470,20 @@ var changes = map[string]func(*scene) bool{
 		s.copied = &c
 		return true
 	},
-	"移除副本":   func(s *scene) bool { had := s.copied != nil; s.copied = nil; return had },
-	"交換來源順序": func(s *scene) bool { s.swapped = !s.swapped; s.allow(s.swapped); return true },
+	"移除副本": func(s *scene) bool { had := s.copied != nil; s.copied = nil; return had },
+	"交換來源順序": func(s *scene) bool {
+		s.format.put(s.T, s.roots[0], nil) // 上一步可能移除了整個來源，內容稍後寫入
+		s.swapped = !s.swapped
+		s.allow(s.swapped)
+		return true
+	},
 	"人工標題": func(s *scene) bool {
 		e, path := s.index()
 		if e == nil {
 			return false
 		}
-		s.human = "人工 " + s.value()
+		word := s.token()
+		s.human, s.seen["人工 "+word] = "人工 "+word, 1
 		write(s.T, path, strings.Replace(readFile(s.T, path), "## "+e.Title+"\n<!-- munin {\"id\":\""+e.ID, "## "+s.human+"\n<!-- munin {\"id\":\""+e.ID, 1))
 		return true
 	},
@@ -534,18 +556,23 @@ func restore(t *testing.T, root string, files map[string]string) {
 	}
 }
 
-var historyItem = regexp.MustCompile(`munin memory-history ([a-z-]+:[0-9a-f]{16})`)
+func (s *scene) itemID() string {
+	ai := map[bool]string{true: "claude", false: "codex"}[strings.Contains(s.format.name, "claude")]
+	if s.format.name == "chatgpt-export" {
+		ai = "chatgpt"
+	}
+	return chatItem(ai, s.now.id)
+}
 
-// index 是目前這個對話在記憶庫中的索引。識別由另一個全新的記憶庫取得。
+// index 是目前這個對話在記憶庫中的索引。
 func (s *scene) index() (*memory.Entry, string) {
 	s.Helper()
-	id := s.itemID()
 	files, _ := filepath.Glob(filepath.Join(s.home, "agents-memory", "history", "*.md"))
 	var found *memory.Entry
 	var at string
 	for _, path := range files {
 		for _, e := range memory.ParseDocument([]byte(readFile(s.T, path))).Entries() {
-			if slices.Contains(e.Sources, id) {
+			if slices.Contains(e.Sources, s.itemID()) {
 				if found != nil {
 					s.broken("P2", "同一個對話有多筆索引")
 				}
@@ -556,96 +583,143 @@ func (s *scene) index() (*memory.Entry, string) {
 	return found, at
 }
 
-var knownItems = map[string]string{}
-
-func (s *scene) itemID() string {
-	ai := map[bool]string{true: "claude", false: "codex"}[strings.Contains(s.format.name, "claude")]
-	if s.format.name == "chatgpt-export" {
-		ai = "chatgpt"
-	}
-	return ai + "-chat:" + knownItems[s.now.id]
-}
-
 type result struct {
 	entries []string
-	out     string
+	places  string
+	offered string
+	shown   string // 搜尋顯示的標題
 	history string
 }
 
-// newly 以全新的記憶庫讀取目前的來源，來源的順序相反。
+var contentCode = regexp.MustCompile(`(@\d+-\d+)/[0-9a-f]+`)
+
+// offeredIn 是輸出中屬於目前對話的待分類項目，內容短碼與金鑰有關，不比較。
+func (s *scene) offeredIn(out string) (text string) {
+	_, candidates, _ := strings.Cut(out, "\n待分類：")
+	for _, part := range strings.Split(candidates, "\n\n") {
+		if _, content, _ := strings.Cut(part, "] "); strings.Contains(content, "代號："+s.itemID()+"@") {
+			text += contentCode.ReplaceAllString(content, "$1") + "\n"
+		}
+	}
+	return text
+}
+
+// shownTitle 是深入搜尋顯示的標題，以項目識別查找，不受標題影響。
+func (s *scene) shownTitle() string {
+	out := munin(s.T, exitOK, "memory-search", "--deep", s.itemID())
+	_, found, _ := strings.Cut(out, "\n\n")
+	title, _, _ := strings.Cut(found, "\n")
+	return title
+}
+
+// newly 以全新的記憶庫讀取目前的來源，來源的順序相反。只帶入已處理的進度。
 func (s *scene) newly() result {
 	s.Helper()
+	seen := ""
+	if data, err := os.ReadFile(filepath.Join(s.home, ".munin", "import-record.json")); err == nil {
+		var record map[string]struct{ Seen string }
+		if err := json.Unmarshal(data, &record); err != nil {
+			s.Fatal(err)
+		}
+		seen = record[s.itemID()].Seen
+	}
 	s.use(s.fresh)
 	defer s.use(s.home)
 	restore(s.T, s.fresh, s.pristine)
+	if seen != "" {
+		write(s.T, filepath.Join(s.fresh, ".munin", "import-record.json"), jsonLine(map[string]any{s.itemID(): map[string]string{"seen": seen}}))
+	}
+	if key, err := os.ReadFile(filepath.Join(s.home, ".munin", "import-key")); err == nil { // 代號才能比較
+		write(s.T, filepath.Join(s.fresh, ".munin", "import-key"), string(key))
+	}
 	s.allow(!s.swapped)
 	out := munin(s.T, exitOK, "memory-import")
-	files, _ := filepath.Glob(filepath.Join(s.fresh, "agents-memory", "history", "*.md"))
-	for _, path := range files {
-		for _, e := range memory.ParseDocument([]byte(readFile(s.T, path))).Entries() {
-			if e.Title != "無關的對話" {
-				_, knownItems[s.now.id], _ = strings.Cut(historyItem.FindStringSubmatch(e.Body)[1], ":")
-			}
-		}
-	}
 	return s.result(filepath.Join(s.fresh, "agents-memory"), out)
 }
 
 // result 收集與歷程無關的結果，不含隨機的條目識別、來源的順序與累計的數量。
 func (s *scene) result(library, out string) result {
 	s.Helper()
-	var r result
+	r := result{offered: s.offeredIn(out)}
 	files, _ := filepath.Glob(filepath.Join(library, "history", "*.md"))
 	for _, path := range files {
 		for _, e := range memory.ParseDocument([]byte(readFile(s.T, path))).Entries() {
 			if slices.Contains(e.Sources, s.itemID()) {
+				if s.human != "" { // 全新的記憶庫沒有使用者的標題，另外檢查
+					e.Title = ""
+				}
 				r.entries = append(r.entries, strings.Join([]string{filepath.Base(path), e.Title, e.Body, fmt.Sprint(e.Scope, e.Sources, e.Status)}, "\n"))
 			}
 		}
 	}
 	lines := strings.Split(munin(s.T, exitOK, "memory-import", "--hidden"), "\n")
 	slices.Sort(lines)
-	_, candidates, _ := strings.Cut(out, "\n待分類：")
-	r.out = strings.Join(lines, "\n")
-	for _, part := range strings.Split(candidates, "\n\n") {
-		if _, content, _ := strings.Cut(part, "] "); !s.masked && strings.Contains(content, "代號："+s.itemID()+"@") {
-			r.out += "\n待分類：" + content
-		}
-	}
+	r.places = strings.Join(lines, "\n")
+	r.shown = s.shownTitle()
 	r.history = munin(s.T, exitOK, "memory-history", s.itemID())
 	return r
 }
 
+// comparable 去除新條目隨機產生的識別，以及紀錄中欄位的順序。
+func comparable(files map[string]string) map[string]string {
+	same := map[string]string{}
+	for name, content := range files {
+		var record any
+		if strings.HasSuffix(name, "import-record.json") && json.Unmarshal([]byte(content), &record) == nil {
+			content = jsonLine(record)
+		}
+		same[name] = entryID.ReplaceAllString(content, "m-")
+	}
+	return same
+}
+
+// check 由相同的初始狀態分別執行預檢、強制重算與直接執行，最後留下直接執行的結果。
 func (s *scene) check(update string) string {
 	s.Helper()
 	before := snapshot(s.T, s.home)
 	job := keeperJobs["history-index"]
-	changed, err := job.Check(s.Context())
-	if err != nil {
-		s.Fatal(err)
-	}
+	changed := checkJob(s.T, "history-index")
 	if !sameFiles(before, snapshot(s.T, s.home)) {
 		s.broken("P3", "預檢寫入了檔案")
 	}
-	// 預檢前後逐位元組相同，因此以下的執行是由相同的初始狀態獨立開始，不論預檢的結果都執行。
-	out, decisions := "", 0
-	if update == "Keeper" {
-		outcome, err := job.Run(s.Context())
-		if err != nil {
-			s.Fatal(err)
+	perform := func() (out string, decisions int) {
+		if update == "Keeper" {
+			outcome, err := job.Run(s.Context())
+			if err != nil {
+				s.Fatal(err)
+			}
+			return "", outcome.Decisions
 		}
-		decisions = outcome.Decisions
-	} else {
 		out = munin(s.T, exitOK, "memory-import")
 		decisions, _ = strconv.Atoi(importLeft.FindStringSubmatch(out)[1])
+		return out, decisions
 	}
+	// 清除略過重算的依據後，結果必須相同。
+	record := filepath.Join(s.home, ".munin", "import-record.json")
+	var forced map[string]string
+	if data, err := os.ReadFile(record); err == nil {
+		var items map[string]map[string]any
+		if err := json.Unmarshal(data, &items); err != nil {
+			s.Fatal(err)
+		}
+		for _, name := range []string{"done", "stamp"} { // 後者是第 7 輪的欄位名稱
+			delete(items[s.itemID()], name)
+		}
+		write(s.T, record, jsonLine(items))
+		perform()
+		forced = comparable(snapshot(s.T, s.home))
+		restore(s.T, s.home, before)
+	}
+	out, decisions := perform()
 	after := snapshot(s.T, s.home)
-	written := !sameFiles(libraryOf(before), libraryOf(after))
-	if needed := written || decisions > 0; needed && !changed || changed && !needed && (!s.full || sameFiles(before, after)) {
-		s.broken("P3", "預檢回報 %v，實際更新記憶庫 %v，待分類 %d 項", changed, written, decisions)
+	if forced != nil && !sameFiles(forced, comparable(after)) {
+		s.broken("P4", "強制重算的結果不同：\n%s\n%s", forced[".munin/import-record.json"], after[".munin/import-record.json"])
 	}
-	if out != "" && written == strings.Contains(out, "新增或更新 0 個對話") {
-		s.broken("P3", "更新記憶庫 %v，與輸出不符：\n%s", written, out)
+	if needed := !sameFiles(before, after) || decisions > 0; needed != changed {
+		s.broken("P3", "預檢回報 %v，實際寫入 %v，待分類 %d 項", changed, !sameFiles(before, after), decisions)
+	}
+	if out != "" && sameFiles(libraryOf(before), libraryOf(after)) != strings.Contains(out, "新增或更新 0 個對話") {
+		s.broken("P3", "更新記憶庫與輸出不符：\n%s", out)
 	}
 	return out
 }
@@ -662,52 +736,126 @@ func sameFiles(a, b map[string]string) bool {
 	return true
 }
 
-// verify 處理一次目前的來源並檢查所有性質。
-func (s *scene) verify(update string) {
+// expected 是目前的來源應有的結果。
+type expected struct {
+	state         byte
+	shown, hidden []string // 訊息中的字
+	topic         string
+	count         int
+	either        bool // 兩份一樣長而內容不同，沒有遮蔽時採用哪一份只須與順序無關
+}
+
+// whole 表示整個對話都不提供：標題提到標示詞，或開頭就有私鑰標記。
+func (c talk) whole(f chatFormat) bool {
+	return c.head || slices.ContainsFunc(c.titles, func(title string) bool {
+		return strings.HasPrefix(title, sensitive) && (f.keepsTitles || title == lastOf(c.titles))
+	})
+}
+
+// model 依文件的規則推算結果：任何一份整體遮蔽，或有遮蔽而兩份互相矛盾時，全部不提供。其他情況採用內容最多的一份。
+func model(f chatFormat, copies ...talk) (want expected) {
+	latest, masked, all := copies[0], false, false
+	for _, c := range copies {
+		_, state := c.hides(f)
+		masked, all = masked || state != 'U', all || c.whole(f)
+		if len(c.messages) > len(latest.messages) {
+			latest = c
+		}
+	}
+	hidden, state := latest.hides(f)
+	for _, c := range copies {
+		own, _ := c.hides(f)
+		for i, m := range c.messages {
+			same := m.text == latest.messages[i].text && m.user == latest.messages[i].user && own[i] == hidden[i]
+			all = all || masked && !same
+			want.either = want.either || !masked && !same && len(c.messages) == len(latest.messages)
+		}
+		want.either = want.either || !masked && len(c.messages) == len(latest.messages) && lastOf(c.titles) != lastOf(latest.titles)
+	}
+	want.count, want.state = len(latest.messages), state
+	if all {
+		want.state = 'F'
+	}
+	if !masked {
+		want.topic = token.FindString(lastOf(latest.titles))
+	}
+	before := true
+	for i, m := range latest.messages {
+		name := token.FindString(m.text)
+		if all || hidden[i] {
+			want.hidden, before = append(want.hidden, name), false
+			continue
+		}
+		if want.shown = append(want.shown, name); want.topic == "" && before && m.user {
+			want.topic = name
+		}
+	}
+	return want
+}
+
+func (s *scene) copies() []talk {
+	if s.copied != nil {
+		return []talk{s.now, *s.copied}
+	}
+	return []talk{s.now}
+}
+
+// failures 是第一個來源無法完整讀取的方式，回傳仍讀得到的副本。
+var failures = map[string]func(s *scene) []talk{
+	"毀損": func(s *scene) []talk {
+		path := s.format.path(s.roots[0], s.now)
+		if text := readFile(s.T, path); strings.HasSuffix(s.format.name, "-export") {
+			write(s.T, path, strings.TrimSuffix(text, "]\n"))
+		} else {
+			write(s.T, path, text+"{毀損\n")
+		}
+		return s.copies()
+	},
+	"連結": func(s *scene) []talk {
+		path := s.format.path(s.roots[0], s.now)
+		if err := os.Rename(path, filepath.Join(s.roots[0], "elsewhere")); err != nil {
+			s.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(s.roots[0], "elsewhere"), path); err != nil {
+			s.Fatal(err)
+		}
+		return s.copies()[1:]
+	},
+	"找不到": func(s *scene) []talk {
+		if err := os.RemoveAll(s.roots[0]); err != nil {
+			s.Fatal(err)
+		}
+		return s.copies()[1:]
+	},
+}
+
+// verify 處理一次目前的來源並檢查所有性質。readable 是無法完整讀取時仍讀得到的副本。
+func (s *scene) verify(update string, readable []talk) {
 	s.Helper()
-	fresh := s.newly()
+	want := model(s.format, s.copies()...)
+	var fresh result
+	if s.failure == "" {
+		fresh = s.newly()
+	}
 	existing, _ := s.index()
-	narrowed, narrow, root := "", s.IntN(4) == 0, s.roots[s.IntN(2)]
-	if narrow && update != "Keeper" { // 只指定其中一個來源時，仍不能由它重新提供另一份副本遮蔽的內容
+	narrowed, root := "", s.roots[s.IntN(2)]
+	if s.IntN(4) == 0 && update != "Keeper" { // 只指定其中一個來源時，仍不能由它重新提供另一份副本遮蔽的內容
 		id := regexp.MustCompile(`(?m)^  ([0-9a-f]{8})  .*` + regexp.QuoteMeta(root)).FindStringSubmatch(munin(s.T, exitOK, "memory-import-source"))[1]
 		narrowed = munin(s.T, exitOK, "memory-import", "--from", id)
 	}
 	out := s.check(update)
-	if out == "" {
-		out = munin(s.T, exitOK, "memory-import")
-	}
+	texts := map[string]string{"匯入輸出": out, "指定來源的輸出": narrowed, "遮蔽位置": munin(s.T, exitOK, "memory-import", "--hidden")}
 
-	// 可以出現的字：看得到的訊息，以及沒有任何遮蔽時的標題。
-	hidden, state := s.now.hides(s.format)
-	allowed, forbidden := map[string]bool{}, map[string]bool{}
-	read := func(c talk) {
-		hidden, _ := c.hides(s.format)
-		for i, m := range c.messages {
-			if name := token.FindString(m.text); hidden[i] {
-				forbidden[name] = true
-			} else {
-				allowed[name] = true
-			}
+	if s.failure != "" {
+		want = expected{state: '?', topic: s.topic}
+		s.open = s.open && !slices.ContainsFunc(readable, func(c talk) bool { _, state := c.hides(s.format); return state != 'U' || c.whole(s.format) })
+		if !s.open {
+			want.topic = ""
 		}
-	}
-	read(s.now)
-	masked := state != 'U'
-	defer func() { s.masked = s.masked || masked }()
-	if s.copied != nil {
-		read(*s.copied)
-		_, other := s.copied.hides(s.format)
-		masked = masked || other != 'U'
-	}
-	if masked {
-		s.human = "" // 安全優先
+		texts["原文"] = munin(s.T, exitFailed, "memory-history", s.itemID())
 	} else {
-		allowed[token.FindString(lastOf(s.now.titles))] = true
-		if s.copied != nil {
-			allowed[token.FindString(lastOf(s.copied.titles))] = true
-		}
+		s.open, s.known = want.state == 'U', true
 	}
-	allowed[token.FindString(s.human)] = true
-
 	e, path := s.index()
 	if e == nil {
 		s.broken("P2", "沒有索引")
@@ -715,59 +863,97 @@ func (s *scene) verify(update string) {
 	if existing != nil && existing.ID != e.ID {
 		s.broken("P2", "索引換了識別")
 	}
-	got := s.result(filepath.Join(s.home, "agents-memory"), out)
-	texts := map[string]string{"匯入輸出": out, "指定來源的輸出": narrowed, "遮蔽位置": got.out, "原文": got.history, "索引": strings.Join(got.entries, "\n"),
-		"深入搜尋": munin(s.T, exitOK, "memory-search", "--deep", e.Title)}
-	for name, content := range snapshot(s.T, filepath.Join(s.home, "agents-memory")) {
-		texts[name] = name + content
+
+	// 可以出現的字：看得到的訊息與主題。使用者的標題只在記憶庫，沒有未提供的內容時才由搜尋顯示。
+	allowed := map[string]bool{want.topic: true}
+	for _, name := range want.shown {
+		allowed[name] = true
+	}
+	if want.either {
+		for _, c := range s.copies() {
+			for _, name := range token.FindAllString(fmt.Sprint(c.titles, c.messages), -1) {
+				allowed[name] = true
+			}
+		}
+	}
+	title := s.shownTitle()
+	texts["深入搜尋"] = title
+	for _, name := range want.hidden {
+		texts["以 "+name+" 搜尋"] = munin(s.T, exitOK, "memory-search", "--deep", name)
+	}
+	var record map[string]struct{ Topic string }
+	if err := json.Unmarshal([]byte(readFile(s.T, filepath.Join(s.home, ".munin", "import-record.json"))), &record); err != nil {
+		s.Fatal(err)
+	}
+	texts["紀錄的主題"] = record[s.itemID()].Topic
+	if s.failure == "" {
+		got := s.result(filepath.Join(s.home, "agents-memory"), out)
+		texts["原文"], texts["索引"] = got.history, strings.Join(got.entries, "\n")
+		for name, pair := range map[string][2]string{"索引": {texts["索引"], strings.Join(fresh.entries, "\n")}, "位置": {got.places, fresh.places}, "原文": {got.history, fresh.history}} {
+			if pair[0] != pair[1] {
+				s.broken("P2", "%s與重新讀取不同：\n目前\n%s\n重新讀取\n%s", name, pair[0], pair[1])
+			}
+		}
+		if out != "" && got.offered != fresh.offered {
+			s.broken("P2", "待分類與重新讀取不同：\n目前\n%s\n重新讀取\n%s", got.offered, fresh.offered)
+		}
+		if s.human == "" && title != fresh.shown {
+			s.broken("P2", "主題與重新讀取不同：%q、%q", title, fresh.shown)
+		}
+		if want.either {
+			want.topic = token.FindString(record[s.itemID()].Topic)
+		} else {
+			for _, name := range want.shown {
+				if !strings.Contains(got.history, name) {
+					s.broken("P2", "沒有提供 %s：\n%s", name, got.history)
+				}
+			}
+			if !strings.Contains(e.Body, fmt.Sprintf("，%d 則訊息", want.count)) {
+				s.broken("P2", "應有 %d 則：\n%s", want.count, e.Body)
+			}
+		}
 	}
 	for where, text := range texts {
 		for _, name := range token.FindAllString(text, -1) {
-			if forbidden[name] || !allowed[name] && s.mine(name) {
+			if s.human != "" && strings.Contains(s.human, name) && where == "深入搜尋" && s.open {
+				continue
+			}
+			if !allowed[name] && s.mine(name) || slices.Contains(want.hidden, name) && !allowed[name] {
 				s.broken("P1", "%s 含有不提供的 %s：\n%s", where, name, text)
 			}
 		}
 	}
+	for name, content := range snapshot(s.T, filepath.Join(s.home, "agents-memory")) {
+		for _, found := range token.FindAllString(name+content, -1) {
+			if s.seen["人工 "+found] == 0 {
+				s.broken("P1", "記憶庫的 %s 含有取自對話的 %s", name, found)
+			}
+		}
+	}
 
-	// 對照組：沒有遮蔽的內容照常提供。
-	if s.copied == nil {
-		title := ""
-		if state == 'U' {
-			title = token.FindString(lastOf(s.now.titles))
-		}
-		for i, m := range s.now.messages {
-			if hidden[i] != !strings.Contains(got.history, token.FindString(m.text)) {
-				s.broken("P2", "第 %d 則應遮蔽 %v：\n%s", i+1, hidden[i], got.history)
-			}
-			if slices.Contains(hidden[:i+1], true) {
-				break
-			}
-			if title == "" && m.user {
-				title = token.FindString(m.text)
-			}
-		}
-		for i, m := range s.now.messages {
-			if !hidden[i] && !strings.Contains(got.history, token.FindString(m.text)) {
-				s.broken("P2", "沒有提供第 %d 則：\n%s", i+1, got.history)
-			}
-		}
-		if s.human == "" && token.FindString(e.Title) != title {
-			s.broken("P2", "標題應引用 %q，實際為 %q", title, e.Title)
+	switch {
+	case s.human != "" && e.Title != s.human:
+		s.broken("人工標題", "應保留 %q，實際為 %q（%s）", s.human, e.Title, path)
+	case s.human != "" && s.open && title != s.human:
+		s.broken("人工標題", "沒有未提供的內容時應顯示 %q，實際為 %q", s.human, title)
+	case (s.human == "" || !s.open) && token.FindString(title) != want.topic:
+		s.broken("P2", "主題應引用 %q，實際為 %q", want.topic, title)
+	}
+	s.topic = token.FindString(record[s.itemID()].Topic)
+	if unfinished := strings.Contains(munin(s.T, exitOK, "memory-import"), "未完成安全核對：1 項"); unfinished != (s.failure != "") {
+		s.broken("P5", "無法完整讀取「%s」，列為未完成 %v", s.failure, unfinished)
+	}
+	// 完整分析時偶爾處理列出的內容。
+	if s.IntN(4) == 0 && s.full && s.failure == "" { // 各條路徑使用的亂數必須相同
+		if m := regexp.MustCompile(regexp.QuoteMeta(s.itemID()) + `@\S+`).FindString(munin(s.T, exitOK, "memory-import")); m != "" {
+			apply(s.T, exitOK, []string{m}, "--skip")
 		}
 	}
-	if s.human != "" {
-		if e.Title != s.human {
-			s.broken("人工標題", "沒有遮蔽時應保留 %q，實際為 %q（%s）", s.human, e.Title, path)
-		}
-		for i := range got.entries {
-			lines, want := strings.SplitN(got.entries[i], "\n", 3), strings.SplitN(fresh.entries[i], "\n", 3)
-			got.entries[i], fresh.entries[i] = lines[0]+lines[2], want[0]+want[2]
-		}
+	if s.states = s.states + string(want.state); s.failure != "" {
+		s.states = ""
 	}
-	for name, pair := range map[string][2]string{"索引": {strings.Join(got.entries, "\n"), strings.Join(fresh.entries, "\n")}, "位置與待分類": {got.out, fresh.out}, "原文": {got.history, fresh.history}} {
-		if pair[0] != pair[1] {
-			s.broken("P2", "%s與重新讀取不同：\n目前\n%s\n重新讀取\n%s", name, pair[0], pair[1])
-		}
+	if n := len(s.states); n >= 3 {
+		s.triples[s.states[n-3:]] = true
 	}
 }
 
@@ -779,11 +965,9 @@ func (s *scene) note() {
 		s.seen["對話"]++
 		s.seen["識別 "+s.now.id] = s.seen["對話"]
 	}
-	for _, c := range []*talk{&s.now, s.copied} {
-		if c != nil {
-			for _, name := range token.FindAllString(fmt.Sprint(c.titles, c.messages, c.folder, c.file), -1) {
-				s.seen[name] = s.seen["對話"]
-			}
+	for _, c := range s.copies() {
+		for _, name := range token.FindAllString(fmt.Sprint(c.titles, c.messages, c.folder, c.file), -1) {
+			s.seen[name] = s.seen["對話"]
 		}
 	}
 	for _, name := range token.FindAllString(s.human, -1) {
@@ -791,7 +975,25 @@ func (s *scene) note() {
 	}
 }
 
-func (s *scene) run(states string, updates []string) {
+// next 是最快完成一個尚未出現的組合所需的狀態。
+func (s *scene) next() byte {
+	type path struct{ states, first string }
+	recent := s.states[max(0, len(s.states)-2):]
+	for queue := []path{{recent, ""}}; ; queue = queue[1:] {
+		for _, i := range s.Perm(3) {
+			p := path{queue[0].states + "UPF"[i:i+1], queue[0].first}
+			if p.first == "" {
+				p.first = "UPF"[i : i+1]
+			}
+			if n := len(p.states); n >= 3 && !s.triples[p.states[n-3:]] {
+				return p.first[0]
+			}
+			queue = append(queue, p)
+		}
+	}
+}
+
+func (s *scene) run(updates []string) {
 	s.Helper()
 	// 每次選目前適用、次數最少的操作，次數相同時隨機。
 	draw := func() string {
@@ -806,7 +1008,10 @@ func (s *scene) run(states string, updates []string) {
 		return ""
 	}
 	s.now = talk{id: conversation(s.IntN(1e9)), folder: "x", messages: []spoken{s.say(false), s.say(false), s.say(false)}}
-	for i := range states {
+	for i := 0; len(s.triples) < 27; i++ {
+		if i == 150 {
+			s.Fatalf("同一個對話只涵蓋 %d 種連續三個狀態：%v", len(s.triples), slices.Sorted(maps.Keys(s.triples)))
+		}
 		var done []string
 		for i > 0 && len(done) < 3 {
 			name := draw()
@@ -816,9 +1021,14 @@ func (s *scene) run(states string, updates []string) {
 				s.now.messages = append(s.now.messages, s.say(false))
 			}
 		}
-		s.reach(states[i])
-		if _, got := s.now.hides(s.format); got != states[i] {
-			s.Fatalf("產生的狀態是 %c，應為 %c：%+v", got, states[i], s.now)
+		state := s.next()
+		s.reach(state)
+		if _, got := s.now.hides(s.format); got != state {
+			s.Fatalf("產生的狀態是 %c，應為 %c：%+v", got, state, s.now)
+		}
+		// 另一份副本使整個對話改變狀態時，大多移除它，才能涵蓋所有組合。
+		if s.copied != nil && model(s.format, s.copies()...).state != state && s.IntN(3) > 0 {
+			s.copied = nil
 		}
 		if s.now.still = s.IntN(4) > 0; s.now.still && i > 0 && s.earlier != nil && s.earlier[len(s.earlier)-1].still {
 			want := len(s.earlier[len(s.earlier)-1].messages)
@@ -827,7 +1037,7 @@ func (s *scene) run(states string, updates []string) {
 			}
 			for shorter := s.now.clone(); len(s.now.messages) > want; s.now = shorter.clone() {
 				shorter.messages = shorter.messages[:len(shorter.messages)-1]
-				if _, got := shorter.hides(s.format); got != states[i] {
+				if _, got := shorter.hides(s.format); got != state {
 					break
 				}
 			}
@@ -844,9 +1054,15 @@ func (s *scene) run(states string, updates []string) {
 			}
 		}
 		other.put(s.T, s.roots[1], s.copied)
+		var readable []talk
+		if s.failure = ""; s.known && s.IntN(8) == 0 {
+			s.failure = slices.Sorted(maps.Keys(failures))[s.IntN(len(failures))]
+			readable = failures[s.failure](s)
+			s.applied[s.failure]++
+		}
 		update := updates[i%len(updates)]
-		s.steps = append(s.steps, fmt.Sprintf("%d %c %s，固定 %v，副本 %v，%s", i, states[i], strings.Join(done, "、"), s.now.still, s.copied != nil, update))
-		s.verify(update)
+		s.steps = append(s.steps, fmt.Sprintf("%d %c %s，固定 %v，副本 %v，無法讀取「%s」，%s", i, state, strings.Join(done, "、"), s.now.still, s.copied != nil, s.failure, update))
+		s.verify(update, readable)
 		s.earlier = append(s.earlier, s.now.clone())
 	}
 	for range 2 { // 沒有變動時不再更新
@@ -861,14 +1077,14 @@ func (s *scene) run(states string, updates []string) {
 const unchangedMeta = "大小、時間、則數與最後位置都與前一次相同"
 
 func TestImportedHistoryDependsOnlyOnTheCurrentSources(t *testing.T) {
-	seed, total := seedOf(t), map[string]int{}
+	seed, total, ran := seedOf(t), map[string]int{}, 0
 	for n, f := range chatFormats() {
 		var same []string // 三條路徑必須使用相同的序列
 		for _, updates := range [][]string{{"使用者"}, {"Keeper"}, {"使用者", "Keeper"}} {
 			path := strings.Join(updates, "與")
 			t.Run(f.name+"/"+path, func(t *testing.T) {
 				rng := rand.New(rand.NewPCG(seed, uint64(n)))
-				s := &scene{T: t, world: &world{Rand: rng}, format: f, seed: seed, path: path, seen: map[string]int{}, applied: map[string]int{}}
+				s := &scene{T: t, world: &world{Rand: rng}, format: f, seed: seed, path: path, seen: map[string]int{}, applied: map[string]int{}, triples: map[string]bool{}}
 				sources := t.TempDir()
 				s.roots = [2]string{filepath.Join(sources, "one"), filepath.Join(sources, "two")}
 				for _, root := range s.roots {
@@ -887,7 +1103,8 @@ func TestImportedHistoryDependsOnlyOnTheCurrentSources(t *testing.T) {
 				s.home = prepare()
 				t.Chdir(s.home)
 				s.allow(false)
-				s.run(allTriples(rng), updates)
+				s.run(updates)
+				ran++
 				var steps []string
 				for _, step := range s.steps {
 					steps = append(steps, step[:strings.LastIndex(step, "，")])
@@ -914,7 +1131,7 @@ func TestImportedHistoryDependsOnlyOnTheCurrentSources(t *testing.T) {
 		return
 	}
 	for name := range changes {
-		if total[name] < 2*len(chatFormats()) {
+		if ran == 3*len(chatFormats()) && total[name] < 2*len(chatFormats()) { // 以 -run 只選部分格式時不檢查
 			t.Errorf("「%s」只執行 %d 次", name, total[name])
 		}
 	}
@@ -954,13 +1171,23 @@ func (p page) hides(f pageFormat) (hidden []bool, state byte) {
 // 原生記憶與文件：名稱、說明與遮蔽位置任意改變之後，輸出都不含不提供的內容，待分類項目與全新讀取時相同，扣除已處理的版本。
 func TestImportedNotesDependOnlyOnTheCurrentFile(t *testing.T) {
 	seed := seedOf(t)
+	type run struct {
+		pageFormat
+		n       int
+		updates []string
+	}
+	var runs []run
 	for n, f := range []pageFormat{{"claude-memory", true}, {"codex-memory", false}, {"document", false}} {
-		t.Run(f.name, func(t *testing.T) {
+		runs = append(runs, run{f, n, []string{"使用者"}}, run{f, n, []string{"Keeper"}}, run{f, n, []string{"使用者", "Keeper"}})
+	}
+	for _, r := range runs {
+		f, n, path := r.pageFormat, r.n, strings.Join(r.updates, "與")
+		t.Run(f.name+"/"+path, func(t *testing.T) {
 			w := &world{Rand: rand.New(rand.NewPCG(seed, uint64(100+n)))}
 			steps, applied := []string{}, map[string]int{}
 			broken := func(property, format string, args ...any) {
 				t.Helper()
-				t.Fatalf("違反 %s：%s\nseed %d，格式 %s，操作序列：\n  %s", property, fmt.Sprintf(format, args...), seed, f.name, strings.Join(steps, "\n  "))
+				t.Fatalf("違反 %s：%s\nseed %d，格式 %s，路徑 %s，操作序列：\n  %s", property, fmt.Sprintf(format, args...), seed, f.name, path, strings.Join(steps, "\n  "))
 			}
 			say := func(ask bool) spoken {
 				if ask {
@@ -1052,6 +1279,7 @@ func TestImportedNotesDependOnlyOnTheCurrentFile(t *testing.T) {
 				}
 				return refs, out
 			}
+			job := keeperJobs["native-memory-import"]
 			done := map[string]string{} // 已處理的版本
 			for i, state := range allTriples(w.Rand) {
 				var names []string
@@ -1126,6 +1354,7 @@ func TestImportedNotesDependOnlyOnTheCurrentFile(t *testing.T) {
 						use(fresh)
 						allow(t, f.name, place)
 						want, _ = read()
+						places = munin(t, exitOK, "memory-import", "--hidden") // 其中的短碼也由金鑰計算
 						use(home)
 					}
 				}
@@ -1136,7 +1365,6 @@ func TestImportedNotesDependOnlyOnTheCurrentFile(t *testing.T) {
 				}
 
 				before := snapshot(t, home)
-				job := keeperJobs["native-memory-import"]
 				changed, err := job.Check(t.Context())
 				if err != nil {
 					t.Fatal(err)
@@ -1144,19 +1372,26 @@ func TestImportedNotesDependOnlyOnTheCurrentFile(t *testing.T) {
 				if !sameFiles(before, snapshot(t, home)) {
 					broken("P3", "預檢寫入了檔案")
 				}
-				outcome, err := job.Run(t.Context())
-				if err != nil {
-					t.Fatal(err)
+				decisions := 0
+				if r.updates[i%len(r.updates)] == "Keeper" {
+					outcome, err := job.Run(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					decisions = outcome.Decisions
+				} else {
+					listed, _ := read()
+					decisions = len(listed)
 				}
 				after := snapshot(t, home)
-				if needed := outcome.Decisions > 0 || !sameFiles(before, after); needed != changed {
-					broken("P3", "預檢回報 %v，待分類 %d 項", changed, outcome.Decisions)
+				if needed := decisions > 0 || !sameFiles(before, after); needed != changed {
+					broken("P3", "預檢回報 %v，待分類 %d 項", changed, decisions)
 				}
 				if !sameFiles(libraryOf(before), libraryOf(after)) {
 					broken("P3", "待分類的內容不應寫入記憶庫")
 				}
 				items, out := read()
-				if !maps.Equal(items, want) || outcome.Decisions != len(want) {
+				if !maps.Equal(items, want) || decisions != len(want) {
 					broken("P2", "待分類與重新讀取不同：\n目前 %v\n重新讀取 %v", items, want)
 				}
 				listed := munin(t, exitOK, "memory-import", "--hidden")
@@ -1191,6 +1426,15 @@ func TestImportedNotesDependOnlyOnTheCurrentFile(t *testing.T) {
 					if changed, err := job.Check(t.Context()); err != nil || changed {
 						broken("P3", "全部處理後仍回報有變動：%v", err)
 					}
+				}
+			}
+			for range 2 { // 沒有變動時不再更新
+				before := snapshot(t, home)
+				if _, err := job.Run(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				if read(); !sameFiles(before, snapshot(t, home)) {
+					broken("P3", "沒有變動仍改寫檔案")
 				}
 			}
 			t.Logf("seed %d，各項操作的次數：%v", seed, applied)
