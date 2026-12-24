@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 
 	"go.yaml.in/yaml/v3"
 
@@ -434,12 +435,13 @@ func (d *document) save() error {
 		return fmt.Errorf("%s 在盤點期間已被修改，未覆寫，請重新執行", d.path)
 	}
 	d.written = out.Bytes()
-	return writeFile(d.path, d.written)
+	return memory.WriteFileAtomic(d.path, d.written) // 目錄由 saveLists 建立
 }
 
 // restore 還原 save 改寫的檔案。檔案已不是 save 寫出的內容時，可能是使用者剛保存的，保留現況。
-// 核對後直接覆寫，仍可能蓋掉這段期間的新內容，因此先把檔案移開再核對，放回時也不覆寫已出現的檔案。
-func (d *document) restore() error {
+// 核對後直接覆寫，仍可能蓋掉這段期間的新內容，因此先把檔案移開再核對，並且只以 placeNew 放回。
+// 移開以前先寫好原本的內容並試過連結，空間不足或檔案系統不支援時檔案留在原處，不會移開後放不回去。
+func (d *document) restore() (err error) {
 	changed := fmt.Errorf("檔案已被其他修改或刪除，保留現況，請使用者檢查：%s", shown(d.path))
 	if current, err := os.ReadFile(d.path); errors.Is(err, fs.ErrNotExist) || err == nil && !bytes.Equal(current, d.written) {
 		return changed
@@ -450,47 +452,89 @@ func (d *document) restore() error {
 	if err != nil {
 		return err
 	}
-	temp.Close()
-	aside := temp.Name()
-	if err := os.Rename(d.path, aside); err != nil {
-		os.Remove(aside)
-		if errors.Is(err, fs.ErrNotExist) {
-			return changed
+	original, aside := temp.Name(), temp.Name()+".aside"
+	mine := []string{original, aside} // 結束時移除，只能放這次寫出的內容
+	defer func() {
+		for _, path := range mine {
+			if failed := os.Remove(path); !errors.Is(failed, fs.ErrNotExist) {
+				err = errors.Join(err, failed)
+			}
 		}
+	}()
+	_, err = temp.Write(d.raw)
+	if err = errors.Join(err, temp.Close()); err == nil {
+		err = os.Link(original, aside)
+	}
+	if err != nil {
+		return fmt.Errorf("無法準備原本的內容，檔案保留現況，請使用者檢查：%s：%w", shown(d.path), err)
+	}
+	if err := os.Rename(d.path, aside); errors.Is(err, fs.ErrNotExist) { // 只取代上面試連結的檔案
+		return changed
+	} else if err != nil {
 		return err
+	}
+	mine = []string{original}
+	stuck := func(err error) error {
+		kept := "移開的檔案在 " + shown(aside)
+		if d.raw != nil {
+			kept, mine = kept+"，這次寫入以前的內容在 "+shown(original), nil
+		}
+		return fmt.Errorf("%w。%s：%w", changed, kept, err)
 	}
 	current, err := os.ReadFile(aside)
 	if err != nil {
-		return fmt.Errorf("目前的內容在 %s：%w", shown(aside), err)
+		return stuck(err)
 	}
-	content, mine := d.raw, bytes.Equal(current, d.written)
-	if !mine {
-		content = current // 移開以前剛好被替換，原樣放回
-	}
-	if content != nil {
-		if err := createNew(d.path, content); errors.Is(err, fs.ErrExist) {
-			mine = false // 其他程式又保存了一份，以它為準
-		} else if err != nil {
-			return errors.Join(err, os.Rename(aside, d.path))
+	if !bytes.Equal(current, d.written) { // 移開以前剛好被替換，原樣放回
+		if err := placeNew(aside, d.path); err != nil {
+			return stuck(err)
 		}
-	}
-	if err := os.Remove(aside); err != nil {
-		return err
-	}
-	if !mine {
 		return changed
 	}
+	if d.raw != nil {
+		if err := placeNew(original, d.path); err != nil && !errors.Is(err, fs.ErrExist) {
+			return stuck(err)
+		} else if err != nil {
+			mine = append(mine, aside)
+			return changed // 其他程式又保存了一份，以它為準。移開的是這次寫入的內容
+		}
+	}
+	mine = append(mine, aside)
 	return nil
 }
 
-// createNew 建立檔案，已存在時不覆寫並回傳 fs.ErrExist。
-func createNew(path string, data []byte) error {
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
+// placeNew 把寫好的檔案 from 改放到 to，to 不會出現寫到一半的內容。to 已存在時不取代，回傳 fs.ErrExist，from 留在原處。
+func placeNew(from, to string) error {
+	if err := os.Link(from, to); err != nil {
 		return err
 	}
-	_, err = file.Write(data)
-	return errors.Join(err, file.Close())
+	return os.Remove(from)
+}
+
+// makeDirs 建立目錄與缺少的上層，由外而內回傳這次確實建立的項目，失敗時也回傳。
+func makeDirs(dir string) (made []string, err error) {
+	err = os.Mkdir(dir, 0o700)
+	if errors.Is(err, fs.ErrNotExist) {
+		if made, err = makeDirs(filepath.Dir(dir)); err != nil {
+			return made, err
+		}
+		err = os.Mkdir(dir, 0o700)
+	}
+	if errors.Is(err, fs.ErrExist) {
+		return made, nil // 不是目錄時，之後的寫入會失敗
+	}
+	if err != nil {
+		return made, err
+	}
+	return append(made, dir), nil
+}
+
+// removeEmptyDir 只移除空目錄。os.Remove 也會刪除一般檔案，其他程式可能已在同一個位置保存了檔案。
+func removeEmptyDir(dir string) error {
+	if err := syscall.Rmdir(dir); err != nil && !errors.Is(err, fs.ErrNotExist) && !errors.Is(err, fs.ErrExist) { // 已有其他內容時屬於 ErrExist
+		return fmt.Errorf("這次建立的目錄已被其他修改，保留現況，請使用者檢查：%s：%w", shown(dir), err)
+	}
+	return nil
 }
 
 // writeFile 建立所需目錄後，以不中斷原檔的方式寫入。

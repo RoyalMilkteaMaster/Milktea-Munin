@@ -37,8 +37,42 @@ var point struct {
 	count int
 }
 
+// guarded 在建立本機設定與環境清單的暫存檔時，記錄這個程序是否持有設定的鎖，並記錄每次取得鎖。
+func guarded(name, config string) {
+	line := ""
+	if name == config+".lock" {
+		line = "取得鎖"
+	} else if within := func(text string) bool {
+		for i := 0; i+len(text) <= len(name); i++ {
+			if name[i:i+len(text)] == text {
+				return true
+			}
+		}
+		return false
+	}; within(config+".") || within(".yaml.") && (within("/environment/common/") || within("/environment/profiles/")) {
+		line = "沒有持有鎖 " + name
+		if fd, err := syscall.Open(config+".lock", syscall.O_RDWR|syscall.O_CREAT|syscall.O_CLOEXEC, 0o600); err == nil {
+			if syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB) == syscall.EWOULDBLOCK {
+				line = "持有鎖 " + name
+			}
+			syscall.Close(fd)
+		}
+	}
+	log, _ := syscall.Getenv("POINT_HELD")
+	if line == "" || log == "" {
+		return
+	}
+	if fd, err := syscall.Open(log, syscall.O_WRONLY|syscall.O_APPEND|syscall.O_CREAT|syscall.O_CLOEXEC, 0o600); err == nil {
+		syscall.Write(fd, []byte(line+"\n"))
+		syscall.Close(fd)
+	}
+}
+
 func reach(name string) {
 	config, _ := syscall.Getenv("POINT_CONFIG")
+	if config != "" {
+		guarded(name, config)
+	}
 	git := len(name) > 4 && name[len(name)-4:] == "/git"
 	if under := func(key string) bool {
 		root, _ := syscall.Getenv(key)
@@ -301,6 +335,7 @@ type pointResult struct {
 	told       string   // 已告知的通知紀錄
 	points     []string // 依序經過的時點
 	notReached bool     // 執行期間沒有切換
+	held       []string // 依序取得設定的鎖與寫入設定、環境清單，見 guarded
 }
 
 // pointHome 是一個工作者自己的家目錄，每次執行前還原成 f 的內容。
@@ -309,6 +344,46 @@ type pointHome struct {
 	home    string
 	git     string
 	initial map[string]string
+	prepare func() // 還原成初始內容以後、執行以前呼叫，可為 nil
+}
+
+// onlyGit 回傳只有 git 的目錄，作為命令的 PATH。
+func onlyGit(t *testing.T) string {
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("需要 git")
+	}
+	bin := t.TempDir()
+	if err := os.Symlink(git, filepath.Join(bin, "git")); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+// homes 回傳建立工作者家目錄的函式。命令不會變更的部分只寫入一次。
+func (f pointFixture) homes(t *testing.T, bin string) func() *pointHome {
+	initial := snapshot(t, f.home)
+	fixed := map[string]string{}
+	for name, text := range initial {
+		if strings.HasPrefix(name, "work/") || strings.HasPrefix(name, ".munin/app/") || strings.HasPrefix(name, "原處/") {
+			fixed[name] = text
+			delete(initial, name)
+		}
+	}
+	return func() *pointHome {
+		h := &pointHome{f: f, home: t.TempDir(), git: bin, initial: initial}
+		for name, text := range fixed {
+			if path := filepath.Join(h.home, filepath.FromSlash(name)); strings.HasSuffix(name, "/") {
+				os.MkdirAll(path, 0o700)
+			} else {
+				write(t, path, h.local(text))
+			}
+		}
+		if err := os.Chmod(filepath.Join(h.home, ".munin", "app", "munin"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
 }
 
 func (h *pointHome) local(text string) string { return strings.ReplaceAll(text, h.f.home, h.home) }
@@ -337,11 +412,15 @@ func (h *pointHome) run(t *testing.T, args []string, start, next string, at int)
 	}
 	start, next = h.f.enabled(args, start), h.f.enabled(args, next)
 	config, swap, log := filepath.Join(h.home, ".munin", "config.json"), filepath.Join(h.home, "next"), filepath.Join(h.home, "log")
-	left := filepath.Join(h.home, "left")
+	left, held := filepath.Join(h.home, "left"), filepath.Join(h.home, "held")
 	os.Remove(log)
 	os.Remove(left)
+	os.Remove(held)
 	if err := errors.Join(os.WriteFile(config, []byte(h.local(start)), 0o600), os.WriteFile(swap, []byte(h.local(next)), 0o600)); err != nil {
 		t.Error(err)
+	}
+	if h.prepare != nil {
+		h.prepare()
 	}
 	local := make([]string, len(args))
 	for i, arg := range args {
@@ -352,7 +431,7 @@ func (h *pointHome) run(t *testing.T, args []string, start, next string, at int)
 	if slices.Contains(args, "project") { // 專案層的偏好須在甲庫已登記的專案內設定
 		cmd.Dir = filepath.Join(h.home, "原處", "記憶庫甲", "work")
 	}
-	cmd.Env = []string{"HOME=" + h.home, "PATH=" + h.git, "TMPDIR=" + h.home, memory.EphemeralEnv + "=0", "POINT_CONFIG=" + config, "POINT_NEXT=" + swap, "POINT_LEFT=" + left, "POINT_LOG=" + log,
+	cmd.Env = []string{"HOME=" + h.home, "PATH=" + h.git, "TMPDIR=" + h.home, memory.EphemeralEnv + "=0", "POINT_CONFIG=" + config, "POINT_NEXT=" + swap, "POINT_LEFT=" + left, "POINT_LOG=" + log, "POINT_HELD=" + held,
 		"POINT_A=" + filepath.Join(h.home, "記憶庫甲"), "POINT_B=" + filepath.Join(h.home, "記憶庫乙")}
 	if at > 0 {
 		cmd.Env = append(cmd.Env, "POINT_AT="+strconv.Itoa(at))
@@ -378,6 +457,12 @@ func (h *pointHome) run(t *testing.T, args []string, start, next string, at int)
 	r.points = strings.Split(strings.TrimSuffix(read(log), "\n"), "\n")
 	if r.points[0] == "" {
 		r.points = nil
+	}
+	r.held = strings.Split(strings.TrimSuffix(read(held), "\n"), "\n")
+	for _, line := range r.held {
+		if strings.HasPrefix(line, "沒有") {
+			t.Errorf("munin %v 寫入時%s", args, line)
+		}
 	}
 	_, err = os.Stat(swap)
 	r.notReached = err == nil
@@ -552,14 +637,7 @@ func TestSwitchAtEveryPoint(t *testing.T) {
 		t.Skip("時點以 Unix 的系統呼叫記錄")
 	}
 	f := newPointFixture(t)
-	git, err := exec.LookPath("git")
-	if err != nil {
-		t.Skip("需要 git")
-	}
-	bin := t.TempDir()
-	if err := os.Symlink(git, filepath.Join(bin, "git")); err != nil {
-		t.Fatal(err)
-	}
+	bin := onlyGit(t)
 	table := pointCommands(f)
 	for _, name := range slices.Sorted(maps.Keys(commands)) {
 		if _, ok := table[name]; !ok {
@@ -567,30 +645,14 @@ func TestSwitchAtEveryPoint(t *testing.T) {
 		}
 	}
 
-	initial := snapshot(t, f.home)
-	fixed := map[string]string{} // 命令不會變更的部分
-	for name, text := range initial {
-		if strings.HasPrefix(name, "work/") || strings.HasPrefix(name, ".munin/app/") || strings.HasPrefix(name, "原處/") {
-			fixed[name] = text
-			delete(initial, name)
-		}
-	}
+	newHome := f.homes(t, bin)
 	jobs := make(chan []string)
 	var wait sync.WaitGroup
 	var lock sync.Mutex
 	total := 0
 	for range 2 {
-		h := &pointHome{f: f, home: t.TempDir(), git: bin, initial: initial}
-		for name, text := range fixed {
-			if path := filepath.Join(h.home, filepath.FromSlash(name)); strings.HasSuffix(name, "/") {
-				os.MkdirAll(path, 0o700)
-			} else {
-				write(t, path, h.local(text))
-			}
-		}
-		if err := os.Chmod(filepath.Join(h.home, ".munin", "app", "munin"), 0o700); err != nil {
-			t.Fatal(err)
-		}
+		h := newHome()
+		initial := h.initial
 		wait.Go(func() {
 			for args := range jobs {
 				before := pointResult{a: map[string]string{}, b: map[string]string{}}

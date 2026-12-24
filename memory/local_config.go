@@ -112,6 +112,9 @@ func RestoreConfig(runtimeRoot string, restore func(config map[string]json.RawMe
 
 // editConfig 與 UpdateConfig 相同，呼叫端須持有 lockConfig 的鎖。
 func editConfig(runtimeRoot string, update func(config map[string]json.RawMessage) error) error {
+	if err := CheckConfigLocked(runtimeRoot); err != nil {
+		return err
+	}
 	config, raw, err := loadConfig(runtimeRoot)
 	if err != nil {
 		return err
@@ -132,6 +135,7 @@ func editConfig(runtimeRoot string, update func(config map[string]json.RawMessag
 		return err
 	}
 	// 使用者或其他程式可以不經過鎖改寫這個檔案，寫入以前再核對一次，不以舊內容覆寫。
+	// 核對與更名之間仍有極短的窗口，保證的範圍見 docs/environment-format.md。
 	if _, latest, err := loadConfig(runtimeRoot); err != nil {
 		return err
 	} else if !bytes.Equal(latest, raw) {

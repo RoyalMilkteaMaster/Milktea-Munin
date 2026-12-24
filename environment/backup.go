@@ -178,18 +178,12 @@ func Backup(o Options) (*Report, error) {
 
 // saveLists 記錄記憶庫位置與清單選擇，並改寫有變更的可攜需求，回傳改寫的檔案。任何一步失敗時還原已寫入的部分。
 // 使用者或其他程式可以不經過鎖改寫這些檔案，因此只還原仍是這次寫入的內容，其他的保留並回報。
-// 已有私人資料時先記錄設定，被拒絕時還沒有改寫可攜需求。呼叫端以 HoldConfig 持有設定的鎖。
+// 已有私人資料時先記錄設定，被拒絕時還沒有改寫可攜需求。呼叫端須以 HoldConfig 持有設定的鎖，寫入到還原都在同一個鎖內。
 func saveLists(runtimeRoot, dataRoot string, saved, settings Settings, l lists) (written []string, err error) {
-	documents := []*document{l.common, l.profile}
-	var undo []func() error
-	for _, d := range documents {
-		for at := filepath.Dir(d.path); ; at = filepath.Dir(at) {
-			if _, err := os.Lstat(at); !errors.Is(err, fs.ErrNotExist) {
-				break
-			}
-			undo = slices.Insert(undo, 0, func() error { os.Remove(at); return nil }) // 倒序執行時由內而外，只移除空目錄
-		}
+	if err := memory.CheckConfigLocked(runtimeRoot); err != nil {
+		return nil, err
 	}
+	var undo []func() error
 	defer func() {
 		if err == nil {
 			return
@@ -214,14 +208,22 @@ func saveLists(runtimeRoot, dataRoot string, saved, settings Settings, l lists) 
 			return nil, err
 		}
 	}
-	for _, d := range documents {
-		if err := d.save(); err != nil {
+	for _, d := range []*document{l.common, l.profile} {
+		if !d.changed {
+			continue
+		}
+		made, err := makeDirs(filepath.Dir(d.path))
+		for _, dir := range made { // 倒序還原時由內而外
+			undo = append(undo, func() error { return removeEmptyDir(dir) })
+		}
+		if err == nil {
+			err = d.save()
+		}
+		if err != nil {
 			return nil, err
 		}
-		if d.changed {
-			written = append(written, d.path)
-			undo = append(undo, d.restore)
-		}
+		written = append(written, d.path)
+		undo = append(undo, d.restore)
 	}
 	if missing != nil {
 		_, missing = os.Stat(dataRoot) // 沒有要寫入的清單時不會建立記憶庫，也不接入

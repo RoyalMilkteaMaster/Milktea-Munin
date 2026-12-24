@@ -2,9 +2,12 @@ package environment
 
 import (
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -78,6 +81,9 @@ func TestRestoreKeepsOtherChanges(t *testing.T) {
 				}
 				if err != nil || filepath.Base(current["data_root"].(string)) != "乙" {
 					t.Errorf("設定還沒有寫入：%v", err)
+				}
+				if _, err := memory.TryLock(config + ".lock"); !errors.Is(err, memory.ErrLocked) {
+					t.Errorf("寫入到還原之間沒有持有設定的鎖：%v", err)
 				}
 				test.change(common, current)
 				if data, err = json.Marshal(current); err != nil {
@@ -156,5 +162,64 @@ func replace(t *testing.T, path, text string) {
 	}
 	if err := os.Rename(path+".new", path); err != nil {
 		t.Error(err)
+	}
+}
+
+// 只移除這次建立、而且仍是空的目錄。
+func TestOnlyEmptyDirectoriesAreRemoved(t *testing.T) {
+	root := t.TempDir()
+	inner := filepath.Join(root, "甲", "乙")
+	made, err := makeDirs(inner)
+	if want := []string{filepath.Dir(inner), inner}; err != nil || !slices.Equal(made, want) {
+		t.Fatalf("建立 %q，預期 %q：%v", made, want, err)
+	}
+	if again, err := makeDirs(inner); err != nil || len(again) != 0 {
+		t.Errorf("已有的目錄不算這次建立：%q %v", again, err)
+	}
+	if err := removeEmptyDir(filepath.Dir(inner)); err != nil {
+		t.Errorf("還有其他內容時只是保留：%v", err)
+	}
+	if err := removeEmptyDir(inner); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Lstat(inner); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("空目錄應移除：%v", err)
+	}
+	replace(t, inner, "其他程式的檔案")
+	if err := removeEmptyDir(inner); err == nil || !strings.Contains(err.Error(), inner) {
+		t.Errorf("換成檔案時應回報位置：%v", err)
+	}
+	if data, _ := os.ReadFile(inner); string(data) != "其他程式的檔案" {
+		t.Errorf("檔案被改變：%q", data)
+	}
+}
+
+// 沒有持有設定的鎖時，清單與設定都不能寫入。
+func TestListsNeedConfigLock(t *testing.T) {
+	home := t.TempDir()
+	runtimeRoot, dataRoot := filepath.Join(home, ".munin"), filepath.Join(home, "記憶庫")
+	replace(t, filepath.Join(runtimeRoot, "config.json"), "{}")
+	l, err := loadLists(dataRoot, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.common.set(Requirement{ID: "npm:synthetic", Category: Required}); err != nil {
+		t.Fatal(err)
+	}
+	save := func() error {
+		_, err := saveLists(runtimeRoot, dataRoot, Settings{}, Settings{Mode: Layered}, l)
+		return err
+	}
+	if err := save(); err == nil || !strings.Contains(err.Error(), "沒有持有本機設定的鎖") {
+		t.Errorf("應拒絕：%v", err)
+	}
+	if _, err := os.Lstat(dataRoot); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("拒絕時不應寫入：%v", err)
+	}
+	if err := memory.HoldConfig(runtimeRoot, save); err != nil {
+		t.Error(err)
+	}
+	if err := save(); err == nil {
+		t.Error("放開鎖以後應拒絕")
 	}
 }

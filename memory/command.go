@@ -3,6 +3,7 @@ package memory
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"maps"
 	"path/filepath"
 	"sync"
@@ -138,7 +139,27 @@ func lockConfig(runtimeRoot string) (unlock func(), err error) {
 			return func() {}, nil
 		}
 	}
-	return Lock(filepath.Join(runtimeRoot, configFile) + ".lock")
+	release, err := Lock(filepath.Join(runtimeRoot, configFile) + ".lock")
+	if err != nil {
+		return nil, err
+	}
+	lockedConfigs.Store(filepath.Clean(runtimeRoot), true)
+	return func() {
+		lockedConfigs.Delete(filepath.Clean(runtimeRoot))
+		release()
+	}, nil
+}
+
+// lockedConfigs 是這個行程正持有 config.json 鎖的本機狀態目錄。
+// shortcut: 以行程為單位，與 command 相同，不分辨是哪一個 goroutine 持有。
+var lockedConfigs sync.Map
+
+// CheckConfigLocked 供改寫 config.json 或環境清單以前核對。沒有持有鎖是程式錯誤，拒絕寫入。
+func CheckConfigLocked(runtimeRoot string) error {
+	if _, held := lockedConfigs.Load(filepath.Clean(runtimeRoot)); !held {
+		return errors.New("程式錯誤：沒有持有本機設定的鎖，未寫入")
+	}
+	return nil
 }
 
 // refreshConfig 在鎖內讀取最新的設定供之後沿用，已改接其他記憶庫時拒絕。
