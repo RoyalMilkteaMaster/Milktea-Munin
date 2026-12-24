@@ -71,33 +71,127 @@ const maxPlace = 1 << 30
 
 func placed(at int) bool { return at >= 0 && at <= maxPlace }
 
-// sound 檢查不需原檔就能判定的結構，原處有沒有改動都適用：位置、片段與移出的內容互相一致。
+// sound 確認這一項是遺忘寫得出來的：造出一份原文，用遺忘時的同一段程式再移出一次，要得到相同的紀錄。
+// 紀錄不含剩下的內容，只有它的摘要，所以原文以最少的內容造出。有沒有改動原處都適用。
 func (s setAside) sound() bool {
 	doc := ParseDocument([]byte(s.Text))
 	if len(doc.sections) != 1 || doc.sections[0].entry == nil || !hashForm.MatchString(s.Rest) || !placed(s.At) ||
 		slices.ContainsFunc(s.Cuts, func(c cut) bool { return !placed(c.At) }) ||
-		!filepath.IsLocal(s.Path) || filepath.Clean(s.Path) != s.Path || !strings.EqualFold(filepath.Ext(s.Path), ".md") {
+		!filepath.IsLocal(s.Path) || filepath.Clean(s.Path) != s.Path || strings.Contains(s.Path, "\x00") || !strings.EqualFold(filepath.Ext(s.Path), ".md") {
 		return false
 	}
-	if s.From == "" {
-		return s.Cuts == nil
+	if s.From != "" {
+		return s.At == 0 && s.splits()
 	}
-	// 只移出部分時，先切除恰好一行，再切除它的標記。分不出是哪一行時只切除標記，見 split。
-	e := *doc.sections[0].entry
-	if s.At != 0 || len(s.Cuts) != 1+len(e.Progress) || e.Level+e.Reason+e.Time != "" || len(e.Exceptions)+len(e.extra)+len(e.twice) > 0 {
+	before := ""
+	if s.At > 0 { // 前面有任何內容時，條目由新的一行開始
+		before = "\n"
+	}
+	p := whole(s.entry())
+	text, err := p.text()
+	_, failed := p.setAside(text, ParseDocument([]byte(before+s.Text)))
+	return err == nil && failed == nil && s.Cuts == nil &&
+		(s.At == 0 || s.Rest != shortHash(""))
+}
+
+// splits 表示有一份原文，以 split 移出一行與它的標記後會得到這一項。原文只有必要的欄位，
+// 依序試各欄位在標記之前或之後、標記是整個欄位或陣列中的一個。JSON 可以加入任意空白，
+// 因此只要位置與間距不小於這份原文，就有一份位置完全相同的原文。
+func (s setAside) splits() bool {
+	e, name := ParseDocument([]byte(s.Text)).Entries()[0], filepath.ToSlash(s.Path)
+	if len(s.Cuts) == 0 || len(s.Cuts) > 2 || e.Kind != "daily" ||
+		!slices.ContainsFunc(slices.Concat(e.Scope, e.Sources), func(tag string) bool { return strings.HasPrefix(tag, scopeProject) && tag != scopeProject }) {
 		return false
 	}
-	field := s.Cuts[len(s.Cuts)-1]
-	mark, ok := cutMark(field.Text)
-	if !ok || !hashForm.MatchString(mark) || strings.Contains(field.Text, "\n") || field.At < len("##\n"+commentStart+"{") { // 註解只有一行
+	field, line, newline, rest := s.Cuts[len(s.Cuts)-1], "", "", ""
+	mark := cutMark(field.Text)
+	if len(s.Cuts) == 2 {
+		line = s.Cuts[0].Text
+		mark = progressMark(s.From, "- "+fieldOf("- 進度："+strings.TrimPrefix(e.Body, "- "), "進度")) // 與 derived 相同
+		if strings.HasSuffix(line, "\n") {
+			newline, rest = "\n", "-"
+		}
+	}
+	if !hashForm.MatchString(mark) {
 		return false
 	}
-	if e.Body == "" {
-		return true
+
+	item := func(name string, value any) string {
+		var out strings.Builder
+		encoder := json.NewEncoder(&out)
+		encoder.SetEscapeHTML(false) // 使用者手寫時不必跳脫
+		_ = encoder.Encode(map[string]any{name: value})
+		return strings.TrimSuffix(strings.TrimPrefix(out.String(), "{"), "}\n")
 	}
-	line := s.Cuts[0]
-	return mark == progressMark(s.From, e.Body) && field.At+len(field.Text)+len("}"+commentEnd) <= line.At &&
-		slices.Contains([]string{e.Body + "\n", e.Body + "\r\n", "\n" + e.Body, "\r\n" + e.Body}, line.Text)
+	fields := []string{item("id", s.From)}
+	place := judge(markdown{name, name}, Entry{ID: s.From}) // 沒有寫明時由位置補上的，原文可以沒有
+	if e.Kind != place.Kind {
+		fields = append(fields, item("kind", e.Kind))
+	}
+	if !slices.Equal(e.Scope, place.Scope) {
+		fields = append(fields, item("scope", e.Scope))
+	}
+	if len(e.Sources) > 0 {
+		fields = append(fields, item("sources", e.Sources))
+	}
+	if e.Status != place.Status {
+		fields = append(fields, item("status", e.Status))
+	}
+	if e.Replaces != "" {
+		fields = append(fields, item("replaces", e.Replaces))
+	}
+	heading := strings.TrimSpace("## "+e.Title) + "\n" + commentStart + "{"
+	comma := func(a, b string) string {
+		if a == "" || b == "" {
+			return a + b
+		}
+		return a + "," + b
+	}
+	try := func(fields []string, after int, open, end, own string) bool {
+		var parts [2]string
+		for i, field := range fields {
+			parts[after>>i&1] = comma(parts[after>>i&1], field)
+		}
+		text := heading + parts[0]
+		if open != "" {
+			text = heading + comma(parts[0], open)
+		}
+		cuts := []cut{{len(text), field.Text}}
+		if text += field.Text + end; parts[1] != "" && (end != "" || strings.HasPrefix(strings.TrimLeft(field.Text, blank), ",")) {
+			text += ","
+		}
+		text += parts[1] + "}" + commentEnd + own + newline
+		if len(s.Cuts) == 2 {
+			if s.Cuts[0].At-field.At < len(text)-cuts[0].At {
+				return false
+			}
+			cuts = append([]cut{{len(text), line}}, cuts...)
+			text += line + rest
+		}
+		if field.At < cuts[len(cuts)-1].At {
+			return false
+		}
+		doc := ParseDocument([]byte(text))
+		if len(doc.sections) != 1 || doc.sections[0].entry == nil || doc.sections[0].entry.ID != s.From {
+			return false
+		}
+		p, ok := StoredEntry{judge(markdown{name, name}, *doc.sections[0].entry), s.Path}.split(mark)
+		if !ok || p.left == nil || !slices.Equal(p.cuts, cuts) {
+			return false
+		}
+		own, err := p.alone(e.ID)
+		return err == nil && own == s.Text
+	}
+	for _, fields := range [][]string{fields, append(fields, `"":0`)} { // 有自訂欄位的摘要，沒有其他正文時也只移出一行
+		for after := range 1 << len(fields) {
+			for _, own := range []string{"", "\n-"} { // 前面另有一行
+				if try(fields, after, "", "", own) || try(fields, after, `"progress_marks":[`, `""]`, own) || try(fields, after, `"progress_marks":[""`, "]", own) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 var errDamaged = errors.New("復原紀錄已損壞，無法確認放回後的內容，未變更任何資料。" + DamagedHelp)
@@ -106,7 +200,8 @@ var errDamaged = errors.New("復原紀錄已損壞，無法確認放回後的內
 const DamagedHelp = "也可能只是較舊版本寫入、目前無法讀取的格式，內容不一定已毀損。紀錄原樣保留在本機狀態目錄（預設 ~/.munin）的 " + forgottenFile + "。確定不需要其中任何復原內容時，可自行刪除該檔案"
 
 // join 把內容接回剩下的部分 rest，並確認再移出一次會得到相同的紀錄。不符時回傳錯誤，不猜測位置。
-func (s setAside) join(rest string) (*Document, error) {
+// file 是移出時所在的檔案，條目沒有寫明的種類與狀態由此補上。
+func (s setAside) join(rest string, file markdown) (*Document, error) {
 	cuts := s.Cuts
 	if s.From == "" {
 		cuts = []cut{{s.At, s.Text}}
@@ -128,20 +223,22 @@ func (s setAside) join(rest string) (*Document, error) {
 		return doc, nil
 	}
 	if len(doc.sections) == 1 && doc.sections[0].entry != nil && doc.sections[0].entry.ID == s.From {
-		mark, _ := cutMark(s.Cuts[len(s.Cuts)-1].Text)
-		p, ok := StoredEntry{*doc.sections[0].entry, s.Path}.split(mark)
-		if _, left := markCut(rest, mark); ok && !left && p.left != nil && p.left.raw == rest && p.Body == s.entry().Body && slices.Equal(p.cuts, s.Cuts) {
-			return doc, nil
+		mark := cutMark(s.Cuts[len(s.Cuts)-1].Text)
+		p, ok := StoredEntry{judge(file, *doc.sections[0].entry), s.Path}.split(mark)
+		if _, left := markCut(rest, mark); ok && !left && p.left != nil && p.left.raw == rest && slices.Equal(p.cuts, s.Cuts) {
+			if text, err := p.alone(s.entry().ID); err == nil && text == s.Text {
+				return doc, nil
+			}
 		}
 	}
 	return nil, errDamaged
 }
 
 // putInto 把內容放回移出時的位置，剩下的部分與移出當時不同時為否。
-func (s setAside) putInto(doc *Document) (bool, error) {
+func (s setAside) putInto(doc *Document, file markdown) (bool, error) {
 	if s.From == "" {
 		if text := string(doc.Bytes()); s.Rest == shortHash(text) {
-			joined, err := s.join(text)
+			joined, err := s.join(text, file)
 			if err == nil {
 				*doc = *joined
 			}
@@ -151,7 +248,7 @@ func (s setAside) putInto(doc *Document) (bool, error) {
 	}
 	for i, x := range doc.sections {
 		if x.entry != nil && x.entry.ID == s.From && s.Rest == shortHash(x.raw) {
-			joined, err := s.join(x.raw)
+			joined, err := s.join(x.raw, file)
 			if err == nil {
 				doc.sections[i] = joined.sections[0]
 			}
@@ -195,12 +292,34 @@ func (f forgotten) sound() bool {
 	for _, e := range f.entries() {
 		ids[e.ID] = true
 	}
-	return f.ID == f.Items[0].entry().ID && len(ids) == len(f.Items) && len(missing(itemsOf(f.entries()), f.Excluded)) == 0
+	return f.ID == f.Items[0].entry().ID && len(ids) == len(f.Items) && len(missing(itemsOf(f.entries()), f.Excluded)) == 0 &&
+		slices.Equal(f.Excluded, mergeSources(nil, f.Excluded...)) && // 同一項只列一次
+		!slices.ContainsFunc(f.Items[1:], func(s setAside) bool { return !s.follows() })
+}
+
+// follows 表示這一項可能隨另一筆一併移出，種類與 derived 相同。只看這一項：徹底刪除可以合法地只清除
+// 同一批的一部分，留下的項目之間不一定相關。
+func (s setAside) follows() bool {
+	e := s.entry()
+	return s.From != "" || e.Status == "pending" && e.Replaces != "" || e.Kind == "history" && len(sourceItems(e)) > 0 || e.Kind == "daily" && e.emptied()
+}
+
+// emptied 表示依序移出每個標記所指的一行後，整筆都會移出。
+func (e StoredEntry) emptied() bool {
+	for _, mark := range e.Progress {
+		if p, ok := e.split(mark); ok && p.left == nil {
+			return true
+		} else if ok {
+			e.Entry = *p.left
+		}
+	}
+	return false
 }
 
 // readForgotten 讀取一次遺忘，不完整或與摘要不符時只保留原樣。
 func readForgotten(data json.RawMessage) (f forgotten) {
 	err := json.Unmarshal(data, &f)
+	f.At = f.At.UTC() // 寫入時一律為 UTC
 	again, _ := json.Marshal(f.signed())
 	var plain bytes.Buffer
 	_ = json.Compact(&plain, data)
@@ -215,7 +334,7 @@ func readForgotten(data json.RawMessage) (f forgotten) {
 }
 
 // check 在遺忘變更任何資料以前，確認紀錄能通過讀取時的驗證，並由移出後的 docs 重建出原本的檔案 before。
-func (f forgotten) check(docs map[string]*Document, before map[string]string) error {
+func (f forgotten) check(dataRoot string, docs map[string]*Document, before map[string]string) error {
 	data, err := json.Marshal(f.signed())
 	if err != nil {
 		return err
@@ -223,8 +342,9 @@ func (f forgotten) check(docs map[string]*Document, before map[string]string) er
 	again := readForgotten(data)
 	ok := again.damaged == nil
 	for _, s := range slices.Backward(again.Items) {
-		done, err := s.putInto(docs[s.Path])
-		ok = ok && done && err == nil
+		file, wrong := fileAt(dataRoot, filepath.Join(dataRoot, s.Path))
+		done, err := s.putInto(docs[s.Path], file)
+		ok = ok && done && err == nil && wrong == nil
 	}
 	for path, text := range before {
 		ok = ok && string(docs[path].Bytes()) == text
@@ -433,7 +553,7 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 		}
 		f.Items = append(f.Items, item)
 	}
-	if err := f.check(docs, before); err != nil {
+	if err := f.check(w.dataRoot, docs, before); err != nil {
 		return nil, err
 	}
 	if !e.deep() {
@@ -895,7 +1015,8 @@ func (w *writer) rival(e StoredEntry, beside []string) *StoredEntry {
 // putBack 將復原內容放回原本的位置，不需要變更時為 nil。原處在遺忘期間沒有改動時逐位元組還原，
 // 否則以原文自成一筆加在檔案結尾，不與期間的內容合併。
 func (w *writer) putBack(s setAside, item StoredEntry) (*rewriting, error) {
-	if _, err := fileAt(w.dataRoot, filepath.Join(w.dataRoot, item.Path)); err != nil {
+	file, err := fileAt(w.dataRoot, filepath.Join(w.dataRoot, item.Path))
+	if err != nil {
 		return nil, err
 	}
 	if i := slices.IndexFunc(w.entries, func(x StoredEntry) bool { return s.From != "" && x.ID == s.From }); i >= 0 {
@@ -905,7 +1026,7 @@ func (w *writer) putBack(s setAside, item StoredEntry) (*rewriting, error) {
 				return nil, err
 			}
 			return &rewriting{from.Path, func(doc *Document) error {
-				if done, err := s.putInto(doc); done {
+				if done, err := s.putInto(doc, file); done {
 					return err
 				}
 				return ErrVersionChanged
@@ -934,7 +1055,7 @@ func (w *writer) putBack(s setAside, item StoredEntry) (*rewriting, error) {
 	}
 	return &rewriting{item.Path, func(doc *Document) error {
 		if s.From == "" {
-			if done, err := s.putInto(doc); done {
+			if done, err := s.putInto(doc, file); done {
 				return err
 			}
 		}

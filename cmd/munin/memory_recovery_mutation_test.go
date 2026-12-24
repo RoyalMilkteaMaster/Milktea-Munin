@@ -15,19 +15,18 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"milktea-munin/memory"
 )
 
 // 復原紀錄的變異測試。由正常操作產生的紀錄出發，對每一個欄位與陣列元素各施加一種變異並重算摘要，
-// 在原處未變與已變時各執行復原、列出與徹底刪除。結果只能與未變異時完全相同，或拒絕且所有檔案逐位元組不變。
-// 缺少、改名、重複或型別不同一律拒絕，即使那一處這次用不到、結果剛好相同。
+// 在原處未變與已變時各執行復原、列出與徹底刪除。結果只能是下列之一，與變異的種類無關：
+//   - 拒絕，紀錄與所有檔案逐位元組不變。
+//   - 接受。這時每一項都要能由 memory-forget 再寫出相同的內容（見 rewritten），復原的結果也須與紀錄所寫的完全相同
+//     （見 expected）。原處未變時，復原後再遺忘一次要得到相同的紀錄。
 //
-// 摘要有兩種重算方式：
-//   - 只重算整次的 sum，沒有例外。
-//   - 各項的 sum 也重算，這時只有結構檢查能發現。改寫後沒有任何矛盾的紀錄（otherRecord）無法與真的紀錄區分，
-//     只要求依紀錄所寫的內容放回，由測試自行算出整個家目錄應有的結果，見 expected。
-//     能由紀錄本身判定的矛盾（contradicts）先排除，不論屬於哪一種例外都必須拒絕。
+// 摘要有兩種重算方式：只重算整次的 sum，或各項的 sum 也重算。後者只有重新切除能發現，無法與真的紀錄區分的則會接受。
 //
 // 預設在每段文字的開頭、中間與結尾變異。全部位置與字元：MUNIN_MUTATIONS=all go test ./cmd/munin -run TestMutated。
 
@@ -135,6 +134,16 @@ type mutant struct {
 	root       *jnode
 }
 
+// blanks 是 ASCII 的控制字元與空白，以及 Unicode 的空白與零寬字元。
+var blanks = func() (list []rune) {
+	for c := rune(0); c <= unicode.MaxRune; c++ {
+		if c <= 0x7f && unicode.IsControl(c) || unicode.IsSpace(c) || slices.Contains([]rune{0x180e, 0x200b, 0x200c, 0x200d, 0x2060, 0xfeff}, c) {
+			list = append(list, c)
+		}
+	}
+	return list
+}()
+
 // mutants 列出 root 的每一種變異，一次只變異一處。
 func mutants(root *jnode) (list []mutant) {
 	places, extra := 2, []string{"0"}
@@ -218,13 +227,31 @@ func mutants(root *jnode) (list []mutant) {
 					}
 				}
 				replace("改文字", quoted(text+text))
+				for _, edge := range []string{"\n" + text, "\r\n" + text, text + "\n", text + "\r\n", strings.TrimLeft(text, "\r\n"), strings.TrimRight(text, "\r\n")} {
+					replace("增刪換行", quoted(edge))
+				}
+				left := 1 // 替換幾個空白
+				if strings.HasSuffix(name, ".cuts[#].text") || os.Getenv("MUNIN_MUTATIONS") == "all" {
+					left = len(runes)
+					for _, c := range blanks {
+						replace("加入空白或控制字元", quoted(string(c)+text))
+					}
+				}
+				for at, old := range runes {
+					if left > 0 && (unicode.IsSpace(old) || unicode.IsControl(old)) {
+						left--
+						for _, c := range blanks {
+							replace("替換空白或控制字元", quoted(string(runes[:at])+string(c)+string(runes[at+1:])))
+						}
+					}
+				}
 			case json.Unmarshal([]byte(kid.text), &number) == nil:
 				size := 0 // 片段的長度，加上位置後剛好到上限
 				for _, near := range n.all("text") {
 					_ = json.Unmarshal([]byte(near.text), &text)
 					size = len(text)
 				}
-				for _, n := range []int{number + 1, number - 1, number + 10, -number - 1, 0, -1, 1 << 20, maxPlace, maxPlace + 1, 1 << 31, 1 << 40, 1 << 62,
+				for _, n := range []int{number + 1, number - 1, number + 2, number - 2, number + 3, number - 3, number + 4, number - 4, number + 5, number - 5, number + 10, -number - 1, 0, -1, 1 << 20, maxPlace, maxPlace + 1, 1 << 31, 1 << 40, 1 << 62,
 					math.MaxInt64 - size - 1, math.MaxInt64 - size, math.MaxInt64 - size + 1, math.MaxInt64 - 1, math.MaxInt64, math.MinInt64, math.MinInt64 + 1} {
 					if n < 0 {
 						replace("改為負數", fmt.Sprint(n))
@@ -359,6 +386,23 @@ func TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame(t *testing.T) {
 			lifecycle(t, exitOK, "memory-forget", target)
 			return f, target[1]
 		}, nil},
+		{"標記前後有空白", func(t *testing.T) (importFixture, string) {
+			f := newImport(t)
+			daily := mixed(t, f)
+			write(t, daily, strings.Replace(readFile(t, daily), `,"progress_marks":[`, ` , "progress_marks" : [ `, 1))
+			target := overviewOf(t, f, f.idA)
+			lifecycle(t, exitOK, "memory-forget", target)
+			return f, target[1]
+		}, nil},
+		{"檔案結尾的一行，與註解相接", func(t *testing.T) (importFixture, string) {
+			f := newImport(t)
+			progress(t, f, "已完成")
+			daily := filepath.Join(f.library, "daily", "2026-01-05.md")
+			write(t, daily, strings.TrimSpace(strings.Replace(readFile(t, daily), `{"id"`, `{"user":true,"id"`, 1)))
+			target := overviewOf(t, f, f.idA)
+			lifecycle(t, exitOK, "memory-forget", target)
+			return f, target[1]
+		}, nil},
 		{"來源、索引與並存的同名內容", func(t *testing.T) (importFixture, string) {
 			f, target := chatDecision(t)
 			decisions := filepath.Join(f.library, "decisions", "global.md")
@@ -391,15 +435,6 @@ func TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame(t *testing.T) {
 	})
 }
 
-var (
-	batchOnly = regexp.MustCompile(`^\[#\] (刪除|複製|複製三次|對調順序)$`)                                           // 整批都在或不在，各批本身沒有改變
-	unused    = regexp.MustCompile(`^\[#\]\.(items\[#\]\..*at 改(數字|型別)|(excluded|beside)\[#\] 複製(三次)?)$`) // 原處已變時用不到的位置，以及重複列出的識別
-)
-
-// otherRecord 是全部摘要都重算後，內容不同但沒有任何矛盾的變異：移出的文字、位置或時間本來就是另一種寫法，
-// 或少了一項、換了順序。實際的損壞不會連同摘要一起重算。
-var otherRecord = regexp.MustCompile(`^\[#\]\.(items\[#\] (刪除|對調順序)|items\[#\]\.(path|text|cuts\[#\]\.text) 改文字|excluded(\[#\])? 刪除|(beside\[#\]|at) 改(文字|型別)|beside(\[#\])? 刪除)$`)
-
 func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 	root := parseNode(json.NewDecoder(strings.NewReader(record)))
 	if again := root.String() + "\n"; again != record {
@@ -417,6 +452,7 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 		t.Fatal(err)
 	}
 
+	var base map[string]string // 沒有任何記憶條目的家目錄
 	originals := map[string]bool{}
 	for _, batch := range root.kids {
 		originals[batch.String()] = true
@@ -425,6 +461,10 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 	still := trial{name: "原處未變", files: snapshot(t, f.home)}
 	delete(still.files, recordName)
 	moved := trial{name: "原處已變", files: maps.Clone(still.files)}
+	base = maps.Clone(still.files)
+	maps.DeleteFunc(base, func(name, _ string) bool {
+		return strings.HasPrefix(name, libraryDir) && strings.HasSuffix(name, ".md")
+	})
 	for _, batch := range stored {
 		for _, item := range batch.Items {
 			name := "agents-memory/" + filepath.ToSlash(item.Path)
@@ -448,6 +488,43 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 		at = maps.Clone(got.files)
 		return before, got
 	}
+	// again 以 files 為家目錄執行一次遺忘，回傳寫出的紀錄。
+	again := func(files map[string]string, id string) (batch recovery, ok bool) {
+		for _, name := range names(files) {
+			for dir := path.Dir(strings.TrimSuffix(name, "/")); dir != "."; dir = path.Dir(dir) {
+				files[dir+"/"] = ""
+			}
+		}
+		put(t, f.home, at, files)
+		at = snapshot(t, f.home)
+		e, found := entryIn(files, id)
+		if !found {
+			return batch, false
+		}
+		code, _ := safely("memory-forget", "--id", id, "--seen", e.Version(), "--confirm")
+		at = snapshot(t, f.home)
+		var batches []recovery
+		if code != exitOK || json.Unmarshal([]byte(at[recordName]), &batches) != nil || len(batches) == 0 {
+			return batch, false
+		}
+		return batches[len(batches)-1], true
+	}
+	known := map[string]string{}
+	reason := func(batch string) string { // 不可能由程式寫出的原因，沒有時為空字串
+		if _, ok := known[batch]; !ok {
+			known[batch] = rewritten(t, batch, func(files map[string]string, id string) (recovery, bool) {
+				lab := maps.Clone(base)
+				maps.Copy(lab, files)
+				return again(lab, id)
+			})
+		}
+		return known[batch]
+	}
+	for batch := range originals {
+		if why := reason(batch); why != "" {
+			t.Fatalf("正常操作的紀錄應能重新寫出：%s\n%s", why, batch)
+		}
+	}
 	trials := []*trial{&still, &moved}
 	for _, s := range trials {
 		s.want = map[string]result{}
@@ -462,7 +539,7 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 		for _, what := range []string{"復原", "徹底刪除"} {
 			before := maps.Clone(s.files)
 			before[recordName] = record
-			if want := expected(before, record, id, what, s.want[what]); !maps.Equal(want, tidy(s.want[what].files)) {
+			if want := expected(before, record, id, what, s.want[what], func(string) bool { return true }); !maps.Equal(want, tidy(s.want[what].files)) {
 				t.Fatalf("%s時%s，測試的模型與實際不同：%s", s.name, what, firstDifference(want, tidy(s.want[what].files)))
 			}
 		}
@@ -471,56 +548,98 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 		}
 	}
 
-	unowned := strings.Contains(record, `"cuts":[{`) && !strings.Contains(record, `},{"at":`) // 只有失效的標記，沒有對應的一行，無從核對原條目
-	tried, refused, same, contradicted, other, seen := 0, 0, 0, 0, map[string]int{}, map[string]bool{record: true}
+	tried, refused, same, other, round, seen := 0, 0, 0, map[string]int{}, 0, map[string]bool{record: true}
 	check := func(m mutant, each bool, text string) {
 		kind := m.where + " " + m.how
-		against := contradicts(text)
-		listed := batchOnly.MatchString(kind) || each && (unused.MatchString(kind) || otherRecord.MatchString(kind) || unowned && strings.HasPrefix(kind, "[#].items[#].from 改"))
-		if listed && against != "" {
-			contradicted++
+		var target string // 對象所在的一批
+		good, copies := map[string]bool{}, map[string]int{}
+		if json.Valid([]byte(text)) {
+			for _, batch := range parseNode(json.NewDecoder(strings.NewReader(text))).kids {
+				raw := batch.String()
+				copies[raw]++
+				var one recovery
+				if json.Unmarshal([]byte(raw), &one) == nil && one.ID == id {
+					target = raw
+				}
+			}
 		}
 		for _, s := range trials {
 			for _, what := range doing {
 				tried++
 				before, got := try(s, text, what)
-				want := s.want[what]
-				plain := listed && against == ""
-				if what == "復原" && s == &still && unused.MatchString(kind) && strings.Contains(kind, "at 改") && !strings.HasSuffix(text, stored[len(stored)-1].Sum+"\"}]\n") {
-					plain = false // 原處未變時會用到位置，不同就與紀錄的驗證值矛盾
-				}
+				want, why := s.want[what], ""
 				switch {
 				case got.code == -1:
 				case what == "列出":
 					if !onlyExpired(before, got.files, text) {
+						why = "列出時改變了檔案"
 						break
 					}
-					switch {
-					case got.code != exitOK && strings.Contains(got.out, "無法讀取") && strings.Contains(got.out, "較舊版本"), got.code == exitOK && !batchOnly.MatchString(kind) && got.out == listing(text, originals):
+					if got.code != exitOK && strings.Contains(got.out, "無法讀取") && strings.Contains(got.out, "較舊版本") {
 						refused++
 						continue
-					case plain && got.code == exitOK && got.out == listing(text, nil):
-						if other[kind]++; got.out == want.out {
-							other[kind]--
-							same++
-						}
+					}
+					for raw := range copies { // 列出的只能是程式寫得出來的
+						good[raw] = originals[raw]
+					}
+					if got.code == exitOK && got.out == listing(text, good) {
+						refused++
 						continue
 					}
+					for raw := range copies {
+						good[raw] = reason(raw) == ""
+					}
+					if got.code == exitOK && got.out == listing(text, good) {
+						other[kind]++
+						continue
+					}
+					why = "應列出：" + listing(text, good)
 				case got.code != exitOK && maps.Equal(got.files, before):
 					refused++
 					continue
-				case what == "徹底刪除" && expired != "" && strings.Contains(got.out, "紀錄已損壞，無法確認"): // 清除的是另一批，損壞的一批原樣留著並說明
-					left := got.files[recordName]
-					delete(got.files, recordName)
-					if maps.Equal(got.files, want.files) && strings.Contains(text, strings.Trim(left, "[]\n")) && !strings.Contains(left, id) {
-						refused++
-						continue
+				case got.code == exitOK:
+					if why = reason(target); copies[target] > 1 {
+						why = "同一次遺忘有兩份"
 					}
-				case plain && got.code == exitOK:
-					model := expected(before, text, id, what, want)
-					if !maps.Equal(tidy(got.files), model) {
-						t.Errorf("與紀錄所寫的內容不同：%s", firstDifference(model, tidy(got.files)))
+					if why != "" {
 						break
+					}
+					model := expected(before, text, id, what, want, func(raw string) bool { return reason(raw) == "" })
+					if why = firstDifference(model, tidy(got.files)); why != "" {
+						break
+					}
+					if what == "復原" && s == &still { // 復原後再遺忘一次，寫出的每一項都要與原本相同
+						var old recovery
+						_ = json.Unmarshal([]byte(target), &old)
+						files := maps.Clone(got.files)
+						delete(files, recordName)
+						fresh, ok := again(files, id)
+						inPlace := func(item recoveryItem) bool { // 紀錄所說的剩下部分仍在原處
+							text := before[libraryDir+item.Path]
+							sections, _ := parseSections(item.Path, text)
+							for _, section := range sections {
+								if section.id == item.From {
+									text = section.raw
+								}
+							}
+							return shortSum(text) == item.Rest
+						}
+						for _, item := range fresh.Items {
+							ok = ok && slices.ContainsFunc(old.Items, func(x recoveryItem) bool {
+								if !inPlace(x) { // 整筆放在檔案結尾，位置本來就不同。一行則放回同一筆現在所在的檔案
+									if x.From == "" {
+										x.At, x.Rest = item.At, item.Rest
+									} else {
+										x.Path = item.Path
+									}
+								}
+								return sameItem(x, item)
+							})
+						}
+						if round++; !ok {
+							why = fmt.Sprintf("復原後再遺忘一次，紀錄不同：%+v", fresh.Items)
+							break
+						}
 					}
 					if other[kind]++; got.out == want.out && maps.Equal(got.files, want.files) {
 						other[kind]--
@@ -528,7 +647,7 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 					}
 					continue
 				}
-				t.Errorf("%s，%s，%s（各項的摘要重算 %v）：結束碼 %d，矛盾：%s\n%s\n紀錄 %s", s.name, what, kind, each, got.code, against, got.out, text)
+				t.Errorf("%s，%s，%s（各項的摘要重算 %v）：結束碼 %d，%s\n%s\n紀錄 %s", s.name, what, kind, each, got.code, why, got.out, text)
 			}
 		}
 	}
@@ -536,21 +655,24 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 		check(mutant{"", "頂層改型別", nil}, false, text)
 	}
 	for _, m := range mutants(root) {
-		for _, each := range []bool{false, true} {
+		for _, each := range []bool{true, false} {
+			if !each && strings.HasSuffix(m.how, "空白或控制字元") && os.Getenv("MUNIN_MUTATIONS") != "all" {
+				continue // 各項的摘要沒有重算，只看摘要就會拒絕，其他變異已涵蓋
+			}
 			if m.root.sign(each); !seen[m.root.String()+"\n"] {
 				seen[m.root.String()+"\n"] = true
 				check(m, each, m.root.String()+"\n")
 			}
 		}
 	}
-	t.Logf("%d 次：拒絕 %d，與未變異相同 %d；屬於例外但因矛盾仍須拒絕的變異 %d 種", tried, refused, same, contradicted)
+	t.Logf("%d 次：拒絕 %d，與未變異相同 %d，復原後再遺忘 %d", tried, refused, same, round)
 	for kind, n := range other {
 		if n == 0 {
 			delete(other, kind)
 		}
 	}
 	for _, kind := range slices.Sorted(maps.Keys(other)) {
-		t.Logf("摘要全部重算後是另一筆合法的紀錄：%s，%d 次", kind, other[kind])
+		t.Logf("接受，程式也寫得出來：%s，%d 次", kind, other[kind])
 	}
 }
 
@@ -572,62 +694,211 @@ func onlyExpired(before, after map[string]string, record string) bool {
 	return len(kept) == 0 && after[recordName] == "" || after[recordName] == "["+strings.Join(kept, ",")+"]\n"
 }
 
-// contradicts 只由紀錄本身找出不可能由正常操作產生的地方，沒有時為空字串。位置先核對範圍再相加。
-func contradicts(record string) string {
-	var stored []lifeStored
-	if err := json.Unmarshal([]byte(record), &stored); err != nil {
-		return err.Error()
-	}
-	outside := func(at int) bool { return at < 0 || at > maxPlace }
-	for _, batch := range stored {
-		if len(batch.Items) == 0 {
-			return "沒有任何一項"
-		}
-		for i, item := range batch.Items {
-			found, hand := parseSections(item.Path, item.Text)
-			switch {
-			case len(found) != 1 || hand != "":
-				return "內容不是恰好一筆條目"
-			case i == 0 && found[0].id != batch.ID:
-				return "第一項不是遺忘的對象"
-			case !filepath.IsLocal(item.Path) || filepath.Clean(item.Path) != item.Path || !strings.EqualFold(filepath.Ext(item.Path), ".md"):
-				return "不是記憶庫內的檔案"
-			case outside(item.At) || slices.ContainsFunc(item.Cuts, func(c lifeStoredCut) bool { return outside(c.At) }):
-				return "位置不在合理範圍"
-			case item.From == "" && item.Cuts != nil, item.From != "" && (item.At != 0 || len(item.Cuts) == 0 || len(item.Cuts) > 2):
-				return "整筆與片段的欄位混用"
-			case item.From == "":
-				continue
-			}
-			mark, line := item.Cuts[len(item.Cuts)-1], textLines(found[0].body)[0]
-			if mark.At < len("##\n<!-- munin {") || !storedMark.MatchString(mark.Text) || strings.Count(mark.Text, ",") != 1 || strings.Contains(mark.Text, "\n") {
-				return "標記不在單行的註解中"
-			}
-			if len(item.Cuts) == 1 {
-				if line != "" {
-					return "有正文但沒有對應的片段"
+// entryIn 找出 files 中識別為 id 的條目。
+func entryIn(files map[string]string, id string) (memory.Entry, bool) {
+	for _, name := range names(files) {
+		if strings.HasPrefix(name, libraryDir) && strings.HasSuffix(name, ".md") {
+			for _, e := range memory.ParseDocument([]byte(files[name])).Entries() {
+				if e.ID == id {
+					return e, true
 				}
-				continue
 			}
-			if text := item.Cuts[0].Text; strings.Trim(text, "\r\n") != line || strings.Count(text, "\n") != 1 {
-				return "片段與內容不同"
+		}
+	}
+	return memory.Entry{}, false
+}
+
+var (
+	itemID  = regexp.MustCompile(`"id":"[^"]*"`)
+	markSum = regexp.MustCompile(`"[0-9a-f]{16}"`)
+)
+
+// sameItem 逐一比較兩項的內容，不含摘要。自成一筆的一行每次使用新的識別，標記也隨之不同。
+func sameItem(a, b recoveryItem) bool {
+	fixed := func(i recoveryItem) string {
+		if i.Sum = ""; i.From != "" {
+			i.Text = itemID.ReplaceAllString(markSum.ReplaceAllString(i.Text, `"標記"`), `"id":"識別"`)
+		}
+		return quoted(i)
+	}
+	return fixed(a) == fixed(b)
+}
+
+// rewritten 回傳這一批不可能由程式寫出的原因，沒有時為空字串。每一項都放回一份原文，再以 forget 實際遺忘一次來比較。
+// 紀錄只有剩下內容的摘要，原文的其他部分由測試補上，因此不比較 rest，只有「沒有剩下任何內容」可以核對。
+func rewritten(t *testing.T, batch string, forget func(files map[string]string, id string) (recovery, bool)) string {
+	t.Helper()
+	var r recovery
+	if json.Unmarshal([]byte(batch), &r) != nil || r.signed(t) != batch {
+		return "重新編碼後不同"
+	}
+	var at time.Time
+	if json.Unmarshal(r.At, &at) != nil || quoted(at.UTC()) != string(r.At) {
+		return "時間不是 UTC"
+	}
+	if len(r.Items) == 0 {
+		return "沒有任何一項"
+	}
+	ids, sources := map[string]bool{}, []string{}
+	for i, item := range r.Items {
+		found, hand := parseSections(item.Path, strings.TrimPrefix(item.Text, "\ufeff"))
+		if len(found) != 1 || hand != "" || ids[found[0].id] || i == 0 && found[0].id != r.ID {
+			return "識別或內容的筆數不符"
+		}
+		ids[found[0].id] = true
+		var own []string
+		_ = json.Unmarshal(found[0].fields["sources"], &own)
+		for _, source := range own {
+			source, _, _ = strings.Cut(source, "@")
+			sources = append(sources, source)
+		}
+		if strings.Contains(item.Path, "\x00") {
+			return "檔名不可能存在"
+		}
+		if !hexSum.MatchString(item.Rest) {
+			return "剩下部分的摘要格式不符"
+		}
+		if item.From == "" {
+			if item.At < 0 || item.At > maxPlace || item.At > 0 && item.Rest == shortSum("") {
+				return "整筆的位置不可能"
 			}
-			if mark.At+len(mark.Text)+len("} -->") > item.Cuts[0].At {
-				return "標記不在正文之前，或與正文重疊"
+			item.At, item.Rest = min(item.At, 1<<21), "" // 前面只是空行，再多也相同
+			fresh, ok := forget(map[string]string{libraryDir + item.Path: strings.Repeat("\n", item.At) + item.Text}, found[0].id)
+			if ok {
+				fresh.Items[0].Rest = ""
 			}
-			if storedMark.FindStringSubmatch(mark.Text)[1] != shortSum(item.From+"\n"+line) {
-				return "標記與原條目或內容不同"
+			if !ok || !sameItem(item, fresh.Items[0]) {
+				return fmt.Sprintf("整筆重新遺忘後不同：%+v", fresh.Items)
 			}
+			if i > 0 && !follows(item, found[0], own, forget) {
+				return "不會隨另一筆一併移出"
+			}
+			continue
+		}
+		if why := recut(item, found[0], forget); why != "" {
+			return why
+		}
+	}
+	for i, id := range r.Excluded {
+		if !slices.Contains(sources, id) || slices.Contains(r.Excluded[:i], id) {
+			return "排除的來源不屬於這些內容，或重複"
 		}
 	}
 	return ""
 }
 
-// storedChat 是匯入來源中一個對話的寫法。
-var storedChat = regexp.MustCompile(`^[a-z-]+-chat:[0-9a-f]{16}$`)
+// follows 另造一筆內容並遺忘它，確認整筆的 item 會一併移出。概覽只有一行進度，因此只處理一行的摘要。
+func follows(item recoveryItem, own lifeSection, sources []string, forget func(files map[string]string, id string) (recovery, bool)) bool {
+	id, kind, name, scope, body := "m-0000000000000abc", "decision", "decisions/x.md", `["global"]`, "正文"
+	if text := strings.Trim(string(own.fields["replaces"]), `"`); text != "" {
+		id = text
+	} else if own.fields["progress_marks"] != nil {
+		kind, name, scope = "overview", "project-overviews/x.md", string(own.fields["scope"])
+		body = "- 進度：" + strings.TrimPrefix(textLines(own.body)[0], "- ")
+	}
+	seed := "## 另一筆\n<!-- munin {\"id\":" + quoted(id) + ",\"kind\":" + quoted(kind) + ",\"scope\":" + scope + ",\"sources\":" + quoted(append([]string{"user:2026-01-05"}, sources...)) + ",\"status\":\"active\"} -->\n" + body + "\n"
+	fresh, ok := forget(map[string]string{libraryDir + name: seed, libraryDir + item.Path: item.Text}, id)
+	return ok && slices.ContainsFunc(fresh.Items, func(x recoveryItem) bool { return x.From == "" && x.Path == item.Path && x.Text == item.Text })
+}
 
-// storedMark 是陣列中的一個標記，或只有一個標記的欄位，前後恰有一個逗號。JSON 允許的空白不算。
-var storedMark = regexp.MustCompile(`^\s*(?:,\s*)?(?:"progress_marks"\s*:\s*\[\s*)?"([0-9a-f]{16})"\s*(?:\]\s*)?(?:,\s*)?$`)
+// recut 由移出的一行拼出原文：補上必要的欄位、JSON 空白與換行，讓兩個片段落在紀錄所寫的位置，再遺忘概覽一次。
+func recut(item recoveryItem, own lifeSection, forget func(files map[string]string, id string) (recovery, bool)) string {
+	if item.At != 0 || len(item.Cuts) == 0 || len(item.Cuts) > 2 || slices.ContainsFunc(item.Cuts, func(c recoveryCut) bool { return c.At < 0 || c.At > maxPlace }) {
+		return "位置或片段數不可能"
+	}
+	mark, line := item.Cuts[len(item.Cuts)-1], ""
+	project := regexp.MustCompile(`"project:([^"]+)"`).FindStringSubmatch(own.comment)
+	value, listed := strings.CutPrefix(textLines(own.body)[0], "- ")
+	if project == nil || len(item.Cuts) == 2 && !listed {
+		return "不是專案的進度"
+	}
+	if len(item.Cuts) == 2 {
+		line = item.Cuts[0].Text
+	} else { // 只剩標記時無從得知原本的一行，換成已知的一行，其他完全相同
+		value = "任意進度"
+		mark.Text = markSum.ReplaceAllString(mark.Text, `"`+shortSum(item.From+"\n- "+value)+`"`)
+	}
+	item.Cuts, item.Rest = slices.Clone(item.Cuts), ""
+	item.Cuts[len(item.Cuts)-1] = mark
+
+	fields := []string{`"id":` + quoted(item.From)}
+	for _, key := range []string{"kind", "scope", "sources", "status", "replaces"} {
+		if text := string(own.fields[key]); text != "" && text != "[]" && (key != "kind" || !strings.HasPrefix(item.Path, "daily/")) {
+			fields = append(fields, quoted(key)+":"+text)
+		}
+	}
+	overview := "## 概覽\n<!-- munin {\"id\":\"m-0000000000000abc\",\"kind\":\"overview\",\"scope\":[\"project:" + project[1] + "\"],\"sources\":[\"user:2026-01-05\"],\"status\":\"active\"} -->\n- 進度：" + value + "\n"
+	fit, last := 0, ""
+	for _, extra := range []string{"", `"":0`} {
+		all := fields
+		if extra != "" {
+			all = append(slices.Clone(fields), extra)
+		}
+		for before := 1<<len(all) - 1; before >= 0; before-- {
+			var front, back []string
+			for i, field := range all {
+				if before>>i&1 == 1 {
+					front = append(front, field)
+				} else {
+					back = append(back, field)
+				}
+			}
+			for _, list := range [][2]string{{"", ""}, {`"progress_marks":[`, `""]`}, {`"progress_marks":[""`, `]`}} {
+				for _, filler := range []string{"", "\n-"} {
+					start, end := "## "+own.title+"\n<!-- munin {", list[1]
+					head := strings.Join(front, ",")
+					if list[0] != "" && head != "" {
+						head += ","
+					}
+					head += list[0]
+					if len(back) > 0 {
+						if end != "" || strings.HasPrefix(strings.TrimSpace(mark.Text), ",") {
+							end += ","
+						}
+						end += strings.Join(back, ",")
+					}
+					close := "} -->" + filler
+					tail := "\n- 其他\n"
+					if line != "" && !strings.HasPrefix(line, "\n") && !strings.HasPrefix(line, "\r\n") {
+						close, tail = close+"\n", "- 其他\n"
+					} else if line != "" {
+						tail = ""
+					}
+					pad := mark.At - len(start+head)
+					gap := 0
+					if line != "" {
+						gap = item.Cuts[0].At - mark.At - len(mark.Text+end+close)
+					}
+					if pad < 0 || gap < 0 {
+						continue
+					}
+					if fit++; fit > 60 {
+						return "找不到可以寫出這一項的原文：" + last
+					}
+					want := item
+					want.Cuts = slices.Clone(item.Cuts)
+					shift := [2]int{max(0, pad-1<<16), max(0, gap-1<<16)} // 很遠的位置只是更多空白
+					want.Cuts[len(want.Cuts)-1].At -= shift[0]
+					if line != "" {
+						want.Cuts[0].At -= shift[0] + shift[1]
+					}
+					raw := start + strings.Repeat(" ", pad-shift[0]) + head + mark.Text + end + strings.Repeat(" ", gap-shift[1]) + close + line + tail
+					fresh, ok := forget(map[string]string{libraryDir + "project-overviews/x.md": overview, libraryDir + item.Path: raw}, "m-0000000000000abc")
+					if ok && len(fresh.Items) == 2 {
+						fresh.Items[1].Rest = ""
+						if sameItem(want, fresh.Items[1]) {
+							return ""
+						}
+					}
+					last = fmt.Sprintf("%q → %+v", raw, fresh.Items)
+				}
+			}
+		}
+	}
+	return "沒有可以寫出這一項的原文：" + last
+}
+
+var hexSum = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
 // listing 是列出時應有的完整輸出。good 不為 nil 時，不在其中或重複的批次都已損壞。
 func listing(record string, good map[string]bool) string {
@@ -687,9 +958,12 @@ func firstDifference(want, got map[string]string) string {
 	return ""
 }
 
+// storedChat 是匯入來源中一個對話的寫法。
+var storedChat = regexp.MustCompile(`^[a-z-]+-chat:[0-9a-f]{16}$`)
+
 // expected 依紀錄的原文，由操作前的家目錄 before 算出操作後整個家目錄應有的內容。
 // 徹底刪除時，記憶庫的部分與未變異時相同，只有紀錄由此算出。
-func expected(before map[string]string, record, id, what string, normal result) map[string]string {
+func expected(before map[string]string, record, id, what string, normal result, sound func(batch string) bool) map[string]string {
 	files := maps.Clone(before)
 	if what == "徹底刪除" {
 		files = maps.Clone(normal.files)
@@ -702,7 +976,7 @@ func expected(before map[string]string, record, id, what string, normal result) 
 		_ = json.Unmarshal([]byte(node.String()), &one)
 		if one.ID == id {
 			batch = one
-		} else if now().Before(one.At.Add(30 * 24 * time.Hour)) {
+		} else if !sound(node.String()) || now().Before(one.At.Add(30*24*time.Hour)) {
 			kept = append(kept, node.String())
 		}
 	}

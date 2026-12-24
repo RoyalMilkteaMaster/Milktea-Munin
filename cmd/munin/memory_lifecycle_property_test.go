@@ -352,7 +352,7 @@ type lifeSection struct {
 }
 
 var (
-	lifeHeading = regexp.MustCompile(`(?m)^## `)
+	lifeHeading = regexp.MustCompile(`(?m)^##(?:[ \t]|\r*$)`)
 	lifeComment = regexp.MustCompile(`^\s*<!-- munin (.*) -->\s*$`)
 )
 

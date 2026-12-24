@@ -2157,6 +2157,20 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 		"整筆位置超過合理範圍":  func(r *recovery) { r.Items[whole].At = 1<<30 + 1 },
 		"失效的標記為整數上限":  func(r *recovery) { stale(r).Cuts[0].At = math.MaxInt },
 		"失效的標記超過合理範圍": func(r *recovery) { stale(r).Cuts[0].At = 1<<30 + 1 },
+		// 每一段分開看都合理，但沒有任何一份原文能切出這樣的紀錄。
+		"標記與那一行之間放不下換行": func(r *recovery) { c := r.Items[line].Cuts; c[1].At = c[0].At - len(c[1].Text+"]} -->") },
+		"標記片段有換頁字元":     func(r *recovery) { c := &r.Items[line].Cuts[1]; c.Text = "\f" + c.Text }, // 不是 JSON 的空白
+		"標記以前放不下另一個標記":  func(r *recovery) { r.Items[line].Cuts[1].At = 30 },
+		"整筆以前沒有內容":      func(r *recovery) { r.Items[whole].Rest = shortSum("") },
+		"整筆的摘要另有欄位": func(r *recovery) { // 這種摘要只會移出一行
+			r.Items[whole].Text = strings.Replace(r.Items[whole].Text, `"status"`, `"custom":1,"status"`, 1)
+		},
+		"整筆含憑證":    func(r *recovery) { r.Items[0].Text += "- token=synthetic-value\n" }, // 遺忘時就會拒絕
+		"檔名含 NUL":  func(r *recovery) { r.Items[whole].Path = "daily/\x00" + filepath.Base(r.Items[whole].Path) },
+		"時間不是 UTC": func(r *recovery) { r.At = json.RawMessage(`"2026-01-05T08:00:00+08:00"`) },
+		"來源與原條目不同": func(r *recovery) {
+			r.Items[line].Text = regexp.MustCompile(`"sources":\[[^\]]*\]`).ReplaceAllString(r.Items[line].Text, `"sources":[]`)
+		},
 		"內容與片段不同": func(r *recovery) {
 			r.Items[line].Text = strings.Replace(r.Items[line].Text, "- 已完成", "- 已取消", 1)
 		},
@@ -2167,10 +2181,10 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 			r := clone()
 			edit(&r)
 			refused(t, with(r.signed(t)), target[1])
-			if slices.Contains([]string{"切除位置越界", "切除位置差一", "整筆位置為零", "整筆位置差一", "整筆位置越界", "改為切除前面的換行"}, name) {
+			if slices.Contains([]string{"切除位置越界", "切除位置差一", "整筆位置為零", "整筆位置差一", "整筆位置越界", "改為切除前面的換行", "來源與原條目不同"}, name) {
 				return
 			}
-			// 原處又有改動時用不到上面這些位置，其他矛盾仍須發現。
+			// 原處又有改動時用不到上面這些，也沒有原文可以對照。其他矛盾仍須發現。
 			after, front := readFile(t, daily), readFile(t, yesterday)
 			write(t, daily, strings.Replace(after, "- 使用者的記錄", "- 使用者的新記錄", 1))
 			write(t, yesterday, "期間的手寫內容\n"+front)

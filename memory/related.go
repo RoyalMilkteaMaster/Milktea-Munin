@@ -2,7 +2,6 @@ package memory
 
 import (
 	"encoding/json"
-	"regexp"
 	"slices"
 	"strings"
 )
@@ -30,12 +29,17 @@ func whole(e StoredEntry) piece { return piece{StoredEntry: e, whole: e} }
 // 只移出一行時用新的識別，不能放回原處時才能直接加入檔案，不與留下的部分混淆。
 func (p piece) text() (string, error) {
 	if p.left != nil {
-		e := Entry{ID: p.ID, Title: p.Title, Kind: p.Kind, Scope: p.Scope, Sources: p.Sources, Status: p.Status, Replaces: p.Replaces, Body: p.Body, Progress: p.Progress}
-		text, err := e.withID(NewID("m-")).markdown()
-		return text + "\n", err
+		return p.alone(NewID("m-"))
 	}
 	_, err := p.markdown()
 	return p.raw, err
+}
+
+// alone 是移出的一行以識別 id 自成一筆的文字。
+func (p piece) alone(id string) (string, error) {
+	e := Entry{ID: p.ID, Title: p.Title, Kind: p.Kind, Scope: p.Scope, Sources: p.Sources, Status: p.Status, Replaces: p.Replaces, Body: p.Body, Progress: p.Progress}
+	text, err := e.withID(id).markdown()
+	return text + "\n", err
 }
 
 // takeOut 將要移出的部分移出檔案，讀取後又有改動時不變更。
@@ -136,28 +140,15 @@ func markCut(raw, mark string) (c cut, ok bool) {
 	return c, false
 }
 
-// oneComma 是 cutItem 切除的文字：一項，與它之前或之後的一個逗號。
-var oneComma = regexp.MustCompile(`(?s)^(?:\s*,\s*(\S.*\S)|(\S.*\S)\s*,\s*)$`)
-
-// cutMark 是切除片段中的標記，以解碼後的值為準。片段恰為陣列中的一個標記，或只有一個標記的 progress_marks 欄位。
-func cutMark(text string) (mark string, ok bool) {
-	m := oneComma.FindStringSubmatch(text)
-	if m == nil {
-		return "", false
+// cutMark 是切除片段中的標記，不是一個標記時為空字串。片段的寫法是否正確由重新切除確認，見 setAside.sound。
+func cutMark(text string) (mark string) {
+	text = strings.Trim(text, ","+blank)
+	var field Entry
+	if json.Unmarshal([]byte("{"+text+"}"), &field) == nil && len(field.Progress) == 1 {
+		return field.Progress[0]
 	}
-	list := "[" + m[1] + m[2] + "]"
-	if object := "{" + m[1] + m[2] + "}"; json.Valid([]byte(object)) {
-		fields := jsonItems(object, 0)
-		if len(fields) != 1 || fields[0].name != "progress_marks" {
-			return "", false
-		}
-		list = object[fields[0].value:fields[0].end]
-	}
-	var marks []string
-	if json.Unmarshal([]byte(list), &marks) != nil || len(marks) != 1 {
-		return "", false
-	}
-	return marks[0], true
+	_ = json.Unmarshal([]byte(text), &mark)
+	return mark
 }
 
 // jsonItem 是 JSON 物件或陣列中的一項在原文中的位置。
