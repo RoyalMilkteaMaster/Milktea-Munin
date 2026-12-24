@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -109,7 +110,7 @@ func inspect(home, runtimeRoot string) (h health) {
 	}
 	h.keeperErr = err
 	h.update, h.updateErr = release.LoadState(runtimeRoot)
-	h.sync, _ = memory.ReadSyncState(runtimeRoot) // 可重建，下次同步會重寫
+	h.sync, _ = memory.CurrentSyncState(context.Background(), runtimeRoot) // 可重建，下次同步會重寫
 	return h
 }
 

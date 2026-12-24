@@ -809,3 +809,256 @@ func TestContentChoiceAppliesToReceiving(t *testing.T) {
 	wantContains(t, b.read(t, "daily/2026-01-05.md"), "進度")
 	wantContains(t, remoteFiles(t, remote), "daily/2026-01-05.md")
 }
+
+func wantText(t *testing.T, got, want string) {
+	t.Helper()
+	if strings.TrimSpace(got) != strings.TrimSpace(want) {
+		t.Errorf("內容不同：\n%s\n預期：\n%s", got, want)
+	}
+}
+
+// sync_conflicts 只取出最上層的一個。其他位置的同名欄位與大小寫不同的欄位由格式擁有者拒絕。
+func TestSettingsFieldsNeverBypassTheirOwner(t *testing.T) {
+	const device = `{"device_id":"SYNTHETIC_DEVICE","last_run":123}`
+	for name, text := range map[string]string{
+		"衝突指向自己":     `{"preferences":{"notify_mode":"quiet"},"sync_conflicts":{"sync_conflicts":` + device + `}}`,
+		"衝突指向自己的子路徑": `{"preferences":{"notify_mode":"quiet"},"sync_conflicts":{"sync_conflicts.device_id":"SYNTHETIC_DEVICE"}}`,
+		"衝突欄位大小寫不同":  `{"preferences":{"notify_mode":"quiet"},"sync_conflicts":{"Preferences.notify_mode":"SYNTHETIC_DEVICE"}}`,
+		"欄位大小寫不同":    `{"Preferences":{"notify_mode":"SYNTHETIC_DEVICE"},"preferences":{"notify_mode":"quiet"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, remote := newDevice(t, "agents-memory"), bareRemote(t)
+			put(t, d, map[string]string{"settings.json": text})
+			wantContains(t, connectRemote(t, remote), "未納入同步：settings.json")
+			wantMissing(t, d.git(t, "log", "-p", "--all"), "SYNTHETIC_DEVICE")
+			wantMissing(t, gitIn(t, remote, "log", "-p", "--all"), "SYNTHETIC_DEVICE")
+		})
+	}
+}
+
+// 雙方各自合法、合併後無效的需求不寫入工作檔。使用者修正後，兩邊的內容都還在。
+func TestReceivingRefusesAnInvalidCombination(t *testing.T) {
+	const list = "version: 1\nitems:\n  - id: user:demo\n    name: demo\n    kind: cli\n    purpose: 合成\n    source: demo\n    category: required\n    environments: [linux, windows]\n"
+	for name, receive := range map[string][]string{"只取得": {"memory-read", "--project", "none"}, "完整同步": {"memory-sync"}} {
+		t.Run(name, func(t *testing.T) {
+			a, b, remote := twoDevices(t, func(a device) { put(t, a, map[string]string{propertyRequirements: list}) })
+			b.use(t)
+			mine := list + "    values: {windows: demo}\n"
+			put(t, b, map[string]string{propertyRequirements: mine})
+			a.use(t)
+			theirs := strings.Replace(list, "[linux, windows]", "[linux]", 1)
+			put(t, a, map[string]string{propertyRequirements: theirs})
+			syncNow(t, exitOK)
+			b.use(t)
+			munin(t, exitOK, receive...)
+			for range 2 {
+				wantContains(t, syncNow(t, exitOK), "未套用其他設備的變更："+propertyRequirements+"，與這台的修改合併後", "values 的環境必須列在 environments")
+				wantText(t, b.read(t, propertyRequirements), mine)
+				wantText(t, b.git(t, "show", "HEAD:"+propertyRequirements), theirs)
+				wantText(t, gitIn(t, remote, "show", "main:"+propertyRequirements), theirs)
+			}
+			put(t, b, map[string]string{propertyRequirements: list + "    values: {linux: demo}\n"})
+			wantMissing(t, syncNow(t, exitOK), "未套用", "未納入")
+			got := b.read(t, propertyRequirements)
+			wantContains(t, got, "linux: demo")
+			wantMissing(t, got, "windows")
+			wantText(t, gitIn(t, remote, "show", "main:"+propertyRequirements), got)
+		})
+	}
+}
+
+// 條目搬到另一個檔案時兩個檔案一起等待，不會遺失或重複。
+func TestMovedEntryWaitsWithItsRefusedFile(t *testing.T) {
+	moving := entryText("m-0001", "decision", "搬移", "搬移的內容。", active)
+	stays := entryText("m-0002", "decision", "留下", "原文。", active)
+	a, b, remote := twoDevices(t, func(a device) {
+		put(t, a, map[string]string{"topics/a.md": moving + "\n" + stays, "topics/b.md": "# 乙\n"})
+	})
+	b.use(t)
+	secret := strings.Replace(stays, "原文。", "pass"+"word=synthetic-value-123456", 1)
+	put(t, b, map[string]string{"topics/a.md": moving + "\n" + secret})
+	a.use(t)
+	put(t, a, map[string]string{"topics/a.md": stays, "topics/b.md": "# 乙\n\n" + moving})
+	syncNow(t, exitOK)
+	b.use(t)
+	munin(t, exitOK, "memory-read")
+	wantContains(t, syncNow(t, exitOK), "未套用其他設備的變更：topics/a.md", "未套用其他設備的變更：topics/b.md，與未套用的 topics/a.md 有相同的條目")
+	wantContains(t, b.read(t, "topics/a.md"), "搬移的內容。")
+	wantMissing(t, b.read(t, "topics/b.md"), "搬移的內容。")
+	put(t, b, map[string]string{"topics/a.md": moving + "\n" + stays})
+	wantMissing(t, syncNow(t, exitOK), "未套用", "未納入")
+	wantMissing(t, b.read(t, "topics/a.md"), "搬移的內容。")
+	wantContains(t, b.read(t, "topics/b.md"), "搬移的內容。")
+	wantMissing(t, published(t, remote), "synthetic-value")
+}
+
+// 接收其他檔案的變更時，不改動使用者重新排列過的檔案。
+func TestReceivingKeepsTheLocalOrder(t *testing.T) {
+	first, second := entryText("m-0001", "decision", "一", "第一。", active), entryText("m-0002", "decision", "二", "第二。", active)
+	a, b, _ := twoDevices(t, func(a device) {
+		put(t, a, map[string]string{"topics/a.md": first + "\n" + second, "topics/b.md": "# 乙\n"})
+	})
+	b.use(t)
+	reordered := second + "\n\n\n" + first
+	put(t, b, map[string]string{"topics/a.md": reordered})
+	a.use(t)
+	put(t, a, map[string]string{"topics/b.md": "# 乙\n甲的修改\n"})
+	syncNow(t, exitOK)
+	b.use(t)
+	munin(t, exitOK, "memory-read")
+	wantContains(t, b.read(t, "topics/b.md"), "甲的修改")
+	wantText(t, b.read(t, "topics/a.md"), reordered)
+}
+
+// 刪除因同步內容選擇而延後套用，期間移入 private/ 的舊副本仍要說明。
+func TestDelayedDeletionStillDisclosesCopies(t *testing.T) {
+	daily := entryText("m-0001", "daily", "2026-01-05", "- 合成進度", active)
+	a, b, remote := twoDevices(t, func(a device) { put(t, a, map[string]string{"daily/2026-01-05.md": daily}) })
+	b.use(t)
+	settings(t, exitOK, "--layer", "local", "--set", "sync_content=memory-only")
+	a.use(t)
+	remove(t, a, "daily/2026-01-05.md")
+	syncNow(t, exitOK)
+	b.use(t)
+	syncNow(t, exitOK)
+	put(t, b, map[string]string{"private/daily/2026-01-05.md": daily})
+	remove(t, b, "daily/2026-01-05.md")
+	wantContains(t, munin(t, exitOK, "notices"), "隱私：1 項內容已停止同步") // 移入後還沒有同步過
+	settings(t, exitOK, "--layer", "local", "--set", "sync_content=standard", "--confirm")
+	munin(t, exitOK, "memory-read", "--project", "none")
+	record, err := os.ReadFile(filepath.Join(b.home, ".munin", "sync.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantContains(t, string(record), `"copies":1`)
+	wantMissing(t, string(record), "2026-01-05.md", "合成進度", "m-0001")
+	wantContains(t, gitIn(t, remote, "log", "-p", "main"), "合成進度")
+	wantContains(t, syncNow(t, exitOK), "1 項已改為本機限定", "仍可能保有副本")
+	wantMissing(t, syncNow(t, exitOK), "仍可能保有副本")
+	wantMissing(t, munin(t, exitOK, "notices"), "停止同步")
+	put(t, b, map[string]string{"private/daily/2026-01-05.md": strings.Replace(daily, "合成進度", "改寫後", 1)})
+	wantMissing(t, syncNow(t, exitOK), "仍可能保有副本") // 同一項不因之後的修改重複說明
+}
+
+// 改為純本機後不再使用 Git，先前送出的副本仍由使用者要求的同步說明一次。
+func TestCopiesAreDisclosedAfterSwitchingToLocal(t *testing.T) {
+	_, b, _ := twoDevices(t, func(a device) { put(t, a, map[string]string{"topics/a.md": "# 甲\n合成內容\n"}) })
+	b.use(t)
+	settings(t, exitOK, "--layer", "local", "--set", "sync_storage=local")
+	put(t, b, map[string]string{"private/topics/a.md": "# 甲\n合成內容\n"})
+	remove(t, b, "topics/a.md")
+	wantContains(t, munin(t, exitOK, "notices"), "隱私：1 項內容已停止同步")
+	wantContains(t, syncNow(t, exitOK), "仍可能保有副本")
+	wantMissing(t, syncNow(t, exitOK), "仍可能保有副本")
+}
+
+// 整理後與遠端相同時沒有推送，不更新推送時間。
+func TestCleaningWithoutPushKeepsThePushTime(t *testing.T) {
+	_, b, remote := twoDevices(t, nil)
+	b.use(t)
+	state := func() memory.SyncState {
+		s, err := memory.ReadSyncState(filepath.Join(b.home, ".munin"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	if err := os.Rename(remote, remote+"-offline"); err != nil {
+		t.Fatal(err)
+	}
+	put(t, b, map[string]string{"topics/demo.md": "# 合成\n內容\n"})
+	syncNow(t, exitFailed)
+	if err := os.Rename(remote+"-offline", remote); err != nil {
+		t.Fatal(err)
+	}
+	put(t, b, map[string]string{"private/topics/demo.md": "# 合成\n內容\n"})
+	remove(t, b, "topics/demo.md")
+	syncNow(t, exitNeedsConfirm)
+	before, tip := state(), gitIn(t, remote, "rev-parse", "main")
+	syncNow(t, exitOK, "--clean-history", "--confirm")
+	after := state()
+	wantText(t, gitIn(t, remote, "rev-parse", "main"), tip)
+	if !after.Pushed.Equal(before.Pushed) || !after.Committed.Equal(before.Committed) || !after.Success.After(before.Success) || !after.Fetched.After(before.Fetched) {
+		t.Errorf("整理前 %+v\n整理後 %+v", before, after)
+	}
+}
+
+// 每次推送都被搶先時，遠端還有這台沒有的提交，不能記為已取得全部。
+func TestOvertakenPushDoesNotCountAsFetched(t *testing.T) {
+	_, b, remote := twoDevices(t, nil)
+	b.use(t)
+	before, err := memory.ReadSyncState(filepath.Join(b.home, ".munin"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(t, b, map[string]string{"topics/b.md": "# 乙\n"})
+	hook := filepath.Join(b.library, ".git", "hooks", "pre-push")
+	write(t, hook, "#!/bin/sh\nunset $(git rev-parse --local-env-vars)\ncd '"+remote+"' && git update-ref refs/heads/main $(git -c user.name=a -c user.email=a@example.invalid commit-tree main^{tree} -p main -m x)\n")
+	if err := os.Chmod(hook, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	syncNow(t, exitFailed)
+	after, err := memory.ReadSyncState(filepath.Join(b.home, ".munin"))
+	if err != nil || !after.Fetched.Equal(before.Fetched) || !after.Pushed.Equal(before.Pushed) || !after.Success.Equal(before.Success) {
+		t.Errorf("之前 %+v\n之後 %+v %v", before, after, err)
+	}
+}
+
+// 合併結果與遠端相同時直接採用遠端的提交，沒有留下這台的新提交。
+func TestSameChangeOnBothDevicesIsNotCommitted(t *testing.T) {
+	a, b, _ := twoDevices(t, nil)
+	b.use(t)
+	put(t, b, map[string]string{"topics/a.md": "# 甲\n"})
+	a.use(t)
+	put(t, a, map[string]string{"topics/a.md": "# 甲\n", "topics/other.md": "# 其他\n"})
+	syncNow(t, exitOK)
+	b.use(t)
+	wantMissing(t, syncNow(t, exitOK), "本機 Git：已提交")
+	wantContains(t, b.read(t, "topics/other.md"), "其他")
+}
+
+// 還沒說明就移回共用的內容，再次改為本機限定時重新提醒。
+func TestCopiesAreDisclosedAgainAfterMovingBack(t *testing.T) {
+	const text = "# 甲\n合成內容\n"
+	_, b, _ := twoDevices(t, func(a device) { put(t, a, map[string]string{"topics/a.md": text}) })
+	b.use(t)
+	hide := func() {
+		put(t, b, map[string]string{"private/topics/a.md": text})
+		remove(t, b, "topics/a.md")
+	}
+	hide()
+	munin(t, exitOK, "memory-sync", "--event", "end")
+	put(t, b, map[string]string{"topics/a.md": text})
+	remove(t, b, "private/topics/a.md")
+	wantContains(t, syncNow(t, exitOK), "仍可能保有副本")
+	hide()
+	wantContains(t, munin(t, exitOK, "notices"), "隱私：1 項內容已停止同步")
+	wantContains(t, syncNow(t, exitOK), "1 項已改為本機限定")
+}
+
+// 移入 private/ 並改寫後，另一台的修改又讓共用的位置重新出現。只看同步後的狀態會漏掉這一項。
+func TestCopiesAreDisclosedWhenTheSharedFileReturns(t *testing.T) {
+	a, b, _ := twoDevices(t, func(a device) { put(t, a, map[string]string{"topics/a.md": "# 甲\n合成內容\n"}) })
+	b.use(t)
+	put(t, b, map[string]string{"private/topics/a.md": "# 甲\n改寫後\n"})
+	remove(t, b, "topics/a.md")
+	a.use(t)
+	put(t, a, map[string]string{"topics/a.md": "# 甲\n甲的修改\n"})
+	syncNow(t, exitOK)
+	b.use(t)
+	wantContains(t, syncNow(t, exitOK), "仍可能保有副本")
+	wantContains(t, b.read(t, "topics/a.md"), "甲的修改")
+}
+
+// 這次才取得的歷史含有這台原本就屬於本機限定的內容，當次就說明。
+func TestCopiesInFetchedHistoryAreDisclosedAtOnce(t *testing.T) {
+	a, b, _ := twoDevices(t, nil)
+	b.use(t)
+	put(t, b, map[string]string{"private/topics/a.md": "# 甲\n合成內容\n"})
+	wantMissing(t, syncNow(t, exitOK), "仍可能保有副本")
+	a.use(t)
+	put(t, a, map[string]string{"topics/a.md": "# 甲\n合成內容\n"})
+	syncNow(t, exitOK)
+	b.use(t)
+	wantContains(t, syncNow(t, exitOK), "1 項已改為本機限定")
+}

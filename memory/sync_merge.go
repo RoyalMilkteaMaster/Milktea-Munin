@@ -24,9 +24,9 @@ const (
 
 // merged 是三方合併的結果。files 只列與 theirs 不同的檔案，nil 表示刪除。
 type merged struct {
-	files     map[string][]byte
-	conflicts int // 新增的待確認項目
-	joined    int // 兩邊都有新增、已並列保留的手寫內容
+	files  map[string][]byte
+	joined int        // 兩邊都有新增、已並列保留的手寫內容
+	linked [][]string // 另一方的同一項變更涉及的檔案，須一起採用
 }
 
 // mergeLibrary 以條目為單位合併三份內容，不使用 Git 的文字合併。三者都是「路徑 → 內容」。
@@ -49,11 +49,9 @@ func mergeLibrary(base, ours, theirs map[string][]byte) (*merged, error) {
 			data = []byte(joinLines(string(b), string(o), string(t)))
 		case classify(name) == classPortable:
 			var err error
-			var conflicts int
-			if data, conflicts, err = mergeFields(name, b, o, t); err != nil {
+			if data, err = mergeFields(name, b, o, t); err != nil {
 				return nil, err
 			}
-			result.conflicts += conflicts
 		default:
 			return nil, &NeedsConfirmation{"兩台設備都改了 " + name + "，Munin 無法合併這種檔案。請使用者以 Git 自行合併後再同步"}
 		}
@@ -137,6 +135,17 @@ func (m *merged) mergeDocuments(names []string, base, ours, theirs map[string][]
 			return err
 		}
 		final[key] = blocks
+		if !sameBlock(b.blocks[key], t.blocks[key]) {
+			paths := map[string]bool{}
+			for _, item := range append(blocks, b.blocks[key], o.blocks[key], t.blocks[key]) {
+				if item != nil {
+					paths[item.path] = true
+				}
+			}
+			if len(paths) > 1 {
+				m.linked = append(m.linked, slices.Sorted(maps.Keys(paths)))
+			}
+		}
 	}
 	if err := m.settleTopics(final); err != nil {
 		return err
@@ -174,6 +183,12 @@ func (m *merged) mergeDocuments(names []string, base, ours, theirs map[string][]
 		}
 		// 檔案開頭沒有標題的內容排在條目後面時，會變成那筆條目的正文。
 		slices.SortStableFunc(list, func(a, b *block) int { return cmp.Compare(a.rank(), b.rank()) })
+		if same(base[name], theirs[name]) && sameTexts(list, name, o) { // 只有這台改過，保留原本的順序與空白
+			if !same(ours[name], theirs[name]) {
+				m.files[name] = ours[name]
+			}
+			continue
+		}
 		data, err := render(list, name, ours[name], theirs[name], o, t)
 		if err != nil {
 			return err
@@ -183,6 +198,20 @@ func (m *merged) mergeDocuments(names []string, base, ours, theirs map[string][]
 		}
 	}
 	return nil
+}
+
+// sameTexts 表示 list 就是這一方在檔案中的全部段落，不論順序。
+func sameTexts(list []*block, name string, s side) bool {
+	var a, b []string
+	for _, item := range list {
+		a = append(a, item.raw)
+	}
+	for _, key := range s.order[name] {
+		b = append(b, s.blocks[key].raw)
+	}
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
 }
 
 // render 組成檔案。與其中一方的內容相同時，直接採用該方的位元組。
@@ -217,8 +246,12 @@ func render(list []*block, name string, ours, theirs []byte, o, t side) ([]byte,
 	return []byte(text), nil
 }
 
+func sameBlock(x, y *block) bool {
+	return x == y || x != nil && y != nil && x.raw == y.raw && x.path == y.path
+}
+
 func (m *merged) mergeBlock(b, o, t *block) ([]*block, error) {
-	is := func(x, y *block) bool { return x == y || x != nil && y != nil && x.raw == y.raw && x.path == y.path }
+	is := sameBlock
 	mark := func(b *block, ours bool) *block { c := *b; c.ours, c.theirs = ours, !ours; return &c }
 	switch {
 	case o == nil && t == nil, t == nil && is(b, o), o == nil && is(b, t):
@@ -320,7 +353,6 @@ func blockOf(e Entry, path, key string) (*block, error) {
 // pendingOf 把沒有成為現值的一方存成待確認條目。winner 為 nil 表示沒有要更新的現值。
 // 已封存或原本就待確認的內容不是現值，只換識別後保留。
 func (m *merged) pendingOf(loser, winner *block) (*block, error) {
-	m.conflicts++
 	e := *loser.entry
 	if judged(loser).Status == "active" {
 		e.Status, e.Replaces = "pending", ""
@@ -410,6 +442,9 @@ func (m *merged) settleTopics(final map[string][]*block) error {
 		if o.entry.ID == t.entry.ID {
 			continue
 		}
+		if o.path != t.path {
+			m.linked = append(m.linked, []string{o.path, t.path})
+		}
 		mineEntry := *o.entry
 		mineEntry.Replaces, mineEntry.Status, mineEntry.Scope, mineEntry.Kind = t.entry.Replaces, t.entry.Status, t.entry.Scope, t.entry.Kind
 		if e, ok := joinEntries(nil, &block{entry: &mineEntry}, t); ok { // 同樣的內容只留一筆
@@ -490,7 +525,7 @@ func joinLines(base, ours, theirs string) string {
 // fieldMerge 合併設定與可攜需求。不同欄位各自生效，同一欄位的矛盾記在檔案的 sync_conflicts。
 type fieldMerge struct{ conflicts []*yaml.Node }
 
-func mergeFields(name string, b, o, t []byte) ([]byte, int, error) {
+func mergeFields(name string, b, o, t []byte) ([]byte, error) {
 	var roots, documents [3]yaml.Node
 	for i, data := range [][]byte{b, o, t} {
 		if data == nil {
@@ -506,7 +541,7 @@ func mergeFields(name string, b, o, t []byte) ([]byte, int, error) {
 			roots[i] = *documents[i].Content[0]
 		}
 		if err != nil || roots[i].Kind != yaml.MappingNode {
-			return nil, 0, &NeedsConfirmation{"兩台設備都改了 " + name + "，但其中一份的格式無法解析。請使用者修正後再同步"}
+			return nil, &NeedsConfirmation{"兩台設備都改了 " + name + "，但其中一份的格式無法解析。請使用者修正後再同步"}
 		}
 	}
 	nodeOf := func(i int, data []byte) *yaml.Node {
@@ -519,7 +554,7 @@ func mergeFields(name string, b, o, t []byte) ([]byte, int, error) {
 	root := m.merge("", nodeOf(0, b), nodeOf(1, o), nodeOf(2, t))
 	if len(m.conflicts) > 0 {
 		if root.Kind != yaml.MappingNode {
-			return nil, 0, errors.New("設定合併的結果無效")
+			return nil, errors.New("設定合併的結果無效")
 		}
 		record := lookup(root, keySyncConflicts)
 		if record == nil || record.Kind != yaml.MappingNode {
@@ -534,20 +569,20 @@ func mergeFields(name string, b, o, t []byte) ([]byte, int, error) {
 	if path.Ext(name) == ".json" {
 		var value any
 		if err := root.Decode(&value); err != nil {
-			return nil, 0, err
+			return nil, err
 		}
 		encoder := json.NewEncoder(&out)
 		encoder.SetEscapeHTML(false)
 		encoder.SetIndent("", "  ")
 		err := encoder.Encode(value)
-		return out.Bytes(), len(m.conflicts) / 2, err
+		return out.Bytes(), err
 	}
 	encoder := yaml.NewEncoder(&out)
 	encoder.SetIndent(2)
 	document := yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{root}, // 檔案開頭與結尾的註解在文件節點上
 		HeadComment: cmp.Or(documents[2].HeadComment, documents[1].HeadComment), FootComment: cmp.Or(documents[2].FootComment, documents[1].FootComment)}
 	err := errors.Join(encoder.Encode(&document), encoder.Close())
-	return out.Bytes(), len(m.conflicts) / 2, err
+	return out.Bytes(), err
 }
 
 // addConflict 保留同一欄位先前尚未決定的版本，另一個版本加上編號。

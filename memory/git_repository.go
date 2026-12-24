@@ -156,17 +156,18 @@ func (r *repository) tree(commit string) (gitTree, error) {
 
 // load 一次讀入多個 blob，之後以 content 取用。
 func (r *repository) load(trees ...gitTree) error {
-	var wanted []string
+	missing := map[string]bool{}
 	for _, tree := range trees {
 		for _, file := range tree {
-			if _, ok := r.contents[file.id]; !ok && file.regular() && !slices.Contains(wanted, file.id) {
-				wanted = append(wanted, file.id)
+			if _, ok := r.contents[file.id]; !ok && file.regular() {
+				missing[file.id] = true
 			}
 		}
 	}
-	if len(wanted) == 0 {
+	if len(missing) == 0 {
 		return nil
 	}
+	wanted := slices.Collect(maps.Keys(missing))
 	out, err := r.run([]byte(strings.Join(wanted, "\n")+"\n"), "cat-file", "--batch")
 	if err != nil {
 		return err
@@ -344,9 +345,10 @@ type introducedFile struct {
 	before  []gitFile // 各個上一個提交中的版本
 }
 
-// introduced 列出 commit 尚未送到 remote 的提交各自加入、改動或刪除的檔案，合併提交只列與所有上一個提交都不同者。
-func (r *repository) introduced(commit, remote string) (files []introducedFile, err error) {
-	args := []string{"log", "-c", "--raw", "-z", "--no-abbrev", "--no-renames", "--root", "--no-show-signature", "--format=", commit}
+// introduced 列出 commits 的歷史中，尚未送到 remote 的提交各自加入、改動或刪除的檔案，合併提交只列與所有上一個提交都不同者。
+func (r *repository) introduced(commits []string, remote string) (files []introducedFile, err error) {
+	args := []string{"log", "-c", "--raw", "-z", "--no-abbrev", "--no-renames", "--root", "--no-show-signature", "--format="}
+	args = append(args, commits...)
 	if remote != "" {
 		args = append(args, "--not", remote)
 	}

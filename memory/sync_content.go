@@ -94,9 +94,13 @@ type syncPolicy struct {
 	privateProjects map[string]bool // 概覽為本機限定的專案
 }
 
+func newSyncPolicy(access *Access) *syncPolicy {
+	return &syncPolicy{access: access, privateIDs: map[string]bool{}, privateFiles: map[string]bool{}, privateText: map[string]bool{}, privateProjects: map[string]bool{}}
+}
+
 // syncSettings 只取得設定，尚未讀取本機限定的內容。
 func syncSettings(access *Access) (*syncPolicy, error) {
-	p := &syncPolicy{access: access, privateIDs: map[string]bool{}, privateFiles: map[string]bool{}, privateText: map[string]bool{}, privateProjects: map[string]bool{}}
+	p := newSyncPolicy(access)
 	for _, setting := range []struct {
 		key    string
 		into   *string
@@ -500,7 +504,8 @@ func (p *syncPolicy) outside(name string, data []byte) *heldReason {
 // portableChecks 由各格式的擁有者登記，以檔案的最上層名稱為鍵。檢查須拒絕不認得的欄位。
 var portableChecks = map[string]func(data []byte) error{}
 
-// RegisterPortable 登記一種可攜檔案的檢查。data 是解碼後重新編成的 JSON。sync_conflicts 的每一項放回原欄位後另行檢查。沒有登記的格式不同步。
+// RegisterPortable 登記一種可攜檔案的檢查。data 是解碼後重新編成的 JSON，欄位名稱只有小寫英數字、- 與 _。
+// 最上層的 sync_conflicts 由同步取出，每一項放回原欄位後另行檢查。沒有登記的格式不同步。
 func RegisterPortable(top string, check func(data []byte) error) { portableChecks[top] = check }
 
 // decodePortable 解碼 JSON 或 YAML。JSON 也以 YAML 解碼，因為它會拒絕重複的鍵。
@@ -532,8 +537,11 @@ func (p *syncPolicy) portable(name string, data []byte) *heldReason {
 	if file[keySyncConflicts] != nil && !isMap {
 		return broken
 	}
+	delete(file, keySyncConflicts) // 只取出這一個，其他位置的同名欄位由擁有者拒絕
 	check := func(file map[string]any) *heldReason {
-		delete(file, keySyncConflicts)
+		if field, found := oddField(file); found {
+			return held(fmt.Sprintf("含不可同步或不認得的欄位：%q", field))
+		}
 		content, err := json.Marshal(file)
 		owner := portableChecks[topFolder(name)]
 		if err != nil || owner == nil {
@@ -553,6 +561,7 @@ func (p *syncPolicy) portable(name string, data []byte) *heldReason {
 		if err != nil {
 			return broken
 		}
+		delete(trial, keySyncConflicts)
 		holder, field, whole := conflictField(trial, conflictNumber.ReplaceAllString(key, ""))
 		_, exists := holder[field]
 		switch {
@@ -567,6 +576,30 @@ func (p *syncPolicy) portable(name string, data []byte) *heldReason {
 		}
 	}
 	return nil
+}
+
+var fieldName = regexp.MustCompile(`^[a-z0-9_-]+$`)
+
+// oddField 找出大小寫不同的欄位名稱。encoding/json 不分大小寫，這種欄位會與正確的欄位互相覆蓋而躲過擁有者的檢查。
+func oddField(value any) (name string, found bool) {
+	switch value := value.(type) {
+	case map[string]any:
+		for name, item := range value {
+			if !fieldName.MatchString(name) {
+				return name, true
+			}
+			if name, found = oddField(item); found {
+				return name, true
+			}
+		}
+	case []any:
+		for _, item := range value {
+			if name, found = oddField(item); found {
+				return name, true
+			}
+		}
+	}
+	return "", false
 }
 
 var conflictNumber = regexp.MustCompile(`( \(\d+\))+$`)
