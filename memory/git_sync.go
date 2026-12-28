@@ -50,8 +50,6 @@ type SyncRequest struct {
 	CleanHistory bool   // 只送出目前內容，未送出的舊提交留在本機
 	Confirmed    bool   // 使用者本人已確認上述變更，或確認大量刪除
 	ReceiveOnly  bool   // 只取得其他設備的內容，不提交也不推送，供唯讀命令使用
-	Release      bool   // 預覽受保護、可以放行的內容，見 syncPolicy.release
-	ReleaseCode  string // 使用者本人看過預覽後給的代碼，相符才放行
 
 	Timeout time.Duration // 連線的總時限
 	Now     time.Time
@@ -63,7 +61,6 @@ type Held struct {
 	Incoming     bool // 其他設備的變更，沒有寫進這台電腦
 	name         string
 	gone         bool // 來源已經找不到
-	elsewhere    bool // 引用的受保護內容在別處還有未確認的版本
 }
 
 // SyncResult 分開描述本機與遠端實際發生的事。
@@ -148,34 +145,7 @@ type syncRun struct {
 	versions   []introducedFile       // 見 everyVersion
 	versionsOf []string
 	disk       map[string]*diskFile
-	gone       bool              // 尚未送出的歷史有內容引用已經找不到的來源
-	applying   bool              // 已取得記憶庫的鎖，代碼相符時可以保存放行的結果
-	applied    bool              // 放行已經保存
-	committed  int               // 這次放行的內容有幾段確實在本機最新的提交中
-	elsewhere  bool              // 尚未送出的歷史有內容引用別處還有未確認版本的受保護內容
-	releasing  map[string]string // 這次放行的內容，之後每次重新核對仍以它們算出同一份計畫
-	pending    func() error      // 保存這次算出的限制，見 keepPending
-}
-
-// PreviewRelease 列出受保護而可以放行的內容與確認用的代碼。它只讀取，不取得鎖，不建立 Git，也不保存任何狀態。
-// 確認時 SyncLibrary 取得鎖之後以同一個計算重新核對，因此這裡看到的內容之後有變動也不會被放行。
-func PreviewRelease(ctx context.Context, r SyncRequest) (string, error) {
-	s := &syncRun{SyncRequest: r, result: &SyncResult{}}
-	s.Release, s.ReleaseCode = true, ""
-	var err error
-	if s.dataRoot, err = ConnectedDataRoot(s.RuntimeRoot); err != nil || s.dataRoot == "" {
-		return "", errors.Join(err, errors.New("尚未接入記憶庫，請先執行 munin memory-init"))
-	}
-	if s.Context.Project = foldTag(s.Context.Project); s.Context.Project == "" {
-		s.Context.Project = identify(s.RuntimeRoot, s.Context.Dir)
-	}
-	s.repo = openRepository(ctx, s.dataRoot)
-	s.repo.deadline = time.Now().Add(s.Timeout)
-	var question *NeedsConfirmation
-	if err = s.reload(); errors.As(err, &question) {
-		return question.Question, nil
-	}
-	return "", errors.Join(err, errors.New("無法預覽"))
+	gone       bool // 尚未送出的歷史有內容引用已經找不到的來源
 }
 
 const remoteMeaning = "接入同一遠端的設備會取得全部已同步內容與歷史，已送出的內容無法收回。"
@@ -215,11 +185,6 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (*SyncResult, error) {
 	}
 	state = trackCopies(ctx, s.dataRoot, state) // 同步可能放回同名的檔案，之前之後各核對一次
 	err = s.execute(state)
-	var refused *NeedsConfirmation
-	if s.Release && !s.applied && errors.As(err, &refused) { // 代碼不符：沒有放行，也不留下這次同步的狀態
-		s.result.Question = refused.Question
-		return s.result, nil
-	}
 	state = trackCopies(ctx, s.dataRoot, state)
 	outside := 0
 	for _, name := range slices.Sorted(maps.Keys(s.withheld)) {
@@ -234,17 +199,17 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (*SyncResult, error) {
 	if outside > 0 {
 		s.note(fmt.Sprintf("%d 個其他設備的變更不在目前選擇的同步內容內，沒有寫進這台電腦", outside))
 	}
-	if s.gone || slices.ContainsFunc(s.result.Held, func(h Held) bool { return h.gone }) {
-		s.note("有內容的來源已不在這台電腦，但先前確認過受到限制，因此仍不同步。這些來源列在本機狀態目錄的 " + limitsFile + "，標有 gone，可用來找出引用它們的條目。下一步：請使用者確認內容可以離開這台電腦後，直接開啟檔案，把來源改為可以同步的依據，再執行 munin memory-sync；不能離開時，移到 private/ 或標上所屬專案的範圍")
-		if s.policy != nil && s.policy.lost {
+	// 每一句只說實際存在的事：紀錄中真的有標為 gone 的來源才提到它，有保護才提到保護。
+	if s.policy != nil && (s.gone || slices.ContainsFunc(s.result.Held, func(h Held) bool { return h.gone })) {
+		if s.policy.goneRecords {
+			s.note("有內容的來源已不在這台電腦，但先前確認過受到限制，因此仍不同步。這些來源列在本機狀態目錄的 " + limitsFile + "，標有 gone，可用來找出引用它們的條目。下一步：請使用者確認內容可以離開這台電腦後，直接開啟檔案，把來源改為可以同步的依據，再執行 munin memory-sync；不能離開時，移到 private/ 或標上所屬專案的範圍")
+		}
+		if s.policy.lost {
 			s.note(limitsFile + " 缺少部分來源的紀錄，無法得知它們原本的限制，因此視為受限")
 		}
-		if s.policy != nil && len(s.policy.guards) > 0 {
-			s.note("剩下的紀錄指出的條目或檔案本身也不同步，在 " + limitsFile + " 標為 guard，直到使用者本人放行。下一步：執行 munin memory-sync --release 預覽可以放行的內容，由使用者本人看過後以輸出的代碼確認。修改內容、來源或日期，以及一般的寫入與更正，都不會解除")
+		if len(s.policy.guards) > 0 {
+			s.note("剩下的紀錄指出的條目或檔案本身受保護，在 " + limitsFile + " 標為 guard。受保護的內容只留在這台設備，這一版不提供同步它們的方式；修改內容、來源或日期都不會改變。引用它們的條目把來源改為可以同步的依據後，可以照常同步")
 		}
-	}
-	if s.elsewhere || slices.ContainsFunc(s.result.Held, func(h Held) bool { return h.elsewhere }) {
-		s.note("受保護的內容在這台 Git 的其他位置，或其他設備送來的內容中，還有沒有確認過的版本，引用它的內容因此不同步。下一步：執行 munin memory-sync --release 預覽，查看是哪些版本與處理方式")
 	}
 	var question *NeedsConfirmation
 	if errors.As(err, &question) {
@@ -455,8 +420,7 @@ func (s *syncRun) execute(state SyncState) error {
 	renewed := s.renew()
 	var stopped *syncStopped
 	var restricted *Restricted
-	var refused *NeedsConfirmation
-	if errors.As(renewed, &stopped) || errors.As(renewed, &restricted) || s.Release && errors.As(renewed, &refused) {
+	if errors.As(renewed, &stopped) || errors.As(renewed, &restricted) {
 		return renewed
 	}
 	if !HasRepository(s.dataRoot) {
@@ -483,21 +447,11 @@ func (s *syncRun) execute(state SyncState) error {
 		}
 	}
 	if !s.ReceiveOnly {
-		s.applying = s.Release // 放行在這把鎖之內核對、保存並提交
 		unlock, err := s.lock()
 		if err != nil {
 			return err
 		}
 		err = s.commitLocal()
-		if err == nil && s.applied {
-			switch s.committed = s.releasedInHead(); { // 只回報實際發生的事，不知道的原因不說
-			case s.committed == len(s.releasing):
-			case s.committed == 0:
-				s.note("確認已經保存。確認的內容沒有提交到本機")
-			default:
-				s.note(fmt.Sprintf("確認已經保存。確認的 %d 段內容中，%d 段已提交到本機，%d 段沒有提交", len(s.releasing), s.committed, len(s.releasing)-s.committed))
-			}
-		}
 		unlock()
 		if err != nil {
 			return err
@@ -530,20 +484,6 @@ func (s *syncRun) execute(state SyncState) error {
 		s.result.Failure, err = &SyncFailure{failureKind(err), err}, nil
 	}
 	return errors.Join(err, s.count())
-}
-
-// releasedInHead 是這次放行的內容中，本機最新的提交確實含有的段數。以確認時記下的摘要逐筆核對，不看此刻的工作檔。
-func (s *syncRun) releasedInHead() (done int) {
-	tree, err := s.repo.tree(s.repo.commit("HEAD"))
-	if err != nil || s.repo.load(tree) != nil {
-		return 0
-	}
-	for key, name := range s.releasing {
-		if slices.ContainsFunc(s.pieces(name, tree[name]), func(c piece) bool { return contentKey(c) == key }) {
-			done++
-		}
-	}
-	return done
 }
 
 // syncStopped 表示等待鎖的期間已改為不由這次同步處理，不是失敗。
@@ -584,10 +524,7 @@ func (s *syncRun) renew() error {
 	case s.policy.timing == "manual" && s.Event != SyncManual:
 		return &syncStopped{"已設為只在使用者要求時同步"}
 	}
-	if err := s.sameRemote(); err != nil {
-		return err
-	}
-	return s.keepPending() // 全部的執行條件都通過以後才保存
+	return s.sameRemote()
 }
 
 // sameRemote 確認遠端仍是這次開始連線時的位址。還沒有連線時不核對。
@@ -608,7 +545,6 @@ func (s *syncRun) reload() error {
 		s.policy, err = openSyncPolicy(s.RuntimeRoot, s.dataRoot, access)
 	}
 	if err == nil {
-		s.policy.writers, s.policy.seenAt = s.Release, map[string][]string{}
 		err = s.trace()
 	}
 	return err
@@ -784,7 +720,7 @@ type localPlan struct {
 }
 
 func heldFile(name, prefix string, reason *heldReason) Held {
-	h := Held{Path: name, Reason: prefix + reason.text, name: name, gone: reason.gone, elsewhere: reason.elsewhere}
+	h := Held{Path: name, Reason: prefix + reason.text, name: name, gone: reason.gone}
 	if reason.restricted {
 		h.Path, h.Reason = "", reason.text // 檔名可能透露隔離的對象
 	}
@@ -1436,9 +1372,6 @@ func (s *syncRun) apply(from, to gitTree) (left map[string]gitFile, err error) {
 			if err := s.reload(); err != nil {
 				return nil, err
 			}
-			if err := s.keepPending(); err != nil {
-				return nil, err
-			}
 			continue
 		}
 		s.withheld = a.refused
@@ -1691,7 +1624,7 @@ func (s *syncRun) unsafe(head, theirs string) (found []string, err error) {
 		if reason == nil {
 			continue
 		}
-		s.gone, s.elsewhere = s.gone || reason.gone, s.elsewhere || reason.elsewhere
+		s.gone = s.gone || reason.gone
 		text := file.path + "（" + reason.text + "）"
 		if reason.restricted {
 			text = "授權受限的內容"

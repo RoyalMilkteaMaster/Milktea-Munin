@@ -97,20 +97,13 @@ type syncPolicy struct {
 	links       map[string]string // 經連結到達的記憶檔案與實際位置
 
 	// 由 syncRun.trace 計算。
-	origins      origins             // 受限的來源
-	present      origins             // 同上，不含已經找不到的
-	gonePrivate  []string            // 已經找不到的本機限定識別與檔案
-	goneProjects map[string]bool     // 本機限定的概覽已經找不到的專案
-	lost         bool                // 限制的紀錄缺少一部分
-	guards       []limitRecord       // 見 guard
-	released     map[string]string   // 使用者放行過的內容，見 contentKey。值是它所在的檔案
-	writable     origins             // 這次對話沒有寫入權的來源，只在放行時計算
-	writers      bool                // 計算 writable
-	hidden       origins             // 這次對話不能查看的來源，只在放行時計算，見 shown
-	elsewhere    bool                // 有保護只因為別處還有未確認的版本而未滿足
-	away         map[[3]string]bool  // 那些保護
-	settled      origins             // elsewhere 時：不含那些保護的限制
-	seenAt       map[string][]string // 放行時：每一份內容出現在 Git 的哪些位置，見 contentKey
+	origins      origins         // 受限的來源
+	present      origins         // 同上，不含已經找不到的
+	gonePrivate  []string        // 已經找不到的本機限定識別與檔案
+	goneProjects map[string]bool // 本機限定的概覽已經找不到的專案
+	lost         bool            // 限制的紀錄缺少一部分
+	guards       []limitRecord   // 見 guard
+	goneRecords  bool            // 保存的紀錄中有已經找不到的來源
 }
 
 func newSyncPolicy(access *Access) *syncPolicy {
@@ -303,7 +296,6 @@ type heldReason struct {
 	text       string
 	restricted bool // 授權限制，不列出檔名
 	gone       bool // 來源已經找不到，依先前確定的限制
-	elsewhere  bool // 引用的受保護內容在別處還有未確認的版本
 	outside    bool // 使用者沒有選擇同步這類內容，不逐檔回報
 }
 
@@ -373,8 +365,6 @@ type piece struct {
 	Entry
 	path, text, full string
 	place            string // 見 anywhere
-	raw              string // 這一段在檔案中的原文，未經整理
-	at               int    // 它是檔案中的第幾段
 }
 
 // piecesOf 列出一個檔案的每一段，起始標記之後的也在內。無法解析的註解、設定與需求檔以其中出現的專案識別為範圍。
@@ -383,10 +373,10 @@ func piecesOf(name string, data []byte) (list []piece) {
 	switch {
 	case strings.EqualFold(path.Ext(name), ".md"), name == "":
 		doc := parseSections(text) // 起始標記之後的範圍也決定能不能說出檔名
-		for i, s := range doc.sections {
+		for _, s := range doc.sections {
 			e := sectionOf(name, s)
 			full, _ := e.allText()
-			list = append(list, piece{e, name, sectionText(s), searchable(name + "\n" + s.raw + "\n" + full), "", s.raw, i})
+			list = append(list, piece{e, name, sectionText(s), searchable(name + "\n" + s.raw + "\n" + full), ""})
 		}
 		if stray := strayComments(doc, text); stray != nil {
 			list = append(list, piece{Entry: Entry{Scope: mentionedProjects(strings.Join(stray, "\n"))}, path: name})
@@ -396,7 +386,7 @@ func piecesOf(name string, data []byte) (list []piece) {
 		if file, err := decodePortable(data); err == nil { // 識別可能以跳脫字元寫成
 			text += "\n" + strings.Join(valueLines("", file), "\n")
 		}
-		list = append(list, piece{Entry{Scope: mentionedProjects(text)}, name, whole, searchable(name + "\n" + text), "", string(data), 0})
+		list = append(list, piece{Entry{Scope: mentionedProjects(text)}, name, whole, searchable(name + "\n" + text), ""})
 	}
 	if len(list) == 0 {
 		list = []piece{{path: name}}
@@ -414,14 +404,10 @@ func (p *syncPolicy) restricted(name string, data []byte) *heldReason {
 	}
 	for _, c := range piecesOf(name, data) {
 		if own := len(p.access.owners(Sync, c.Entry)) > 0; own || p.origins.of(c.Sources) == forbidden {
-			gone := !own && p.present.of(c.Sources) != forbidden
-			away := gone && p.elsewhere && p.settled.of(c.Sources) != forbidden // 來源還在，只是別處有未確認的版本
-			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true, gone: gone && !away, elsewhere: away}
+			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true, gone: !own && p.present.of(c.Sources) != forbidden}
 		}
-		if _, free := p.released[contentKey(c)]; !free && slices.ContainsFunc(p.guards, func(r limitRecord) bool { return r.covers(c) }) {
-			// 工作檔已經放行過時，這是同一筆內容另一個沒有確認的版本，來源並沒有消失。
-			away := slices.ContainsFunc(p.guards, func(r limitRecord) bool { return r.covers(c) && p.away[r.key()] })
-			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true, gone: !away, elsewhere: away}
+		if slices.ContainsFunc(p.guards, func(r limitRecord) bool { return r.covers(c) }) {
+			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true, gone: true}
 		}
 	}
 	return nil

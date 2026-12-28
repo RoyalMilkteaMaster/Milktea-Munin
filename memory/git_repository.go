@@ -159,18 +159,8 @@ func (r *repository) tree(commit string) (gitTree, error) {
 // gitState 是某處現在的內容。commit 只在它是提交時有值。
 type gitState struct {
 	place, commit string
-	kind          string // 列舉時就知道它是哪一種位置，見 placeKinds
 	tree          gitTree
 }
-
-// 現在的版本所在位置的種類。不從名稱猜，分支可以叫任何名字。
-const (
-	kindHead      = "head"
-	kindOperation = "operation"
-	kindStash     = "stash"
-	kindRef       = "ref"
-	kindIndex     = "index"
-)
 
 // inProgress 是每個工作樹各自的 HEAD 與進行中的操作。合併與暫存的修改另外讀取。
 var inProgress = []string{"HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "BISECT_HEAD", "AUTO_MERGE"}
@@ -218,18 +208,14 @@ func (r *repository) statesIn(dir, prefix string) (list []gitState, err error) {
 		return nil, err
 	}
 	env := []string{"GIT_DIR=" + dir, "GIT_WORK_TREE=" + r.root} // 只讀取 Git 的紀錄，不看工作檔
-	type name struct{ place, object, kind string }
+	type name struct{ place, object string }
 	var names []name
 	for _, one := range inProgress {
-		kind := kindOperation
-		if one == "HEAD" {
-			kind = kindHead
-		}
-		names = append(names, name{prefix + one, one, kind})
+		names = append(names, name{prefix + one, one})
 	}
 	// stash 形式的提交都由這裡加入：它自己是工作檔，第二、第三個 parent 是索引與未追蹤的檔案。第一個是暫存前的提交，屬於歷史。
 	stash := func(place, object string) {
-		names = append(names, name{place, object, kindStash}, name{place, object + "^2", kindStash}, name{place, object + "^3", kindStash})
+		names = append(names, name{place, object}, name{place, object + "^2"}, name{place, object + "^3"})
 	}
 	stash(prefix+"MERGE_AUTOSTASH", "MERGE_AUTOSTASH")
 	for _, file := range []string{"MERGE_HEAD", "rebase-merge/autostash", "rebase-apply/autostash"} {
@@ -239,7 +225,7 @@ func (r *repository) statesIn(dir, prefix string) (list []gitState, err error) {
 		}
 		for _, id := range strings.Fields(string(ids)) {
 			if file == "MERGE_HEAD" { // 一次合併多個分支時有多行
-				names = append(names, name{prefix + file, id, kindOperation})
+				names = append(names, name{prefix + file, id})
 			} else {
 				stash(prefix+file, id)
 			}
@@ -254,11 +240,10 @@ func (r *repository) statesIn(dir, prefix string) (list []gitState, err error) {
 		return nil, err
 	}
 	for _, ref := range strings.Fields(string(refs)) {
+		names = append(names, name{ref, ref})
 		if ref != "refs/stash" {
-			names = append(names, name{ref, ref, kindRef})
 			continue
 		}
-		names = append(names, name{ref, ref, kindStash})
 		all, err := r.line("log", "-g", "--format=%H", ref) // ref 只指向最近的一筆
 		if err != nil {
 			return nil, err
@@ -287,7 +272,7 @@ func (r *repository) statesIn(dir, prefix string) (list []gitState, err error) {
 			}
 			continue // 沒有進行中的操作
 		}
-		state := gitState{place: one.place, kind: one.kind, tree: gitTree{"": {"100644", fields[0]}}} // 直接指向內容的 ref 沒有位置
+		state := gitState{place: one.place, tree: gitTree{"": {"100644", fields[0]}}} // 直接指向內容的 ref 沒有位置
 		if fields[1] == "commit" {
 			state.commit = fields[0]
 		}
@@ -322,7 +307,7 @@ func (r *repository) statesIn(dir, prefix string) (list []gitState, err error) {
 		}
 	}
 	for _, tree := range stages {
-		list = append(list, gitState{place: prefix + "index", kind: kindIndex, tree: tree})
+		list = append(list, gitState{place: prefix + "index", tree: tree})
 	}
 	return list, nil
 }

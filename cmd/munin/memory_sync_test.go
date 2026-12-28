@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -50,7 +51,22 @@ func bareRemote(t *testing.T) string {
 
 func syncNow(t *testing.T, wantCode int, args ...string) string {
 	t.Helper()
-	return munin(t, wantCode, append([]string{"memory-sync"}, args...)...)
+	out := munin(t, wantCode, append([]string{"memory-sync"}, args...)...)
+	// 訊息只說實際存在的事：提到標有 gone 或標為 guard 的紀錄時，sync-limits.json 真的有。這一版沒有放行，也不提它。
+	var records []map[string]any
+	if record, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".munin", "sync-limits.json")); err == nil {
+		json.Unmarshal(record, &records)
+	}
+	for phrase, has := range map[string]func(one map[string]any) bool{
+		"標有 gone":  func(one map[string]any) bool { return one["gone"] == true },
+		"標為 guard": func(one map[string]any) bool { return one["place"] == "guard" },
+	} {
+		if strings.Contains(out, phrase) && !slices.ContainsFunc(records, has) {
+			t.Errorf("輸出提到「%s」，紀錄中沒有這種項目：\n%s\n%v", phrase, out, records)
+		}
+	}
+	wantMissing(t, out, "--release", "放行")
+	return out
 }
 
 func connectRemote(t *testing.T, remote string) string {
