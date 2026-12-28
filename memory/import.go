@@ -181,7 +181,8 @@ type chatCopy struct {
 // origin 是一個項目原本的情境，寫入前須再次核對。
 type origin struct {
 	contexts []Context
-	projects []string // 已登記的專案
+	projects []string // 索引所屬的已登記專案
+	owners   []string // 其中與情境的專案不同、只由索引的歸屬決定的，見 place.owner
 	project  string   // 供取用設定與顯示，涉及多個時為第一個
 	pending  bool     // 有工作目錄的歸屬尚未確定，見 errPending
 }
@@ -620,7 +621,7 @@ var strictest = map[string][]string{
 
 // setting 取得項目適用的設定。涉及多個專案時採用最嚴的一個，專案不明時視為可能屬於任何一個。
 func (s *importScan) setting(key string, o origin) (string, error) {
-	var projects []string
+	projects := slices.Clone(o.owners) // 索引歸給它，它關閉的匯入也要遵守
 	for _, c := range o.contexts {
 		if projects = append(projects, c.Project); c.Project == "" {
 			projects = append(projects, s.special...)
@@ -759,8 +760,8 @@ func (s *importScan) version(copies, dirs, dates []string) string {
 	for _, dir := range slices.Compact(slices.Sorted(slices.Values(dirs))) {
 		if dir != "" {
 			at := s.place(dir)
-			if parts = append(parts, dir, at.project); at.also != "" || at.missing || at.pending { // 其他情況的摘要與先前的版本相同
-				parts = append(parts, at.also, strconv.FormatBool(at.missing), strconv.FormatBool(at.pending))
+			if parts = append(parts, dir, at.project); at.also != "" || at.missing || at.pending || at.owner != "" { // 其他情況的摘要與先前的版本相同
+				parts = append(parts, at.also, strconv.FormatBool(at.missing), strconv.FormatBool(at.pending), at.owner)
 			}
 		}
 	}
@@ -892,6 +893,7 @@ func (s *importScan) originOf(src ImportSource, item sourceItem) origin {
 		base.Environment = "" // 可能是 Windows 端的資料
 	}
 	var o origin
+	var owned []string // 各個工作目錄的索引歸屬，與情境一一對應
 	switch {
 	case len(item.dirs) > 0:
 		for _, dir := range item.dirs {
@@ -899,7 +901,7 @@ func (s *importScan) originOf(src ImportSource, item sourceItem) origin {
 			c.Dir = dir
 			at := s.place(dir)
 			o.pending = o.pending || at.pending && f.chats // 筆記不會自動建立索引，範圍由保存時決定，維持原本的處理
-			o.contexts = append(o.contexts, at.in(c))
+			o.contexts, owned = append(o.contexts, at.in(c)), append(owned, at.owner)
 		}
 	case item.order > 0:
 		// 匯出檔來自平台的網頁或應用程式，沒有工作目錄，也不屬於這台電腦的專案與環境。
@@ -908,9 +910,14 @@ func (s *importScan) originOf(src ImportSource, item sourceItem) origin {
 	default:
 		o.contexts = []Context{base}
 	}
-	for _, c := range o.contexts {
-		if c.Project != "" && c.Project != None && !slices.Contains(o.projects, c.Project) {
-			o.projects = append(o.projects, c.Project)
+	for i, c := range o.contexts {
+		project := c.Project
+		if i < len(owned) && owned[i] != "" {
+			project = owned[i]
+			o.owners = append(o.owners, project)
+		}
+		if project != "" && project != None && !slices.Contains(o.projects, project) {
+			o.projects = append(o.projects, project)
 		}
 	}
 	if o.project = o.contexts[0].Project; len(o.projects) > 0 {
@@ -933,6 +940,9 @@ type place struct {
 	also    string // 另外適用限制的專案，以換行分隔，見 Project.also
 	missing bool   // 目錄不存在，無法重新辨識。與存在但歸屬不明不同：這時沿用先前紀錄的專案
 	pending bool   // 見 Project.pending
+	// owner 是索引的歸屬與授權依據不同時，索引所屬的專案：工作目錄是經由它登記的連結路徑記下來的，見 placeOf。
+	// 它只決定索引的範圍；能不能匯入、採用哪些設定，仍看 project 與 also，另外加上它自己。
+	owner string
 }
 
 // placeOf 使用取得授權時的那一份設定。
@@ -947,36 +957,38 @@ func (a *Access) placeOf(dir string) place {
 	if err != nil {
 		return place{}
 	}
-	// 可能的專案與核對授權用的是同一份：已認定時是 also，歸屬不明時是每一個候選。
-	others := slices.Clone(p.also)
-	if p.ID == "" && len(p.Candidates) > 0 {
-		others = slices.Clone(p.maybe)
-	}
+	// 授權的依據是實際辨識的結果，與對話中的授權相同：已認定的專案加上另外適用的專案（also）；歸屬不明時專案留空，
+	// 採用所有專案中最嚴的限制，候選另外列在 also，供核對既有索引的限制。
 	at := place{project: foldTag(cmp.Or(p.ID, None)), pending: p.pending || p.unsettled}
+	others := p.also
 	if p.ID == "" && len(p.Candidates) > 0 {
-		at.project = "" // 歸屬不明：專案留空，授權採用最嚴的限制
+		at.project, others = "", p.maybe
 	}
-	// 工作目錄是經由某個專案登記的連結路徑記下來的，而那裡現在沒有認定為它（認定為另一個專案，或歸屬不明）：
-	// 這個來源仍歸給登記那個路徑的專案，與加上連結的規則以前相同；現在認定的專案與候選只加上限制。
-	// 否則專案搬進另一個專案、或它的路徑連到另一個專案之後，它原本的對話會改以另一個專案或全域建立索引。
-	if via := registeredVia(a.config, dir); via != "" && via != p.ID {
-		if p.ID != "" {
-			others = append(others, p.ID)
-		}
-		at.project, others = foldTag(via), slices.DeleteFunc(others, func(id string) bool { return id == via })
+	others = slices.Sorted(slices.Values(others))
+	at.also = foldTag(strings.Join(slices.Compact(others), "\n"))
+	// 索引的歸屬另外決定，不改變上面的授權依據。工作目錄是經由某個專案登記的連結路徑記下來的，而那裡現在沒有認定為它
+	// （認定為另一個專案，或歸屬不明）：索引仍歸給登記那個路徑的專案，與加上連結的規則以前相同。
+	// 只限實際的邊界不在那個連結的目標之下：工作目錄位在更內層的獨立專案（自己的實際登記或 Git 工作樹）時，
+	// 邊界以上的登記屬於外層，不適用。
+	if via, root := registeredVia(a.config, dir); via != "" && via != p.ID && !inside(p.boundary, root) {
+		at.owner = foldTag(via)
 		at.pending = p.pending // 沒有實際登記的三種暫不匯入照舊；有實際登記時，經由連結的對話歸給登記那個路徑的專案
 	}
-	slices.Sort(others)
-	at.also = foldTag(strings.Join(slices.Compact(others), "\n"))
 	return at
 }
 
-// registeredVia 回傳登記的路徑經過連結、而且在文字上包含 dir 的專案：dir 是經由它登記的路徑記下來的。
+// inside 表示實際的邊界 boundary 嚴格位在連結登記的路徑 root 所指的目錄之下。
+func inside(boundary, root string) bool {
+	target, err := filepath.EvalSymlinks(root)
+	return err == nil && boundary != "" && strings.HasPrefix(boundary, filepath.Clean(target)+string(filepath.Separator))
+}
+
+// registeredVia 回傳登記的路徑經過連結、而且在文字上包含 dir 的專案與那個登記的路徑：dir 是經由它記下來的。
 // 取最長的一筆；沒有，或同樣長的有不同的專案時為空字串。以實際路徑記下來的目錄不在此列。
-func registeredVia(config map[string]json.RawMessage, dir string) (id string) {
+func registeredVia(config map[string]json.RawMessage, dir string) (id, at string) {
 	locations, err := projectLocations(config)
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	dir, longest := filepath.Clean(dir), 0
 	for _, l := range locations {
@@ -988,9 +1000,9 @@ func registeredVia(config map[string]json.RawMessage, dir string) (id string) {
 			id = ""
 			continue
 		}
-		id, longest = l.Project, len(root)
+		id, at, longest = l.Project, root, len(root)
 	}
-	return id
+	return id, at
 }
 
 // in 讓情境 c 套用這個位置的專案，以及另外適用的限制。
@@ -1091,7 +1103,7 @@ func (s *importScan) matches(src ImportSource, item sourceItem, o origin) bool {
 
 // scopeProjects 供範圍比對，未登記或不明的部分也須列出，才不會被當成限定專案的內容。
 func (o origin) scopeProjects() []string {
-	var projects []string
+	projects := slices.Clone(o.owners) // 來源只授權某些專案時，情境的專案與索引的歸屬都要在其中
 	for _, c := range o.contexts {
 		projects = append(projects, c.Project)
 	}

@@ -16,6 +16,7 @@ type tierWorld struct {
 	*testing.T
 	home, caller, chats string
 	n                   int
+	limitLater          string // 見 TestAccessExplainsOnlyCausesThatExist
 }
 
 func newTierWorld(t *testing.T) *tierWorld {
@@ -43,11 +44,17 @@ func (w *tierWorld) register(dir, name string) string {
 	w.Helper()
 	var out bytes.Buffer
 	args := []string{"project-update", "--dir", dir, "--name", name}
-	if run(args, &out, &out) != exitOK {
-		out.Reset()
-		if run(append(args, "--new"), &out, &out) != exitOK {
+	for try := 0; run(args, &out, &out) != exitOK; try++ {
+		if try == 2 {
 			w.Fatal(out.String())
 		}
+		if !slices.Contains(args, "--new") {
+			args = append(args, "--new")
+		}
+		if _, seen, ok := strings.Cut(out.String(), "--seen "); ok { // 位在另一個已登記專案之內：確認要拆成另一個專案
+			args = append(args, "--seen", strings.Fields(seen)[0])
+		}
+		out.Reset()
 	}
 	return idIn(w.T, out.String())
 }
@@ -255,33 +262,37 @@ func TestAccessExplainsOnlyCausesThatExist(t *testing.T) {
 	named := func(w *tierWorld, name string) string { // 沒有使用 Git 的丙，名稱與資料夾相同
 		return w.register(newProject(w.T, w.path("work", "c"), "丙"), name)
 	}
-	for name, c := range map[string]struct {
-		build func(w *tierWorld) (place string, others []string)
-		want  []string
-	}{
-		"連結": {func(w *tierWorld) (string, []string) {
+	type causes = map[string]string // 原因 → 帶來它的專案
+	for name, build := range map[string]func(w *tierWorld) (place string, ids causes){
+		"連結": func(w *tierWorld) (string, causes) {
 			place, _ := registered(w)
-			return place, []string{linkTo(w, place)}
-		}, []string{"連結"}},
-		"先前的登記":  {replaced, []string{"先前的登記"}},
-		"Git 紀錄": {siblings("x"), []string{"Git 紀錄"}},
-		"同名": {func(w *tierWorld) (string, []string) {
-			place, _ := copied(w)
-			return place, []string{named(w, "same")}
-		}, []string{"同名"}},
-		"連結＋先前的登記": {func(w *tierWorld) (string, []string) {
+			return place, causes{"連結": linkTo(w, place)}
+		},
+		"先前的登記": func(w *tierWorld) (string, causes) {
 			place, others := replaced(w)
-			return place, append(others, linkTo(w, place))
-		}, []string{"連結", "先前的登記"}},
-		"連結＋Git 紀錄": {func(w *tierWorld) (string, []string) {
+			return place, causes{"先前的登記": others[0]}
+		},
+		"Git 紀錄": func(w *tierWorld) (string, causes) {
 			place, others := siblings("x")(w)
-			return place, append(others, linkTo(w, place))
-		}, []string{"連結", "Git 紀錄"}},
-		"連結＋同名": {func(w *tierWorld) (string, []string) {
+			return place, causes{"Git 紀錄": others[0]}
+		},
+		"同名": func(w *tierWorld) (string, causes) {
 			place, _ := copied(w)
-			return place, []string{named(w, "same"), linkTo(w, place)}
-		}, []string{"連結", "同名"}},
-		"先前的登記＋Git 紀錄": {func(w *tierWorld) (string, []string) { // 甲登記的位置換成乙的複本，乙已搬走，丙與乙同範本
+			return place, causes{"同名": named(w, "same")}
+		},
+		"連結＋先前的登記": func(w *tierWorld) (string, causes) {
+			place, others := replaced(w)
+			return place, causes{"先前的登記": others[0], "連結": linkTo(w, place)}
+		},
+		"連結＋Git 紀錄": func(w *tierWorld) (string, causes) {
+			place, others := siblings("x")(w)
+			return place, causes{"Git 紀錄": others[0], "連結": linkTo(w, place)}
+		},
+		"連結＋同名": func(w *tierWorld) (string, causes) {
+			place, _ := copied(w)
+			return place, causes{"同名": named(w, "same"), "連結": linkTo(w, place)}
+		},
+		"先前的登記＋Git 紀錄": func(w *tierWorld) (string, causes) { // 甲登記的位置換成乙的複本，乙已搬走，丙與乙同範本
 			a := newRepo(w.T, w.path("work", "a"), "甲", remote("a"))
 			origin := newRepo(w.T, w.path("origin"), "起始", "")
 			b, c := w.clone(origin, w.path("work", "b"), ""), w.clone(origin, w.path("work", "c"), "")
@@ -290,49 +301,60 @@ func TestAccessExplainsOnlyCausesThatExist(t *testing.T) {
 			idC := w.register(c, "丙")
 			w.must(os.Rename(a, a+"-former"))
 			w.must(os.Rename(b, a))
-			return a, []string{idA, idC}
-		}, []string{"先前的登記", "Git 紀錄"}},
-		"先前的登記＋同名": {func(w *tierWorld) (string, []string) {
+			return a, causes{"先前的登記": idA, "Git 紀錄": idC}
+		},
+		"先前的登記＋同名": func(w *tierWorld) (string, causes) {
 			place, others := replaced(w)
-			return place, append(others, named(w, filepath.Base(place)))
-		}, []string{"先前的登記", "同名"}},
-		"Git 紀錄＋同名": {func(w *tierWorld) (string, []string) {
+			return place, causes{"先前的登記": others[0], "同名": named(w, filepath.Base(place))}
+		},
+		"Git 紀錄＋同名": func(w *tierWorld) (string, causes) {
 			place, others := siblings("same")(w)
-			return place, append(others, named(w, "same"))
-		}, []string{"Git 紀錄", "同名"}},
-		"遠端相符的複本，另一個專案只共用根提交": {func(w *tierWorld) (string, []string) { // 不是可能的專案
+			return place, causes{"Git 紀錄": others[0], "同名": named(w, "same")}
+		},
+		"遠端相符的複本，另一個專案只共用根提交": func(w *tierWorld) (string, causes) { // 不是可能的專案，沒有任何原因
 			origin := newRepo(w.T, w.path("origin"), "起始", "")
 			a, b := w.clone(origin, w.path("work", "a"), remote("a")), w.clone(origin, w.path("work", "b"), "")
 			w.register(a, "甲")
-			idB := w.register(b, "乙")
+			w.limitLater = w.register(b, "乙")
 			w.must(os.CopyFS(w.path("copy"), os.DirFS(a)))
-			return w.path("copy"), []string{idB}
-		}, nil},
+			return w.path("copy"), nil
+		},
 	} {
-		for _, limited := range []bool{true, false} {
+		// 受限的組合：全部、都沒有，以及只有其中一個原因的專案受限。只有部分受限時，說明只能提到真的帶來限制的那一個。
+		kinds := []string{"連結", "先前的登記", "Git 紀錄", "同名"}
+		for _, only := range append([]string{"全部", "沒有"}, kinds...) {
 			w := newTierWorld(t)
-			place, others := c.build(w)
-			for _, id := range others {
-				if !limited {
-					break
+			place, ids := build(w)
+			if _, ok := ids[only]; !ok && only != "全部" && only != "沒有" {
+				continue
+			}
+			var want []string
+			for cause, id := range ids {
+				if only == "全部" || only == cause {
+					w.limit(id, "read-only")
+					want = append(want, cause)
 				}
-				if code, out := w.call(w.caller, "memory-access", "--limit", "project:"+id+"=read-only"); code != exitOK {
-					t.Fatal(name, out)
-				}
+			}
+			if only == "全部" && w.limitLater != "" { // 不是可能的專案：它受限也不影響這裡
+				w.limit(w.limitLater, "read-only")
 			}
 			_, out := w.call(place, "memory-access", "--ai", "none", "--account", "none", "--project", "none")
 			for cause, phrase := range phrases {
-				if got, want := strings.Contains(out, phrase), limited && slices.Contains(c.want, cause); got != want {
-					t.Errorf("%s（有限制：%v）：說明「%s」出現：%v，預期：%v\n%s", name, limited, cause, got, want, out)
+				if got, expected := strings.Contains(out, phrase), slices.Contains(want, cause); got != expected {
+					t.Errorf("%s（受限：%s）：說明「%s」出現：%v，預期：%v\n%s", name, only, cause, got, expected, out)
 				}
 			}
-			if said := strings.Contains(out, "已一併套用它的限制"); said != (limited && len(c.want) > 0) {
-				t.Errorf("%s（有限制：%v）：「已一併套用它的限制」出現：%v\n%s", name, limited, said, out)
+			if said := strings.Contains(out, "已一併套用它的限制"); said != (len(want) > 0) {
+				t.Errorf("%s（受限：%s）：「已一併套用它的限制」出現：%v\n%s", name, only, said, out)
 			}
-			if needs := limited && slices.ContainsFunc(c.want, func(cause string) bool { return cause != "連結" }); needs && !strings.Contains(out, "munin project-update --project") {
-				t.Errorf("%s：應說明確認歸屬的指令：\n%s", name, out)
+			if needs := slices.ContainsFunc(want, func(cause string) bool { return cause != "連結" }); needs && !strings.Contains(out, "munin project-update --project") {
+				t.Errorf("%s（受限：%s）：應說明確認歸屬的指令：\n%s", name, only, out)
 			}
-			if links := countLinks(t, w.home); slices.Contains(c.want, "連結") != (links > 0) {
+			if got := grantedLevel.FindStringSubmatch(out); got == nil || (got[1] == "read-only") != (len(want) > 0) {
+				t.Errorf("%s（受限：%s）：授權等級 %v 與說明的原因 %v 不一致", name, only, got, want)
+			}
+			_, linked := ids["連結"]
+			if links := countLinks(t, w.home); linked != (links > 0) {
 				t.Fatalf("%s：情境中的連結數 %d 與預期的原因不符", name, links)
 			}
 		}

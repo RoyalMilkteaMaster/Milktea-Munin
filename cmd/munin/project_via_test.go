@@ -27,6 +27,17 @@ func TestChatsRecordedThroughALinkedPathStayWithItsProject(t *testing.T) {
 	} else if os.Getenv("MUNIN_VIA_RECORD") == "" {
 		t.Fatal(err)
 	}
+	// 以實際路徑記下、位置依自己的登記或 Git 紀錄認定為乙的 42 格，以目前主線 55f2f35 的實際結果為準
+	// （testdata/via_55f2f35.txt，同樣以 MUNIN_VIA_RECORD 在 55f2f35 執行產生）：每一項都要完全相同，並符合下面寫明的預期。
+	current := map[string]string{}
+	if text, err := os.ReadFile(filepath.Join(sourceDir(t), "testdata", "via_55f2f35.txt")); err == nil {
+		for _, line := range strings.Split(strings.TrimSpace(string(text)), "\n") {
+			cell, result, _ := strings.Cut(line, "\t")
+			current[cell] = result
+		}
+	} else if os.Getenv("MUNIN_VIA_RECORD") == "" {
+		t.Fatal(err)
+	}
 	var lines []string
 	cells, exempt, failed := 0, 0, map[string]int{}
 	for _, target := range []string{"乙的根目錄", "乙的子目錄", "已登記為乙的複本", "沒有登記的複本"} {
@@ -122,10 +133,26 @@ func TestChatsRecordedThroughALinkedPathStayWithItsProject(t *testing.T) {
 						}
 						parts := strings.Split(want, "|")
 						// 以實際路徑記下的對話，位置依自己的登記或 Git 紀錄認定為乙：這是乙自己的目錄，索引屬於乙。
-						// 主線因為甲的路徑連過來而把它歸給甲（第 13、14 輪修正的問題），這幾項不與主線比較，只計數。
+						// fbe80ee 因為甲的路徑連過來而把它歸給甲（第 13、14 輪修正的問題）。這 42 格改以目前主線 55f2f35 為準，
+						// 整格的結果必須完全相同，另外直接核對預期：沒有限制時只有乙的索引、只有乙搜得到；
+						// 甲或乙受隔離時，連結之後才匯入的對話不顯示、沒有索引；沒有登記的複本另有甲的路徑連過來，暫不匯入。
 						own := !through && git != "已不相符" && (target != "沒有登記的複本" || git == "相符")
 						if own {
 							exempt++
+							if expected, ok := current[cell]; ok && result != expected {
+								bad("與 55f2f35 不同", "55f2f35 是 %s", expected)
+							}
+							registered := target != "沒有登記的複本"
+							switch {
+							case limit == "沒有限制" && registered:
+								if !existing && !shown || scopes != "project:乙" || !slices.Equal(finders, []string{"乙"}) || dropped {
+									bad("不符預期", "乙實際登記的位置，沒有限制：應只有乙的索引、只有乙搜得到")
+								}
+							case !existing && (shown || scopes != "" || len(finders) > 0):
+								bad("不符預期", "受隔離或暫不匯入時，連結之後才匯入的對話不應顯示或建立索引")
+							case existing && (shown || slices.Contains(finders, "甲") || slices.Contains(finders, "丙") || dropped):
+								bad("不符預期", "連結之前已匯入、屬於乙的對話，不應再顯示，也不應讓甲或無關的專案搜到")
+							}
 						}
 						if shown && parts[0] != "true" {
 							bad("比主線寬", "主線不顯示原文")
@@ -162,5 +189,5 @@ func TestChatsRecordedThroughALinkedPathStayWithItsProject(t *testing.T) {
 		slices.Sort(lines)
 		write(t, path, strings.Join(lines, "\n")+"\n")
 	}
-	t.Logf("共 %d 格（其中 %d 格是乙自己的目錄，部分項目不與主線比較），不成立：%v", cells, exempt, failed)
+	t.Logf("共 %d 格（其中 %d 格是乙自己的目錄，以 55f2f35 與寫明的預期核對），不成立：%v", cells, exempt, failed)
 }

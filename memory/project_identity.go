@@ -67,7 +67,9 @@ type Project struct {
 	unsettled bool     // 見 identifyIn 的第四步
 	maybe     []string // 歸屬不明時每一個候選的專案識別（概覽讀不出來的候選沒有識別，不在其中），供匯入核對既有索引的限制
 	// 先前的直接登記是這個位置登記過的專案，而現在的 Git 紀錄已與它不同。
-	alsoLinked, alsoGit, alsoNamed, alsoPrevious bool
+	// 各是哪些專案，說明時只提其中真的帶來限制的。
+	alsoLinked, alsoGit, alsoNamed, alsoPrevious []string
+	boundary                                     string   // 實際的邊界（最近的 Git 工作樹或實際登記的目錄），沒有時為空字串
 	also                                         []string // 另外適用限制的專案：它們登記的路徑現在是連結，指到這個目錄或它在本專案內的上層
 	at                                           location // 目前位置，尚未寫入設定
 	mapped                                       bool     // ID 來自本機對照
@@ -351,7 +353,12 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 				p.also = append(p.also, id)
 			}
 			// 直接登記在這裡、而沒有被認定的專案，是這個位置先前的登記，不是連結。
-			p.alsoLinked, p.alsoPrevious = p.alsoLinked || slices.Contains(s.linked, id), p.alsoPrevious || slices.Contains(s.direct, id)
+			if slices.Contains(s.linked, id) {
+				p.alsoLinked = append(p.alsoLinked, id)
+			}
+			if slices.Contains(s.direct, id) && !slices.Contains(p.alsoPrevious, id) {
+				p.alsoPrevious = append(p.alsoPrevious, id)
+			}
 		case !slices.ContainsFunc(p.owners, func(owner []string) bool { return slices.Equal(owner, []string{scopeProject + id}) }):
 			p.Candidates = append(p.Candidates, "另一個專案登記的路徑現在是連到這裡的連結："+settings.id(id))
 			p.maybe = append(p.maybe, id)
@@ -368,6 +375,7 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 	// 這裡有實際的登記、卻因為 Git 紀錄已不同而歸屬不明，又有另一個專案登記的路徑連過來：以實際路徑記下的對話同樣
 	// 等使用者決定（照歸屬不明的規則會以全域建立索引）。經由那個連結路徑記下的對話仍歸給登記它的專案，見 placeOf。
 	p.unsettled = len(s.direct) > 0 && p.ID == "" && len(p.owners) > 0 && len(s.linked) > 0
+	p.boundary = s.root
 	return p, nil
 }
 
@@ -440,11 +448,11 @@ func identifyAt(settings AccessSettings, locations []location, overviews []Overv
 			switch linked := evidence == evidenceSame || evidence == evidenceSameRoot || evidence == evidencePartial; {
 			case slices.Contains(matches, id):
 			case id == previous:
-				p.alsoPrevious = true
+				p.alsoPrevious = append(p.alsoPrevious, id)
 			case linked:
-				p.alsoGit = true
+				p.alsoGit = append(p.alsoGit, id)
 			case evidence == evidenceMissing:
-				p.alsoNamed = true
+				p.alsoNamed = append(p.alsoNamed, id)
 			}
 			p.Candidates = append(p.Candidates, reason+"："+o.label())
 			p.owners = append(p.owners, o.Scope)

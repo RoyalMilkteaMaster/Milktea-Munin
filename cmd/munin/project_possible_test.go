@@ -373,8 +373,17 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 								// 這裡是乙實際的登記時，以實際路徑記下的兩則對話屬於乙，乙搜得到；主線在甲的路徑連到子目錄時把它歸給甲
 								// （見 TestChatsRecordedThroughALinkedPathStayWithItsProject 的說明），這兩項不與主線比較。
 								registered := kin == "這裡已是乙實際的登記" && show == "乙"
-								if own := k == 12 || (notDir || registered) && show == "乙" && (k == 13 || k == 14); !own && got[k] > want.got[k] {
+								own := k == 12 || (notDir || registered) && show == "乙" && (k == 13 || k == 14)
+								switch {
+								case got[k] <= want.got[k]:
+								case !own:
 									fail("比主線寬", "第 %d 項，主線 %v，目前 %v", k, want.got, got)
+								// 上面兩類與主線不同時，直接核對預期：只有對話所屬的專案搜得到，旁觀的專案與另一個專案都搜不到，
+								// 而且這則對話是這次允許匯入的（乙的對話）或既有的限制沒有被移除、改掉（甲早先的對話）。
+								case k == 12 && (got[9] > 0 || got[15] > 0 || got[16] > 0 || got[17] > 0):
+									fail("不符預期", "早先屬於甲的對話應只有甲搜得到，限制不能移除或改成乙：%v", got)
+								case k != 12 && (got[k-9] == 0 || got[k-6] > 0 || got[k-3] > 0):
+									fail("不符預期", "乙自己的對話應是這次匯入、而且只有乙搜得到：%v", got)
 								}
 							}
 							if link == links[0] && limit[1] == "" && same && (!slices.Equal(got[4:18], want.got[4:18]) || cell.scopes != want.scopes) {
