@@ -165,6 +165,15 @@ type sceneRun struct {
 	base   map[string]string
 	links  map[string]string // 開始時是符號連結的檔案與它指向的完整路徑
 	listed func(n int)       // 命令每一次列舉記憶庫的檔案之後呼叫，n 由 1 起算
+	report testing.TB        // panic 回報的對象。只有驗證判準本身的測試會換掉，其餘都是 t
+}
+
+// tb 是 panic 回報的對象。
+func (r sceneRun) tb() testing.TB {
+	if r.report != nil {
+		return r.report
+	}
+	return r.t
 }
 
 func newSceneRun(t *testing.T, s writeScene) sceneRun {
@@ -367,7 +376,7 @@ func (r sceneRun) play(hook func(n int) error) (code int, out string, after map[
 			r.listed(lists)
 		}
 	}
-	code, out = calm(r.t, r.args...)
+	code, out = calm(r.tb(), r.args...)
 	memory.AfterListing = listing
 	return code, out, look(r.t, r.home), writes
 }
@@ -954,9 +963,9 @@ func (r sceneRun) stillServed(clean, now map[string]string) (served []string) {
 		}
 	}
 	for _, args := range commands {
-		code, out := safely(args...)
-		if code < 0 { // 讀回時 panic 不能當成讀不到
-			served = append(served, "panic："+strings.Join(args, " ")+"\n"+out)
+		// panic 由 calm 直接記為測試失敗，不放進回傳的清單：清單中的文字會被預跑當成「讀得到」，也可能被當成一般的不符。
+		code, out := calm(r.tb(), args...)
+		if code < 0 {
 			continue
 		}
 		out = strings.ReplaceAll(out, args[len(args)-1], "") // 命令會重複查詢的文字
@@ -1637,6 +1646,66 @@ func TestRollbackLeavesAReplacedLibraryAlone(t *testing.T) {
 	}
 }
 
+// 還原已經開始、即將移除寫回的檔案時，記憶庫才被換成另一個內容相同的記憶庫（Reviewer B 第 22 輪補修複驗的 A-3）。
+// 只在還原開始時核對不夠：換上來的檔案與這次寫回的內容相同，還原會把它當成自己寫的而移除。
+func TestRollbackStopsWhenTheLibraryIsReplacedMidway(t *testing.T) {
+	for _, form := range []string{"換成另一個目錄", "換成指向另一個目錄的連結"} {
+		t.Run(form, func(t *testing.T) {
+			f, target := chatDecision(t)
+			library, prepared, away := f.library, f.library+".prepared", f.library+".away"
+			copied := look(t, library)
+			if err := os.Mkdir(prepared, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			restore(t, prepared, snapshot(t, library))
+			lifecycle(t, exitOK, "memory-forget", target[:4])
+			record := readFile(t, forgottenFile(library))
+			old, writes, first := memory.BeforeWrite, 0, ""
+			defer func() { memory.BeforeWrite = old }()
+			memory.BeforeWrite = func(at string, remove bool) error {
+				if !strings.HasPrefix(at, library+string(filepath.Separator)) {
+					return nil
+				}
+				switch writes++; writes {
+				case 1: // 寫回第一個檔案
+					first = at
+				case 2: // 第二個檔案寫不進去，開始還原
+					return errors.New("測試：磁碟不能寫入")
+				case 3: // 還原即將移除第一個檔案
+					if at != first || !remove {
+						t.Fatalf("預期還原 %s，實際是 %s（移除 %v）", first, at, remove)
+					}
+					err := os.Rename(library, away)
+					if form == "換成另一個目錄" {
+						err = errors.Join(err, os.Rename(prepared, library))
+					} else {
+						err = errors.Join(err, os.Symlink(prepared, library))
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				return nil
+			}
+			code, out := calm(t, "memory-restore", "--id", target[1])
+			memory.BeforeWrite = old
+			if writes != 3 || code != exitFailed {
+				t.Fatalf("寫入 %d 次，結束碼 %d：\n%s", writes, code, out)
+			}
+			wantContains(t, out, "未能全部還原")
+			wantLacks(t, out, "既有內容未變更")
+			replaced := library // 換上來的記憶庫，原有的檔案都還在，也沒有被寫入
+			if form != "換成另一個目錄" {
+				replaced = prepared
+			}
+			wantSame(t, copied, look(t, replaced))
+			if now := readFile(t, forgottenFile(library)); now != record {
+				t.Errorf("復原紀錄必須原樣留著：\n%s", out)
+			}
+		})
+	}
+}
+
 // 測試不得吞掉 panic（Reviewer B 第 22 輪的 B30）。safely 把 panic 轉成 -1，下列兩處原本會把它當成一般的結果。
 func TestPanicsAreNeverSwallowed(t *testing.T) {
 	r := newSceneRun(t, writeScenes[slices.IndexFunc(writeScenes, func(s writeScene) bool { return s.name == "遺忘一筆" })])
@@ -1646,13 +1715,18 @@ func TestPanicsAreNeverSwallowed(t *testing.T) {
 	}
 	old := memory.AfterListing
 	defer func() { memory.AfterListing = old }()
+	// 遺忘以前的預跑與遺忘成功後的讀回都經過 stillServed。每個命令都 panic 時，每一個都要記為測試失敗，清單則是空的。
 	memory.AfterListing = func(string) { panic("測試：讀取時 panic") }
-	if served := r.stillServed(clean, nil); !slices.ContainsFunc(served, func(s string) bool { return strings.HasPrefix(s, "panic：") }) {
-		t.Errorf("遺忘成功後的讀回發生 panic，卻判定為讀不到：%q", served)
-	}
 	caught := &caughtFailures{TB: t}
-	if code, _ := calm(caught, "memory-read"); code >= 0 || caught.count != 1 {
-		t.Errorf("calm 應把 panic 記為測試失敗：結束碼 %d，記下 %d 次", code, caught.count)
+	r.report = caught
+	r.reset()
+	if served := r.stillServed(clean, nil); len(served) != 0 || caught.count == 0 {
+		t.Errorf("讀取發生 panic，應記為測試失敗而且不列為讀得到：記下 %d 次，清單 %q", caught.count, served)
+	}
+	caught.count = 0
+	r.listed = func(int) { panic("測試：命令執行時 panic") } // play 會換掉 AfterListing，由它的列舉時點注入
+	if code, _, _, _ := r.play(func(int) error { return nil }); code >= 0 || caught.count != 1 {
+		t.Errorf("命令發生 panic，應記為測試失敗：結束碼 %d，記下 %d 次", code, caught.count)
 	}
 }
 

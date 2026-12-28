@@ -771,7 +771,7 @@ func (l *seenLibrary) unchanged() error {
 }
 
 // located 確認記憶庫仍是第一次讀到的那一個目錄，names 所在的目錄也沒有被換成另一個。l 可以為 nil。
-// 還原時用它，不核對不相干的名稱：記憶庫被換成另一個內容相同的目錄時，那裡的檔案看起來像是已經改回原樣，
+// 每個檔案的每一次核對都用它，含還原。它不核對不相干的名稱：記憶庫被換成另一個內容相同的目錄時，那裡的檔案看起來像是已經改回原樣，
 // 其實這次改寫的是被搬走的那一個，不能當成已經還原，也不能寫進換上來的記憶庫。
 func (l *seenLibrary) located(names []seenName) error {
 	if l == nil {
@@ -862,7 +862,8 @@ func entryChange(dataRoot, path, seen string, e Entry) (fileChange, error) {
 type fileEdit struct {
 	path, real string       // real 是解開連結後的位置，寫入這裡才會保留使用者設定的符號連結
 	names      []seenName   // path 與讀取時指到同一個檔案的其他名稱。只核對 path 時，另一個名稱變成獨立的檔案後仍會提供舊的內容
-	seen       *seenLibrary // 第一次讀到的記憶庫，每一次核對都確認整個記憶庫的名稱與位置。還原用的改寫沒有，不相干的改動不該擋住還原
+	seen       *seenLibrary // 第一次讀到的記憶庫，每一次核對都確認它與這個檔案所在的目錄仍是原本的那一個
+	undo       bool         // 還原用的改寫。不核對整個記憶庫的名稱，不相干的改動不該擋住還原
 	before     []byte
 	after      *Document
 	exists     bool
@@ -1126,7 +1127,7 @@ func writeFiles(edits []*fileEdit, ready func() error) (err error) {
 		}
 	}
 	untouched := func() error { // 每次都核對全部檔案，已寫入的須仍是寫入的結果，才不會在新的一份不見之後移除舊的
-		if len(edits) > 0 && edits[0].seen != nil {
+		if len(edits) > 0 && edits[0].seen != nil && !edits[0].undo {
 			if err := edits[0].seen.unchanged(); err != nil {
 				return err
 			}
@@ -1176,13 +1177,17 @@ func writeFiles(edits []*fileEdit, ready func() error) (err error) {
 
 // reverse 是把寫入的結果改回原樣的改寫，帶著同樣的名稱與目錄，核對時才知道檔案仍是這次寫入的那一個。
 func (e *fileEdit) reverse() *fileEdit {
-	return &fileEdit{path: e.path, real: e.real, names: e.names, inside: e.inside, before: e.after.Bytes(), after: ParseDocument(e.before), exists: !e.remove, remove: !e.exists}
+	return &fileEdit{path: e.path, real: e.real, names: e.names, seen: e.seen, undo: true, inside: e.inside, before: e.after.Bytes(), after: ParseDocument(e.before), exists: !e.remove, remove: !e.exists}
 }
 
 // untouched 確認目前的目錄項目與準備時相同：每一個名稱經過的連結與指向、檔案存不存在、是不是一般檔案、內容，以及它所在而由這次建立的目錄。
 // 只比內容不夠，例如連結換成內容相同的一般檔案時，寫入原本的位置之後，讀取仍會提供舊的內容。只改時間或權限不算。
 func (e *fileEdit) untouched() error {
 	changed := &fileError{e.path, "檔案在命令執行期間被其他程式改過，保留它目前的內容。請查看後重新執行：" + e.path}
+	// 記憶庫被換成另一個內容相同的目錄時，這個位置的檔案看起來沒有改變，其實不是原本的那一個。還原到最後一次核對都要確認。
+	if err := e.seen.located(e.names); err != nil {
+		return err
+	}
 	for _, n := range e.names {
 		if links, err := followLinks(n.path); err != nil || !slices.Equal(links, n.links) {
 			return &fileError{n.path, "檔案在命令執行期間被其他程式改過，保留它目前的內容。請查看後重新執行：" + n.path}
@@ -1218,11 +1223,7 @@ func unwrite(edits []*fileEdit) (failed error) {
 			continue
 		}
 		e.written = false
-		if err := e.seen.located(e.names); err != nil { // 改寫的是原本的記憶庫，現在這個位置的檔案不是這次寫的
-			failed = errors.Join(failed, err)
-			continue
-		}
-		target := &fileEdit{path: e.path, real: e.real, names: e.names, inside: e.inside, before: e.before, exists: e.exists}
+		target := &fileEdit{path: e.path, real: e.real, names: e.names, seen: e.seen, inside: e.inside, before: e.before, exists: e.exists}
 		if target.untouched() == nil { // 使用者已自行改回
 			continue
 		}
