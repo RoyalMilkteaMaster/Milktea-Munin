@@ -43,6 +43,9 @@ func runProjectShow(args []string, stdout, stderr io.Writer) int {
 		return projectFailure(err, nil, stdout, stderr)
 	case p.ID != "":
 		printProject(stdout, p)
+		if note := p.Note(); note != "" {
+			fmt.Fprintln(stdout, note)
+		}
 	case len(p.Candidates) > 0:
 		return projectFailure(&memory.NeedsConfirmation{Question: p.Question()}, nil, stdout, stderr)
 	default:

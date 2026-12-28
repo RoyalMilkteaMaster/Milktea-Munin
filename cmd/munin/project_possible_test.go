@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -13,12 +14,20 @@ import (
 
 // 沒有實際登記的位置，限制是每一個可能的專案中最嚴的一項；決定「這是哪個專案」不會讓其他可能的專案的限制消失。
 // 交叉列舉：候選（乙、丙與這個位置的關係）× 連結的登記（甲、丁）× 乙登記路徑的狀態 × 誰受限（或沒有任何限制）× 等級。
-// 每一格量測：授權等級與專案記憶（位置與子目錄）、匯入是否顯示原文、全域索引的數量、其他專案能否搜到各個對話、
-// 能否移除既有的專案限制，另外記下 project-show 的結果。數值越大越寬。判準：
-// 一、不比「甲、丁登記的路徑仍是實際目錄」時寬；二、乙的登記遺失後，等級與專案記憶不比遺失前寬，恢復後與遺失前相同；
-// 三、以 Git 的證據相連的專案有兩個以上時，對話暫不匯入：其他專案搜不到，既有的限制不能移除；
-// 四、其餘（名稱、位置遺失等較弱的證據）以主線 fbe80ee 的實際結果為基準（testdata/possible_main.txt）：索引、搜尋與
-// 移除限制不比主線寬；沒有連結的登記也沒有設任何限制時，匯入的結果與主線完全相同。
+// 每一格量測 24 項（possibleCell）：授權等級與專案記憶（位置與子目錄）、匯入是否顯示原文、全域索引的數量、
+// 旁觀的專案與甲、乙各自能否搜到三則對話、能否把既有的甲限制移除或改成乙、甲與乙專案限定的內容在這裡能否讀到，
+// 以及 project-show 的結果與索引完整的範圍集合。數值越大越寬。判準：
+// 一、不比「甲、丁登記的路徑仍是實際目錄」時寬；辨識結果相同時，專案限定的內容也逐項不比它寬。
+// 二、乙的登記遺失後，等級與專案記憶不比遺失前寬（辨識結果相同時含專案限定的內容）；恢復後每一項、辨識結果與範圍集合都與遺失前相同。
+// 三、以 Git 的證據相連的專案有兩個以上時，對話暫不匯入：每一則都不顯示原文、不建立索引，任何專案都搜不到，既有的限制不能移除或改給別人。
+// 四、其餘以主線 fbe80ee 的實際結果為基準（testdata/possible_main.txt）：索引、每一個專案的搜尋與範圍調整都不比主線寬；
+// 沒有連結的登記也沒有設任何限制時，匯入的結果與索引完整的範圍集合和主線完全相同。
+// possibleCell 是一格的量測結果。
+type possibleCell struct {
+	got          []int  // 數值越大越寬，各項的意義見 measure
+	show, scopes string // project-show 的結果；匯入後索引中每一筆的範圍
+}
+
 func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 	var home string
 	reg := func(dir, name string) string {
@@ -80,6 +89,24 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 			}
 			return world{copyTo(a, at("place", "x")), b, reg(b, "乙"), "", a}
 		},
+		"甲、乙同根提交，各有遠端": func() world { // 這個位置是甲的複本，遠端只與甲相符
+			origin := newRepo(t, at("origin"), "起始", "")
+			a, b := copyTo(origin, at("work", "a")), copyTo(origin, at("bp", "b"))
+			for _, dir := range []string{a, b} {
+				gitIn(t, dir, "remote", "add", "origin", "https://example.invalid/group/"+filepath.Base(dir)+".git")
+				gitIn(t, dir, "commit", "-q", "--allow-empty", "-m", filepath.Base(dir))
+			}
+			return world{copyTo(a, at("place", "x")), b, reg(b, "乙"), "", a}
+		},
+		"甲、乙同根提交，只有甲有遠端": func() world {
+			origin := newRepo(t, at("origin"), "起始", "")
+			a, b := copyTo(origin, at("work", "a")), copyTo(origin, at("bp", "b"))
+			gitIn(t, a, "remote", "add", "origin", "https://example.invalid/group/a.git")
+			for _, dir := range []string{a, b} {
+				gitIn(t, dir, "commit", "-q", "--allow-empty", "-m", filepath.Base(dir))
+			}
+			return world{copyTo(a, at("place", "x")), b, reg(b, "乙"), "", a}
+		},
 		"遠端相符的一個候選": func() world {
 			b := newRepo(t, at("bp", "b"), "乙", "https://example.invalid/b.git")
 			return world{copyTo(b, at("place", "x")), b, reg(b, "乙"), "", ""}
@@ -89,14 +116,19 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 	states := []string{"實際的目錄", "指到這裡的連結", "一般檔案", "指到一般檔案的連結", "失效的連結", "路徑不存在", "上層換成連結"}
 	levels := map[string]int{"isolated": 0, "read-only": 1, "read-write": 2}
 	counts := map[string]int{}
-	results := map[string][]int{}
-	mainline := map[string][]int{} // 主線 fbe80ee 每一格的實際結果，以 MUNIN_POSSIBLE_RECORD 在主線執行產生
+	results := map[string]possibleCell{}
+	mainline := map[string]possibleCell{} // 主線 fbe80ee 每一格的實際結果，以 MUNIN_POSSIBLE_RECORD 在主線執行產生
 	if text, err := os.ReadFile(filepath.Join(sourceDir(t), "testdata", "possible_main.txt")); err == nil {
 		for _, line := range strings.Split(strings.TrimSpace(string(text)), "\n") {
-			cell, digits, _ := strings.Cut(line, "\t")
-			for _, digit := range digits {
-				mainline[cell] = append(mainline[cell], int(digit-'0'))
+			fields := strings.Split(line, "\t")
+			if len(fields) != 4 {
+				t.Fatalf("基準檔的格式不對：%q", line)
 			}
+			cell := possibleCell{show: fields[2], scopes: fields[3]}
+			for _, digit := range fields[1] {
+				cell.got = append(cell.got, int(digit-'0'))
+			}
+			mainline[fields[0]] = cell
 		}
 	} else if os.Getenv("MUNIN_POSSIBLE_RECORD") == "" {
 		t.Fatal(err)
@@ -137,6 +169,15 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 			var chat string
 			for chat = range record {
 			}
+			// 甲、乙各有一筆專案限定的內容；ask 是未登記、沒有任何候選的儲存庫，在那裡宣告專案就是以那個專案的身分搜尋。
+			marks := []string{"藍綠切換", "單數命名"}
+			for i, dir := range []string{a, w.b} {
+				t.Chdir(dir)
+				id := []string{idA, w.idB}[i]
+				munin(t, exitOK, "memory-write", "--basis", "requested", "--kind", "preference", "--scope", "project:"+id, "--title", marks[i]+"的合成慣例", "--body", "合成的內容："+marks[i])
+			}
+			ask := newRepo(t, at("ask"), "詢問", "")
+			t.Chdir(s)
 			topics := []string{"根目錄的合成主題", "子目錄的合成主題"}
 			claudeChat(t, chats, 1, w.x, said{"user", "2026-02-02", topics[0]})
 			claudeChat(t, chats, 2, sub, said{"user", "2026-02-02", topics[1]})
@@ -153,7 +194,8 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 			}
 			config := map[string]json.RawMessage{}
 			must(json.Unmarshal([]byte(readFile(t, at(".munin", "config.json"))), &config))
-			measure := func(limited, level string) (got []int, show string) {
+			names := strings.NewReplacer(idA, "甲", w.idB, "乙", cmp.Or(w.idC, "沒有丙"), "丙", idD, "丁", idU, "無關")
+			measure := func(limited, level string) (cell possibleCell) {
 				t.Helper()
 				for _, name := range []string{".munin", "agents-memory"} {
 					must(os.RemoveAll(at(name)))
@@ -170,35 +212,63 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 					out.Reset()
 					return run(args, &out, &out)
 				}
+				flag := func(yes bool) { cell.got = append(cell.got, map[bool]int{true: 1}[yes]) }
 				none := []string{"--ai", "none", "--account", "none", "--project", "none"} // 未登記的目錄須明確宣告，其餘不採用宣告
-				for _, dir := range []string{w.x, sub} {
+				for _, dir := range []string{w.x, sub} {                                   // 0–3
 					call(dir, append([]string{"memory-access"}, none...)...)
 					m := grantedLevel.FindStringSubmatch(out.String())
 					if m == nil {
 						t.Fatalf("%s：沒有授權等級：\n%s", kin, out.String())
 					}
-					got = append(got, levels[m[1]], map[bool]int{true: 1}[call(dir, append([]string{"memory-read"}, none...)...) == exitOK])
+					cell.got = append(cell.got, levels[m[1]])
+					flag(call(dir, append([]string{"memory-read"}, none...)...) == exitOK)
 				}
 				code := call(s, "project-show", "--dir", w.x)
-				show = fmt.Sprint(code)
+				cell.show = fmt.Sprint(code)
 				for id, name := range map[string]string{idA: "甲", w.idB: "乙", w.idC: "丙", idD: "丁"} {
 					if id != "" && code == exitOK && strings.Contains(out.String(), id) {
-						show = name
+						cell.show = name
 					}
 				}
 				call(s, "memory-import", "--ai", "none", "--account", "none")
-				for _, topic := range topics {
-					got = append(got, map[bool]int{true: 1}[strings.Contains(out.String(), topic)])
+				for _, topic := range topics { // 4–5
+					flag(strings.Contains(out.String(), topic))
 				}
-				dropped := call(s, "memory-import-apply", "--item", chat, "--scope", "global", "--confirm") == exitOK
+				var scopes []string // 匯入之後、調整範圍之前，索引中每一筆的範圍
 				index, _ := os.ReadFile(at("agents-memory", "history", "2026-02.md"))
-				got = append(got, strings.Count(string(index), `"global"`))
-				for _, topic := range append(topics, early) { // 其他專案搜得到，表示索引的範圍不限於這裡可能的專案
-					call(s, "memory-search", "--deep", topic)
-					got = append(got, map[bool]int{true: 1}[strings.Contains(out.String(), topic)])
+				for _, line := range strings.Split(string(index), "\n") {
+					if _, rest, ok := strings.Cut(line, `"scope":[`); ok {
+						scope, _, _ := strings.Cut(rest, "]")
+						scopes = append(scopes, names.Replace(strings.ReplaceAll(scope, `"`, "")))
+					}
+				}
+				slices.Sort(scopes)
+				cell.scopes = strings.Join(scopes, ";")
+				moved := call(s, "memory-import-apply", "--item", chat, "--scope", "project:"+w.idB, "--confirm") == exitOK
+				dropped := call(s, "memory-import-apply", "--item", chat, "--scope", "global", "--confirm") == exitOK
+				index, _ = os.ReadFile(at("agents-memory", "history", "2026-02.md"))
+				cell.got = append(cell.got, min(9, strings.Count(string(index), `"global"`))) // 6
+				// 7–15：旁觀的專案、甲、乙各自搜尋三則對話。搜得到表示索引的範圍包含那個專案。
+				for _, who := range [][]string{nil, {"--ai", "none", "--account", "none", "--project", idA}, {"--ai", "none", "--account", "none", "--project", w.idB}} {
+					for _, topic := range append(topics, early) {
+						if who == nil {
+							call(s, "memory-search", "--deep", topic)
+						} else {
+							call(ask, slices.Concat([]string{"memory-search"}, who, []string{"--deep", topic})...)
+						}
+						flag(strings.Contains(out.String(), topic))
+					}
+				}
+				flag(dropped)                            // 16
+				flag(moved)                              // 17
+				for _, dir := range []string{w.x, sub} { // 18–21：甲、乙專案限定的內容在這裡能否讀到
+					for _, mark := range marks {
+						call(dir, slices.Concat([]string{"memory-search"}, none, []string{mark})...)
+						flag(strings.Contains(out.String(), "合成的內容："+mark))
+					}
 				}
 				t.Chdir(home)
-				return append(got, map[bool]int{true: 1}[dropped]), show
+				return cell
 			}
 			limits := [][2]string{{"乙", w.idB}, {"甲", idA}, {"無關", idU}, {"沒有任何限制", ""}}
 			if w.idC != "" {
@@ -239,52 +309,59 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 							continue
 						}
 						name := fmt.Sprintf("%s｜%s｜乙的登記：%s｜%s %s", kin, link, state, limit[0], level)
-						got, show := measure(limit[1], level)
+						cell := measure(limit[1], level)
+						got, show := cell.got, cell.show
 						key := func(link, state string) string {
 							return strings.Join([]string{kin, link, state, limit[0], level}, "｜")
 						}
-						results[key(link, state)] = got
-						counts["格"] += len(got) + 1
+						results[key(link, state)] = cell
+						counts["格"] += len(got) + 2
 						counts["辨識："+show]++
 						fail := func(kind, format string, args ...any) {
 							counts[kind]++
-							t.Errorf("%s：%s（辨識：%s）", name, fmt.Sprintf(format, args...), show)
+							t.Errorf("%s：%s（辨識：%s，範圍：%s）", name, fmt.Sprintf(format, args...), show, cell.scopes)
 						}
 						unlinked, before := results[key(links[0], state)], results[key(link, states[0])]
 						for k := range got {
-							if got[k] > unlinked[k] {
-								fail("比登記路徑是實際目錄時寬", "第 %d 項 %v → %v", k, unlinked, got)
+							// 專案限定的內容只比較這個位置本身，而且只在辨識結果相同時比較：認定為另一個專案時，本來就讀得到它的內容。
+							// 子目錄另有自己的辨識（名稱只連到同名的那一層），不在這裡比較。甲登記的路徑連到這裡時，甲本來就可能是這裡的
+							// 專案，甲能否搜到這裡的對話只與主線比較（判準四）。
+							content := k == 18 || k == 19
+							if skip := k >= 20 || k == 10 || k == 11 || content && show != unlinked.show; !skip && got[k] > unlinked.got[k] {
+								fail("比登記路徑是實際目錄時寬", "第 %d 項 %v → %v", k, unlinked.got, got)
 							}
-							if k < 4 && got[k] > before[k] {
-								fail("登記遺失後變寬", "第 %d 項 %v → %v", k, before, got)
+							if (k < 4 || content && show == before.show) && got[k] > before.got[k] {
+								fail("登記遺失後變寬", "第 %d 項 %v → %v", k, before.got, got)
 							}
 						}
 						if strong := kin == "根提交相同的兩個候選" || kin == "甲、乙來自同一個範本"; strong {
-							// 以 Git 的證據相連的專案有兩個以上：對話暫不匯入，其他專案搜不到，既有的限制不能移除。
-							if got[7] > 0 || got[8] > 0 {
-								fail("索引比可能的專案寬", "其他專案搜得到這裡的對話 %v", got)
+							// 以 Git 的證據相連的專案有兩個以上：兩則對話都不顯示原文、不建立索引，任何專案都搜不到。
+							// 早先屬於甲的那一則只有甲自己搜得到（第 12 項），索引也只有它一筆。
+							if got[4]+got[5] > 0 || strings.Count(cell.scopes, ";") > 0 || slices.Max(got[7:12]) > 0 || slices.Max(got[13:16]) > 0 {
+								fail("索引比可能的專案寬", "對話應暫不匯入 %v", got)
 							}
-							if got[9] > 0 || got[10] > 0 {
+							if got[16]+got[17] > 0 {
 								fail("既有的限制被移除", "%v", got)
 							}
 						} else if want, ok := mainline[key(link, state)]; ok {
-							// 較弱的證據：索引、搜尋與移除限制不比主線寬。沒有連結的登記、沒有設任何限制，而且主線對乙登記路徑的
-							// 判斷與現在相同（實際的目錄，或確實遺失）時，匯入的結果與主線完全相同。
-							for k := 6; k < len(got); k++ {
-								if got[k] > want[k] {
-									fail("比主線寬", "第 %d 項，主線 %v，目前 %v", k, want, got)
+							// 較弱的證據：索引、每一個專案的搜尋與範圍調整不比主線寬。沒有連結的登記、沒有設任何限制，而且主線對乙登記
+							// 路徑的判斷與現在相同（實際的目錄，或確實遺失）時，匯入的結果與索引完整的範圍集合和主線完全相同。
+							same := state != "一般檔案" && state != "指到一般檔案的連結" && state != "指到這裡的連結"
+							for k := 6; k < 18; k++ {
+								// 乙登記的路徑不是目錄時，主線仍當作乙在原處；現在認得出這裡是搬來的乙，乙搜得到自己的對話。
+								if own := !same && show == "乙" && (k == 13 || k == 14); !own && got[k] > want.got[k] {
+									fail("比主線寬", "第 %d 項，主線 %v，目前 %v", k, want.got, got)
 								}
 							}
-							same := state != "一般檔案" && state != "指到一般檔案的連結" && state != "指到這裡的連結"
-							if link == links[0] && limit[1] == "" && same && !slices.Equal(got[4:], want[4:]) {
-								fail("正常使用與主線不同", "主線 %v，目前 %v", want, got)
+							if link == links[0] && limit[1] == "" && same && (!slices.Equal(got[4:18], want.got[4:18]) || cell.scopes != want.scopes) {
+								fail("正常使用與主線不同", "主線 %v（%s），目前 %v", want.got, want.scopes, got)
 							}
 							counts["與主線比對的格"]++
 						}
 						if state == states[len(states)-1] || state == "失效的連結" { // 恢復之後與遺失之前相同
 							restore(state)
-							if again, _ := measure(limit[1], level); !slices.Equal(again, before) {
-								fail("恢復後不同", "%v → %v", before, again)
+							if again := measure(limit[1], level); !slices.Equal(again.got, before.got) || again.show != before.show || again.scopes != before.scopes {
+								fail("恢復後不同", "%v（%s，%s）→ %v（%s，%s）", before.got, before.show, before.scopes, again.got, again.show, again.scopes)
 							}
 							change[state]()
 						}
@@ -296,8 +373,9 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 	}
 	if path := os.Getenv("MUNIN_POSSIBLE_RECORD"); path != "" { // 在主線執行，記下每一格的實際結果作為基準
 		var lines []string
-		for key, got := range results {
-			lines = append(lines, key+"\t"+strings.Trim(strings.ReplaceAll(fmt.Sprint(got), " ", ""), "[]")) // 每一項都是個位數
+		for key, cell := range results {
+			digits := strings.Trim(strings.ReplaceAll(fmt.Sprint(cell.got), " ", ""), "[]") // 每一項都是個位數
+			lines = append(lines, strings.Join([]string{key, digits, cell.show, cell.scopes}, "\t"))
 		}
 		slices.Sort(lines)
 		write(t, path, strings.Join(lines, "\n")+"\n")

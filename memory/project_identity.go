@@ -63,9 +63,11 @@ type Project struct {
 	owners  [][]string // 與 Candidates 對應的適用範圍，供核對授權
 	pending bool       // 這裡沒有實際的登記，而以 Git 的證據相連的專案有兩個以上。匯入其中的對話須等使用者決定歸屬
 	git     int        // 以 Git 的證據（根提交相同或遠端相符）與這個位置相連的專案數
-	also    []string   // 另外適用限制的專案：它們登記的路徑現在是連結，指到這個目錄或它在本專案內的上層
-	at      location   // 目前位置，尚未寫入設定
-	mapped  bool       // ID 來自本機對照
+	// also 的來源，供 memory-access 說明原因：連結的登記、Git 紀錄相連、資料夾同名。
+	alsoLinked, alsoGit, alsoNamed bool
+	also                           []string // 另外適用限制的專案：它們登記的路徑現在是連結，指到這個目錄或它在本專案內的上層
+	at                             location // 目前位置，尚未寫入設定
+	mapped                         bool     // ID 來自本機對照
 
 	settings AccessSettings // 只供決定怎麼說出位置
 	dataRoot string
@@ -77,6 +79,14 @@ func (p *Project) OverviewPlace() string {
 		return p.settings.place(name)
 	}
 	return p.Overview.Path
+}
+
+// Note 是已辨識的位置另外要讓使用者知道的事：對話暫不匯入的原因與確認的指令。沒有時為空字串。
+func (p *Project) Note() string {
+	if p.ID == "" || !p.pending {
+		return ""
+	}
+	return "這個位置另有可能的專案，工作目錄在這裡的對話暫不匯入。確定是這個專案時，在這個目錄執行 munin project-update --project <專案識別> 確認一次"
 }
 
 // ShowProject 供對話查詢目錄 dir 或識別 id 的專案，id 為空字串時以 dir 為準。
@@ -333,8 +343,9 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 		switch {
 		case id == p.ID:
 		case p.ID != "" && !slices.Contains(p.also, id):
-			p.also = append(p.also, id)
+			p.also, p.alsoLinked = append(p.also, id), true
 		case p.ID != "":
+			p.alsoLinked = true
 		case !slices.ContainsFunc(p.owners, func(owner []string) bool { return slices.Equal(owner, []string{scopeProject + id}) }):
 			p.Candidates = append(p.Candidates, "另一個專案登記的路徑現在是連到這裡的連結："+settings.id(id))
 			p.owners = append(p.owners, []string{scopeProject + id})
@@ -344,7 +355,9 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 	// 匯入其中的對話要等使用者決定歸屬。名稱、位置遺失與讀不出來的概覽是較弱的證據，只影響限制，匯入照原本的規則；
 	// 例外是有專案登記的路徑連到這裡而歸屬不明（專案搬到這裡並留下連結，另有較弱的候選）：它原本的對話屬於那個專案，
 	// 照原本的規則會改以全域建立索引，並允許移除既有的專案限制，因此同樣等使用者決定。
-	p.pending = len(s.direct) == 0 && (git >= 2 || p.ID == "" && len(p.owners) > 0 && len(s.linked) > 0)
+	// 兩種強證據指向不同的專案（Git 的證據認定為一個專案，而另一個專案登記的路徑連到這裡）時相同。
+	conflict := p.ID != "" && !p.mapped && slices.ContainsFunc(s.linked, func(id string) bool { return id != p.ID })
+	p.pending = len(s.direct) == 0 && (git >= 2 || conflict || p.ID == "" && len(p.owners) > 0 && len(s.linked) > 0)
 	return p, nil
 }
 
@@ -363,6 +376,17 @@ func identifyAt(settings AccessSettings, locations []location, overviews []Overv
 	current := p.evidence()
 	// possible 是概覽中有任何一種證據與這個位置相連的每一個專案，不經過提升或排除。連結的登記由 identifyIn 的第三步加入。
 	var matches, possible, git []string
+	// Git 的證據分兩級。R 級：這個位置的遠端與專案紀錄的遠端相符（evidenceSame）。C 級：根提交相同而遠端沒有相符
+	// （任一邊沒有遠端，或兩邊的遠端不同）。恰好一個專案是 R 級時就是它，只有 C 級的專案在這裡不是可能的專案：
+	// 由同一個範本或 fork 建立的專案各有自己的遠端，不能互相擋住。沒有 R 級或有兩個以上時，C 級照原本的規則。
+	// 遠端相符而根提交不同（互相矛盾）不屬於這兩級，一律照原本列為可能的專案。
+	remotes := withPrefix(current, sourceGitRemote)
+	var exact []string
+	for _, o := range overviews {
+		if id := projectOf(o.Entry); !o.afterPEM && compareEvidence(o.Sources, current) == evidenceSame && !slices.Contains(exact, id) {
+			exact = append(exact, id)
+		}
+	}
 	for _, o := range overviews {
 		if o.afterPEM {
 			p.Candidates = append(p.Candidates, "檔案內有 PEM 的起始標記，不能排除標記之後是同一專案。"+maskedAdvice+"："+settings.file(dataRoot, o.Path))
@@ -372,6 +396,10 @@ func identifyAt(settings AccessSettings, locations []location, overviews []Overv
 		id := projectOf(o.Entry)
 		reason := ""
 		evidence := compareEvidence(o.Sources, current)
+		rootOnly := evidence == evidenceSameRoot || evidence == evidencePartial && !overlaps(withPrefix(o.Sources, sourceGitRemote), remotes)
+		if len(exact) == 1 && rootOnly && id != previous {
+			continue
+		}
 		if evidence == evidenceSameRoot && hasMovedAway(locations, id) {
 			evidence = evidenceSame
 		}
@@ -399,6 +427,9 @@ func identifyAt(settings AccessSettings, locations []location, overviews []Overv
 			reason = "此位置先前屬於它，但 Git 紀錄已不同"
 		}
 		if reason != "" {
+			if !slices.Contains(matches, id) {
+				p.alsoGit, p.alsoNamed = p.alsoGit || evidence != evidenceMissing, p.alsoNamed || evidence == evidenceMissing
+			}
 			p.Candidates = append(p.Candidates, reason+"："+o.label())
 			p.owners = append(p.owners, o.Scope)
 			if !slices.Contains(possible, id) {

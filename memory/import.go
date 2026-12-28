@@ -193,6 +193,18 @@ func (o origin) scope() []string {
 	return o.tags()
 }
 
+// possible 是工作目錄另外可能屬於的專案（見 Project.also），與核對授權時用的是同一份。
+func (o origin) possible() (tags []string) {
+	for _, c := range o.contexts {
+		for _, owner := range c.owners {
+			if len(owner) == 1 && owner[0] != scopeProject+c.Project && !slices.Contains(tags, owner[0]) {
+				tags = append(tags, owner[0])
+			}
+		}
+	}
+	return tags
+}
+
 func (o origin) tags() (tags []string) {
 	for _, id := range o.projects {
 		tags = append(tags, scopeProject+id)
@@ -981,14 +993,19 @@ func (s *importScan) consider(src ImportSource, item sourceItem, asked bool) err
 	if chat && item.broken != "" && !s.surelyBarred(src, item, o, Write) {
 		s.fail(&readFailure{src: src, item: item, reason: item.broken, asked: asked || !covered && s.selected(src, importFormats[src.Format])})
 	}
-	if !allowed {
+	// 暫不匯入以對話為單位：這一份仍然留在 copies，considerChat 看到它就不處理整個對話，
+	// 它的遮蔽與範圍依據也照樣計入。只略過這一份的話，同一個對話的其他副本會以較寬的範圍建立索引。
+	held := chat && covered && o.pending
+	if !allowed || held {
 		if asked {
 			s.report.Restricted++
 		}
 		if asked && o.pending { // 不說出是哪個目錄，使用者由對話的工作目錄得知
 			s.gap("有來源的工作目錄歸屬尚未確定，暫不處理。在該目錄執行 munin project-show 查看，並以 munin project-update --project <專案識別> 決定後再匯入")
 		}
-		return nil
+		if !held {
+			return nil
+		}
 	}
 	if chat {
 		s.copies[item.id] = append(s.copies[item.id], chatCopy{src, item, o, asked})
@@ -1235,7 +1252,7 @@ func (s *importScan) considerChat(id string) error {
 		return nil
 	}
 	whole, masked := settle(copies) // 索引描述最新的一份，列出的內容只取自符合條件的來源
-	c := &copies[slices.IndexFunc(copies, func(c chatCopy) bool { return c.asked })]
+	c := &copies[max(0, slices.IndexFunc(copies, func(c chatCopy) bool { return c.asked }))]
 	src, item, o := c.source, c.item, c.origin
 	known, recorded := s.record[id]
 	if !recorded {
@@ -1258,6 +1275,13 @@ func (s *importScan) considerChat(id string) error {
 	finish := func(all bool) {
 		known.Done = all
 		v.item, s.views[id] = known, v
+	}
+	if slices.ContainsFunc(copies, func(c chatCopy) bool { return c.origin.pending }) {
+		// 有一份副本的工作目錄歸屬尚未確定，整個對話暫不匯入：不提供原文，不建立索引。紀錄只留下各副本的遮蔽與範圍依據，
+		// 既有的索引因此只會變窄；歸屬確定後工作目錄的狀態改變，下一次匯入照常處理。
+		known.Topic, v.latest = "", nil
+		finish(false)
+		return nil
 	}
 	if item.keeper {
 		s.report.Own++
