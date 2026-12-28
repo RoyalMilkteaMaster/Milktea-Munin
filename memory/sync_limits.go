@@ -147,6 +147,8 @@ func (s *syncRun) trace() error {
 	// 受限的版本所在的位置仍有同一筆時，以現在的為準。只剩其他位置的版本不算，因為受限的那一份是被刪除，不是改為可以同步。
 	var gone []origin
 	p.gonePrivate, p.goneProjects, p.guards, p.lost = nil, map[string]bool{}, nil, false
+	// 保護看的範圍與限制相同，不只工作檔：同一個識別留在索引、其他分支、stash 或歷史中的版本，正文也要認得。
+	every := slices.Concat(now, past)
 	guarded := map[string]bool{}
 	protect := func(r limitRecord) {
 		if slices.ContainsFunc(p.guards, func(old limitRecord) bool { return old.key() == r.key() }) {
@@ -155,19 +157,18 @@ func (s *syncRun) trace() error {
 		// 受限的名稱是它的識別與當時的檔案，加上受保護的內容現在所在的位置。
 		p.guards, p.lost, guarded[cmp.Or(r.ID, r.Path)] = append(p.guards, r), true, true
 		gone = append(gone, origin{place: guard, id: r.ID}, origin{place: guard, path: r.Path})
-		for _, c := range now {
+		for _, c := range every {
 			if r.covers(c) {
 				gone = append(gone, origin{place: guard, path: c.path, id: c.ID})
 			}
 		}
 	}
 	// follow：換了識別、正文或檔案的同一筆，以新的樣子繼續保護。新的樣子又認得其他段落時一併加入，直到不再增加。
-	// 看的是限制所用的同一份現在的版本，不只工作檔：同一個識別留在索引、其他分支或 stash 的版本，正文也要認得。
 	follow := func() {
 		for count := -1; count != len(p.guards); {
 			count = len(p.guards)
 			for _, r := range slices.Clone(p.guards) {
-				for _, c := range now {
+				for _, c := range every {
 					if c.ID != "" && r.covers(c) {
 						protect(limitRecord{Place: guard, Path: plainSource(c.path), ID: plainSource(c.ID), Text: guardText(c)})
 					}
@@ -209,7 +210,7 @@ func (s *syncRun) trace() error {
 	}
 	point := func(name string) { // 紀錄直接指出的對象現在仍看得到時，它本身也受限
 		var here []piece
-		for _, c := range now {
+		for _, c := range every {
 			if name == plainSource(c.ID) || name == plainSource(c.path) {
 				here = append(here, c)
 			}

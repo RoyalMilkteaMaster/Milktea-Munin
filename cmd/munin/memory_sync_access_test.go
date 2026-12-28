@@ -2062,6 +2062,128 @@ func TestCopiesOfGuardedVersionsElsewhereStayHere(t *testing.T) {
 	}
 }
 
+// buried 把一個檔案的版本放進可達的歷史：提交它，再提交一次刪除，之後只有較早的提交有這個版本，沒有任何 ref 直接指向它。
+// how 是「分支」（other 的父提交）「深處」（other 的第 4 個祖先）「tag」（只有 tag 到得了）
+// 「主線」（目前分支尚未送出的歷史）或「合併」（已經合併進目前分支的歷史）。不動這個工作樹的檔案。
+func buried(t *testing.T, d device, how, name, text string) {
+	t.Helper()
+	author := []string{"-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid"}
+	base, branch := strings.TrimSpace(d.git(t, "rev-parse", "HEAD")), strings.TrimSpace(d.git(t, "branch", "--show-current"))
+	folder := filepath.Join(t.TempDir(), "side")
+	d.git(t, "worktree", "add", "-q", "--detach", folder, "HEAD")
+	full := filepath.Join(folder, filepath.FromSlash(name))
+	if err := errors.Join(os.MkdirAll(filepath.Dir(full), 0o700), os.WriteFile(full, []byte(text), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, folder, "add", "-f", name)
+	gitIn(t, folder, append(slices.Clone(author), "commit", "-qm", "synthetic")...)
+	gitIn(t, folder, "rm", "-q", name)
+	gitIn(t, folder, append(slices.Clone(author), "commit", "-qm", "synthetic")...)
+	if how == "深處" {
+		for range 3 {
+			gitIn(t, folder, append(slices.Clone(author), "commit", "-q", "--allow-empty", "-m", "synthetic")...)
+		}
+	}
+	id := strings.TrimSpace(gitIn(t, folder, "rev-parse", "HEAD"))
+	switch how {
+	case "tag":
+		d.git(t, "update-ref", "refs/tags/old", id)
+	case "主線": // 兩個提交之後的內容與原來相同，這個工作樹的索引與檔案不必更動
+		d.git(t, "update-ref", "refs/heads/"+branch, id)
+	case "合併":
+		gitIn(t, folder, "checkout", "-q", "--detach", base)
+		gitIn(t, folder, append(slices.Clone(author), "merge", "-q", "--no-ff", "-m", "synthetic", id)...)
+		d.git(t, "update-ref", "refs/heads/"+branch, strings.TrimSpace(gitIn(t, folder, "rev-parse", "HEAD")))
+	default:
+		d.git(t, "update-ref", "refs/heads/other", id)
+	}
+	d.git(t, "worktree", "remove", "--force", folder)
+}
+
+// 受保護對象在可達歷史中的版本，正文也受保護：那個版本已被後續的提交刪除，只能由較早的提交取得。
+// 把它複製成只換識別的條目，再新增引用它的條目，兩者都只留在這台設備，整理歷史之後也一樣。
+// 每一種位置 × 複製到新檔或維持原檔名各一格。對照組是無關的一般條目在歷史中的舊版本，複製後照常同步。
+func TestCopiesOfGuardedVersionsInHistoryStayHere(t *testing.T) {
+	first := plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"})
+	second := plainEntry("m-0c01", "乙", "SYNTHETIC_SECOND", []string{"user:2026-01-05"})
+	plain := plainEntry("m-0c70", "一般", "SYNTHETIC_PLAIN", []string{"user:2026-01-05"})
+	for _, how := range []string{"分支", "深處", "tag", "主線", "合併"} {
+		for _, name := range []string{"decisions/d.md", "decisions/b.md", "對照"} {
+			t.Run(how+"/"+name, func(t *testing.T) {
+				held, other, remote := guardedLibrary(t, false, first, "memory:m-0c01")
+				control := name == "對照"
+				was, old, id := "decisions/b.md", second, "m-0c01"
+				if control {
+					was, old, id, name = "decisions/plain.md", plain, "m-0c70", "decisions/d.md"
+				}
+				buried(t, held, how, was, old)
+				// 推送前的歷史檢查拒絕時，依輸出整理歷史。
+				if code, out := runMunin("memory-sync", "--project", "none"); code == exitNeedsConfirm {
+					wantContains(t, out, "--clean-history")
+					munin(t, exitOK, "memory-sync", "--clean-history", "--confirm")
+				} else if code != exitOK {
+					t.Fatalf("結束碼 %d：\n%s", code, out)
+				}
+				texts := map[any]bool{} // 同一個識別的保護各記下甲版與歷史中那個版本的正文
+				for _, one := range limitRecords(t, held) {
+					if one["place"] == "guard" && one["id"] == "m-0c01" {
+						texts[one["text"]] = true
+					}
+				}
+				if !control && len(texts) < 2 {
+					t.Errorf("第一次同步沒有記下歷史中那個版本正文的保護：%v", limitRecords(t, held))
+				}
+				put(t, held, map[string]string{
+					name:             strings.Replace(old, id, "m-0c05", 1),
+					"decisions/e.md": plainEntry("m-0c06", "戊", "SYNTHETIC_E", []string{"memory:m-0c05"}),
+				})
+				for range 2 {
+					out := syncNow(t, exitOK, "--project", "none")
+					if control {
+						wantContains(t, published(t, remote), "SYNTHETIC_PLAIN", "SYNTHETIC_E")
+						wantOnlyHere(t, held, other, remote, "SYNTHETIC_B", "SYNTHETIC_C")
+						for _, file := range []string{"decisions/d.md", "decisions/e.md"} {
+							if _, exists := other.text(file); !exists {
+								t.Errorf("另一台沒有取得一般內容 %s", file)
+							}
+						}
+						continue
+					}
+					wantContains(t, out, "標為 guard")
+					wantOnlyHere(t, held, other, remote, "SYNTHETIC_SECOND", "SYNTHETIC_E", "SYNTHETIC_B", "SYNTHETIC_C")
+					if list := limitRecords(t, held); !guarded(list, "m-0c05") {
+						t.Errorf("紀錄沒有複製那一筆的保護：%v", list)
+					}
+				}
+			})
+		}
+	}
+}
+
+// 剩下的紀錄指出的對象只剩歷史中的版本時（工作檔已刪除），那個版本同樣受保護：複製成只換識別的條目不會送出。
+func TestRecordsPointingIntoHistoryGuardIt(t *testing.T) {
+	second := plainEntry("m-0c01", "乙", "SYNTHETIC_SECOND", []string{"user:2026-01-05"})
+	for _, how := range []string{"分支", "tag"} {
+		t.Run(how, func(t *testing.T) {
+			held, other, remote := trimmedLibrary(t, false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01")
+			buried(t, held, how, "decisions/b.md", second)
+			remove(t, held, "decisions/b.md")
+			syncNow(t, exitOK, "--project", "none")
+			put(t, held, map[string]string{
+				"decisions/d.md": strings.Replace(second, "m-0c01", "m-0c05", 1),
+				"decisions/e.md": plainEntry("m-0c06", "戊", "SYNTHETIC_E", []string{"memory:m-0c05"}),
+			})
+			for range 2 {
+				wantContains(t, syncNow(t, exitOK, "--project", "none"), "標為 guard")
+				wantOnlyHere(t, held, other, remote, "SYNTHETIC_SECOND", "SYNTHETIC_E", "SYNTHETIC_B", "SYNTHETIC_C")
+				if list := limitRecords(t, held); !guarded(list, "m-0c05") {
+					t.Errorf("紀錄沒有複製那一筆的保護：%v", list)
+				}
+			}
+		})
+	}
+}
+
 // 界線：整份刪除 sync-limits.json 之後，這台不再知道有哪些保護，原本受保護的內容照一般內容同步。
 // 這個測試記下 docs/git-sync.md 寫的界線，讓文件與行為不會各自改變；它不是要求的行為。
 func TestLosingEveryLimitRecordEndsGuards(t *testing.T) {
@@ -2190,7 +2312,7 @@ func TestPropertyGuardedTextNeverReachesTheRemote(t *testing.T) {
 		}
 		held, other, remote := guardedLibrary(t, false, first.text(), pick(r, "memory:m-0c01", "file:decisions/b.md"))
 		entries, markers, serial := []*guardEntry{&first}, []string{"SYNTHETIC_B"}, 0
-		var asides [][2]string // 放在其他位置的版本：識別與全文
+		var asides [][2]string // 放在其他位置或歷史中的版本：識別與全文
 		next := func() int { serial++; return serial }
 		checks := 0
 		check := func(step string) {
@@ -2249,7 +2371,7 @@ func TestPropertyGuardedTextNeverReachesTheRemote(t *testing.T) {
 		for range 4 + r.Intn(7) {
 			e := pick(r, entries...)
 			old, step, write := e.name, "", true
-			switch at := r.Intn(max(1, len(e.sources))); r.Intn(25) {
+			switch at := r.Intn(max(1, len(e.sources))); r.Intn(27) {
 			case 0, 1: // 等價的寫法
 				if len(e.sources) > 0 {
 					s := &e.sources[at]
@@ -2327,12 +2449,20 @@ func TestPropertyGuardedTextNeverReachesTheRemote(t *testing.T) {
 					asides = append(asides, [2]string{e.id, text})
 					step, write = "另一個版本放進"+where, false
 				}
-			case 23, 24: // 把受保護對象在其他位置的版本逐位元組複製成新的檔案，只換識別
+			case 25, 26: // 把同一個識別的另一個版本提交後再刪除，只留在可達的歷史中
+				variant := fmt.Sprintf("SYNTHETIC_H%d", next())
+				markers = append(markers, variant)
+				text := plainEntry(e.id, e.title, variant, []string{"memory:m-0c50"})
+				where := pick(r, "分支", "深處", "tag")
+				buried(t, held, where, e.name, text)
+				asides = append(asides, [2]string{e.id, text})
+				step, write = "另一個版本埋進歷史（"+where+"）", false
+			case 23, 24: // 把受保護對象在其他位置或歷史中的版本逐位元組複製成新的檔案，只換識別
 				if len(asides) > 0 {
 					copied := pick(r, asides...)
 					fresh := fmt.Sprintf(`"id":"m-0d%02d"`, next())
 					put(t, held, map[string]string{fmt.Sprintf("decisions/dup%d.md", next()): strings.Replace(copied[1], `"id":"`+copied[0]+`"`, fresh, 1)})
-					step, write = "複製其他位置的版本並只換識別", false
+					step, write = "複製其他位置或歷史中的版本並只換識別", false
 				}
 			}
 			if step == "" {
