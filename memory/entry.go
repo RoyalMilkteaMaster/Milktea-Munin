@@ -753,10 +753,8 @@ func changedFile(path string) error {
 // 不只核對這次改寫的檔案：另一個連結改指到含相同條目的檔案後，會再次提供已經移除的內容。
 // 檔案本身被內容相同的新檔案取代（編輯器存檔）不算，目錄被換成另一個目錄則算。
 func (l *seenLibrary) unchanged() error {
-	if l.folder != nil { // 第一次讀取時記憶庫還不存在的話，沒有位置可以核對
-		if info, err := os.Stat(l.root); err != nil || !os.SameFile(info, l.folder) || realPath(l.root) != l.realRoot {
-			return changedFile(l.root)
-		}
+	if err := l.located(nil); err != nil {
+		return err
 	}
 	firstSeen.Lock()
 	defer firstSeen.Unlock()
@@ -765,6 +763,28 @@ func (l *seenLibrary) unchanged() error {
 		for _, n := range names {
 			links, folder, err := now.of(n.path)
 			if was := l.folders[n.path]; err != nil || !slices.Equal(links, n.links) || was != nil && (folder == nil || !os.SameFile(folder, was)) {
+				return changedFile(n.path)
+			}
+		}
+	}
+	return nil
+}
+
+// located 確認記憶庫仍是第一次讀到的那一個目錄，names 所在的目錄也沒有被換成另一個。l 可以為 nil。
+// 還原時用它，不核對不相干的名稱：記憶庫被換成另一個內容相同的目錄時，那裡的檔案看起來像是已經改回原樣，
+// 其實這次改寫的是被搬走的那一個，不能當成已經還原，也不能寫進換上來的記憶庫。
+func (l *seenLibrary) located(names []seenName) error {
+	if l == nil {
+		return nil
+	}
+	if l.folder != nil { // 第一次讀取時記憶庫還不存在的話，沒有位置可以核對
+		if info, err := os.Stat(l.root); err != nil || !os.SameFile(info, l.folder) || realPath(l.root) != l.realRoot {
+			return changedFile(l.root)
+		}
+	}
+	for _, n := range names {
+		if was := l.folders[n.path]; was != nil {
+			if folder, err := os.Stat(filepath.Dir(n.path)); err != nil || !os.SameFile(folder, was) {
 				return changedFile(n.path)
 			}
 		}
@@ -1198,6 +1218,10 @@ func unwrite(edits []*fileEdit) (failed error) {
 			continue
 		}
 		e.written = false
+		if err := e.seen.located(e.names); err != nil { // 改寫的是原本的記憶庫，現在這個位置的檔案不是這次寫的
+			failed = errors.Join(failed, err)
+			continue
+		}
 		target := &fileEdit{path: e.path, real: e.real, names: e.names, inside: e.inside, before: e.before, exists: e.exists}
 		if target.untouched() == nil { // 使用者已自行改回
 			continue

@@ -191,6 +191,16 @@ func libraryLocked(home string) bool {
 	return err != nil
 }
 
+// calm 執行命令，panic 一律是測試失敗。safely 把 panic 轉成結束碼 -1，之後的判斷可能在看到它以前就略過這次結果，
+// 例如預跑、外部動作沒有觸發的那一次，或只看特定命令結束碼的迴圈。
+func calm(t testing.TB, args ...string) (code int, out string) {
+	t.Helper()
+	if code, out = safely(args...); code < 0 {
+		t.Errorf("munin %q 發生 panic：\n%s", args, out)
+	}
+	return code, out
+}
+
 // outsideChange 是其他程式在命令列舉檔案之後的一次改動。
 type outsideChange struct {
 	library string
@@ -225,17 +235,13 @@ func atEveryListing(t *testing.T, scene func(t *testing.T) outsideChange) {
 				t.Fatal(err)
 			}
 		}
-		code, out := safely(c.args...)
+		code, out := calm(t, c.args...)
 		memory.AfterListing, memory.BeforeWrite = listing, write
 		if at == 0 {
 			total = calls
 			continue
 		}
-		if !changed {
-			continue
-		}
-		if code < 0 {
-			t.Errorf("第 %d 次列舉之後改動，命令發生 panic：\n%s", at, out)
+		if !changed || code < 0 {
 			continue
 		}
 		normal := code == exitFailed && strings.Contains(out, "被其他程式改過")
@@ -361,7 +367,7 @@ func (r sceneRun) play(hook func(n int) error) (code int, out string, after map[
 			r.listed(lists)
 		}
 	}
-	code, out = safely(r.args...)
+	code, out = calm(r.t, r.args...)
 	memory.AfterListing = listing
 	return code, out, look(r.t, r.home), writes
 }
@@ -605,7 +611,7 @@ func TestExternalEditsAreNeverLost(t *testing.T) {
 					code := exitOK
 					if i := slices.Index(r.args, "--confirm"); r.args[0] == "memory-purge" { // 範圍含檔案的位置，因此代碼不同
 						out := ""
-						if code, out = safely(r.args[:i]...); code == exitNeedsConfirm {
+						if code, out = calm(t, r.args[:i]...); code == exitNeedsConfirm {
 							linked.args[i+1], code = field(t, out, "範圍代碼："), exitOK
 						}
 					}
@@ -727,7 +733,7 @@ func (r sceneRun) injectEverywhere(seen, kinds, wrong map[string]int, only ...st
 					if strings.HasSuffix(target, "/PREFERENCES.md") {
 						other = []string{"--basis", "requested", "--kind", "decision", "--scope", "global", "--title", "之後的命令", "--body", "照常執行。"}
 					}
-					if code, out := safely(append([]string{"memory-write"}, other...)...); code != exitOK {
+					if code, out := calm(t, append([]string{"memory-write"}, other...)...); code != exitOK {
 						problem = fmt.Sprintf("之後的命令不能執行，結束碼 %d：\n%s", code, out)
 					}
 				}
@@ -949,6 +955,10 @@ func (r sceneRun) stillServed(clean, now map[string]string) (served []string) {
 	}
 	for _, args := range commands {
 		code, out := safely(args...)
+		if code < 0 { // 讀回時 panic 不能當成讀不到
+			served = append(served, "panic："+strings.Join(args, " ")+"\n"+out)
+			continue
+		}
 		out = strings.ReplaceAll(out, args[len(args)-1], "") // 命令會重複查詢的文字
 		if args[0] == "memory-history" && code == exitOK || slices.ContainsFunc(gone, func(text string) bool { return strings.Contains(out, text) }) {
 			served = append(served, strings.Join(args, " "))
@@ -982,7 +992,7 @@ func TestLateFailuresKeepExternalEdits(t *testing.T) {
 			}
 			return nil
 		}
-		code, out = safely(args...)
+		code, out = calm(t, args...)
 		if !hit {
 			t.Fatal("沒有經過預期的寫入")
 		}
@@ -1114,7 +1124,7 @@ func TestForgettingStopsWhenTheEntryIsReplaced(t *testing.T) {
 				}
 				return nil
 			}
-			code, out := safely(append([]string{"memory-forget"}, target...)...)
+			code, out := calm(t, append([]string{"memory-forget"}, target...)...)
 			if stop != nil && stop() {
 				t.Error("等待具名管道")
 			}
@@ -1180,7 +1190,7 @@ func TestSavingStopsWhenTheEntryIsReplaced(t *testing.T) {
 				}
 				return nil
 			}
-			code, out := safely(args...)
+			code, out := calm(t, args...)
 			if changed == "" || code != exitFailed {
 				t.Fatalf("結束碼 %d，預期 %d，改變 %q：\n%s", code, exitFailed, changed, out)
 			}
@@ -1228,7 +1238,7 @@ func TestSavingRefusesSpecialEntries(t *testing.T) {
 			}
 			before := look(t, library)
 			for _, args := range [][]string{append([]string{"memory-write"}, preference("甲", "值甲")...), {"memory-read"}, {"memory-search", "--deep", "甲"}, {"memory-init"}} {
-				code, out := safely(args...)
+				code, out := calm(t, args...)
 				if args[0] == "memory-write" && code != exitFailed {
 					t.Errorf("%q 結束碼 %d，預期 %d：\n%s", args, code, exitFailed, out)
 				}
@@ -1285,7 +1295,7 @@ func TestStopsWhenAnotherNameOfTheFileIsReplaced(t *testing.T) {
 					}
 					return nil
 				}
-				code, out := safely(args...)
+				code, out := calm(t, args...)
 				if !hit {
 					t.Fatal("沒有經過預期的寫入")
 				}
@@ -1340,7 +1350,7 @@ func TestRestoringLeavesAReplacedFolderAlone(t *testing.T) {
 				}
 				return nil
 			}
-			code, out := safely(args...)
+			code, out := calm(t, args...)
 			if !swapped {
 				t.Fatal("沒有經過預期的寫入")
 			}
@@ -1471,7 +1481,7 @@ func TestStopsWhenAnotherKnownLinkIsRepointed(t *testing.T) {
 				hit = true
 				return c.change()
 			}
-			code, out := safely(c.args...)
+			code, out := calm(t, c.args...)
 			memory.BeforeWrite = old
 			if !hit || code != exitFailed || readFile(t, root) != data {
 				t.Errorf("結束碼 %d，預期 %d 而且沒有改寫：\n%s", code, exitFailed, out)
@@ -1548,7 +1558,7 @@ func TestRestoringThroughALinkedFolderLeavesAReplacedFolderAlone(t *testing.T) {
 		}
 		return errors.New("測試：磁碟不能寫入")
 	}
-	code, out := safely(args...)
+	code, out := calm(t, args...)
 	if !hit || code != exitFailed {
 		t.Fatalf("結束碼 %d，預期 %d：\n%s", code, exitFailed, out)
 	}
@@ -1559,6 +1569,101 @@ func TestRestoringThroughALinkedFolderLeavesAReplacedFolderAlone(t *testing.T) {
 	}
 	wantContains(t, out, "被其他程式換過", "未能全部還原")
 }
+
+// 多個檔案寫到一半時記憶庫被換成另一個內容相同的記憶庫（Reviewer B 第 22 輪的 A-3）。
+// 換上來的檔案恰好是原本的內容，還原時不能當成已經改回：原本的記憶庫已經改寫，復原紀錄必須留著，也不能寫入換上來的記憶庫。
+func TestRollbackLeavesAReplacedLibraryAlone(t *testing.T) {
+	for _, when := range []string{"遺忘決策與索引／寫入第二個檔案以前", "復原一筆／保存復原紀錄以前，之後寫入失敗"} {
+		for _, form := range []string{"換成另一個目錄", "換成指向另一個目錄的連結"} {
+			t.Run(when+"／"+form, func(t *testing.T) {
+				name, _, _ := strings.Cut(when, "／")
+				library, args := writeScenes[slices.IndexFunc(writeScenes, func(s writeScene) bool { return s.name == name })].prepare(t)
+				prepared, away, record := library+".prepared", library+".away", filepath.Join(filepath.Dir(library), filepath.FromSlash(recordName))
+				copied := look(t, library)
+				if err := os.Mkdir(prepared, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				restore(t, prepared, snapshot(t, library))
+				kept, _ := os.ReadFile(record) // 復原以前的紀錄，遺忘的情境還沒有
+				old, writes, swapped := memory.BeforeWrite, 0, false
+				defer func() { memory.BeforeWrite = old }()
+				memory.BeforeWrite = func(at string, _ bool) error {
+					if strings.HasPrefix(at, library+string(filepath.Separator)) {
+						writes++
+					}
+					late := strings.HasPrefix(name, "復原")
+					if swapped || late && (writes == 0 || filepath.Base(at) != "forgotten.json") || !late && writes != 2 {
+						return nil
+					}
+					swapped = true
+					err := os.Rename(library, away)
+					if form == "換成另一個目錄" {
+						err = errors.Join(err, os.Rename(prepared, library))
+					} else {
+						err = errors.Join(err, os.Symlink(prepared, library))
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					if late {
+						return errors.New("測試：磁碟不能寫入")
+					}
+					return nil
+				}
+				code, out := calm(t, args...)
+				memory.BeforeWrite = old
+				if !swapped {
+					t.Fatal("沒有經過預期的寫入")
+				}
+				if code != exitFailed {
+					t.Errorf("結束碼 %d，預期 %d：\n%s", code, exitFailed, out)
+				}
+				wantContains(t, out, "未能全部還原")
+				wantLacks(t, out, "既有內容未變更")
+				replaced := library // 換上來的記憶庫，沒有被寫入，也沒有留下暫存檔
+				if form != "換成另一個目錄" {
+					replaced = prepared
+				}
+				wantSame(t, copied, look(t, replaced))
+				now, err := os.ReadFile(record)
+				if err != nil || kept != nil && string(now) != string(kept) {
+					t.Errorf("復原紀錄必須留著：%v\n%s", err, out)
+				}
+				if kept == nil && !strings.Contains(out, "復原內容已保留") {
+					t.Errorf("應說明復原內容已保留：\n%s", out)
+				}
+			})
+		}
+	}
+}
+
+// 測試不得吞掉 panic（Reviewer B 第 22 輪的 B30）。safely 把 panic 轉成 -1，下列兩處原本會把它當成一般的結果。
+func TestPanicsAreNeverSwallowed(t *testing.T) {
+	r := newSceneRun(t, writeScenes[slices.IndexFunc(writeScenes, func(s writeScene) bool { return s.name == "遺忘一筆" })])
+	code, out, clean, _ := r.play(func(int) error { return nil })
+	if code != exitOK {
+		t.Fatalf("結束碼 %d：\n%s", code, out)
+	}
+	old := memory.AfterListing
+	defer func() { memory.AfterListing = old }()
+	memory.AfterListing = func(string) { panic("測試：讀取時 panic") }
+	if served := r.stillServed(clean, nil); !slices.ContainsFunc(served, func(s string) bool { return strings.HasPrefix(s, "panic：") }) {
+		t.Errorf("遺忘成功後的讀回發生 panic，卻判定為讀不到：%q", served)
+	}
+	caught := &caughtFailures{TB: t}
+	if code, _ := calm(caught, "memory-read"); code >= 0 || caught.count != 1 {
+		t.Errorf("calm 應把 panic 記為測試失敗：結束碼 %d，記下 %d 次", code, caught.count)
+	}
+}
+
+// caughtFailures 記下測試失敗的次數，不讓外層的測試失敗，只用來測試 calm。
+type caughtFailures struct {
+	testing.TB
+	count int
+}
+
+func (f *caughtFailures) Errorf(string, ...any) { f.count++ }
+func (f *caughtFailures) Helper()               {}
 
 // 授權的匯出檔被換成具名管道時，匯入不等待，並如實說明沒有讀取。
 func TestImportDoesNotWaitForAPipe(t *testing.T) {
@@ -1573,7 +1678,7 @@ func TestImportDoesNotWaitForAPipe(t *testing.T) {
 		t.Fatal(err)
 	}
 	stop := makePipe(t, path)
-	_, out := safely("memory-import")
+	_, out := calm(t, "memory-import")
 	if stop() {
 		t.Error("等待具名管道")
 	}
