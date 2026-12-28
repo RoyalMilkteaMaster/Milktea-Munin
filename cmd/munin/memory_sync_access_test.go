@@ -1815,7 +1815,7 @@ type guardEntry struct {
 	id, name, title, body string
 	sources               []guardSource
 	done                  bool // 現在的內容就是放行過的那一份
-	once                  bool // 曾經放行過，引用它的內容不再要求擋下
+	stray                 bool // Git 的其他位置另有同一個識別、沒有確認過的版本
 	twin                  bool // 同一個檔案另有一段識別與正文相同、來源找不到對象的條目
 	note                  int  // 檔案中另有一段手寫內容：1 在條目之後，2 在之前
 }
@@ -1843,6 +1843,7 @@ var listedLine = regexp.MustCompile(`(?m)^  - (\S+)　(m-\S+)　`)
 // listed 是預覽列為可以放行的條目，各為檔案與識別。
 func listed(out string) (list [][2]string) {
 	yes, _, _ := strings.Cut(out, "下列還不能放行")
+	yes, _, _ = strings.Cut(yes, "下列受保護的版本不在這台的工作檔")
 	if !strings.Contains(yes, "下列受保護的內容可以放行") {
 		return nil
 	}
@@ -1895,11 +1896,12 @@ func TestPropertyGuardsEndOnlyWhenConfirmed(t *testing.T) {
 			t.Helper()
 			for _, e := range entries {
 				if e.done = freed[state(e)]; e.done {
-					allowed[e.body], e.once = true, true
+					allowed[e.body] = true
 				}
 			}
+			// 引用它的內容：每一步重新推算。被引用的條目現在的內容是放行過的那一份，而且其他位置沒有未確認的版本，才可以送出。
 			for marker, e := range citing {
-				allowed[marker] = allowed[marker] || e.once
+				allowed[marker] = allowed[marker] || e.done && !e.stray
 			}
 			out := syncNow(t, exitOK, "--project", "none")
 			if checks++; checks%3 == 0 { // 讀取觸發的同步也不得送出。不使用亂數，各種子的步驟與上一輪相同
@@ -2002,7 +2004,7 @@ func TestPropertyGuardsEndOnlyWhenConfirmed(t *testing.T) {
 		for range 4 + r.Intn(7) {
 			e := pick(r, entries...)
 			old, step, write := e.name, "", true
-			switch at := r.Intn(max(1, len(e.sources))); r.Intn(26) {
+			switch at := r.Intn(max(1, len(e.sources))); r.Intn(29) {
 			case 0, 1: // 等價的寫法
 				if len(e.sources) > 0 {
 					s := &e.sources[at]
@@ -2093,6 +2095,30 @@ func TestPropertyGuardsEndOnlyWhenConfirmed(t *testing.T) {
 						return unicode.ToUpper(c)
 					}, e.title)
 				}), false
+			case 26, 27, 28: // 把同一個識別的另一個版本放進索引或其他分支，工作檔維持原樣
+				if text, exists := held.text(e.name); exists {
+					variant := fmt.Sprintf("SYNTHETIC_X%d", next())
+					markers = append(markers, variant)
+					entry := plainEntry(e.id, e.title, variant, []string{"memory:m-0c50"})
+					if step = "另一個版本放進索引"; r.Intn(2) == 0 { // 在另一個工作樹提交，不動這個工作樹的修改
+						step = "另一個版本提交到其他分支"
+						folder := filepath.Join(t.TempDir(), "side")
+						held.git(t, "worktree", "add", "-q", "--detach", folder, "HEAD")
+						aside := filepath.Join(folder, filepath.FromSlash(e.name))
+						if err := errors.Join(os.MkdirAll(filepath.Dir(aside), 0o700), os.WriteFile(aside, []byte(entry), 0o600)); err != nil {
+							t.Fatal(err)
+						}
+						gitIn(t, folder, "add", "-f", e.name)
+						gitIn(t, folder, "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-qm", "synthetic")
+						held.git(t, "update-ref", fmt.Sprintf("refs/heads/side%d", next()), strings.TrimSpace(gitIn(t, folder, "rev-parse", "HEAD")))
+						held.git(t, "worktree", "remove", "--force", folder)
+					} else {
+						put(t, held, map[string]string{e.name: entry})
+						held.git(t, "add", "-f", e.name)
+						put(t, held, map[string]string{e.name: text})
+					}
+					e.stray, write = true, false
+				}
 			case 24, 25: // 預覽之後只對調段落的順序
 				e.note = 1
 				put(t, held, map[string]string{e.name: e.text()})
@@ -2335,6 +2361,9 @@ func TestReleaseWaitsFollowTheLatestState(t *testing.T) {
 	limits := func(t *testing.T, d device, level string) {
 		d.editConfig(t, "access_limits", map[string]string{"project:" + isolatedProject: "isolated", "project:" + readOnlyProject: "read-only", "project:p-00000000000000cc": level})
 	}
+	// 同一個檔案另有一段屬於隔離專案的內容：確認可以保存，但整個檔案不會提交。
+	const uncommitted = "改正文，檔案另有不能同步的內容"
+	hidden := strings.Replace(plainEntry("m-0c08", "隔離", "SYNTHETIC_HIDDEN", []string{"user:2026-01-05"}), `"scope":["global"]`, `"scope":["project:`+isolatedProject+`"]`, 1)
 	setting := func(key string, value map[string]string) func(t *testing.T, held, other device) {
 		return func(t *testing.T, held, _ device) { held.editConfig(t, key, value) }
 	}
@@ -2346,6 +2375,9 @@ func TestReleaseWaitsFollowTheLatestState(t *testing.T) {
 		},
 		"改正文": func(t *testing.T, held, _ device) {
 			put(t, held, map[string]string{"decisions/b.md": scoped("SYNTHETIC_B LATER", "memory:m-0c50")})
+		},
+		uncommitted: func(t *testing.T, held, _ device) {
+			put(t, held, map[string]string{"decisions/b.md": scoped("SYNTHETIC_B LATER", "memory:m-0c50") + "\n" + hidden})
 		},
 		"改來源": func(t *testing.T, held, _ device) {
 			put(t, held, map[string]string{"decisions/b.md": scoped("SYNTHETIC_B", "memory:m-0c99")})
@@ -2377,7 +2409,10 @@ func TestReleaseWaitsFollowTheLatestState(t *testing.T) {
 			t.Run(point+"/"+change, func(t *testing.T) {
 				held, other, remote := guardedLibrary(t, false, scoped("SYNTHETIC_B", "memory:m-0c00"), "memory:m-0c01")
 				put(t, held, map[string]string{"decisions/b.md": scoped("SYNTHETIC_B 改寫", "memory:m-0c50")}) // 改寫後還沒有同步過，新的保護紀錄尚未保存
-				other.use(t)                                                                                 // 另一台先送出一項設定與一個檔案，這台才有內容可以取得
+				if change == uncommitted {
+					put(t, held, map[string]string{"decisions/b.md": scoped("SYNTHETIC_B 改寫", "memory:m-0c50") + "\n" + hidden})
+				}
+				other.use(t) // 另一台先送出一項設定與一個檔案，這台才有內容可以取得
 				syncNow(t, exitOK)
 				put(t, other, map[string]string{"settings.json": `{"preferences":{"notify_mode":"quiet"}}`, "topics/new.md": "# 新內容\n"})
 				syncNow(t, exitOK)
@@ -2466,6 +2501,11 @@ func TestReleaseWaitsFollowTheLatestState(t *testing.T) {
 					want := "沒有放行，也沒有繼續同步"
 					if applied {
 						want = "先前確認的內容已經提交到本機，尚未送出"
+					}
+					if applied && change == uncommitted { // 確認保存了，內容卻沒有提交：不得回報已提交
+						want = "確認已經保存，但確認的內容沒有提交到本機"
+						wantMissing(t, out, "已經提交到本機，尚未送出")
+						wantMissing(t, held.git(t, "log", "-p", "--all"), "SYNTHETIC_B")
 					}
 					wantContains(t, out, want)
 				}
@@ -2620,5 +2660,175 @@ func TestReleaseCoversOnlyTheConfirmedContent(t *testing.T) {
 		arrives(changed)
 		put(t, held, map[string]string{"decisions/b.md": confirmed}) // 放行過的那一份
 		arrives(confirmed)
+	}
+}
+
+// releasedLibrary 建立受保護的 B 並放行甲版，丙引用 B。兩台設備都已取得甲版與丙。
+func releasedLibrary(t *testing.T) (held, other device, remote, first string) {
+	t.Helper()
+	held, other, remote = guardedLibrary(t, false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01")
+	first = plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c50"})
+	put(t, held, map[string]string{"decisions/b.md": first})
+	syncNow(t, exitOK, "--project", "none")
+	_, code := previewRelease(t)
+	syncNow(t, exitOK, "--project", "none", "--release", "--code", code)
+	syncNow(t, exitOK, "--project", "none")
+	other.use(t)
+	syncNow(t, exitOK)
+	if text, _ := other.text("decisions/c.md"); !strings.Contains(text, "SYNTHETIC_C") {
+		t.Fatal("放行之後另一台沒有取得引用它的條目")
+	}
+	held.use(t)
+	return held, other, remote, first
+}
+
+// 同一個識別在任何一處現在的版本還沒有確認時，引用它的內容不同步，直接與間接的都一樣。
+// 每一種位置 × 送出、完整接收、讀取觸發接收各有一格，工作檔始終是放行過的甲版。
+func TestUnconfirmedVersionsElsewhereStillLimit(t *testing.T) {
+	second := plainEntry("m-0c01", "乙", "SYNTHETIC_B SECOND", []string{"memory:m-0c50"})
+	derived := map[string]string{
+		"decisions/c.md": plainEntry("m-0c02", "丙", "SYNTHETIC_C NEWER", []string{"memory:m-0c01"}),
+		"decisions/d.md": plainEntry("m-0c05", "丁", "SYNTHETIC_D", []string{"memory:m-0c02"}),
+	}
+	author := []string{"-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid"}
+	places := map[string]func(t *testing.T, held, other device, first string){
+		"索引": func(t *testing.T, held, _ device, first string) {
+			put(t, held, map[string]string{"decisions/b.md": second})
+			held.git(t, "add", "decisions/b.md")
+			put(t, held, map[string]string{"decisions/b.md": first})
+		},
+		"其他分支": func(t *testing.T, held, _ device, first string) {
+			branch := strings.TrimSpace(held.git(t, "branch", "--show-current"))
+			held.git(t, "checkout", "-q", "-b", "other")
+			put(t, held, map[string]string{"decisions/b.md": second})
+			held.git(t, "add", "decisions/b.md")
+			held.git(t, append(slices.Clone(author), "commit", "-qm", "synthetic")...)
+			held.git(t, "checkout", "-q", branch)
+		},
+		"剛取得的遠端": func(t *testing.T, held, other device, _ string) {
+			other.use(t)
+			put(t, other, map[string]string{"decisions/b.md": second})
+			syncNow(t, exitOK)
+			held.use(t)
+		},
+	}
+	for place, prepare := range places {
+		for _, path := range []string{"送出", "完整接收", "讀取觸發接收"} {
+			t.Run(place+"/"+path, func(t *testing.T) {
+				held, other, remote, first := releasedLibrary(t)
+				prepare(t, held, other, first)
+				if path == "送出" {
+					put(t, held, derived)
+				} else { // 另一台送入引用它的新內容
+					other.use(t)
+					put(t, other, derived)
+					syncNow(t, exitOK)
+					held.use(t)
+				}
+				command := "memory-sync"
+				if path == "讀取觸發接收" {
+					command = "memory-read"
+				}
+				for range 2 {
+					runMunin(command, "--project", "none")
+				}
+				if got := held.read(t, "decisions/b.md"); got != first {
+					t.Errorf("工作檔不再是放行過的版本：\n%s", got)
+				}
+				if path == "送出" {
+					all := published(t, remote)
+					wantMissing(t, all, "SYNTHETIC_C NEWER", "SYNTHETIC_D")
+					if place != "剛取得的遠端" {
+						wantMissing(t, all, "SECOND")
+					}
+					other.use(t)
+					syncNow(t, exitOK)
+					if text, exists := other.text("decisions/d.md"); exists {
+						t.Errorf("另一台取得了間接引用的內容：\n%s", text)
+					}
+					return
+				}
+				if text, _ := held.text("decisions/c.md"); strings.Contains(text, "NEWER") {
+					t.Errorf("寫入了引用未確認版本的內容：\n%s", text)
+				}
+				if text, exists := held.text("decisions/d.md"); exists {
+					t.Errorf("寫入了間接引用未確認版本的內容：\n%s", text)
+				}
+			})
+		}
+	}
+}
+
+// 預覽列出每一個尚未確認的現在版本與它在哪裡，不會在還有未確認的版本時說沒有受保護的內容。
+// 兩台各自確認了不同的版本時，照預覽的指示處理後兩台收斂，雙方的內容都還在，沒有未確認的版本進入遠端。
+func TestPreviewListsVersionsElsewhere(t *testing.T) {
+	held, other, remote, first := releasedLibrary(t)
+	left := strings.Replace(first, "SYNTHETIC_B", "SYNTHETIC_B LEFT", 1)
+	right := strings.Replace(first, "SYNTHETIC_B", "SYNTHETIC_B RIGHT", 1)
+	other.use(t) // 另一台沒有保護，直接改成它的版本並送出
+	put(t, other, map[string]string{"decisions/b.md": left})
+	syncNow(t, exitOK)
+	held.use(t)
+	put(t, held, map[string]string{"decisions/b.md": right})
+	syncNow(t, exitOK, "--project", "none")
+	_, code := previewRelease(t)
+	runMunin("memory-sync", "--project", "none", "--release", "--code", code)
+	for range 2 {
+		runMunin("memory-sync", "--project", "none")
+	}
+	wantMissing(t, published(t, remote), "RIGHT")
+	out, _ := previewRelease(t)
+	wantContains(t, out, "decisions/b.md", "m-0c01", "其他設備送來的版本（refs/remotes/origin/", "git show", "另存成新的條目")
+	wantMissing(t, out, "目前沒有受保護的內容")
+	// 照指示：這台的檔案改成對方的版本，這台原有的內容另存成新的條目，再預覽並確認。
+	put(t, held, map[string]string{"decisions/b.md": left, "decisions/right.md": plainEntry("m-0c09", "乙的另一個版本", "SYNTHETIC_B RIGHT", []string{"memory:m-0c50"})})
+	out, code = previewRelease(t)
+	wantContains(t, out, "decisions/right.md")
+	wantMissing(t, out, "其他設備送來的版本")
+	syncNow(t, exitOK, "--project", "none", "--release", "--code", code)
+	syncNow(t, exitOK, "--project", "none")
+	other.use(t)
+	syncNow(t, exitOK)
+	for _, d := range []device{held, other} {
+		if got := d.read(t, "decisions/b.md") + d.read(t, "decisions/right.md"); !strings.Contains(got, "LEFT") || !strings.Contains(got, "RIGHT") {
+			t.Errorf("兩台沒有收斂，或少了一方的內容：\n%s", got)
+		}
+	}
+	if held.read(t, "decisions/b.md") != other.read(t, "decisions/b.md") || gitText(remote, "show", "main:decisions/right.md") != held.read(t, "decisions/right.md") {
+		t.Error("遠端與兩台的內容不一致")
+	}
+	held.use(t)
+	wantContains(t, syncNow(t, exitNeedsConfirm, "--project", "none", "--release"), "目前沒有受保護的內容")
+}
+
+// 輸出只說實際發生的事。確認已經保存、但同一個檔案還有其他不能同步的內容時，不會回報已經提交。
+func TestReleaseReportsWhatHappened(t *testing.T) {
+	hidden := strings.Replace(plainEntry("m-0c08", "隔離", "SYNTHETIC_HIDDEN", []string{"user:2026-01-05"}), `"scope":["global"]`, `"scope":["project:`+isolatedProject+`"]`, 1)
+	for name, c := range map[string]struct {
+		extra, want, absent string
+		committed           bool
+	}{
+		"已提交": {"", "遠端：已同步", "沒有提交到本機", true},
+		"同一個檔案還有不能同步的內容": {"\n" + hidden, "確認已經保存。確認的內容沒有提交到本機", "已經提交到本機", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			held, _, remote := guardedLibrary(t, false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01")
+			put(t, held, map[string]string{"decisions/b.md": plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c50"}) + c.extra})
+			syncNow(t, exitOK, "--project", "none")
+			_, code := previewRelease(t)
+			if code == "" {
+				t.Fatal("沒有可以放行的內容")
+			}
+			out := syncNow(t, exitOK, "--project", "none", "--release", "--code", code)
+			wantContains(t, out, c.want)
+			wantMissing(t, out, c.absent)
+			wantContains(t, readFile(t, filepath.Join(held.home, ".munin", "sync-limits.json")), `"released"`)
+			if got := strings.Contains(held.git(t, "log", "-p", "--all"), "SYNTHETIC_B"); got != c.committed {
+				t.Errorf("本機 Git 含確認的內容：%v，輸出：\n%s", got, out)
+			}
+			if got := strings.Contains(published(t, remote), "SYNTHETIC_B"); got != c.committed {
+				t.Errorf("遠端含確認的內容：%v", got)
+			}
+		})
 	}
 }

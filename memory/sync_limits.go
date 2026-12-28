@@ -96,8 +96,8 @@ type releasePlan struct {
 // 放行只回答「這段內容可以離開這台電腦」，不能蓋過仍然成立的限制：每個來源都必須找得到對象，那個對象不受限，
 // 而且這次對話對它沿著來源一路引用到的每個範圍都有寫入權。只記日期的預設來源不算對象。
 // 沒有來源的內容沒有東西可以核對，由本人看過後決定。每一段以它在檔案中的位置認定，不以識別或正文回查。
-func (p *syncPolicy) plan(work, now []piece, visible map[[2]string]bool) releasePlan {
-	live := p.guards
+func (p *syncPolicy) plan(now []piece, disk int, visible map[[2]string]bool) releasePlan {
+	work, live := now[:disk], p.guards
 	// 已經放行、之後沒有變動的內容不必再放行。
 	covered := func(r limitRecord, i int) bool {
 		_, free := p.released[contentKey(work[i])]
@@ -106,10 +106,11 @@ func (p *syncPolicy) plan(work, now []piece, visible map[[2]string]bool) release
 	guarded := func(i int) bool {
 		return slices.ContainsFunc(live, func(r limitRecord) bool { return covered(r, i) })
 	}
-	if !slices.ContainsFunc(work, func(c piece) bool {
+	waiting := func(c piece) bool { // 受保護而且還沒有放行過的一份內容
 		_, free := p.released[contentKey(c)]
 		return !free && !namedPrivate(c.path) && slices.ContainsFunc(live, func(r limitRecord) bool { return r.covers(c) })
-	}) {
+	}
+	if !slices.ContainsFunc(now, waiting) {
 		return releasePlan{text: noGuards}
 	}
 	ready, notes, unseen := make([]bool, len(work)), make([][]string, len(work)), 0
@@ -209,7 +210,7 @@ func (p *syncPolicy) plan(work, now []piece, visible map[[2]string]bool) release
 		slices.Sort(names)
 		for _, i := range order {
 			if guarded(i) && notes[i] != nil && freed(i) {
-				plan.free[contentKey(work[i])] = plainSource(work[i].path)
+				plan.free[contentKey(work[i])] = work[i].path
 			}
 		}
 		plan.code = digest(strings.Join(append(bound, names...), "\x01"))[:10]
@@ -217,6 +218,40 @@ func (p *syncPolicy) plan(work, now []piece, visible map[[2]string]bool) release
 	}
 	if len(no) > 0 {
 		plan.text += "下列還不能放行，須先移除或改正無法確認的來源：\n" + strings.Join(no, "\n") + "\n"
+	}
+	// 不在工作檔的版本如實列出。它們確認以前，保護仍然往下傳。
+	here, listed := map[string]bool{}, map[string]bool{}
+	for _, c := range work {
+		here[contentKey(c)] = true
+	}
+	var elsewhere []string
+	for _, c := range now[disk:] {
+		line := "  - " + c.path
+		if c.ID != "" {
+			line += "　" + c.ID
+		}
+		var places []string
+		for _, place := range p.seenAt[contentKey(c)] {
+			if label := versionPlace(place); !slices.Contains(places, label) {
+				places = append(places, label)
+			}
+		}
+		slices.Sort(places)
+		if line += "　" + strings.Join(places, "、"); !waiting(c) || here[contentKey(c)] || listed[line] {
+			continue
+		}
+		at := Resource{Path: filepath.FromSlash(c.path), Scope: c.Scope}
+		if listed[line] = true; p.access.Check(Read, at) != nil || len(p.access.owners(Read, c.Entry)) > 0 {
+			unseen++
+			continue
+		}
+		elsewhere = append(elsewhere, line)
+	}
+	if len(elsewhere) > 0 {
+		slices.Sort(elsewhere)
+		plan.text += "下列受保護的版本不在這台的工作檔，這台不能直接放行。它們確認以前，引用同一筆內容的條目不會同步：\n" + strings.Join(elsewhere, "\n") + "\n" +
+			"處理方式：其他設備送來的版本，請使用者以 git show <名稱>:<檔案> 查看。要採用時把這台的檔案改成相同的內容；這台原有的內容要保留時，另存成新的條目。再重新預覽。" +
+			"索引、其他分支、stash 或其他工作樹中的版本，取出到工作檔後重新預覽，或移除那個版本\n"
 	}
 	if unseen > 0 {
 		plan.text += fmt.Sprintf("另有 %d 段受保護的內容這次對話無權查看，須由有權限的對話處理\n", unseen)
@@ -230,6 +265,19 @@ func (p *syncPolicy) plan(work, now []piece, visible map[[2]string]bool) release
 }
 
 const noGuards = "目前沒有受保護的內容，不需要放行"
+
+// versionPlace 說明一個現在的版本在哪裡。
+func versionPlace(place string) string {
+	switch {
+	case place == receivedRef:
+		return "其他設備的變更尚未套用時，這台保留的版本"
+	case strings.HasPrefix(place, "refs/remotes/"):
+		return "其他設備送來的版本（" + place + "）"
+	case strings.HasSuffix(place, "index"):
+		return "Git 的索引（" + place + "）"
+	}
+	return "這台 Git 中的 " + place
+}
 
 func (r limitRecord) key() [3]string { return [3]string{r.ID, r.Path, r.Text} }
 
@@ -294,6 +342,7 @@ func (s *syncRun) trace() error {
 	if err != nil {
 		return err
 	}
+	disk := len(now)
 	now = append(now, tips...)
 	past, err := s.pastPieces(history)
 	if err != nil {
@@ -301,12 +350,7 @@ func (s *syncRun) trace() error {
 	}
 
 	// 受限的版本所在的位置仍有同一筆時，以現在的為準。只剩其他位置的版本不算，因為受限的那一份是被刪除，不是改為可以同步。
-	var work []piece
-	for _, c := range now {
-		if c.place == "" {
-			work = append(work, c)
-		}
-	}
+	work := now[:disk] // 磁碟上的檔案。其餘是 Git 中其他位置現在的內容
 	// 這次放行的內容先當成還沒放行，才能以同一份計畫重新核對代碼。
 	earlier := map[string]string{}
 	for _, r := range records {
@@ -321,10 +365,11 @@ settle: // 核對代碼之後重算一次
 	var gone []origin
 	p.gonePrivate, p.goneProjects, p.guards, p.lost = nil, map[string]bool{}, nil, false
 	guarded, handled := map[string]bool{}, map[string]bool{}
-	// satisfied 表示 guard 保護的內容現在都是放行過的那一份，此時它不再讓引用它的內容受限。
+	// satisfied 表示 guard 保護的內容在每一處現在的版本都是放行過的那一份，此時它才不再讓引用它的內容受限。
+	// 現在的版本就是限制所用的同一份列舉：工作檔、每個 ref、每個工作樹的 HEAD 與索引、進行中的操作、stash，以及剛取得的遠端。
 	satisfied := func(r limitRecord) bool {
 		any := false
-		for _, c := range work {
+		for _, c := range now {
 			if namedPrivate(c.path) || !r.covers(c) {
 				continue
 			}
@@ -500,12 +545,14 @@ settle: // 核對代碼之後重算一次
 	// 代碼不符時這次算出的結果不保存。保存由 renew 在全部的執行條件都通過之後進行，見 keepPending。
 	s.pending = nil
 	if s.Release && !verified {
-		plan := p.plan(work, now, visible)
+		plan := p.plan(now, disk, visible)
 		switch {
 		case s.ReleaseCode == "":
 			return &NeedsConfirmation{plan.text}
-		case s.ReleaseCode != plan.code && s.applied:
+		case s.ReleaseCode != plan.code && s.applied && s.committed:
 			return &NeedsConfirmation{"先前確認的內容已經提交到本機，尚未送出。之後內容又有變動，變動後的內容仍受保護，沒有繼續同步。請使用者依下列預覽重新確認。\n" + plan.text}
+		case s.ReleaseCode != plan.code && s.applied:
+			return &NeedsConfirmation{"確認已經保存，但確認的內容沒有提交到本機，因為同一個檔案還有其他不能同步的內容。之後內容又有變動，變動後的內容仍受保護，沒有繼續同步。請使用者依下列預覽重新確認。\n" + plan.text}
 		case s.ReleaseCode != plan.code:
 			return &NeedsConfirmation{"代碼與目前的內容不符，沒有放行，也沒有繼續同步。請使用者依下列預覽重新確認。\n" + plan.text}
 		}
@@ -735,6 +782,9 @@ func (s *syncRun) stored(states []gitState, mark func(place string, one origin))
 			for _, c := range s.pieces(name, file) {
 				if place != "" {
 					mark(place, origin{path: c.path, id: c.ID})
+				}
+				if s.Release { // 預覽要說明每一個版本在哪裡
+					s.policy.seenAt[contentKey(c)] = append(s.policy.seenAt[contentKey(c)], at.place)
 				}
 				if c.place = place; !read[key] {
 					now = append(now, c)

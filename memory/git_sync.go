@@ -150,6 +150,7 @@ type syncRun struct {
 	gone       bool              // 尚未送出的歷史有內容引用已經找不到的來源
 	applying   bool              // 已取得記憶庫的鎖，代碼相符時可以保存放行的結果
 	applied    bool              // 放行已經保存
+	committed  bool              // 放行的內容確實已在本機的提交中
 	releasing  map[string]string // 這次放行的內容，之後每次重新核對仍以它們算出同一份計畫
 	pending    func() error      // 保存這次算出的限制，見 keepPending
 }
@@ -483,6 +484,11 @@ func (s *syncRun) execute(state SyncState) error {
 			return err
 		}
 		err = s.commitLocal()
+		if err == nil && s.applied {
+			if s.committed = s.releasedInHead(); !s.committed { // 只回報實際發生的事
+				s.note("確認已經保存。確認的內容沒有提交到本機，因為同一個檔案還有其他不能同步的內容，見上列未納入同步的檔案")
+			}
+		}
 		unlock()
 		if err != nil {
 			return err
@@ -515,6 +521,21 @@ func (s *syncRun) execute(state SyncState) error {
 		s.result.Failure, err = &SyncFailure{failureKind(err), err}, nil
 	}
 	return errors.Join(err, s.count())
+}
+
+// releasedInHead 表示這次放行的每個檔案，本機最新的提交就是工作檔現在的內容。
+func (s *syncRun) releasedInHead() bool {
+	tree, err := s.repo.tree(s.repo.commit("HEAD"))
+	if err != nil || s.repo.load(tree) != nil {
+		return false
+	}
+	for _, name := range s.releasing {
+		data, err := readFile(filepath.Join(s.repo.root, filepath.FromSlash(name)))
+		if err != nil || !same(data, s.repo.content(tree, name)) {
+			return false
+		}
+	}
+	return true
 }
 
 // syncStopped 表示等待鎖的期間已改為不由這次同步處理，不是失敗。
@@ -579,7 +600,7 @@ func (s *syncRun) reload() error {
 		s.policy, err = openSyncPolicy(s.RuntimeRoot, s.dataRoot, access)
 	}
 	if err == nil {
-		s.policy.writers = s.Release
+		s.policy.writers, s.policy.seenAt = s.Release, map[string][]string{}
 		err = s.trace()
 	}
 	return err

@@ -97,15 +97,16 @@ type syncPolicy struct {
 	links       map[string]string // 經連結到達的記憶檔案與實際位置
 
 	// 由 syncRun.trace 計算。
-	origins      origins           // 受限的來源
-	present      origins           // 同上，不含已經找不到的
-	gonePrivate  []string          // 已經找不到的本機限定識別與檔案
-	goneProjects map[string]bool   // 本機限定的概覽已經找不到的專案
-	lost         bool              // 限制的紀錄缺少一部分
-	guards       []limitRecord     // 見 guard
-	released     map[string]string // 使用者放行過的內容，見 contentKey。值是它所在的檔案
-	writable     origins           // 這次對話沒有寫入權的來源，只在放行時計算
-	writers      bool              // 計算 writable
+	origins      origins             // 受限的來源
+	present      origins             // 同上，不含已經找不到的
+	gonePrivate  []string            // 已經找不到的本機限定識別與檔案
+	goneProjects map[string]bool     // 本機限定的概覽已經找不到的專案
+	lost         bool                // 限制的紀錄缺少一部分
+	guards       []limitRecord       // 見 guard
+	released     map[string]string   // 使用者放行過的內容，見 contentKey。值是它所在的檔案
+	writable     origins             // 這次對話沒有寫入權的來源，只在放行時計算
+	writers      bool                // 計算 writable
+	seenAt       map[string][]string // 放行時：每一份內容出現在 Git 的哪些位置，見 contentKey
 }
 
 func newSyncPolicy(access *Access) *syncPolicy {
