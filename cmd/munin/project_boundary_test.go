@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -205,4 +206,162 @@ func TestLinkedChatsFollowTheStrictestImportSetting(t *testing.T) {
 			t.Errorf("%s關閉歷史匯入：不應匯入，索引 %v：\n%s", off, w.scopes(), out)
 		}
 	}
+}
+
+// 索引的歸屬只給「登記的路徑確實通到這個位置」的專案：由工作目錄的實際位置往上到邊界為止，有它適用的連結登記。
+// 文字上落在甲登記的路徑之下，但途中又經過另一個連結離開了甲所指的目錄時，那個位置與甲無關，照自己的辨識。
+// 甲的路徑連到 Root，Root/child 又連到乙實際登記的目錄：工作目錄記成「甲的路徑/child」的對話屬於乙。
+func TestLinkedPathLeavingTheLinkTargetBelongsToThePlace(t *testing.T) {
+	const topic = "經過第二個連結到乙的合成主題"
+	for _, git := range []bool{false, true} {
+		for _, only := range []bool{false, true} { // 來源只授權乙時照常匯入
+			name := fmt.Sprintf("乙使用 Git：%v，來源只授權乙：%v", git, only)
+			w := newTierWorld(t)
+			a, b := newProject(t, w.path("A"), "甲"), w.path("B")
+			if git {
+				newRepo(t, b, "乙", "https://example.invalid/group/b.git")
+			} else {
+				newProject(t, b, "乙")
+			}
+			idA, idB := w.register(a, "甲"), w.register(b, "乙")
+			ask := newRepo(t, w.path("ask"), "詢問", "")
+			w.must(os.Rename(a, a+"-former"))
+			w.must(os.MkdirAll(w.path("Root"), 0o700))
+			w.must(os.Symlink(w.path("Root"), a))
+			w.must(os.Symlink(b, w.path("Root", "child")))
+			claudeChat(t, w.chats, 1, filepath.Join(a, "child"), said{"user", "2026-02-02", topic})
+			w.Chdir(w.caller)
+			if only {
+				allow(t, "claude-sessions", w.chats, "--only-project", idB)
+			} else {
+				allow(t, "claude-sessions", w.chats)
+			}
+			prefer(t, "history_import=full")
+			out := w.imported()
+			if got := w.scopes(); !strings.Contains(out, topic) || !slices.Equal(got, []string{`"project:` + idB + `"`}) {
+				t.Errorf("%s：對話應匯入而且索引屬於乙，索引 %v：\n%s", name, got, out)
+			}
+			if !w.finds(ask, idB, topic) || w.finds(ask, idA, topic) {
+				t.Errorf("%s：應只有乙搜得到（乙：%v，甲：%v）", name, w.finds(ask, idB, topic), w.finds(ask, idA, topic))
+			}
+		}
+	}
+}
+
+// 外層專案之內的專案（或一般資料夾）搬到外層之外並在原處留下連結，之後外層的上層資料夾又搬走並留下連結。
+// 工作目錄記成外層之下那個路徑的對話，實際位在外層之外：屬於那個專案自己（未登記的資料夾則不屬於任何專案），
+// 外層的限制也不套用到它。內層（已登記的一般專案、已登記的 Git 專案、未登記的資料夾）× 外層的限制 × 外層搬移前是否已匯入。
+func TestProjectMovedOutOfAnOuterProjectStaysItself(t *testing.T) {
+	const topic = "搬到外層之外的合成主題"
+	for _, inner := range []string{"已登記的一般專案", "已登記的 Git 專案", "未登記的資料夾"} {
+		for _, limit := range []string{"", "isolated"} {
+			for _, existing := range []bool{false, true} {
+				name := fmt.Sprintf("內層：%s，外層的限制：%q，外層搬移前已匯入：%v", inner, limit, existing)
+				w := newTierWorld(t)
+				outer, x := newProject(t, w.path("w", "o"), "外"), w.path("w", "o", "x")
+				if inner == "已登記的 Git 專案" {
+					newRepo(t, x, "內", "https://example.invalid/group/x.git")
+				} else {
+					newProject(t, x, "內")
+				}
+				idO, idX := w.register(outer, "外"), ""
+				if inner != "未登記的資料夾" {
+					idX = w.register(x, "內")
+				}
+				ask := newRepo(t, w.path("ask"), "詢問", "")
+				w.chat(x, topic)
+				w.must(os.MkdirAll(w.path("srv"), 0o700))
+				w.must(os.Rename(x, w.path("srv", "x")))
+				w.must(os.Symlink(w.path("srv", "x"), x))
+				if idX != "" {
+					if code, out := w.call(w.path("srv", "x"), "project-update", "--project", idX); code != exitOK {
+						t.Fatal(name, out)
+					}
+				}
+				if existing {
+					w.imported()
+				}
+				w.must(os.Rename(w.path("w"), w.path("y")))
+				w.must(os.Symlink(w.path("y"), w.path("w")))
+				if limit != "" {
+					w.limit(idO, limit)
+				}
+				out := w.imported()
+				if !existing && !strings.Contains(out, topic) {
+					t.Errorf("%s：對話應照常匯入：\n%s", name, out)
+				}
+				want := `"global"`
+				if idX != "" {
+					want = `"project:` + idX + `"`
+				}
+				if got := w.scopes(); !slices.Equal(got, []string{want}) {
+					t.Errorf("%s：索引的範圍 %v，預期只有 %s", name, got, want)
+				}
+				if idX != "" && !w.finds(ask, idX, topic) {
+					t.Errorf("%s：搬出去的專案搜不到自己的對話", name)
+				}
+				if idX != "" && w.finds(ask, idO, topic) {
+					t.Errorf("%s：外層不應搜到它的對話", name)
+				}
+			}
+		}
+	}
+}
+
+// 索引歸給甲、而工作目錄實際認定為乙時，乙在既有索引上的限制仍然有效，不能移除：
+// 核對既有限制能否移除時，實際認定的專案、另外適用的專案與索引所屬的專案都要保留。
+func TestIdentifiedProjectKeepsItsLimitOnAnotherProjectsIndex(t *testing.T) {
+	const topic = "既有索引上有乙的限制的合成主題"
+	record := func(w *tierWorld) (chat string) {
+		t.Helper()
+		items := map[string]json.RawMessage{}
+		w.must(json.Unmarshal([]byte(readFile(t, w.path(".munin", "import-record.json"))), &items))
+		for chat = range items {
+		}
+		return chat
+	}
+	check := func(name string, w *tierWorld, ask, chat, idA, idB string) {
+		t.Helper()
+		if code, out := w.call(w.caller, "memory-import-apply", "--item", chat, "--scope", "project:"+idA, "--confirm"); code == exitOK {
+			t.Errorf("%s：乙的限制不應被移除：\n%s", name, out)
+		}
+		if got := w.scopes(); len(got) != 1 || !strings.Contains(got[0], `"project:`+idB+`"`) {
+			t.Errorf("%s：索引應保留乙的限制：%v", name, got)
+		}
+		if w.finds(ask, idA, topic) {
+			t.Errorf("%s：甲不應搜到這則對話", name)
+		}
+	}
+	t.Run("先屬於乙，之後甲的路徑改連到乙", func(t *testing.T) {
+		w := newTierWorld(t)
+		a, b := newProject(t, w.path("A"), "甲"), newProject(t, w.path("Root", "B"), "乙")
+		idA, idB := w.register(a, "甲"), w.register(b, "乙")
+		ask := newRepo(t, w.path("ask"), "詢問", "")
+		w.must(os.MkdirAll(filepath.Join(b, "B"), 0o700))
+		w.must(os.Rename(a, a+"-former"))
+		w.must(os.Symlink(w.path("Root"), a))
+		w.chat(filepath.Join(a, "B"), topic)
+		if out := w.imported(); !slices.Equal(w.scopes(), []string{`"project:` + idB + `"`}) {
+			t.Fatalf("對話一開始應屬於乙，索引 %v：\n%s", w.scopes(), out)
+		}
+		w.must(os.Remove(a))
+		w.must(os.Symlink(b, a))
+		w.imported()
+		check("甲的路徑改連到乙", w, ask, record(w), idA, idB)
+	})
+	t.Run("甲搬進乙之內，索引先限定甲與乙", func(t *testing.T) {
+		w := newTierWorld(t)
+		a, b := newProject(t, w.path("work", "a"), "甲"), newProject(t, w.path("work", "b"), "乙")
+		idA, idB := w.register(a, "甲"), w.register(b, "乙")
+		ask := newRepo(t, w.path("ask"), "詢問", "")
+		w.chat(a, topic)
+		w.must(os.Rename(a, filepath.Join(b, "inner")))
+		w.must(os.Symlink(filepath.Join(b, "inner"), a))
+		w.imported()
+		chat := record(w)
+		if code, out := w.call(w.caller, "memory-import-apply", "--item", chat, "--scope", "project:"+idA, "--scope", "project:"+idB, "--confirm"); code != exitOK {
+			t.Fatalf("限定甲與乙：%d\n%s", code, out)
+		}
+		check("甲搬進乙之內", w, ask, chat, idA, idB)
+	})
 }

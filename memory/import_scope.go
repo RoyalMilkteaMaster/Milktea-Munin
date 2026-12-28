@@ -59,10 +59,10 @@ func SetChatScope(d ImportDecision) (err error) {
 		if !narrower(wanted.Scope, c.origin.tags()) {
 			return InvalidInput("目前的來源仍屬於 " + strings.Join(s.access.settings.tags(c.origin.tags()), "、") + "，不能移除這項限制")
 		}
-		// 來源的工作目錄仍可能屬於另一個專案時（與核對授權用同一份），既有的索引上它的限制也不能移除。
+		// 來源的工作目錄實際認定的專案、仍可能屬於的專案（與核對授權用同一份），在既有的索引上的限制也不能移除。
 		for _, tag := range c.origin.possible() {
 			if slices.Contains(limited, tag) && !narrower(wanted.Scope, []string{tag}) {
-				return InvalidInput("目前的來源仍可能屬於 " + strings.Join(s.access.settings.tags([]string{tag}), "、") + "，不能移除這項限制")
+				return InvalidInput("目前來源的工作目錄仍屬於或可能屬於 " + strings.Join(s.access.settings.tags([]string{tag}), "、") + "，不能移除這項限制")
 			}
 		}
 		origins = append(origins, c.origin.contexts...)

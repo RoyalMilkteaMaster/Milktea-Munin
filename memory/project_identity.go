@@ -69,7 +69,7 @@ type Project struct {
 	// 先前的直接登記是這個位置登記過的專案，而現在的 Git 紀錄已與它不同。
 	// 各是哪些專案，說明時只提其中真的帶來限制的。
 	alsoLinked, alsoGit, alsoNamed, alsoPrevious []string
-	boundary                                     string   // 實際的邊界（最近的 Git 工作樹或實際登記的目錄），沒有時為空字串
+	linked                                       []string // 由這個位置往上到實際的邊界為止，登記的路徑經過連結而通到途中任何一層的專案（findRoot 的結果）
 	also                                         []string // 另外適用限制的專案：它們登記的路徑現在是連結，指到這個目錄或它在本專案內的上層
 	at                                           location // 目前位置，尚未寫入設定
 	mapped                                       bool     // ID 來自本機對照
@@ -375,7 +375,7 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 	// 這裡有實際的登記、卻因為 Git 紀錄已不同而歸屬不明，又有另一個專案登記的路徑連過來：以實際路徑記下的對話同樣
 	// 等使用者決定（照歸屬不明的規則會以全域建立索引）。經由那個連結路徑記下的對話仍歸給登記它的專案，見 placeOf。
 	p.unsettled = len(s.direct) > 0 && p.ID == "" && len(p.owners) > 0 && len(s.linked) > 0
-	p.boundary = s.root
+	p.linked = s.linked
 	return p, nil
 }
 

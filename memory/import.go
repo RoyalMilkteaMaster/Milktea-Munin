@@ -194,12 +194,19 @@ func (o origin) scope() []string {
 	return o.tags()
 }
 
-// possible 是工作目錄另外可能屬於的專案（見 Project.also），與核對授權時用的是同一份。
+// possible 是工作目錄實際認定的專案與另外可能屬於的專案（見 Project.also），與核對授權時用的是同一份。
+// 索引可能歸給別的專案（place.owner），所以實際認定的專案也列在這裡：它在既有索引上的限制同樣不能移除。
 func (o origin) possible() (tags []string) {
+	add := func(tag string) {
+		if tag != scopeProject && tag != scopeProject+None && !slices.Contains(tags, tag) { // 沒有識別的專案不是某一個專案的限制
+			tags = append(tags, tag)
+		}
+	}
 	for _, c := range o.contexts {
+		add(scopeProject + c.Project)
 		for _, owner := range c.owners {
-			if len(owner) == 1 && owner[0] != scopeProject+c.Project && !slices.Contains(tags, owner[0]) {
-				tags = append(tags, owner[0])
+			if len(owner) == 1 {
+				add(owner[0])
 			}
 		}
 	}
@@ -968,27 +975,23 @@ func (a *Access) placeOf(dir string) place {
 	at.also = foldTag(strings.Join(slices.Compact(others), "\n"))
 	// 索引的歸屬另外決定，不改變上面的授權依據。工作目錄是經由某個專案登記的連結路徑記下來的，而那裡現在沒有認定為它
 	// （認定為另一個專案，或歸屬不明）：索引仍歸給登記那個路徑的專案，與加上連結的規則以前相同。
-	// 只限實際的邊界不在那個連結的目標之下：工作目錄位在更內層的獨立專案（自己的實際登記或 Git 工作樹）時，
-	// 邊界以上的登記屬於外層，不適用。
-	if via, root := registeredVia(a.config, dir); via != "" && via != p.ID && !inside(p.boundary, root) {
+	// 只限那個專案的連結登記確實通到這裡：它在 findRoot 由這個位置往上到實際的邊界為止找到的登記之中，也就是
+	// 授權已經把它算作這裡另外適用的專案。文字上落在它登記的路徑之下，但實際位在更內層的獨立專案，或途中又經過
+	// 另一個連結離開了它所指的目錄時，這裡與它無關。
+	if via := registeredVia(a.config, dir); via != "" && via != p.ID && slices.Contains(p.linked, via) {
 		at.owner = foldTag(via)
 		at.pending = p.pending // 沒有實際登記的三種暫不匯入照舊；有實際登記時，經由連結的對話歸給登記那個路徑的專案
 	}
 	return at
 }
 
-// inside 表示實際的邊界 boundary 嚴格位在連結登記的路徑 root 所指的目錄之下。
-func inside(boundary, root string) bool {
-	target, err := filepath.EvalSymlinks(root)
-	return err == nil && boundary != "" && strings.HasPrefix(boundary, filepath.Clean(target)+string(filepath.Separator))
-}
-
-// registeredVia 回傳登記的路徑經過連結、而且在文字上包含 dir 的專案與那個登記的路徑：dir 是經由它記下來的。
+// registeredVia 回傳登記的路徑經過連結、而且在文字上包含 dir 的專案：dir 是經由它登記的路徑記下來的。
 // 取最長的一筆；沒有，或同樣長的有不同的專案時為空字串。以實際路徑記下來的目錄不在此列。
-func registeredVia(config map[string]json.RawMessage, dir string) (id, at string) {
+// 它只看文字，那個登記是否真的通到這個位置由呼叫端以 findRoot 的結果核對。
+func registeredVia(config map[string]json.RawMessage, dir string) (id string) {
 	locations, err := projectLocations(config)
 	if err != nil {
-		return "", ""
+		return ""
 	}
 	dir, longest := filepath.Clean(dir), 0
 	for _, l := range locations {
@@ -1000,9 +1003,9 @@ func registeredVia(config map[string]json.RawMessage, dir string) (id, at string
 			id = ""
 			continue
 		}
-		id, at, longest = l.Project, root, len(root)
+		id, longest = l.Project, len(root)
 	}
-	return id, at
+	return id
 }
 
 // in 讓情境 c 套用這個位置的專案，以及另外適用的限制。
