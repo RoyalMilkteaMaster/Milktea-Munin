@@ -502,14 +502,13 @@ func (r *repository) updateIndex(from, to gitTree) error {
 
 type introducedFile struct {
 	path    string
-	commit  string    // 加入這個版本的提交
 	gitFile           // 刪除時為零值
 	before  []gitFile // 各個上一個提交中的版本
 }
 
 // introduced 列出 commits 的歷史中，尚未送到 remote 的提交各自加入、改動或刪除的檔案，合併提交只列與所有上一個提交都不同者。
 func (r *repository) introduced(commits []string, remote string) (files []introducedFile, err error) {
-	args := []string{"log", "-c", "--raw", "-z", "--no-abbrev", "--no-renames", "--root", "--no-show-signature", "--format=%H"}
+	args := []string{"log", "-c", "--raw", "-z", "--no-abbrev", "--no-renames", "--root", "--no-show-signature", "--format="}
 	args = append(args, commits...)
 	if remote != "" {
 		args = append(args, "--not", remote)
@@ -518,21 +517,49 @@ func (r *repository) introduced(commits []string, remote string) (files []introd
 	if err != nil {
 		return nil, err
 	}
+	return files, rawLog(out, func(string) {}, func(file introducedFile) { files = append(files, file) })
+}
+
+// commitChange 是一個提交相對於它第一個上一個提交的變更，根提交是它的全部檔案。
+type commitChange struct {
+	id, parent string
+	files      []introducedFile
+}
+
+// firstParentChanges 列出 commits 的全部歷史中每一個提交的 commitChange，沒有變更的提交也在內。
+// 由任何一個根提交沿著它們重放，就得到每個提交完整的檔案清單，合併提交也一樣。
+func (r *repository) firstParentChanges(commits []string) (list []commitChange, err error) {
+	args := []string{"log", "--diff-merges=first-parent", "--raw", "-z", "--no-abbrev", "--no-renames", "--root", "--no-show-signature", "--format=%H %P"}
+	out, err := r.run(nil, append(args, commits...)...)
+	if err != nil {
+		return nil, err
+	}
+	return list, rawLog(out, func(header string) {
+		fields := append(strings.Fields(header), "")
+		list = append(list, commitChange{id: fields[0], parent: fields[1]})
+	}, func(file introducedFile) {
+		list[len(list)-1].files = append(list[len(list)-1].files, file)
+	})
+}
+
+// rawLog 判讀 git log --raw -z 的輸出：每個提交先是 --format 的那一行（空的不算），再是它的每個檔案。
+func rawLog(out []byte, header func(line string), each func(file introducedFile)) error {
 	items := strings.Split(string(out), "\x00")
-	commit := ""
 	for i := 0; i+1 < len(items); i++ {
 		about := strings.TrimLeft(items[i], "\n")
 		fields := strings.Fields(strings.TrimLeft(about, ":"))
 		parents := len(about) - len(strings.TrimLeft(about, ":"))
 		if parents == 0 {
-			commit = cmp.Or(about, commit)
+			if about != "" {
+				header(about)
+			}
 			continue
 		}
 		if len(fields) != 2*parents+3 {
-			return nil, &gitError{"log", "無法判讀尚未送出的歷史", errors.New(about)}
+			return &gitError{"log", "無法判讀尚未送出的歷史", errors.New(about)}
 		}
 		i++
-		file := introducedFile{path: items[i], commit: commit}
+		file := introducedFile{path: items[i]}
 		for n := range parents + 1 {
 			version := gitFile{fields[n], fields[parents+1+n]}
 			if strings.Trim(version.id, "0") == "" {
@@ -544,9 +571,9 @@ func (r *repository) introduced(commits []string, remote string) (files []introd
 				file.before = append(file.before, version)
 			}
 		}
-		files = append(files, file)
+		each(file)
 	}
-	return files, nil
+	return nil
 }
 
 // failureKind 是 Keeper 與通知使用的錯誤類別。

@@ -18,29 +18,63 @@ type Form struct {
 	Second        bool // 同一個檔案的第二筆條目 m-0c12 受限，第一筆可引用
 }
 
-// Link 是 decisions/b.md 為符號連結的一種情形。Links 是同一個版本中每個連結的路徑與內容，Files 是其中的一般檔案。
-// Target 是解開之後的實際位置，空字串表示它視為本機限定；Blocked 表示以 file:decisions/b.md 為來源的內容不同步。
+// Link 是記憶庫中有符號連結的一種情形。Links 是同一個版本中每個連結的路徑與內容，Files 是其中的一般檔案。
+// Cite 是另一筆條目的來源，空字串表示 file:decisions/b.md；Blocked 表示那一筆條目不同步。
+// Isolated 表示其中有隔離專案的檔案，沒有設定隔離時不適用。
 type Link struct {
-	Name    string
-	Links   map[string]string
-	Files   map[string]string
-	Target  string
-	Blocked bool
+	Name     string
+	Links    map[string]string
+	Files    map[string]string
+	Cite     string
+	Isolated bool
+	Blocked  bool
+}
+
+func LinkEntry(id, scope, body string) string {
+	return "## 目標\n" + `<!-- munin {"id":"` + id + `","kind":"decision","scope":["` + scope + `"],"sources":["user:2026-01-05"],"status":"active"} -->` + "\n" + body + "\n"
 }
 
 func Links() []Link {
-	entry := func(id, scope, body string) string {
-		return "## 目標\n" + `<!-- munin {"id":"` + id + `","kind":"decision","scope":["` + scope + `"],"sources":["user:2026-01-05"],"status":"active"} -->` + "\n" + body + "\n"
-	}
-	real := map[string]string{"topics/real.md": entry("m-0c20", Project, "SYNTHETIC_REAL")}
-	plain := map[string]string{"topics/plain.md": entry("m-0c21", "global", "SYNTHETIC_PLAIN")}
+	held, free := LinkEntry("m-0c20", Project, "SYNTHETIC_REAL"), LinkEntry("m-0c21", "global", "SYNTHETIC_PLAIN")
+	real := map[string]string{"topics/real.md": held}
+	plain := map[string]string{"topics/plain.md": free}
+	both := map[string]string{"topics/real.md": held, "topics/plain.md": free}
+	// 連結的目標先經過另一個連結再往上一層：實際到達的是 other/real.md，不是字面上的 topics/real.md
+	jump := map[string]string{"topics/jump": "../other/nested", "decisions/b.md": "../topics/jump/../real.md"}
+	dir := map[string]string{"decisions/dir": "../topics"}
 	return []Link{
-		{Name: "指向庫內受限的檔案", Links: map[string]string{"decisions/b.md": "../topics/real.md"}, Files: real, Target: "topics/real.md", Blocked: true},
-		{Name: "指向庫內一般的檔案", Links: map[string]string{"decisions/b.md": "../topics/plain.md"}, Files: plain, Target: "topics/plain.md"},
-		{Name: "連結鏈", Links: map[string]string{"decisions/b.md": "mid.md", "decisions/mid.md": "../topics/real.md"}, Files: real, Target: "topics/real.md", Blocked: true},
-		{Name: "連結鏈指向一般的檔案", Links: map[string]string{"decisions/b.md": "mid.md", "decisions/mid.md": "../topics/plain.md"}, Files: plain, Target: "topics/plain.md"},
+		{Name: "指向庫內受限的檔案", Links: map[string]string{"decisions/b.md": "../topics/real.md"}, Files: real, Isolated: true, Blocked: true},
+		{Name: "指向庫內一般的檔案", Links: map[string]string{"decisions/b.md": "../topics/plain.md"}, Files: plain},
+		{Name: "連結鏈", Links: map[string]string{"decisions/b.md": "mid.md", "decisions/mid.md": "../topics/real.md"}, Files: real, Isolated: true, Blocked: true},
+		{Name: "連結鏈指向一般的檔案", Links: map[string]string{"decisions/b.md": "mid.md", "decisions/mid.md": "../topics/plain.md"}, Files: plain},
 		{Name: "失效的連結", Links: map[string]string{"decisions/b.md": "../topics/none.md"}, Blocked: true},
 		{Name: "指向庫外", Links: map[string]string{"decisions/b.md": "../../outside.md"}, Blocked: true},
+
+		{Name: "經過連結再往上一層，到達受限的檔案", Links: jump, Isolated: true, Blocked: true,
+			Files: map[string]string{"other/nested/keep.md": LinkEntry("m-0c22", "global", "SYNTHETIC_KEEP"), "other/real.md": held, "topics/real.md": free}},
+		{Name: "經過連結再往上一層，到達一般的檔案", Links: jump, Isolated: true,
+			Files: map[string]string{"other/nested/keep.md": LinkEntry("m-0c22", "global", "SYNTHETIC_KEEP"), "other/real.md": free, "topics/real.md": held}},
+		{Name: "經過一般檔案再往上一層", Links: map[string]string{"decisions/b.md": "../topics/plain.md/../plain.md"}, Files: plain, Blocked: true},
+		{Name: "經過不存在的目錄再往上一層", Links: map[string]string{"decisions/b.md": "../topics/none/../plain.md"}, Files: plain, Blocked: true},
+		{Name: "目標多寫了斜線與目前目錄", Links: map[string]string{"decisions/b.md": ".././topics//plain.md"}, Files: plain},
+		{Name: "目錄的連結，引用其中受限的檔案", Links: dir, Files: both, Cite: "file:decisions/dir/real.md", Isolated: true, Blocked: true},
+		{Name: "目錄的連結，引用其中一般的檔案", Links: dir, Files: both, Cite: "file:decisions/dir/plain.md", Isolated: true},
+		{Name: "指向記憶庫的根目錄", Links: map[string]string{"decisions/root": ".."}, Files: both, Cite: "file:decisions/root/topics/real.md", Isolated: true, Blocked: true},
+
+		{Name: "目錄的連結之下另有連結，指向受限的檔案", Links: map[string]string{"decisions/dir": "../topics", "topics/l.md": "real.md"}, Files: both,
+			Cite: "file:decisions/dir/l.md", Isolated: true, Blocked: true},
+		{Name: "目錄的連結之下另有連結，指向一般的檔案", Links: map[string]string{"decisions/dir": "../topics", "topics/l.md": "plain.md"}, Files: both,
+			Cite: "file:decisions/dir/l.md", Isolated: true},
+		{Name: "目錄的連結之下另有目錄的連結", Links: map[string]string{"decisions/dir": "../topics", "topics/sub": "../other"},
+			Files: map[string]string{"topics/plain.md": free, "other/real.md": held}, Cite: "file:decisions/dir/sub/real.md", Isolated: true, Blocked: true},
+		{Name: "目錄的連結之下有繞回上層的連結", Links: map[string]string{"decisions/dir": "../topics", "topics/back": "../decisions"}, Files: both,
+			Cite: "file:decisions/dir/back/dir/real.md", Isolated: true},
+		{Name: "目錄的連結之下有失效的連結", Links: map[string]string{"decisions/dir": "../topics", "topics/gone.md": "none.md"}, Files: plain,
+			Cite: "file:decisions/dir/gone.md"},
+		{Name: "目錄的連結之下有不是 Markdown 的連結", Links: map[string]string{"decisions/dir": "../topics", "topics/l.txt": "real.md"}, Files: both,
+			Cite: "file:decisions/dir/l.txt", Isolated: true},
+		{Name: "目錄的連結指向自己的上層", Links: map[string]string{"decisions/self": "../decisions"}, Files: map[string]string{"decisions/real.md": held},
+			Cite: "file:decisions/self/real.md", Isolated: true, Blocked: true},
 	}
 }
 

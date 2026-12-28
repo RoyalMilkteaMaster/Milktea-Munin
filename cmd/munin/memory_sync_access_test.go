@@ -2359,7 +2359,7 @@ func TestLinksDoNotDependOnPlace(t *testing.T) {
 	for _, form := range syncforms.Links() {
 		for _, place := range []string{"工作檔", "索引", "分支", "歷史", "沒有其他限制/工作檔", "沒有其他限制/索引", "沒有其他限制/分支", "沒有其他限制/歷史"} {
 			rest, plain := strings.CutPrefix(place, "沒有其他限制/")
-			if plain && form.Target == "topics/real.md" {
+			if plain && form.Isolated {
 				continue
 			}
 			t.Run(form.Name+"/"+place, func(t *testing.T) {
@@ -2404,7 +2404,7 @@ func TestLinksDoNotDependOnPlace(t *testing.T) {
 					held.git(t, "update-ref", "refs/heads/other", strings.TrimSpace(gitIn(t, folder, "rev-parse", "HEAD")))
 					held.git(t, "worktree", "remove", "--force", folder)
 				}
-				put(t, held, map[string]string{"decisions/e.md": plainEntry("m-0c06", "戊", "SYNTHETIC_E", []string{"file:decisions/b.md"})})
+				put(t, held, map[string]string{"decisions/e.md": plainEntry("m-0c06", "戊", "SYNTHETIC_E", []string{cmp.Or(form.Cite, "file:decisions/b.md")})})
 				for range 2 {
 					held.use(t)
 					syncNow(t, exitOK, "--project", "none")
@@ -2414,6 +2414,127 @@ func TestLinksDoNotDependOnPlace(t *testing.T) {
 					if _, exists := other.text("decisions/e.md"); sent == form.Blocked || exists == form.Blocked {
 						t.Errorf("預期受限 %t，遠端有正文 %t，第二台有檔案 %t", form.Blocked, sent, exists)
 					}
+				}
+			})
+		}
+	}
+}
+
+// linkStep 是歷史中的一個提交：寫入一般檔案、建立或改指連結、刪除路徑。
+type linkStep struct {
+	files, links map[string]string
+	remove       []string
+}
+
+// commitLinkStep 在另一個工作樹套用一個步驟並提交。
+func commitLinkStep(t *testing.T, folder string, step linkStep) {
+	t.Helper()
+	for name, text := range step.files {
+		write(t, filepath.Join(folder, filepath.FromSlash(name)), text)
+	}
+	for name, target := range step.links {
+		full := filepath.Join(folder, filepath.FromSlash(name))
+		os.Remove(full)
+		if err := errors.Join(os.MkdirAll(filepath.Dir(full), 0o700), os.Symlink(filepath.FromSlash(target), full)); err != nil {
+			t.Skip("這個環境不能建立符號連結：", err)
+		}
+	}
+	for _, name := range step.remove {
+		if err := os.Remove(filepath.Join(folder, filepath.FromSlash(name))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	gitIn(t, folder, "add", "-f", "-A", ".")
+	gitIn(t, folder, "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-q", "--allow-empty", "-m", "synthetic")
+}
+
+// 歷史中的連結以每一個提交當時的內容解開，與那個提交的內容放在工作檔時相同：連結本身沒有變，
+// 但鏈的中間、目標的目錄或目標本身在別的提交改動時，也要算到；互不同時存在的連結與目標不相關。
+// 每一種歷史的最後一個提交都回到沒有受限關係的樣子，受限的那一刻只留在歷史中。
+func TestLinkHistoryFollowsEachCommit(t *testing.T) {
+	const b, mid, dir = "decisions/b.md", "decisions/mid.md", "decisions/dir"
+	held, free := syncforms.LinkEntry("m-0c20", syncforms.Project, "SYNTHETIC_REAL"), syncforms.LinkEntry("m-0c21", "global", "SYNTHETIC_PLAIN")
+	copied := syncforms.LinkEntry("m-0c23", "global", "SYNTHETIC_WHOLE") // 整份與 private/ 的檔案相同
+	chain := linkStep{files: map[string]string{"topics/plain.md": free, "topics/real.md": held, "topics/copy.md": copied}, links: map[string]string{b: "mid.md", mid: "../topics/plain.md"}}
+	toReal, toPlain := linkStep{links: map[string]string{mid: "../topics/real.md"}}, linkStep{links: map[string]string{mid: "../topics/plain.md"}}
+	folderLink := linkStep{files: map[string]string{"topics/plain.md": free}, links: map[string]string{dir: "../topics"}}
+	addReal, dropReal := linkStep{files: map[string]string{"topics/real.md": held}}, linkStep{remove: []string{"topics/real.md"}}
+	for name, c := range map[string]struct {
+		steps   []linkStep
+		merged  []linkStep // 另一條由第一個提交分出的分支，最後併回來
+		cite    string
+		blocked bool
+	}{
+		"鏈的中間改指受限的檔案再改回":     {steps: []linkStep{chain, toReal, toPlain}, cite: "file:" + b, blocked: true},
+		"鏈的中間改指受限的檔案，之後全部刪除": {steps: []linkStep{chain, toReal, {remove: []string{b, mid, "topics/real.md"}}}, cite: "file:" + b, blocked: true},
+		"鏈的中間改指本機限定內容的整份副本":  {steps: []linkStep{chain, {links: map[string]string{mid: "../topics/copy.md"}}, toPlain}, cite: "file:" + b, blocked: true},
+		"目錄的連結之後才加入受限的檔案":    {steps: []linkStep{folderLink, addReal, dropReal}, cite: "file:" + dir + "/real.md", blocked: true},
+		"目標中途被刪除，連結一度失效":     {steps: []linkStep{chain, {remove: []string{"topics/plain.md"}}, {files: map[string]string{"topics/plain.md": free}}}, cite: "file:" + b, blocked: true},
+		"合併之後連結才接到受限的檔案": {steps: []linkStep{{files: chain.files, links: map[string]string{mid: "../topics/plain.md"}}, {links: map[string]string{b: "mid.md"}}}, merged: []linkStep{toReal},
+			cite: "file:" + b, blocked: true},
+
+		"對照：連結刪除之後，中間才改指受限的檔案": {steps: []linkStep{chain, {remove: []string{b}}, toReal, toPlain}, cite: "file:" + b},
+		"對照：目錄的連結刪除之後才加入受限的檔案": {steps: []linkStep{folderLink, {remove: []string{dir}}, addReal, dropReal}, cite: "file:" + dir + "/real.md"},
+		"對照：鏈的中間在一般的檔案之間改指":    {steps: []linkStep{chain, {files: map[string]string{"topics/plain2.md": free}, links: map[string]string{mid: "../topics/plain2.md"}}, toPlain}, cite: "file:" + b},
+		"對照：目錄的連結之後加入一般的檔案":    {steps: []linkStep{folderLink, {files: map[string]string{"topics/more.md": syncforms.LinkEntry("m-0c24", "global", "SYNTHETIC_MORE")}}}, cite: "file:" + dir + "/more.md"},
+		"對照：受限的檔案只在另一條分支，連結沒有併過去": {steps: []linkStep{{files: chain.files, links: map[string]string{mid: "../topics/plain.md"}}, {links: map[string]string{b: "mid.md"}}, {remove: []string{b}}}, merged: []linkStep{toReal, toPlain},
+			cite: "file:" + b},
+	} {
+		for _, way := range []string{"送出", "完整接收", "讀取觸發接收"} {
+			t.Run(name+"/"+way, func(t *testing.T) {
+				device, other, remote := twoDevices(t, nil)
+				device.use(t)
+				memoryAccess(t, exitOK, "--limit", syncforms.Project+"=isolated")
+				put(t, device, map[string]string{"private/whole.txt": copied})
+				syncNow(t, exitOK, "--project", "none")
+				folder := filepath.Join(t.TempDir(), "side")
+				device.git(t, "worktree", "add", "-q", "--detach", folder, "HEAD")
+				commitLinkStep(t, folder, c.steps[0])
+				base := strings.TrimSpace(gitIn(t, folder, "rev-parse", "HEAD"))
+				for _, step := range c.steps[1:] {
+					commitLinkStep(t, folder, step)
+				}
+				if c.merged != nil {
+					main := strings.TrimSpace(gitIn(t, folder, "rev-parse", "HEAD"))
+					gitIn(t, folder, "checkout", "-q", "--detach", base)
+					for _, step := range c.merged {
+						commitLinkStep(t, folder, step)
+					}
+					side := strings.TrimSpace(gitIn(t, folder, "rev-parse", "HEAD"))
+					gitIn(t, folder, "checkout", "-q", "--detach", main)
+					gitIn(t, folder, "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "merge", "-q", "--no-ff", "-m", "synthetic", side)
+					commitLinkStep(t, folder, toPlain) // 併回之後改回一般的檔案，受限的那一刻只在合併的提交
+				}
+				device.git(t, "update-ref", "refs/heads/other", strings.TrimSpace(gitIn(t, folder, "rev-parse", "HEAD")))
+				device.git(t, "worktree", "remove", "--force", folder)
+				entry := map[string]string{"decisions/e.md": plainEntry("m-0c06", "戊", "SYNTHETIC_E", []string{c.cite})}
+				if way == "送出" {
+					put(t, device, entry)
+					for range 2 {
+						device.use(t)
+						syncNow(t, exitOK, "--project", "none")
+						sent := strings.Contains(published(t, remote), "SYNTHETIC_E")
+						other.use(t)
+						syncNow(t, exitOK, "--project", "none")
+						if _, exists := other.text("decisions/e.md"); sent == c.blocked || exists == c.blocked {
+							t.Errorf("預期受限 %t，遠端有正文 %t，第二台有檔案 %t", c.blocked, sent, exists)
+						}
+					}
+					return
+				}
+				other.use(t) // 另一台送入引用它的條目，這台不得寫入
+				put(t, other, entry)
+				syncNow(t, exitOK, "--project", "none")
+				device.use(t)
+				command := "memory-sync"
+				if way == "讀取觸發接收" {
+					command = "memory-read"
+				}
+				for range 2 {
+					runMunin(command, "--project", "none")
+				}
+				if _, exists := device.text("decisions/e.md"); exists == c.blocked {
+					t.Errorf("預期受限 %t，這台寫入了另一台送來的條目 %t", c.blocked, exists)
 				}
 			})
 		}

@@ -1,13 +1,16 @@
 package memory
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"maps"
+	"math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -190,9 +193,8 @@ func TestHistoryKeepsDistinctVersionsAndPaths(t *testing.T) {
 }
 
 // Git 中的符號連結作為來源時，與同樣的連結放在工作檔時相同：同一組檔案與連結，一份寫進目錄由 everyFile 讀取，
-// 一份做成 Git 的檔案清單由 linkOrigins 解開，decisions/b.md 得到的來源或本機限定必須一致。
+// 一份做成 Git 的檔案清單由 linkOrigins 解開，每個連結與經它到達的每個位置，得到的來源或本機限定必須逐筆一致。
 func TestLinksInGitResolveLikeWorkFiles(t *testing.T) {
-	const name = "decisions/b.md"
 	for _, form := range syncforms.Links() {
 		t.Run(form.Name, func(t *testing.T) {
 			root := t.TempDir()
@@ -211,28 +213,133 @@ func TestLinksInGitResolveLikeWorkFiles(t *testing.T) {
 				}
 				tree[file], contents["link:"+file] = gitFile{"120000", "link:" + file}, []byte(target)
 			}
-			about := func(list []origin) (sources []string, local bool) {
+			about := func(list []origin) (lines []string) { // 每一筆來源：位置、它的來源、是不是本機限定
 				for _, one := range list {
-					if one.path == name {
-						sources, local = append(sources, one.sources...), local || one.local
-					}
+					lines = append(lines, fmt.Sprintf("%s ← %v 本機限定 %t", one.path, one.sources, one.local))
 				}
-				return sources, local
+				slices.Sort(lines)
+				return slices.Compact(lines)
 			}
 			s := syncRun{policy: newSyncPolicy(&Access{dataRoot: root}), repo: &repository{root: root}}
+			if err := s.policy.readPrivate(root); err != nil { // 與實際同步相同：先列出經連結到達的 Markdown
+				t.Fatal(err)
+			}
 			_, seen, err := s.everyFile()
 			if err != nil {
 				t.Fatal(err)
 			}
-			workSources, workLocal := about(seen)
-			gitSources, gitLocal := about(linkOrigins("", name, tree, contents))
-			if !slices.Equal(gitSources, workSources) || gitLocal != workLocal {
-				t.Errorf("Git 中的連結得到來源 %v、本機限定 %t；工作檔是 %v、%t", gitSources, gitLocal, workSources, workLocal)
+			var found []origin
+			at := newLinkTree(tree)
+			for link := range form.Links {
+				found = append(found, linkOrigins("", link, at, contents)...)
 			}
-			if want := slices.DeleteFunc([]string{form.Target}, func(target string) bool { return target == "" }); !slices.Equal(gitSources, want) || gitLocal != (form.Target == "") {
-				t.Errorf("來源 %v、本機限定 %t，預期目標 %q", gitSources, gitLocal, form.Target)
+			if work, git := about(seen), about(found); len(git) == 0 || !slices.Equal(git, work) {
+				t.Errorf("Git 中的連結得到\n%s\n工作檔是\n%s", strings.Join(git, "\n"), strings.Join(work, "\n"))
 			}
 		})
+	}
+}
+
+// 歷史的重放與逐一讀出每個提交的檔案清單再解開，得到完全相同的結果。隨機的歷史含連結的增刪與改指、
+// 一般檔案的增刪與改寫、分支與合併；合併使連結與目標只在合併的提交同時存在的情形也在其中。
+func TestPastLinksMatchEveryCommit(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("需要 git")
+	}
+	t.Setenv("HOME", t.TempDir()) // 不讀這台電腦的 Git 設定
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	links := []string{"decisions/b.md", "decisions/mid.md", "decisions/dir", "topics/jump"}
+	targets := []string{"mid.md", "../topics/plain.md", "../topics/real.md", "../topics", "../other/nested", "../topics/jump/../real.md",
+		"dir/plain.md", "../topics/none.md", "../../outside.md", "b.md", ".."}
+	files := []string{"topics/plain.md", "topics/real.md", "other/real.md", "other/nested/keep.md"}
+	merges := 0
+	for seed := range 16 {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			r, root := rand.New(rand.NewSource(int64(seed))), t.TempDir()
+			repo := openRepository(context.Background(), root)
+			git := func(args ...string) string {
+				t.Helper()
+				out, err := repo.run(nil, args...)
+				if err != nil {
+					t.Fatalf("git %v：%v", args, err)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			git("init", "-q", "-b", "main")
+			commit := func() { git("add", "-f", "-A", "."); git("commit", "-q", "--allow-empty", "-m", "synthetic") }
+			commit()
+			branches := []string{"main"}
+			for step := range 40 {
+				full := func(name string) string { return filepath.Join(root, filepath.FromSlash(name)) }
+				switch r.Intn(13) {
+				case 0, 1, 2: // 建立或改指連結
+					name := links[r.Intn(len(links))]
+					os.RemoveAll(full(name))
+					if err := errors.Join(os.MkdirAll(filepath.Dir(full(name)), 0o700), os.Symlink(filepath.FromSlash(targets[r.Intn(len(targets))]), full(name))); err != nil {
+						t.Skip("這個環境不能建立符號連結：", err)
+					}
+				case 3, 4, 5: // 寫入一般檔案
+					name := files[r.Intn(len(files))]
+					if info, err := os.Lstat(filepath.Dir(full(name))); err == nil && info.Mode()&os.ModeSymlink != 0 {
+						continue // 所在的目錄現在是連結，不經過它寫入
+					}
+					if err := errors.Join(os.MkdirAll(filepath.Dir(full(name)), 0o700), os.WriteFile(full(name), fmt.Appendf(nil, "SYNTHETIC %d %d\n", seed, step), 0o600)); err != nil {
+						continue // 上層是一般檔案或連結
+					}
+				case 6: // 刪除
+					os.RemoveAll(full(append(links, files...)[r.Intn(len(links)+len(files))]))
+				case 7: // 分出新的分支
+					branches = append(branches, fmt.Sprint("side", step))
+					git("checkout", "-q", "-b", branches[len(branches)-1])
+				case 8, 9: // 換到另一條分支
+					commit()
+					git("checkout", "-q", branches[r.Intn(len(branches))])
+				default: // 合併另一條分支，衝突時放棄
+					commit()
+					if _, err := repo.run(nil, "merge", "-q", "--no-ff", "-m", "synthetic", branches[r.Intn(len(branches))]); err != nil {
+						git("reset", "-q", "--hard")
+					}
+				}
+				commit()
+			}
+			about := func(list []origin) []string {
+				var lines []string
+				for _, one := range list {
+					lines = append(lines, fmt.Sprintf("%s ← %v 本機限定 %t", one.path, one.sources, one.local))
+				}
+				slices.Sort(lines)
+				return slices.Compact(lines)
+			}
+			var each []origin // 逐一讀出每個提交
+			count := 0
+			for _, id := range strings.Fields(git("rev-list", "--all")) {
+				tree, err := repo.tree(id)
+				if err != nil || repo.load(tree) != nil {
+					t.Fatal(err)
+				}
+				at := newLinkTree(tree)
+				for name := range at.links {
+					each = append(each, linkOrigins(anywhere, name, at, repo.contents)...)
+					count++
+				}
+			}
+			s := syncRun{repo: repo}
+			replayed, err := s.pastLinkOrigins([]string{"--all"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want, got := about(each), about(replayed); !slices.Equal(got, want) {
+				t.Errorf("重放得到 %d 筆，逐一讀出每個提交是 %d 筆：\n%s\n---\n%s", len(got), len(want), strings.Join(got, "\n"), strings.Join(want, "\n"))
+			}
+			if count == 0 {
+				t.Error("這份歷史沒有任何連結，沒有比到東西")
+			}
+			n, _ := strconv.Atoi(git("rev-list", "--all", "--merges", "--count"))
+			merges += n
+		})
+	}
+	if merges < 4 {
+		t.Errorf("各份歷史合計只有 %d 個合併的提交，合併的情形比得不夠", merges)
 	}
 }
 
