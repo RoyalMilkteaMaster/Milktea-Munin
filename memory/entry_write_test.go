@@ -137,3 +137,34 @@ func TestSharedNewFolderIsKnownByEveryName(t *testing.T) {
 		})
 	}
 }
+
+// 各目錄只解析一次的結果，須與逐一解析每個名稱完全相同。
+func TestLinksOfManyNamesMatchFollowLinks(t *testing.T) {
+	root := t.TempDir()
+	at := func(name string) string { return filepath.Join(root, filepath.FromSlash(name)) }
+	for _, name := range []string{"a/b/file.md", "a/other.md", "c/d/file.md"} {
+		if err := errors.Join(os.MkdirAll(filepath.Dir(at(name)), 0o700), os.WriteFile(at(name), nil, 0o600)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, target := range map[string]string{
+		"a/link.md": "other.md", "a/b/up.md": "../other.md", "a/dangling.md": "missing.md", "a/chain.md": "link.md",
+		"folder": at("a"), "relative": "a/b", "c/back": "../a", "a/far.md": at("c/d/file.md"), "loop.md": "loop.md",
+	} {
+		if os.Symlink(target, at(name)) != nil {
+			t.Skip("無法建立符號連結")
+		}
+	}
+	now := linksNow{}
+	for _, name := range []string{
+		"a/b/file.md", "a/other.md", "a/link.md", "a/b/up.md", "a/dangling.md", "a/chain.md", "a/far.md", "a/missing.md", "loop.md",
+		"folder/b/file.md", "folder/link.md", "relative/file.md", "relative/up.md", "c/back/b/file.md", "c/back/chain.md",
+		"none/file.md", "a/b/file.md/under.md", "folder/none/file.md",
+	} {
+		want, wantErr := followLinks(at(name))
+		got, _, err := now.of(at(name))
+		if (err == nil) != (wantErr == nil) || !slices.Equal(got, want) {
+			t.Errorf("%s：%q、%v，逐一解析是 %q、%v", name, got, err, want, wantErr)
+		}
+	}
+}

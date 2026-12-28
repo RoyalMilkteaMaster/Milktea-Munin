@@ -211,7 +211,18 @@ func (f forgotten) check(dataRoot string, edits []*fileEdit) bool {
 		rebuilt[e.real] = ParseDocument(e.after.Bytes())
 	}
 	for _, s := range slices.Backward(again.Items) {
-		done, err := s.putInto(rebuilt[realPath(filepath.Join(dataRoot, s.Path))])
+		// 以準備時記下的名稱找出改寫，不重新解析位置：連結在準備之後被換掉時會找不到文件。
+		path := filepath.Join(dataRoot, s.Path)
+		i := slices.IndexFunc(edits, func(e *fileEdit) bool {
+			return slices.ContainsFunc(e.names, func(n seenName) bool { return n.path == path })
+		})
+		if i < 0 { // 沒有記下名稱的改寫，只有測試會直接組出來
+			i = slices.IndexFunc(edits, func(e *fileEdit) bool { return e.real == realPath(path) })
+		}
+		if i < 0 {
+			return false
+		}
+		done, err := s.putInto(rebuilt[edits[i].real])
 		ok = ok && done && err == nil
 	}
 	for _, e := range edits {

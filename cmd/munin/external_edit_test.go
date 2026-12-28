@@ -181,12 +181,95 @@ func newSceneRun(t *testing.T, s writeScene) sceneRun {
 var startLinks map[string]string
 
 // locked 表示命令正持有記憶庫的鎖。
-func (r sceneRun) locked() bool {
-	unlock, err := memory.TryLock(filepath.Join(r.home, ".munin", "library.lock"))
+func (r sceneRun) locked() bool { return libraryLocked(r.home) }
+
+func libraryLocked(home string) bool {
+	unlock, err := memory.TryLock(filepath.Join(home, ".munin", "library.lock"))
 	if err == nil {
 		unlock()
 	}
 	return err != nil
+}
+
+// outsideChange 是其他程式在命令列舉檔案之後的一次改動。
+type outsideChange struct {
+	library string
+	args    []string
+	change  func() error
+	// stops 表示持有記憶庫鎖之後才改動時，命令一定要以非零的結束碼停止。只搬移內容而名稱與位置不變的改動，
+	// 如果發生在命令讀取內容以前，命令可以依改動後的內容正確完成。
+	stops bool
+	// check 核對這次改動之後一定成立的事。held 表示改動時命令已持有記憶庫的鎖。
+	check func(at, code int, out string, held bool)
+}
+
+// atEveryListing 在命令每一次列舉檔案之後各做一次改動，每次都由 scene 建立全新的情境。寫入完成之後的改動與命令結束後的相同，不在範圍內。
+// 任何時點都不得 panic，至少要有一次以結束碼 1 停止並說明檔案被改過。命令讀取內容以前的改動也可能由既有的檢查拒絕，例如兩個檔案有相同的識別。
+func atEveryListing(t *testing.T, scene func(t *testing.T) outsideChange) {
+	t.Helper()
+	stopped := 0
+	for at, total := 0, 0; at <= total; at++ { // 第 0 次只計算列舉的次數
+		c := scene(t)
+		listing, write := memory.AfterListing, memory.BeforeWrite
+		calls, written, changed, held := 0, false, false, false
+		memory.BeforeWrite = func(path string, _ bool) error {
+			written = written || strings.HasPrefix(path, c.library+string(filepath.Separator))
+			return nil
+		}
+		memory.AfterListing = func(string) {
+			if calls++; calls != at || written {
+				return
+			}
+			changed, held = true, libraryLocked(filepath.Dir(c.library))
+			if err := c.change(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		code, out := safely(c.args...)
+		memory.AfterListing, memory.BeforeWrite = listing, write
+		if at == 0 {
+			total = calls
+			continue
+		}
+		if !changed {
+			continue
+		}
+		if code < 0 {
+			t.Errorf("第 %d 次列舉之後改動，命令發生 panic：\n%s", at, out)
+			continue
+		}
+		normal := code == exitFailed && strings.Contains(out, "被其他程式改過")
+		if held && normal {
+			stopped++
+		}
+		if held && c.stops && code == exitOK {
+			t.Errorf("第 %d 次列舉之後改動（已持有記憶庫的鎖），命令沒有停止：\n%s", at, out)
+		}
+		c.check(at, code, out, held)
+	}
+	if stopped == 0 {
+		t.Error("沒有一次因為被其他程式改過而停止")
+	}
+}
+
+// stillReads 回報成功之後仍提供 text 的讀取命令。
+func stillReads(t *testing.T, text string) (served []string) {
+	t.Helper()
+	for _, read := range [][]string{{"memory-read"}, {"memory-search", "--deep", text}} {
+		if strings.Contains(munin(t, exitOK, read...), text) {
+			served = append(served, read[0])
+		}
+	}
+	return served
+}
+
+// forgetOrPurge 是遺忘或已確認的徹底刪除的參數，target 是 saved 的結果。
+func forgetOrPurge(t *testing.T, command string, target []string) []string {
+	t.Helper()
+	if command == "memory-forget" {
+		return append([]string{command}, target...)
+	}
+	return []string{command, "--id", target[1], "--confirm", field(t, munin(t, exitNeedsConfirm, command, "--id", target[1]), "範圍代碼：")}
 }
 
 // sharedFolderScene 復原現值與一併停用的候選。它們原本在 left/batch 與 right/batch，現在 right 是指向 left 的連結，
@@ -568,10 +651,10 @@ func TestExternalEditsAreNeverLost(t *testing.T) {
 func (r sceneRun) injectEverywhere(seen, kinds, wrong map[string]int, only ...string) (targets []string) {
 	t := r.t
 	t.Helper()
-	var held []bool // 每一次列舉時，命令是否已持有記憶庫的鎖
-	first := r
-	first.listed = func(int) { held = append(held, r.locked()) }
-	code, out, clean, points := first.play(func(int) error { return nil })
+	var held, started []bool // 每一次列舉時，命令是否已持有記憶庫的鎖、是否已開始寫入
+	first, wrote := r, false
+	first.listed = func(int) { held, started = append(held, r.locked()), append(started, wrote) }
+	code, out, clean, points := first.play(func(int) error { wrote = true; return nil })
 	if code != exitOK || points == 0 || maps.Equal(inLibrary(r.base), inLibrary(clean)) {
 		t.Fatalf("munin %q 應成功並改變記憶庫，結束碼 %d，寫入 %d 次：\n%s", r.args, code, points, out)
 	}
@@ -638,7 +721,7 @@ func (r sceneRun) injectEverywhere(seen, kinds, wrong map[string]int, only ...st
 				}
 				seen["執行"]++
 				kinds[action.name]++
-				problem := r.problem(clean, after, target, action, done, listing > 0, code, out, seen)
+				problem := r.problem(clean, after, target, action, done, listing > 0, listing > 0 && started[listing-1], code, out, seen)
 				if stopPipe != nil && problem == "" { // 鎖已釋放，之後的命令能照常執行
 					other := preference("之後的命令", "照常執行。")
 					if strings.HasSuffix(target, "/PREFERENCES.md") {
@@ -685,7 +768,8 @@ func (r sceneRun) injectEverywhere(seen, kinds, wrong map[string]int, only ...st
 // problem 說明結果哪裡不對，沒有問題時為空字串。done 表示外部動作以前，目標已是命令完成後的內容。
 // early 表示外部動作在命令讀取內容以前。命令讀到的就是改動後的狀態，結果不一定是原本的結果加上改動，例如加在條目內的文字會隨條目移出，
 // 因此只核對不論何時都成立的事：外部的目錄項目還在、不留暫存檔、遺忘與徹底刪除成功後讀不到那一筆。
-func (r sceneRun) problem(clean, after map[string]string, target string, action outsideAction, done, early bool, code int, out string, seen map[string]int) string {
+// started 表示那一次列舉時命令已經開始寫入。寫入完成之後的改動與命令結束後的相同，命令的回報不必反映它。
+func (r sceneRun) problem(clean, after map[string]string, target string, action outsideAction, done, early, started bool, code int, out string, seen map[string]int) string {
 	want := func(files map[string]string) map[string]string { // files 加上外部的動作
 		files = inLibrary(files)
 		for name, dest := range r.links {
@@ -701,6 +785,9 @@ func (r sceneRun) problem(clean, after map[string]string, target string, action 
 			}
 		}
 		return files
+	}
+	if code < 0 { // safely 把 panic 轉成 -1，不能當成一般的非零結束碼略過
+		return "命令發生 panic，沒有正常回報"
 	}
 	now := inLibrary(after)
 	now["agents-memory/"] = ""
@@ -736,12 +823,26 @@ func (r sceneRun) problem(clean, after map[string]string, target string, action 
 	switch {
 	case early:
 		seen["讀取內容以前的改動，只核對一定成立的事"]++
-		if strings.Contains(out, "有使用者的改動，整筆保留") { // 文字加在每日摘要內，命令依說明保留那一筆並列出
+		// 外部新增的文字不是留在記憶庫，就是隨條目移進復原紀錄。
+		if action.name == "新增文字" && !strings.Contains(strings.Join(slices.Collect(maps.Values(now)), "\n")+after[recordName], externalLine) {
+			return "使用者新增的文字不在記憶庫，也不在復原紀錄"
+		}
+		switch {
+		case strings.Contains(out, "有使用者的改動，整筆保留"): // 文字加在每日摘要內，命令依說明保留那一筆並列出
 			seen["其中依說明保留使用者改過的摘要"]++
-		} else if what := gone[r.args[0]]; what != "" && code == exitOK {
-			seen[what+"成功後讀取"]++
-			if served := r.stillServed(clean, now); served != nil {
-				return fmt.Sprintf("%s成功後仍提供那一筆：%q", what, served)
+		case code == exitOK:
+			if what := gone[r.args[0]]; what != "" {
+				seen[what+"成功後讀取"]++
+				if served := r.stillServed(clean, now); served != nil {
+					return fmt.Sprintf("%s成功後仍提供那一筆：%q", what, served)
+				}
+			}
+		case code == exitNeedsConfirm: // 版本已經不同，命令依說明把這次的內容另存為待確認
+			seen["其中因版本不同而另存待確認"]++
+		case !started && !strings.Contains(out, "未能全部還原") && !strings.Contains(out, "沒有寫入") && !strings.Contains(out, "無法寫入"):
+			seen["其中失敗而沒有變更"]++
+			if expected := want(r.base); !maps.Equal(expected, now) {
+				return "沒有說明已有變更，實際不同：\n" + changes(expected, now)
 			}
 		}
 	case code == exitOK:
@@ -1256,63 +1357,163 @@ func TestRestoringLeavesAReplacedFolderAlone(t *testing.T) {
 
 // 讀取之後、準備以前，條目的另一個名稱被換掉（Reviewer B 第 20 輪的反例 A）。命令每一次列舉檔案之後各試一次。
 // 核對的基準是持鎖後第一次讀到的名稱與指向，因此不能把換掉以後的狀態當成原本就是那樣。
+// 連結的目標不是 Markdown 時，原本會在確認能否復原時 panic（第 21 輪的 B29）。
 func TestStopsWhenANameChangesBetweenReadingAndPreparing(t *testing.T) {
 	for _, command := range []string{"memory-forget", "memory-purge"} {
 		for _, form := range []string{"事先備妥的一般檔案更名到連結的位置", "連結改指到既有的檔案"} {
+			for _, real := range []string{"preferences/real.md", "original.txt"} {
+				t.Run(command+"／"+form+"／"+real, func(t *testing.T) {
+					atEveryListing(t, func(t *testing.T) outsideChange {
+						library := newMemory(t)
+						target := saved(t, "合成標題", "合成正文")
+						root, real := filepath.Join(library, "PREFERENCES.md"), filepath.Join(library, filepath.FromSlash(real))
+						spare, existing, data := filepath.Join(filepath.Dir(library), "spare.md"), filepath.Join(library, "existing.txt"), readFile(t, root)
+						write(t, spare, data)
+						write(t, existing, data)
+						if err := errors.Join(os.MkdirAll(filepath.Dir(real), 0o700), os.Rename(root, real), os.Symlink(real, root)); err != nil {
+							t.Skip("無法建立符號連結", err)
+						}
+						return outsideChange{library, forgetOrPurge(t, command, target), func() error {
+							if form == "連結改指到既有的檔案" {
+								return errors.Join(os.Remove(root), os.Symlink(existing, root))
+							}
+							return os.Rename(spare, root)
+						}, true, func(at, code int, out string, _ bool) {
+							if served := stillReads(t, "合成正文"); code == exitOK && served != nil {
+								t.Errorf("第 %d 次列舉之後換掉，命令回報成功，%q 仍提供正文：\n%s", at, served, out)
+							}
+						}}
+					})
+				})
+			}
+		}
+	}
+}
+
+// 條目被搬到另一個原本就有的檔案：兩個檔案以更名互換，沒有新增複本（Reviewer B 第 21 輪的 A-1）。
+// 命令讀到條目之後才互換時，原本的位置已經沒有那一筆，不能當成已經移除而回報成功。
+func TestStopsWhenTheEntryMovesToAnotherKnownFile(t *testing.T) {
+	for _, command := range []string{"memory-forget", "memory-purge", "memory-pending"} {
+		t.Run(command, func(t *testing.T) {
+			atEveryListing(t, func(t *testing.T) outsideChange {
+				library, text := newMemory(t), "合成正文"
+				var args []string
+				if command == "memory-pending" {
+					library, args = candidateScene(t, "--discard")
+					text = "使用乙。"
+				} else {
+					args = forgetOrPurge(t, command, saved(t, "合成標題", text))
+				}
+				holder, notes := filepath.Join(library, "PREFERENCES.md"), filepath.Join(library, "notes.md")
+				if command == "memory-pending" {
+					holder = filepath.Join(library, "preferences", "candidate.md")
+				}
+				write(t, notes, "")
+				before := readFile(t, holder)
+				return outsideChange{library, args, func() error {
+					return errors.Join(os.Rename(holder, holder+".swap"), os.Rename(notes, holder), os.Rename(holder+".swap", notes))
+				}, false, func(at, code int, out string, _ bool) {
+					if code != exitOK {
+						if readFile(t, notes) != before || readFile(t, holder) != "" {
+							t.Errorf("第 %d 次列舉之後互換，命令沒有成功卻改寫了檔案：\n%s", at, out)
+						}
+						return
+					}
+					if served := stillReads(t, text); served != nil || strings.Contains(readFile(t, notes)+readFile(t, holder), text) {
+						t.Errorf("第 %d 次列舉之後互換，命令回報成功，那一筆仍在記憶庫，%q 仍提供：\n%s", at, served, out)
+					}
+				}}
+			})
+		})
+	}
+}
+
+// 另一個原本就有的連結改指到含相同條目的既有檔案（Reviewer B 第 21 輪的 A-2）。它不指到這次改寫的檔案，但改指之後會再次提供那一筆。
+func TestStopsWhenAnotherKnownLinkIsRepointed(t *testing.T) {
+	for _, command := range []string{"memory-forget", "memory-purge"} {
+		scene := func(t *testing.T) (c outsideChange, root, data string) {
+			library := newMemory(t)
+			target := saved(t, "合成標題", "合成正文")
+			root, notes := filepath.Join(library, "PREFERENCES.md"), filepath.Join(library, "notes.md")
+			empty, existing := filepath.Join(library, "empty.txt"), filepath.Join(library, "existing.txt")
+			data = readFile(t, root)
+			write(t, empty, "")
+			write(t, existing, data)
+			if err := os.Symlink(empty, notes); err != nil {
+				t.Skip("無法建立符號連結", err)
+			}
+			return outsideChange{library: library, args: forgetOrPurge(t, command, target), stops: true, change: func() error {
+				return errors.Join(os.Remove(notes), os.Symlink(existing, notes))
+			}}, root, data
+		}
+		t.Run(command+"／列舉之後", func(t *testing.T) {
+			atEveryListing(t, func(t *testing.T) outsideChange {
+				c, root, data := scene(t)
+				c.check = func(at, code int, out string, held bool) {
+					if served := stillReads(t, "合成正文"); code == exitOK && served != nil {
+						t.Errorf("第 %d 次列舉之後改指，命令回報成功，%q 仍提供正文：\n%s", at, served, out)
+					}
+					if held && readFile(t, root) != data {
+						t.Errorf("第 %d 次列舉之後改指，命令停止卻已經改寫：\n%s", at, out)
+					}
+				}
+				return c
+			})
+		})
+		t.Run(command+"／取代檔案以前", func(t *testing.T) {
+			c, root, data := scene(t)
+			old, hit := memory.BeforeWrite, false
+			defer func() { memory.BeforeWrite = old }()
+			memory.BeforeWrite = func(at string, _ bool) error {
+				if hit || at != root {
+					return nil
+				}
+				hit = true
+				return c.change()
+			}
+			code, out := safely(c.args...)
+			memory.BeforeWrite = old
+			if !hit || code != exitFailed || readFile(t, root) != data {
+				t.Errorf("結束碼 %d，預期 %d 而且沒有改寫：\n%s", code, exitFailed, out)
+			}
+			wantContains(t, out, "被其他程式改過")
+		})
+	}
+}
+
+// 記憶庫的目錄被搬走，原位置換成事先備妥、內容相同的另一個記憶庫（Reviewer B 第 21 輪的 A-3）。
+// 命令持鎖後看到的是原本的記憶庫，不能改寫換上來的那一個。
+func TestStopsWhenTheLibraryIsReplaced(t *testing.T) {
+	for _, command := range []string{"memory-forget", "memory-purge"} {
+		for _, form := range []string{"換成指向另一個目錄的連結", "換成另一個目錄"} {
 			t.Run(command+"／"+form, func(t *testing.T) {
-				stopped := 0
-				for at, total := 0, 0; at <= total; at++ { // 第 0 次只計算列舉的次數
+				atEveryListing(t, func(t *testing.T) outsideChange {
 					library := newMemory(t)
 					target := saved(t, "合成標題", "合成正文")
-					root, real := filepath.Join(library, "PREFERENCES.md"), filepath.Join(library, "preferences", "real.md")
-					spare, existing, data := filepath.Join(filepath.Dir(library), "spare.md"), filepath.Join(library, "existing.txt"), readFile(t, root)
-					write(t, spare, data)
-					write(t, existing, data)
-					if err := errors.Join(os.MkdirAll(filepath.Dir(real), 0o700), os.Rename(root, real), os.Symlink(real, root)); err != nil {
-						t.Skip("無法建立符號連結", err)
+					prepared, away := library+".prepared", library+".away"
+					copied := snapshot(t, library)
+					if err := os.Mkdir(prepared, 0o700); err != nil {
+						t.Fatal(err)
 					}
-					args := append([]string{command}, target...)
-					if command == "memory-purge" {
-						args = []string{command, "--id", target[1], "--confirm", field(t, munin(t, exitNeedsConfirm, command, "--id", target[1]), "範圍代碼：")}
-					}
-					old, before, calls, written := memory.AfterListing, memory.BeforeWrite, 0, false
-					memory.BeforeWrite = func(path string, _ bool) error {
-						written = written || strings.HasPrefix(path, library+string(filepath.Separator))
-						return nil
-					}
-					memory.AfterListing = func(string) {
-						if calls++; calls != at || written { // 寫入完成之後的改動與命令結束後的相同，不在範圍內
+					restore(t, prepared, copied)
+					return outsideChange{library, forgetOrPurge(t, command, target), func() error {
+						if form == "換成另一個目錄" {
+							return errors.Join(os.Rename(library, away), os.Rename(prepared, library))
+						}
+						return errors.Join(os.Rename(library, away), os.Symlink(prepared, library))
+					}, true, func(at, code int, out string, held bool) {
+						if !held {
 							return
 						}
-						err := os.Rename(spare, root)
-						if form == "連結改指到既有的檔案" {
-							err = errors.Join(os.Remove(root), os.Symlink(existing, root))
+						for name, text := range copied { // 兩個記憶庫都不得改寫
+							for _, root := range []string{library, away} {
+								if data, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(name))); !strings.HasSuffix(name, "/") && (err != nil || string(data) != text) {
+									t.Errorf("第 %d 次列舉之後換掉記憶庫，%s 的 %s 被改寫或消失：%v\n%s", at, root, name, err, out)
+								}
+							}
 						}
-						if err != nil {
-							t.Fatal(err)
-						}
-					}
-					code, out := safely(args...)
-					memory.AfterListing, memory.BeforeWrite = old, before
-					if at == 0 {
-						total = calls
-						continue
-					}
-					if code == exitFailed && strings.Contains(out, "被其他程式改過") {
-						stopped++
-					}
-					if code != exitOK {
-						continue
-					}
-					for _, read := range [][]string{{"memory-read"}, {"memory-search", "--deep", "合成正文"}} { // 回報成功時，任何名稱都不得再提供
-						if view := munin(t, exitOK, read...); strings.Contains(view, "合成正文") {
-							t.Errorf("第 %d 次列舉之後換掉，命令回報成功，%s 仍提供正文：\n%s", at, read[0], out)
-						}
-					}
-				}
-				if stopped == 0 {
-					t.Error("沒有一次因為名稱被改過而停止")
-				}
+					}}
+				})
 			})
 		}
 	}

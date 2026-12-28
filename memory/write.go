@@ -397,7 +397,8 @@ func loadEntries(dataRoot string) (entries []StoredEntry, broken, masked []Store
 		}
 		damaged(name, locate(name).Scope)
 	}
-	names := map[string][]markdown{} // 同一個檔案可由連結以多個名稱讀到
+	library := seenLibraryAt(dataRoot) // 第一次讀到的條目是之後準備改寫時的基準
+	names := map[string][]markdown{}   // 同一個檔案可由連結以多個名稱讀到
 	var order []string
 	for _, f := range files {
 		if names[f.real] == nil {
@@ -419,6 +420,7 @@ func loadEntries(dataRoot string) (entries []StoredEntry, broken, masked []Store
 			damaged(path, placeOf(names[real][0]).Scope)
 			continue
 		}
+		library.sawEntries(real, doc.Entries())
 		for _, s := range doc.sections {
 			if s.broken != intact {
 				damaged(path, s.ownScope(names[real][0]))
