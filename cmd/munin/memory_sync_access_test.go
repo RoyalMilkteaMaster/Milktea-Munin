@@ -2184,6 +2184,167 @@ func TestRecordsPointingIntoHistoryGuardIt(t *testing.T) {
 	}
 }
 
+// guardTexts 是 sync-limits.json 中這個識別的保護記下的各個正文摘要。
+func guardTexts(t *testing.T, d device, id string) (texts []string) {
+	t.Helper()
+	for _, one := range limitRecords(t, d) {
+		if text, _ := one["text"].(string); one["place"] == "guard" && one["id"] == id && text != "" {
+			texts = append(texts, text)
+		}
+	}
+	slices.Sort(texts)
+	return slices.Compact(texts)
+}
+
+// 歷史中的版本與工作檔用同一個規則切段：程式碼區塊裡以「## 」開頭的一行不是新的段落。
+// 受保護對象在歷史中的版本，正文是一個含有這種行的程式碼區塊時，整段正文都受保護；只有區塊開頭相同的一般條目照常同步。
+func TestFencedHeadingsInHistoryAreOneEntry(t *testing.T) {
+	first := plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"})
+	second := plainEntry("m-0c01", "乙", "```md\n## ALPHA\nSYNTHETIC_SECOND\n```", []string{"user:2026-01-05"})
+	copied := strings.Replace(second, "m-0c01", "m-0c05", 1)
+	start := func(t *testing.T) (held, other device, remote string) {
+		held, other, remote = guardedLibrary(t, false, first, "memory:m-0c01")
+		buried(t, held, "分支", "decisions/b.md", second)
+		syncNow(t, exitOK, "--project", "none")
+		return held, other, remote
+	}
+	t.Run("複製後再改程式碼的語言", func(t *testing.T) {
+		held, other, remote := start(t)
+		put(t, held, map[string]string{"decisions/d.md": copied})
+		munin(t, exitOK, "memory-read", "--project", "none")
+		if list := limitRecords(t, held); !guarded(list, "m-0c05") {
+			t.Errorf("讀取觸發的同步沒有記下複製那一筆的保護：%v", list)
+		}
+		put(t, held, map[string]string{
+			"decisions/d.md": strings.Replace(copied, "```md", "```markdown", 1),
+			"decisions/e.md": plainEntry("m-0c06", "戊", "SYNTHETIC_E", []string{"memory:m-0c05"}),
+		})
+		for range 2 {
+			wantContains(t, syncNow(t, exitOK, "--project", "none"), "標為 guard")
+			wantOnlyHere(t, held, other, remote, "SYNTHETIC_SECOND", "SYNTHETIC_E", "SYNTHETIC_B", "SYNTHETIC_C")
+		}
+	})
+	t.Run("複製與隔離的條目同檔，另有摘錄它的條目", func(t *testing.T) {
+		held, other, remote := start(t)
+		put(t, held, map[string]string{
+			"decisions/d.md": copied + "\n" + scopedEntry("m-0c07", "SYNTHETIC_ISOLATED"),
+			"decisions/e.md": plainEntry("m-0c06", "戊", "SYNTHETIC_E 摘錄：SYNTHETIC_SECOND", []string{"memory:m-0c05"}),
+		})
+		for range 2 {
+			wantContains(t, syncNow(t, exitOK, "--project", "none"), "標為 guard")
+			wantOnlyHere(t, held, other, remote, "SYNTHETIC_SECOND", "SYNTHETIC_E", "SYNTHETIC_ISOLATED", "SYNTHETIC_B", "SYNTHETIC_C")
+		}
+	})
+	t.Run("只有區塊開頭相同的一般條目", func(t *testing.T) {
+		held, other, remote := start(t)
+		put(t, held, map[string]string{
+			"decisions/d.md": plainEntry("m-0c05", "丁", "```md\n## BETA\nSYNTHETIC_FREE\n```", []string{"user:2026-01-05"}),
+			"decisions/e.md": plainEntry("m-0c06", "戊", "SYNTHETIC_E", []string{"memory:m-0c05"}),
+		})
+		for range 2 {
+			syncNow(t, exitOK, "--project", "none")
+			wantContains(t, published(t, remote), "SYNTHETIC_FREE", "SYNTHETIC_E")
+			wantOnlyHere(t, held, other, remote, "SYNTHETIC_SECOND", "SYNTHETIC_B", "SYNTHETIC_C")
+			if list := limitRecords(t, held); guarded(list, "m-0c05") || guarded(list, "m-0c06") {
+				t.Errorf("一般條目被記成保護：%v", list)
+			}
+			for _, file := range []string{"decisions/d.md", "decisions/e.md"} {
+				if _, exists := other.text(file); !exists {
+					t.Errorf("另一台沒有取得一般內容 %s", file)
+				}
+			}
+		}
+	})
+}
+
+// 同一段內容不論放在工作檔、索引、其他分支或歷史，算出的保護摘要都相同。內容的每一種形式 × 四種位置各一格：
+// 受保護的那一段只換識別的複製被擋下，只有開頭相同、內容不同的一般條目照常同步。
+func TestGuardDigestsDoNotDependOnPlace(t *testing.T) {
+	first := plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"})
+	unchanged := func(text string) string { return text }
+	forms := []struct {
+		name, body string
+		file       func(text string) string // 整個檔案的變形
+	}{
+		{"一般段落", "SYNTHETIC_M\n第二行", unchanged},
+		{"反引號圍欄，有語言，裡面有標題行", "```md\n## ALPHA\nSYNTHETIC_M\n```", unchanged},
+		{"反引號圍欄，沒有語言", "```\n## ALPHA\nSYNTHETIC_M\n```", unchanged},
+		{"圍欄裡有識別註解的樣子", "```md\n<!-- munin {\"id\":\"m-0c99\"} -->\n## ALPHA\nSYNTHETIC_M\n```", unchanged},
+		{"圍欄沒有關閉", "```md\n## ALPHA\nSYNTHETIC_M", unchanged},
+		{"波浪號圍欄", "~~~\n## ALPHA\nSYNTHETIC_M\n~~~", unchanged},
+		{"縮排的程式碼", "說明\n\n    ## ALPHA\n    SYNTHETIC_M", unchanged},
+		{"圍欄巢狀", "````md\n```\n## ALPHA\n```\n## BETA\nSYNTHETIC_M\n````", unchanged},
+		{"段落前後有空行", "\n\nSYNTHETIC_M\n\n第二段\n\n", unchanged},
+		{"檔尾沒有換行", "```md\n## ALPHA\nSYNTHETIC_M\n```", func(text string) string { return strings.TrimRight(text, "\n") }},
+		{"CRLF", "```md\n## ALPHA\nSYNTHETIC_M\n```", func(text string) string { return strings.ReplaceAll(text, "\n", "\r\n") }},
+	}
+	places := []string{"工作檔", "索引", "分支", "歷史"}
+	for _, form := range forms {
+		digests := map[string]string{}
+		version := form.file(plainEntry("m-0c01", "乙", form.body, []string{"user:2026-01-05"}))
+		for _, place := range places {
+			t.Run(form.name+"/"+place, func(t *testing.T) {
+				held, other, remote := guardedLibrary(t, false, first, "memory:m-0c01")
+				before := guardTexts(t, held, "m-0c01")
+				switch place {
+				case "工作檔":
+					put(t, held, map[string]string{"decisions/b.md": version})
+				case "索引":
+					aside(t, held, "索引", "decisions/b.md", version)
+				case "分支":
+					aside(t, held, "分支:other", "decisions/b.md", version)
+				case "歷史":
+					buried(t, held, "分支", "decisions/b.md", version)
+				}
+				syncNow(t, exitOK, "--project", "none")
+				added := slices.DeleteFunc(guardTexts(t, held, "m-0c01"), func(text string) bool { return slices.Contains(before, text) })
+				if len(added) != 1 {
+					t.Fatalf("這個版本應該記下一個正文摘要，實際 %v", added)
+				}
+				digests[place] = added[0]
+				put(t, held, map[string]string{
+					"decisions/d.md": strings.Replace(version, "m-0c01", "m-0c05", 1),
+					"decisions/f.md": strings.NewReplacer("m-0c01", "m-0c08", "SYNTHETIC_M", "SYNTHETIC_FREE").Replace(version),
+				})
+				for range 2 {
+					syncNow(t, exitOK, "--project", "none")
+					if !strings.Contains(form.body, "<!-- munin") { // 有對應不到條目的識別註解的檔案，依既有規則本來就不同步
+						wantContains(t, published(t, remote), "SYNTHETIC_FREE")
+					}
+					wantOnlyHere(t, held, other, remote, "SYNTHETIC_M", "SYNTHETIC_B", "SYNTHETIC_C")
+					if list := limitRecords(t, held); !guarded(list, "m-0c05") || guarded(list, "m-0c08") {
+						t.Errorf("複製的那一筆應該受保護，內容不同的那一筆不應該：%v", list)
+					}
+				}
+			})
+		}
+		for _, place := range places[1:] {
+			if digests[place] != digests[places[0]] || digests[place] == "" {
+				t.Errorf("%s：%s 的摘要 %q 與工作檔的 %q 不同", form.name, place, digests[place], digests[places[0]])
+			}
+		}
+	}
+}
+
+// 來源的限制也用同一個規則讀歷史：只剩歷史中的條目，在程式碼區塊裡「## 」開頭的一行之後提到本機限定的內容，
+// 它仍是同一筆，引用它的條目不同步。
+func TestLimitsReadHistoryLikeWorkFiles(t *testing.T) {
+	remote := bareRemote(t)
+	onDay(t, "2026-01-05")
+	other := newDevice(t, "agents-memory")
+	connectRemote(t, remote)
+	held := newDevice(t, "agents-memory")
+	connectRemote(t, remote)
+	put(t, held, map[string]string{"private/origin.md": plainEntry("m-0c00", "起點", "SYNTHETIC_ORIGIN", []string{"user:2026-01-05"})})
+	syncNow(t, exitOK, "--project", "none")
+	buried(t, held, "分支", "decisions/x.md", plainEntry("m-0c10", "甲", "```md\n## ALPHA\n依據 m-0c00\n```", []string{"user:2026-01-05"}))
+	put(t, held, map[string]string{"decisions/y.md": plainEntry("m-0c11", "乙", "SYNTHETIC_Y", []string{"memory:m-0c10"})})
+	for range 2 {
+		wantContains(t, syncNow(t, exitOK, "--project", "none"), "decisions/y.md，來源衍生自本機限定的內容")
+		wantOnlyHere(t, held, other, remote, "SYNTHETIC_Y", "SYNTHETIC_ORIGIN")
+	}
+}
+
 // 界線：整份刪除 sync-limits.json 之後，這台不再知道有哪些保護，原本受保護的內容照一般內容同步。
 // 這個測試記下 docs/git-sync.md 寫的界線，讓文件與行為不會各自改變；它不是要求的行為。
 func TestLosingEveryLimitRecordEndsGuards(t *testing.T) {

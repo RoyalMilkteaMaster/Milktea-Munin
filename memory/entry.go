@@ -105,6 +105,15 @@ func ParseDocument(data []byte) *Document {
 
 func parseSections(text string) *Document {
 	doc := &Document{}
+	for _, raw := range splitSections(text) {
+		doc.add(raw)
+	}
+	return doc
+}
+
+// splitSections 是把一份記憶檔切成各段唯一的規則，各段接起來就是原文。程式碼區塊內的標題不切，除非緊接著識別註解。
+// 工作檔、Git 各位置與歷史中的版本都經過這裡，同一段內容不論在哪裡都得到相同的結果。
+func splitSections(text string) (raws []string) {
 	bom := ""
 	if strings.HasPrefix(text, "\ufeff") {
 		bom, text = text[:3], text[3:]
@@ -113,14 +122,13 @@ func parseSections(text string) *Document {
 	start, fence := 0, ""
 	for i, line := range lines {
 		if isHeading(line) && (fence == "" || strings.HasPrefix(commentAfter(lines, i), commentStart)) {
-			doc.add(bom + strings.Join(lines[start:i], ""))
+			raws = append(raws, bom+strings.Join(lines[start:i], ""))
 			start, fence, bom = i, "", ""
 			continue
 		}
 		fence = nextFence(fence, line)
 	}
-	doc.add(bom + strings.Join(lines[start:], ""))
-	return doc
+	return append(raws, bom+strings.Join(lines[start:], ""))
 }
 
 func (d *Document) add(raw string) {

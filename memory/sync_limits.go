@@ -553,12 +553,9 @@ func (s *syncRun) pastPieces(files []introducedFile) ([]piece, error) {
 	for _, file := range files {
 		parts := []string{string(s.repo.contents[file.id])}
 		if strings.EqualFold(filepath.Ext(file.path), ".md") {
-			parts = strings.Split(parts[0], "\n## ")
+			parts = splitSections(parts[0]) // 與工作檔同一個規則。相同的段落在許多版本中重複，只解析一次
 		}
-		for i, part := range parts {
-			if i > 0 {
-				part = "## " + part
-			}
+		for _, part := range parts {
 			if key := [2]string{file.path, strings.TrimRight(part, blank)}; !known[key] {
 				known[key] = true
 				for _, c := range piecesOf(file.path, []byte(part)) {
