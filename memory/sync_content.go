@@ -226,7 +226,7 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 		}
 		p.privateData[f.name] = data
 		doc := parseSections(string(data)) // 起始標記之後的內容也是本機限定，只用來擋下，不輸出
-		if strayComments(doc, string(data)) != nil {
+		if strayComments(len(doc.Entries()), string(data)) != nil {
 			return fail(f.name, errors.New("條目註解無法解析"))
 		}
 		for _, s := range doc.sections {
@@ -373,18 +373,44 @@ type piece struct {
 }
 
 // piecesOf 列出一個檔案的每一段，起始標記之後的也在內。無法解析的註解、設定與需求檔以其中出現的專案識別為範圍。
-func piecesOf(name string, data []byte) (list []piece) {
+func piecesOf(name string, data []byte) []piece { return sectionMemo(nil).piecesOf(name, data) }
+
+// sectionMemo 記下同一個檔案中出現過的段落。一段的結果只由檔名與它的原文決定，歷史中一再重複的段落不必每個版本重新解析；
+// 整份原文仍然每個版本都切段並核對註解，因此結果與沒有它時相同。nil 表示不記。
+type sectionMemo map[[2]string]sectionPiece
+
+type sectionPiece struct {
+	piece
+	entry bool
+}
+
+func (m sectionMemo) piecesOf(name string, data []byte) (list []piece) {
 	text := string(data)
 	whole := plainText(text)
 	switch {
 	case strings.EqualFold(path.Ext(name), ".md"), name == "":
-		doc := parseSections(text) // 起始標記之後的範圍也決定能不能說出檔名
-		for _, s := range doc.sections {
-			e := sectionOf(name, s)
-			full, _ := e.allText()
-			list = append(list, piece{Entry: e, path: name, text: sectionText(s), full: searchable(name + "\n" + s.raw + "\n" + full)})
+		entries := 0
+		for _, raw := range splitSections(text) { // 起始標記之後的範圍也決定能不能說出檔名
+			one, known := m[[2]string{name, raw}]
+			if !known {
+				doc := &Document{}
+				if doc.add(raw); len(doc.sections) == 0 {
+					continue
+				}
+				s := doc.sections[0]
+				e := sectionOf(name, s)
+				full, _ := e.allText()
+				one = sectionPiece{piece{Entry: e, path: name, text: sectionText(s), full: searchable(name + "\n" + s.raw + "\n" + full)}, s.entry != nil}
+				if m != nil {
+					m[[2]string{name, raw}] = one
+				}
+			}
+			list = append(list, one.piece)
+			if one.entry {
+				entries++
+			}
 		}
-		if stray := strayComments(doc, text); stray != nil {
+		if stray := strayComments(entries, text); stray != nil {
 			list = append(list, piece{Entry: Entry{Scope: mentionedProjects(strings.Join(stray, "\n"))}, path: name})
 		}
 	default:
@@ -430,8 +456,12 @@ var (
 )
 
 // strayComments 在註解數與條目數不同時回傳全部 munin 註解。損壞或不在條目位置的註解會被當成手寫內容，看不出授權範圍。
-func strayComments(doc *Document, text string) []string {
-	if found := muninComments.FindAllString(text, -1); len(found) != len(doc.Entries()) {
+func strayComments(entries int, text string) []string {
+	// 每筆條目恰有一個在同一行結束的識別註解。全文的註解開頭與條目一樣多時，就沒有其他註解，不必逐字比對。
+	if strings.Count(text, "<!--") == entries {
+		return nil
+	}
+	if found := muninComments.FindAllString(text, -1); len(found) != entries {
 		return found
 	}
 	return nil
@@ -504,7 +534,7 @@ func (p *syncPolicy) document(name, text string) *heldReason {
 		return held("含未處理的 Git 衝突標記")
 	}
 	doc := ParseDocument([]byte(text))
-	if strayComments(doc, text) != nil {
+	if strayComments(len(doc.Entries()), text) != nil {
 		return held("條目註解無法解析，不能核對授權範圍")
 	}
 	for _, s := range doc.sections {

@@ -142,6 +142,8 @@ type syncRun struct {
 	address    string                 // 這次使用的遠端位址，連線以前為空字串
 	parsed     map[string][]piece     // 見 pieces
 	past       []piece                // 見 pastPieces
+	pastLocal  map[string]bool        // 算出 past 時的本機限定文字，改變時重算
+	pastLinks  []origin               // 歷史中的符號連結，見 everyVersion
 	versions   []introducedFile       // 見 everyVersion
 	versionsOf []string
 	disk       map[string]*diskFile
@@ -1532,7 +1534,7 @@ func (s *syncRun) publishable(head, theirs string) (string, error) {
 		if tree[name] == remote[name] {
 			continue
 		}
-		reason := s.judge(introducedFile{name, tree[name], []gitFile{remote[name]}})
+		reason := s.judge(introducedFile{path: name, gitFile: tree[name], before: []gitFile{remote[name]}})
 		if reason == nil {
 			continue
 		}

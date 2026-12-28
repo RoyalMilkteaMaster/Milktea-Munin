@@ -317,7 +317,7 @@ func (r *repository) load(trees ...gitTree) error {
 	missing := map[string]bool{}
 	for _, tree := range trees {
 		for _, file := range tree {
-			if _, ok := r.contents[file.id]; !ok && file.regular() {
+			if _, ok := r.contents[file.id]; !ok && (file.regular() || file.link()) {
 				missing[file.id] = true
 			}
 		}
@@ -359,6 +359,9 @@ func (r *repository) content(tree gitTree, path string) []byte {
 
 // regular 排除符號連結與子模組，它們沒有可檢查的正文。
 func (f gitFile) regular() bool { return strings.HasPrefix(f.mode, "100") }
+
+// link 是符號連結，內容是目標的路徑。
+func (f gitFile) link() bool { return f.mode == "120000" }
 
 func (r *repository) store(data []byte) (gitFile, error) {
 	id, err := r.run(data, "hash-object", "-w", "--stdin")
@@ -499,13 +502,14 @@ func (r *repository) updateIndex(from, to gitTree) error {
 
 type introducedFile struct {
 	path    string
+	commit  string    // 加入這個版本的提交
 	gitFile           // 刪除時為零值
 	before  []gitFile // 各個上一個提交中的版本
 }
 
 // introduced 列出 commits 的歷史中，尚未送到 remote 的提交各自加入、改動或刪除的檔案，合併提交只列與所有上一個提交都不同者。
 func (r *repository) introduced(commits []string, remote string) (files []introducedFile, err error) {
-	args := []string{"log", "-c", "--raw", "-z", "--no-abbrev", "--no-renames", "--root", "--no-show-signature", "--format="}
+	args := []string{"log", "-c", "--raw", "-z", "--no-abbrev", "--no-renames", "--root", "--no-show-signature", "--format=%H"}
 	args = append(args, commits...)
 	if remote != "" {
 		args = append(args, "--not", remote)
@@ -515,18 +519,20 @@ func (r *repository) introduced(commits []string, remote string) (files []introd
 		return nil, err
 	}
 	items := strings.Split(string(out), "\x00")
+	commit := ""
 	for i := 0; i+1 < len(items); i++ {
 		about := strings.TrimLeft(items[i], "\n")
 		fields := strings.Fields(strings.TrimLeft(about, ":"))
 		parents := len(about) - len(strings.TrimLeft(about, ":"))
 		if parents == 0 {
+			commit = cmp.Or(about, commit)
 			continue
 		}
 		if len(fields) != 2*parents+3 {
 			return nil, &gitError{"log", "無法判讀尚未送出的歷史", errors.New(about)}
 		}
 		i++
-		file := introducedFile{path: items[i]}
+		file := introducedFile{path: items[i], commit: commit}
 		for n := range parents + 1 {
 			version := gitFile{fields[n], fields[parents+1+n]}
 			if strings.Trim(version.id, "0") == "" {

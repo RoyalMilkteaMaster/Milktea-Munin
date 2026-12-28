@@ -2287,7 +2287,7 @@ func TestGuardDigestsDoNotDependOnPlace(t *testing.T) {
 				})
 				for range 2 {
 					syncNow(t, exitOK, "--project", "none")
-					if !form.Stray && !form.Isolated { // 無法對應的註解與隔離內容本來就不同步
+					if !form.Stray && !form.Isolated && !form.Second { // 無法對應的註解與隔離內容本來就不同步
 						wantContains(t, published(t, remote), "SYNTHETIC_FREE")
 					}
 					wantOnlyHere(t, held, other, remote, "SYNTHETIC_M", "SYNTHETIC_B", "SYNTHETIC_C")
@@ -2344,8 +2344,77 @@ func TestOriginLimitsDoNotDependOnPlace(t *testing.T) {
 						t.Errorf("%s：預期受限 %t，遠端有正文 %t，第二台有檔案 %t，內容 %q", file, blocked, strings.Contains(all, marker), exists, text)
 					}
 				}
-				check("file", "SYNTHETIC_BY_FILE", form.FileOnly || form.Isolated || form.PrivateCopy)
+				check("file", "SYNTHETIC_BY_FILE", form.FileOnly || form.Isolated || form.PrivateCopy || form.Second)
 				check("id", "SYNTHETIC_BY_ID", form.Isolated || form.PrivateCopy)
+			})
+		}
+	}
+}
+
+// Git 中的符號連結與工作檔的連結判定相同：decisions/b.md 是連結，另一筆條目以 file:decisions/b.md 為來源。
+// 每一種連結 × 工作檔、索引、其他分支、歷史各一格，連結與它的目標都只放在那一個位置。
+// 目標不屬於隔離專案的幾種，另外在完全沒有其他限制的記憶庫各測一次：這時連結是唯一的限制來源。
+func TestLinksDoNotDependOnPlace(t *testing.T) {
+	author := []string{"-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid"}
+	for _, form := range syncforms.Links() {
+		for _, place := range []string{"工作檔", "索引", "分支", "歷史", "沒有其他限制/工作檔", "沒有其他限制/索引", "沒有其他限制/分支", "沒有其他限制/歷史"} {
+			rest, plain := strings.CutPrefix(place, "沒有其他限制/")
+			if plain && form.Target == "topics/real.md" {
+				continue
+			}
+			t.Run(form.Name+"/"+place, func(t *testing.T) {
+				place := rest
+				held, other, remote := twoDevices(t, nil)
+				held.use(t)
+				if !plain {
+					memoryAccess(t, exitOK, "--limit", syncforms.Project+"=isolated")
+				}
+				folder := held.library
+				if place == "分支" || place == "歷史" {
+					folder = filepath.Join(t.TempDir(), "side")
+					held.git(t, "worktree", "add", "-q", "--detach", folder, "HEAD")
+				}
+				var names []string
+				for name, text := range form.Files {
+					write(t, filepath.Join(folder, filepath.FromSlash(name)), text)
+					names = append(names, name)
+				}
+				for name, target := range form.Links {
+					full := filepath.Join(folder, filepath.FromSlash(name))
+					if err := errors.Join(os.MkdirAll(filepath.Dir(full), 0o700), os.Symlink(filepath.FromSlash(target), full)); err != nil {
+						t.Skip("這個環境不能建立符號連結：", err)
+					}
+					names = append(names, name)
+				}
+				switch place {
+				case "索引": // 加入索引後，工作檔不留下連結與受限的目標
+					gitIn(t, folder, append([]string{"add", "-f"}, names...)...)
+					for _, name := range names {
+						if _, link := form.Links[name]; link || form.Blocked {
+							remove(t, held, name)
+						}
+					}
+				case "分支", "歷史":
+					gitIn(t, folder, append([]string{"add", "-f"}, names...)...)
+					gitIn(t, folder, append(slices.Clone(author), "commit", "-qm", "synthetic")...)
+					if place == "歷史" {
+						gitIn(t, folder, append([]string{"rm", "-q"}, names...)...)
+						gitIn(t, folder, append(slices.Clone(author), "commit", "-qm", "synthetic")...)
+					}
+					held.git(t, "update-ref", "refs/heads/other", strings.TrimSpace(gitIn(t, folder, "rev-parse", "HEAD")))
+					held.git(t, "worktree", "remove", "--force", folder)
+				}
+				put(t, held, map[string]string{"decisions/e.md": plainEntry("m-0c06", "戊", "SYNTHETIC_E", []string{"file:decisions/b.md"})})
+				for range 2 {
+					held.use(t)
+					syncNow(t, exitOK, "--project", "none")
+					sent := strings.Contains(published(t, remote), "SYNTHETIC_E")
+					other.use(t)
+					syncNow(t, exitOK, "--project", "none")
+					if _, exists := other.text("decisions/e.md"); sent == form.Blocked || exists == form.Blocked {
+						t.Errorf("預期受限 %t，遠端有正文 %t，第二台有檔案 %t", form.Blocked, sent, exists)
+					}
+				}
 			})
 		}
 	}

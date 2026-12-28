@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -132,13 +133,15 @@ func TestVersionResultsDoNotDependOnPlace(t *testing.T) {
 				if !reflect.DeepEqual(got, want) {
 					t.Errorf("各段或註解範圍不同：%+v，整份原文應為 %+v", got, want)
 				}
-				if stray := strayComments(parseSections(form.Version), form.Version); (stray != nil) != form.Stray {
+				if stray := strayComments(len(parseSections(form.Version).Entries()), form.Version); (stray != nil) != form.Stray {
 					t.Errorf("無法對應的註解 %q，預期有註解 %t", stray, form.Stray)
 				}
 				limits := map[string]limit{}
 				switch {
 				case form.FileOnly:
 					limits[name] = forbidden
+				case form.Second:
+					limits[name], limits["m-0c12"] = forbidden, forbidden
 				case form.Isolated:
 					limits[name], limits["m-0c01"] = forbidden, forbidden
 				case form.PrivateCopy:
@@ -160,7 +163,7 @@ func TestHistoryKeepsDistinctVersionsAndPaths(t *testing.T) {
 		"first":  []byte(strings.Replace(text, syncforms.Project, "global", 1)),
 		"second": []byte(text),
 	}
-	s := syncRun{repo: &repository{contents: contents}}
+	s := syncRun{policy: newSyncPolicy(&Access{}), repo: &repository{contents: contents}} // 去重要問本機限定的文字
 	version := func(name, id string) introducedFile {
 		return introducedFile{path: name, gitFile: gitFile{mode: "100644", id: id}}
 	}
@@ -171,10 +174,146 @@ func TestHistoryKeepsDistinctVersionsAndPaths(t *testing.T) {
 	for i := range got {
 		got[i].place = ""
 	}
-	want := slices.Concat(piecesOf(a, contents["first"]), piecesOf(a, contents["second"]), piecesOf(b, contents["second"]))
+	// 兩個版本中原文相同的那一段判定相同，只留第一份；不同的段落、無法對應的註解與另一個路徑都要留下。
+	var want []piece
+	for _, c := range slices.Concat(piecesOf(a, contents["first"]), piecesOf(a, contents["second"]), piecesOf(b, contents["second"])) {
+		if !slices.ContainsFunc(want, func(kept piece) bool { kept.whole = c.whole; return reflect.DeepEqual(kept, c) }) {
+			want = append(want, c)
+		}
+	}
+	if len(want) != 8 {
+		t.Fatalf("三個版本應該有 8 段不同的內容，實際 %d 段", len(want))
+	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("歷史的完整結果為 %+v，預期 %+v", got, want)
 	}
+}
+
+// Git 中的符號連結作為來源時，與同樣的連結放在工作檔時相同：同一組檔案與連結，一份寫進目錄由 everyFile 讀取，
+// 一份做成 Git 的檔案清單由 linkOrigins 解開，decisions/b.md 得到的來源或本機限定必須一致。
+func TestLinksInGitResolveLikeWorkFiles(t *testing.T) {
+	const name = "decisions/b.md"
+	for _, form := range syncforms.Links() {
+		t.Run(form.Name, func(t *testing.T) {
+			root := t.TempDir()
+			tree, contents := gitTree{}, map[string][]byte{}
+			for file, text := range form.Files {
+				full := filepath.Join(root, filepath.FromSlash(file))
+				if err := errors.Join(os.MkdirAll(filepath.Dir(full), 0o700), os.WriteFile(full, []byte(text), 0o600)); err != nil {
+					t.Fatal(err)
+				}
+				tree[file] = gitFile{"100644", file}
+			}
+			for file, target := range form.Links {
+				full := filepath.Join(root, filepath.FromSlash(file))
+				if err := errors.Join(os.MkdirAll(filepath.Dir(full), 0o700), os.Symlink(filepath.FromSlash(target), full)); err != nil {
+					t.Skip("這個環境不能建立符號連結：", err)
+				}
+				tree[file], contents["link:"+file] = gitFile{"120000", "link:" + file}, []byte(target)
+			}
+			about := func(list []origin) (sources []string, local bool) {
+				for _, one := range list {
+					if one.path == name {
+						sources, local = append(sources, one.sources...), local || one.local
+					}
+				}
+				return sources, local
+			}
+			s := syncRun{policy: newSyncPolicy(&Access{dataRoot: root}), repo: &repository{root: root}}
+			_, seen, err := s.everyFile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			workSources, workLocal := about(seen)
+			gitSources, gitLocal := about(linkOrigins("", name, tree, contents))
+			if !slices.Equal(gitSources, workSources) || gitLocal != workLocal {
+				t.Errorf("Git 中的連結得到來源 %v、本機限定 %t；工作檔是 %v、%t", gitSources, gitLocal, workSources, workLocal)
+			}
+			if want := slices.DeleteFunc([]string{form.Target}, func(target string) bool { return target == "" }); !slices.Equal(gitSources, want) || gitLocal != (form.Target == "") {
+				t.Errorf("來源 %v、本機限定 %t，預期目標 %q", gitSources, gitLocal, form.Target)
+			}
+		})
+	}
+}
+
+// 歷史中沒有改過的段落只留一份：300 個版本 × 10 段、每個版本只改一段時，保留的段落數與不同內容的段落數同階，
+// 不是版本數 × 段數；而且每一段作為來源的樣子與保護的比對資料，與每個版本各自完整解析、不去重時逐項相同。
+// 本機限定的文字在同一次執行中改變時，結果跟著重算。
+func TestPastKeepsOnePieceForSameContent(t *testing.T) {
+	const versions, sections = 300, 10
+	entry := func(k, v int, scope string) string {
+		return fmt.Sprintf("## 歷史 %d\n<!-- munin {\"id\":\"m-0e%02d\",\"kind\":\"decision\",\"scope\":[%q],\"sources\":[\"user:2026-01-05\"],\"status\":\"active\"} -->\nSYNTHETIC_%d_%d\n\n", k, k, scope, k, v)
+	}
+	p := newSyncPolicy(&Access{settings: AccessSettings{Limits: map[string]Level{syncforms.Project: Isolated}}})
+	s := syncRun{policy: p, repo: &repository{contents: map[string][]byte{}}}
+	var files []introducedFile
+	var texts []string
+	at := make([]int, sections)
+	for i := 1; i <= versions; i++ {
+		at[i%sections] = i
+		text := ""
+		for k, v := range at {
+			switch {
+			case k == 8:
+				text += fmt.Sprintf("## 手寫\n沒有識別的內容 %d\n\n", v)
+			case k == 3 && v > 150: // 之後這一段屬於隔離的專案
+				text += entry(k, v, syncforms.Project)
+			default:
+				text += entry(k, v, "global")
+			}
+		}
+		switch i { // 這兩個版本各多一個無法對應到條目的識別註解，只有範圍不同
+		case 100:
+			text += "<!-- munin {\"scope\":[\"" + syncforms.Project + "\"]} -->\n"
+		case 120:
+			text += "<!-- munin {\"scope\":[\"project:p-00000000000000cc\"]} -->\n"
+		}
+		names := []string{"decisions/h.md"}
+		if i%100 == 0 { // 同一份原文也出現在另一個檔案
+			names = append(names, "decisions/g.md")
+		}
+		for _, name := range names {
+			id := fmt.Sprint(name, i)
+			s.repo.contents[id] = []byte(text)
+			files = append(files, introducedFile{path: name, gitFile: gitFile{mode: "100644", id: id}})
+		}
+		texts = append(texts, text)
+	}
+	p.privateText[plainText(texts[49])] = true // 第 50 個版本整份與本機限定的檔案相同
+	check := func(step string) {
+		t.Helper()
+		verdict := func(c piece) string {
+			c.place = anywhere
+			return fmt.Sprintf("%#v %#v", p.origin(c), guardFor(c))
+		}
+		want, every := map[string]bool{}, 0
+		for _, file := range files { // 每個版本各自完整解析，不去重
+			for _, c := range piecesOf(file.path, s.repo.contents[file.id]) {
+				want[verdict(c)] = true
+				every++
+			}
+		}
+		past, err := s.pastPieces(files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]bool{}
+		for _, c := range past {
+			got[verdict(c)] = true
+		}
+		if !maps.Equal(got, want) {
+			t.Errorf("%s：去重後的判定有 %d 種，不去重有 %d 種，兩者不同", step, len(got), len(want))
+		}
+		if every < versions*sections || len(past) > 2*(versions+sections) {
+			t.Errorf("%s：全部 %d 段，保留 %d 段，應與不同內容的段落數（約 %d）同階", step, every, len(past), versions+sections)
+		}
+		if len(s.parsed) != 0 {
+			t.Errorf("%s：只在歷史中的版本留下了 %d 份解析結果", step, len(s.parsed))
+		}
+	}
+	check("第一次")
+	p.privateText[plainText(texts[199])] = true // 同一次執行中，第 200 個版本變成與本機限定的檔案相同
+	check("本機限定的文字改變後")
 }
 
 // 限制的傳遞不需要 Git，也能用於本機的讀取與保存。

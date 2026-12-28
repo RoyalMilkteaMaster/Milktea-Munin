@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -89,7 +90,10 @@ func (r limitRecord) origin(owners []string) origin {
 // trace 以這台看得到的全部內容計算來源的限制：工作目錄與 private/ 的每一個檔案、Git 中每一處現在的內容與全部歷史，
 // 再加上曾經確定、現在已經找不到的來源。歷史中的條目現在仍看得到時，以現在的範圍為準，但當時所在的檔案仍視為含有它。
 // 須持有 sync.lock，確定的限制在提交以前就已保存。
-// shortcut: 只要有受限的來源，每次同步都重讀工作目錄、每個 ref 與全部歷史，提交達數千個、ref 達數百個或放入大型檔案而變慢時改為保存結果，只讀新的部分。
+// shortcut: 只要有受限的來源、保護的紀錄或 private/ 的檔案，每次同步都重讀工作目錄、每個 ref 與全部歷史：歷史中每個版本的原文都載入記憶體並完整切段，
+// 相同的段落只解析、保留一份。量測（單一檔案、每個提交改一段）：1,100 個提交 × 100 段約 0.2 秒、110 MB，5,000 × 100 段約 0.8 秒、450 MB；
+// 有保護時另加「保護數 × 不同的段落數」的比對，1,100 × 50 段、40 筆條目的保護約 1.2 秒。歷史的原文總量達數百 MB、ref 達數百個
+// 或保護達數百筆，使讀取觸發的同步接近 8 秒的額度時，改為保存結果，只讀新的部分。
 func (s *syncRun) trace() error {
 	p := s.policy
 	saved, err := readLimits(s.RuntimeRoot)
@@ -111,13 +115,18 @@ func (s *syncRun) trace() error {
 			return err
 		}
 	}
+	links, err := s.stateLinks(states)
+	if err != nil {
+		return err
+	}
 	// 沒有隔離的對象與本機限定的內容時，限制只來自位置與能不能讀取，不必解析內容。
 	chosen := len(p.access.settings.Limits)+len(p.privateFiles)+len(records) > 0
 	if never := func(name string) bool { return name != "" && classify(name) == classNever }; !chosen &&
 		!slices.ContainsFunc(seen, func(one origin) bool { return one.local }) &&
 		!slices.ContainsFunc(files, func(file *diskFile) bool { return never(file.name) }) &&
 		!slices.ContainsFunc(states, func(at gitState) bool { return anyKey(at.tree, never) }) &&
-		!slices.ContainsFunc(history, func(file introducedFile) bool { return never(file.path) }) {
+		!slices.ContainsFunc(history, func(file introducedFile) bool { return never(file.path) }) &&
+		!slices.ContainsFunc(slices.Concat(links, s.pastLinks), func(one origin) bool { return one.local }) {
 		return nil
 	}
 	now := s.current(files, &seen)
@@ -139,6 +148,10 @@ func (s *syncRun) trace() error {
 	if err != nil {
 		return err
 	}
+	for _, one := range links {
+		mark(one.place, one)
+	}
+	seen = append(seen, slices.Concat(links, s.pastLinks)...)
 	now = append(now, tips...)
 	past, err := s.pastPieces(history)
 	if err != nil {
@@ -525,6 +538,78 @@ func (s *syncRun) stored(states []gitState, mark func(place string, one origin))
 	return now, nil
 }
 
+// stateLinks 是 Git 中每一處現在的符號連結作為來源時的樣子。只讀連結本身，沒有連結時不讀任何內容。
+func (s *syncRun) stateLinks(states []gitState) (links []origin, err error) {
+	for _, at := range states {
+		only := gitTree{}
+		for name, file := range at.tree {
+			if file.link() {
+				only[name] = file
+			}
+		}
+		if len(only) == 0 {
+			continue
+		}
+		if err := s.repo.load(only); err != nil {
+			return nil, err
+		}
+		place := at.place
+		if place == receivedRef { // 見 stored
+			place = ""
+		}
+		for name := range only {
+			links = append(links, linkOrigins(place, name, at.tree, s.repo.contents)...)
+		}
+	}
+	return links, nil
+}
+
+// linkOrigins 是 Git 中的一個符號連結作為來源時的樣子，與同樣的連結放在工作檔時相同（見 everyFile）：
+// 目標以同一個版本的內容為準。在其中找得到時，經連結到達的位置以實際位置為來源，連結鏈與目錄的連結一路解開；
+// 指向記憶庫以外、找不到目標或繞不出來時，視為本機限定。
+func linkOrigins(place, name string, tree gitTree, contents map[string][]byte) []origin {
+	target, local := name, []origin{{place: place, path: name, local: true}}
+	for hops := 0; ; hops++ {
+		parts := strings.Split(target, "/")
+		at := -1
+		for i := range parts {
+			if tree[strings.Join(parts[:i+1], "/")].link() {
+				at = i
+				break
+			}
+		}
+		if at < 0 {
+			break
+		}
+		from := strings.Join(parts[:at+1], "/")
+		to := string(contents[tree[from].id])
+		if hops == 40 || to == "" || path.IsAbs(to) || strings.Contains(to, "\\") {
+			return local
+		}
+		target = path.Join(path.Dir(from), to, strings.Join(parts[at+1:], "/"))
+		if target == ".." || strings.HasPrefix(target, "../") {
+			return local
+		}
+	}
+	list := []origin{{place: place, path: name, sources: []string{target}}}
+	if _, file := tree[target]; file {
+		return list
+	}
+	inside := strings.TrimSuffix(target, ".") // 指向記憶庫的根目錄時，其中每個檔案都算
+	if inside != "" {
+		inside += "/"
+	}
+	for file := range tree {
+		if rest, ok := strings.CutPrefix(file, inside); ok && file != name {
+			list = append(list, origin{place: place, path: name + "/" + rest, sources: []string{file}})
+		}
+	}
+	if len(list) == 1 {
+		return local
+	}
+	return list
+}
+
 // everyVersion 是本機 Git 全部歷史中每個檔案的每個版本，內容尚未載入。提交沒有增減時沿用上次的結果。
 func (s *syncRun) everyVersion(states []gitState) ([]introducedFile, error) {
 	commits := []string{"--all"}
@@ -542,16 +627,55 @@ func (s *syncRun) everyVersion(states []gitState) ([]introducedFile, error) {
 	if err != nil {
 		return nil, err
 	}
+	// 歷史中的符號連結以加入它的那個提交的內容解開。連結很少，各讀一次該提交的檔案清單。
+	s.pastLinks = nil
+	trees := map[string]gitTree{}
+	for _, f := range files {
+		if !f.link() {
+			continue
+		}
+		tree, ok := trees[f.commit]
+		if !ok {
+			if tree, err = s.repo.tree(f.commit); err != nil {
+				return nil, err
+			}
+			trees[f.commit] = tree
+			only := gitTree{}
+			for name, file := range tree {
+				if file.link() {
+					only[name] = file
+				}
+			}
+			if err := s.repo.load(only); err != nil {
+				return nil, err
+			}
+		}
+		s.pastLinks = append(s.pastLinks, linkOrigins(anywhere, f.path, tree, s.repo.contents)...)
+	}
 	s.versions = slices.DeleteFunc(files, func(f introducedFile) bool { return !f.regular() })
 	s.versionsOf, s.past = commits, nil
 	return s.versions, nil
 }
 
-// pastPieces 與 stored 共用完整檔案的解析結果。註解可能跨段，同一路徑只有整份原文相同才算同一版。
+// samePiece 是一段內容中會影響判定的每一個欄位。兩段的這些欄位都相同時，限制與保護對它們的判定就相同。
+// whole 每個版本都不同，判定只問它是不是本機限定的副本，因此以 local 代替。條目的其餘欄位由所在的檔案與 raw 決定。
+type samePiece struct {
+	path, raw, id, kind, scope, sources, text, full string
+	local                                           bool
+}
+
+func (p *syncPolicy) same(c piece) samePiece {
+	return samePiece{c.path, c.Entry.raw, c.ID, c.Kind, strings.Join(c.Scope, "\x00"), strings.Join(c.Sources, "\x00"), c.text, c.full, p.privateText[c.whole]}
+}
+
+// pastPieces 是歷史中每個版本的每一段。每個版本都以完整的原文經 piecesOf 解析，註解可能跨段，不能先切開再解析；
+// 得到結果之後，判定上相同的段落才只留一份，只在歷史中的版本也不留下解析結果，否則一段沒有改過的內容會隨提交數重複。
 func (s *syncRun) pastPieces(files []introducedFile) ([]piece, error) {
-	if s.past != nil {
+	p := s.policy
+	if s.past != nil && maps.Equal(s.pastLocal, p.privateText) {
 		return s.past, nil
 	}
+	s.past, s.pastLocal = nil, maps.Clone(p.privateText) // samePiece 的 local 取決於本機限定的文字，它改變時重算
 	all := gitTree{}
 	for _, file := range files {
 		all[file.id] = file.gitFile
@@ -559,17 +683,23 @@ func (s *syncRun) pastPieces(files []introducedFile) ([]piece, error) {
 	if err := s.repo.load(all); err != nil {
 		return nil, err
 	}
-	known := map[[2]string]bool{}
+	versions, kept, memo := map[[2]string]bool{}, map[samePiece]bool{}, sectionMemo{}
 	for _, file := range files {
-		list := s.pieces(file.path, file.gitFile)
 		key := [2]string{file.path, file.id}
-		if known[key] {
+		if versions[key] || !file.regular() {
 			continue
 		}
-		known[key] = true
+		versions[key] = true
+		list, tip := s.parsed[file.path+"\x00"+file.id] // 也是某個位置現在的版本時，沿用同一份解析結果
+		if !tip {
+			list = memo.piecesOf(file.path, s.repo.contents[file.id])
+		}
 		for _, c := range list {
-			c.place = anywhere
-			s.past = append(s.past, c)
+			if key := p.same(c); !kept[key] {
+				kept[key] = true
+				c.place = anywhere
+				s.past = append(s.past, c)
+			}
 		}
 	}
 	return s.past, nil

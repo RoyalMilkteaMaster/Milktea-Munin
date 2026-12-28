@@ -15,6 +15,33 @@ type Form struct {
 	FileOnly      bool // 隔離範圍只在無法對應的註解，條目本身可引用
 	Isolated      bool // 條目本身的範圍或來源受限
 	PrivateCopy   bool // 整份檔案與 private/ 的非 Markdown 檔相同
+	Second        bool // 同一個檔案的第二筆條目 m-0c12 受限，第一筆可引用
+}
+
+// Link 是 decisions/b.md 為符號連結的一種情形。Links 是同一個版本中每個連結的路徑與內容，Files 是其中的一般檔案。
+// Target 是解開之後的實際位置，空字串表示它視為本機限定；Blocked 表示以 file:decisions/b.md 為來源的內容不同步。
+type Link struct {
+	Name    string
+	Links   map[string]string
+	Files   map[string]string
+	Target  string
+	Blocked bool
+}
+
+func Links() []Link {
+	entry := func(id, scope, body string) string {
+		return "## 目標\n" + `<!-- munin {"id":"` + id + `","kind":"decision","scope":["` + scope + `"],"sources":["user:2026-01-05"],"status":"active"} -->` + "\n" + body + "\n"
+	}
+	real := map[string]string{"topics/real.md": entry("m-0c20", Project, "SYNTHETIC_REAL")}
+	plain := map[string]string{"topics/plain.md": entry("m-0c21", "global", "SYNTHETIC_PLAIN")}
+	return []Link{
+		{Name: "指向庫內受限的檔案", Links: map[string]string{"decisions/b.md": "../topics/real.md"}, Files: real, Target: "topics/real.md", Blocked: true},
+		{Name: "指向庫內一般的檔案", Links: map[string]string{"decisions/b.md": "../topics/plain.md"}, Files: plain, Target: "topics/plain.md"},
+		{Name: "連結鏈", Links: map[string]string{"decisions/b.md": "mid.md", "decisions/mid.md": "../topics/real.md"}, Files: real, Target: "topics/real.md", Blocked: true},
+		{Name: "連結鏈指向一般的檔案", Links: map[string]string{"decisions/b.md": "mid.md", "decisions/mid.md": "../topics/plain.md"}, Files: plain, Target: "topics/plain.md"},
+		{Name: "失效的連結", Links: map[string]string{"decisions/b.md": "../topics/none.md"}, Blocked: true},
+		{Name: "指向庫外", Links: map[string]string{"decisions/b.md": "../../outside.md"}, Blocked: true},
+	}
 }
 
 func All() []Form {
@@ -58,5 +85,6 @@ func All() []Form {
 		{Name: "PEM 之後的識別註解", Version: "-----BEGIN SYNTHETIC-----\n" + isolated, Isolated: true},
 		{Name: "來源含隔離專案", Version: strings.Replace(base, "user:2026-01-05", Project+"/doc.md", 1), Isolated: true},
 		{Name: "整份本機限定副本", Version: base + "## 手寫\n另一段\n", PrivateCopy: true},
+		{Name: "多條目，其中一個受限", Version: base + strings.NewReplacer("m-0c01", "m-0c12", "SYNTHETIC_M", "SYNTHETIC_OTHER").Replace(isolated), Second: true},
 	}
 }
