@@ -59,11 +59,13 @@ type Project struct {
 	Overview   *Overview // 尚無概覽時為 nil
 	Candidates []string  // ID 為空時可能相符的既有專案與原因，須由使用者決定
 
-	next   string     // 不能就地決定歸屬時的下一步，見 Question
-	owners [][]string // 與 Candidates 對應的適用範圍，供核對授權
-	also   []string   // 另外適用限制的專案：它們登記的路徑現在是連結，指到這個目錄或它在本專案內的上層
-	at     location   // 目前位置，尚未寫入設定
-	mapped bool       // ID 來自本機對照
+	next    string     // 不能就地決定歸屬時的下一步，見 Question
+	owners  [][]string // 與 Candidates 對應的適用範圍，供核對授權
+	pending bool       // 這裡沒有實際的登記，而以 Git 的證據相連的專案有兩個以上。匯入其中的對話須等使用者決定歸屬
+	git     int        // 以 Git 的證據（根提交相同或遠端相符）與這個位置相連的專案數
+	also    []string   // 另外適用限制的專案：它們登記的路徑現在是連結，指到這個目錄或它在本專案內的上層
+	at      location   // 目前位置，尚未寫入設定
+	mapped  bool       // ID 來自本機對照
 
 	settings AccessSettings // 只供決定怎麼說出位置
 	dataRoot string
@@ -308,6 +310,7 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 	// 二、這是哪個專案。第一步有專案或可能的專案時以它為準。完全沒有時才以最近一層的連結登記為準，
 	// 例如專案搬移後在原處留下連結；同一層有多個是歸屬不明。第一步只指出一個可能的專案、而它正是最近一層
 	// 唯一的連結登記時，認定為它（搬移後資料夾名稱沒有改變）。匯入與索引的範圍跟著這一步的結果。
+	git := p.git // 第二步可能改認為連結登記的專案，Git 的證據以第一步看到的為準
 	sole := func(id string) bool {
 		return !slices.ContainsFunc(p.owners, func(owner []string) bool { return !slices.Equal(owner, []string{scopeProject + id}) })
 	}
@@ -323,17 +326,25 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 		p = unclear(s.near, s.nearest)
 	}
 	// 三、連結的登記帶來的限制一律加上，不論它的路徑指到哪一層，也不論登記的先後。
+	// 可能的專案在兩處列舉：概覽的證據（Git 紀錄、名稱、位置遺失）在 identifyAt 的 possible，連結的登記在這裡（findRoot 的結果）。
+	// 兩者在這裡合併到 also 或 owners，之後只由 Access.strictest 取最嚴，不再經過提升或排除。新增證據的種類時兩處都要看。
 	applies := slices.Compact(slices.Sorted(slices.Values(slices.Concat(s.direct, s.linked))))
 	for _, id := range applies {
 		switch {
 		case id == p.ID:
-		case p.ID != "":
+		case p.ID != "" && !slices.Contains(p.also, id):
 			p.also = append(p.also, id)
+		case p.ID != "":
 		case !slices.ContainsFunc(p.owners, func(owner []string) bool { return slices.Equal(owner, []string{scopeProject + id}) }):
 			p.Candidates = append(p.Candidates, "另一個專案登記的路徑現在是連到這裡的連結："+settings.id(id))
 			p.owners = append(p.owners, []string{scopeProject + id})
 		}
 	}
+	// 四、沒有實際登記的位置，以 Git 的證據相連的專案有兩個以上時（例如同一個範本的兩個專案），無法確定是哪一個：
+	// 匯入其中的對話要等使用者決定歸屬。名稱、位置遺失與讀不出來的概覽是較弱的證據，只影響限制，匯入照原本的規則；
+	// 例外是有專案登記的路徑連到這裡而歸屬不明（專案搬到這裡並留下連結，另有較弱的候選）：它原本的對話屬於那個專案，
+	// 照原本的規則會改以全域建立索引，並允許移除既有的專案限制，因此同樣等使用者決定。
+	p.pending = len(s.direct) == 0 && (git >= 2 || p.ID == "" && len(p.owners) > 0 && len(s.linked) > 0)
 	return p, nil
 }
 
@@ -350,7 +361,8 @@ func identifyAt(settings AccessSettings, locations []location, overviews []Overv
 	}
 
 	current := p.evidence()
-	var matches []string
+	// possible 是概覽中有任何一種證據與這個位置相連的每一個專案，不經過提升或排除。連結的登記由 identifyIn 的第三步加入。
+	var matches, possible, git []string
 	for _, o := range overviews {
 		if o.afterPEM {
 			p.Candidates = append(p.Candidates, "檔案內有 PEM 的起始標記，不能排除標記之後是同一專案。"+maskedAdvice+"："+settings.file(dataRoot, o.Path))
@@ -380,16 +392,27 @@ func identifyAt(settings AccessSettings, locations []location, overviews []Overv
 				reason = "沒有可比對的 Git 紀錄，且此電腦找不到它的位置"
 			}
 		}
+		if evidence != evidenceMissing && evidence != evidenceDifferent && !slices.Contains(git, id) {
+			git = append(git, id)
+		}
 		if id == previous {
 			reason = "此位置先前屬於它，但 Git 紀錄已不同"
 		}
 		if reason != "" {
 			p.Candidates = append(p.Candidates, reason+"："+o.label())
 			p.owners = append(p.owners, o.Scope)
+			if !slices.Contains(possible, id) {
+				possible = append(possible, id)
+			}
 		}
 	}
+	p.git = len(git)
 	if len(matches) == 1 {
 		p.ID, p.Overview, p.Candidates, p.owners = matches[0], overviewOf(overviews, matches[0]), nil, nil
+		// 唯一相符只決定這是哪個專案。其他可能的專案（例如根提交相同的另一個專案）的限制仍然適用。
+		// 讀不出來或在 PEM 起始標記之後的概覽在這裡不再列為候選，與主線相同；見 docs/access-scope.md 的已知界線。
+		p.also = slices.DeleteFunc(possible, func(id string) bool { return id == p.ID || id == "" })
+		slices.Sort(p.also)
 		return p
 	}
 	for _, path := range broken {
@@ -515,8 +538,8 @@ func (l location) matches(other location) bool {
 // 它不是「不知道搬去哪裡」，因此不會成為其他目錄的候選，也不適用 hasMovedAway。只有路徑不存在或連結失效才是遺失。
 func hasLocalRoot(locations []location, id string) bool {
 	return slices.ContainsFunc(locations, func(l location) bool {
-		_, err := os.Stat(l.Root)
-		return l.Project == id && err == nil
+		info, err := os.Stat(l.Root)
+		return l.Project == id && err == nil && info.IsDir() // 指到一般檔案的路徑不是專案的位置
 	})
 }
 

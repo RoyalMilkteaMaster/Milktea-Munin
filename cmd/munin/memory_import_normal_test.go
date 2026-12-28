@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"milktea-munin/environment"
 )
@@ -22,7 +23,7 @@ func TestNormalImportFlowsAreNotBlocked(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("結果含路徑的寫法，只在類 Unix 系統比對")
 	}
-	const day = "2026-02-02"
+	const day = normalDay
 	golden := filepath.Join(sourceDir(t), "testdata", "import_normal.golden") // 各流程會切換工作目錄
 	flows := []struct {
 		name string
@@ -115,7 +116,7 @@ func TestNormalImportFlowsAreNotBlocked(t *testing.T) {
 			n.step(append([]string{"memory-import-apply", "--item", refs["claude-chat"]}, asPreference("global", "對話中的偏好", "合成的內容")...)...)
 			n.step("memory-import-apply", "--item", refs["claude-memory"], "--skip")
 			n.step("memory-import-apply", "--item", refs["codex-chat"], "--skip")
-			write(n.T, n.f.path("src", "notes", "m", "memory", "合成.md"), "- 合成的筆記\n- 另一則合成的筆記\n- 密碼 x\n")
+			n.note("- 合成的筆記\n- 另一則合成的筆記\n- 密碼 x\n")
 			claudeChat(n.T, n.f.path("src", "claude"), 1, n.f.a, said{"user", day, "合成的甲對話"}, said{"user", day, "甲的後續"})
 			n.step("memory-import")
 			n.step("memory-import", "--hidden")
@@ -135,6 +136,25 @@ func TestNormalImportFlowsAreNotBlocked(t *testing.T) {
 			n.step("memory-search", "--deep", "合成")
 			n.step("memory-read")
 		}},
+		// 以下四種是沒有設任何限制的一般使用：歸屬不明的證據只有名稱、位置遺失或讀不出來的概覽時，未登記目錄的對話照常匯入。
+		{"一個專案的位置遺失", func(n *normalFlow) {
+			n.lose(1)
+			n.unblocked(true)
+		}},
+		{"兩個專案的位置遺失", func(n *normalFlow) {
+			n.lose(2)
+			n.unblocked(true)
+		}},
+		{"一份概覽讀不出來", func(n *normalFlow) {
+			write(n.T, filepath.Join(n.f.library, "project-overviews", "壞.md"), "## 壞掉的概覽\n<!-- munin {\"id\": -->\n內容\n")
+			// 不比對搜尋：目前專案無法辨識時，讀不出來的概覽只計入筆數而不列出檔名，這是讀取的規則，
+			// 與主線不同，見 TestUnreadableOnlyOverviewIsCountedWithoutBeingNamed。匯入的結果與索引相同。
+			n.unblocked(false)
+		}},
+		{"未登記的目錄與已登記的專案同名", func(n *normalFlow) {
+			n.step("project-update", "--dir", newProject(n.T, n.f.path("other", "plain"), "同名"), "--name", "plain")
+			n.unblocked(true)
+		}},
 	}
 	var got strings.Builder
 	for _, flow := range flows {
@@ -145,7 +165,7 @@ func TestNormalImportFlowsAreNotBlocked(t *testing.T) {
 			}
 			claudeChat(t, n.f.path("src", "claude"), 1, n.f.a, said{"user", day, "合成的甲對話"})
 			codexChat(t, n.f.path("src", "codex"), 2, n.f.path("plain"), said{"user", day, "合成的乙對話"})
-			write(t, n.f.path("src", "notes", "m", "memory", "合成.md"), "- 合成的筆記\n")
+			n.note("- 合成的筆記\n")
 			allow(t, "claude-sessions", n.f.path("src", "claude"))
 			allow(t, "codex-sessions", n.f.path("src", "codex"))
 			allow(t, "claude-memory", n.f.path("src", "notes"))
@@ -193,6 +213,46 @@ func TestNormalImportFlowsAreNotBlocked(t *testing.T) {
 		}
 	}
 	t.Fatalf("行數與基準不同：%d、%d", len(a), len(b))
+}
+
+// normalDay 是合成資料的日期。對話的日期寫在內容裡，原生記憶的日期取自檔案的修改時間（見 note），都固定在這一天，
+// 結果才不隨執行測試的日期改變。
+const normalDay = "2026-02-02"
+
+// note 寫入合成的筆記，並把檔案的修改時間固定在 normalDay。
+func (n *normalFlow) note(text string) {
+	n.Helper()
+	path := n.f.path("src", "notes", "m", "memory", "合成.md")
+	write(n.T, path, text)
+	at, err := time.ParseInLocation(time.DateOnly, normalDay, time.Local)
+	if err == nil {
+		err = os.Chtimes(path, at.Add(12*time.Hour), at.Add(12*time.Hour))
+	}
+	if err != nil {
+		n.Fatal(err)
+	}
+}
+
+// lose 登記 count 個沒有使用 Git 的專案，再刪掉它們的資料夾：它們的位置遺失，可能搬到任何未登記的目錄。
+func (n *normalFlow) lose(count int) {
+	n.Helper()
+	for i := range count {
+		dir := newProject(n.T, n.f.path("gone", fmt.Sprint("p", i)), "已刪除")
+		n.step("project-update", "--dir", dir, "--name", fmt.Sprint("已刪除", i))
+		defer os.RemoveAll(dir)
+	}
+}
+
+// unblocked 匯入未登記目錄（plain）的對話，search 為真時再搜尋它。它不能停在缺口。
+func (n *normalFlow) unblocked(search bool) {
+	n.Helper()
+	if out := n.step("memory-import"); !strings.Contains(out, "合成的乙對話") {
+		n.Errorf("未登記目錄的對話應照常匯入：\n%s", out)
+	}
+	if search {
+		n.step("memory-search", "--deep", "合成的乙對話")
+	}
+	n.step("memory-import")
 }
 
 // normalFlow 記下一種流程中每個命令的結束碼與輸出。

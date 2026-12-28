@@ -183,6 +183,7 @@ type origin struct {
 	contexts []Context
 	projects []string // 已登記的專案
 	project  string   // 供取用設定與顯示，涉及多個時為第一個
+	pending  bool     // 有工作目錄的歸屬尚未確定，見 errPending
 }
 
 func (o origin) scope() []string {
@@ -199,8 +200,15 @@ func (o origin) tags() (tags []string) {
 	return tags
 }
 
+// errPending 表示來源的工作目錄可能屬於不只一個專案，或歸屬還沒有確定。這時不建立索引也不提供內容，
+// 否則索引會沒有任何專案的限制。使用者在該目錄以 project-update 決定歸屬之後，下一次匯入照常處理。
+var errPending = &Restricted{"來源的工作目錄歸屬尚未確定，暫不處理。請使用者在該目錄執行 munin project-show 查看，並以 munin project-update --project <專案識別> 決定"}
+
 // allowed 核對內容能否保存在這台電腦。唯讀、隔離與隨拋對話在這裡排除，之後的步驟都看不到它們。
 func (o origin) allowed(a *Access, op Operation) error {
+	if o.pending {
+		return errPending
+	}
 	return a.Check(op, Resource{Path: LocalState, Scope: o.scope(), Origins: o.contexts})
 }
 
@@ -739,8 +747,8 @@ func (s *importScan) version(copies, dirs, dates []string) string {
 	for _, dir := range slices.Compact(slices.Sorted(slices.Values(dirs))) {
 		if dir != "" {
 			at := s.place(dir)
-			if parts = append(parts, dir, at.project); at.also != "" || at.missing { // 其他情況的摘要與先前的版本相同
-				parts = append(parts, at.also, strconv.FormatBool(at.missing))
+			if parts = append(parts, dir, at.project); at.also != "" || at.missing || at.pending { // 其他情況的摘要與先前的版本相同
+				parts = append(parts, at.also, strconv.FormatBool(at.missing), strconv.FormatBool(at.pending))
 			}
 		}
 	}
@@ -877,7 +885,9 @@ func (s *importScan) originOf(src ImportSource, item sourceItem) origin {
 		for _, dir := range item.dirs {
 			c := base
 			c.Dir = dir
-			o.contexts = append(o.contexts, s.place(dir).in(c))
+			at := s.place(dir)
+			o.pending = o.pending || at.pending && f.chats // 筆記不會自動建立索引，範圍由保存時決定，維持原本的處理
+			o.contexts = append(o.contexts, at.in(c))
 		}
 	case item.order > 0:
 		// 匯出檔來自平台的網頁或應用程式，沒有工作目錄，也不屬於這台電腦的專案與環境。
@@ -910,6 +920,7 @@ type place struct {
 	project string // 所屬的專案。歸屬不明或無法辨識時為空字串，確定不屬於任何已登記的專案時為 None
 	also    string // 另外適用限制的專案，以換行分隔，見 Project.also
 	missing bool   // 目錄不存在，無法重新辨識。與存在但歸屬不明不同：這時沿用先前紀錄的專案
+	pending bool   // 見 Project.pending
 }
 
 // placeOf 使用取得授權時的那一份設定。
@@ -921,10 +932,13 @@ func (a *Access) placeOf(dir string) place {
 		return place{missing: true}
 	}
 	p, err := identifyIn(a.config, a.dataRoot, dir)
-	if err != nil || p.ID == "" && len(p.Candidates) > 0 {
+	if err != nil {
 		return place{}
 	}
-	return place{project: foldTag(cmp.Or(p.ID, None)), also: foldTag(strings.Join(p.also, "\n"))}
+	if p.ID == "" && len(p.Candidates) > 0 {
+		return place{pending: p.pending}
+	}
+	return place{project: foldTag(cmp.Or(p.ID, None)), also: foldTag(strings.Join(p.also, "\n")), pending: p.pending}
 }
 
 // in 讓情境 c 套用這個位置的專案，以及另外適用的限制。
@@ -970,6 +984,9 @@ func (s *importScan) consider(src ImportSource, item sourceItem, asked bool) err
 	if !allowed {
 		if asked {
 			s.report.Restricted++
+		}
+		if asked && o.pending { // 不說出是哪個目錄，使用者由對話的工作目錄得知
+			s.gap("有來源的工作目錄歸屬尚未確定，暫不處理。在該目錄執行 munin project-show 查看，並以 munin project-update --project <專案識別> 決定後再匯入")
 		}
 		return nil
 	}
