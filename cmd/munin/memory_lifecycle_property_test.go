@@ -17,7 +17,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/cryptotest"
 	"time"
+
+	"milktea-munin/memory"
 )
 
 // 這份檔案以固定種子產生操作序列，驗證封存、遺忘、復原與徹底刪除在每一步都成立的性質。
@@ -33,6 +36,8 @@ import (
 //   - P7 歸屬資訊每筆最多一個，不能跨條目比對，改寫後與實際的歸屬一致。
 //   - P8 兩個狀態目錄共用一個記憶庫時，兩邊的判定相同。
 //
+// 識別也以固定的種子產生，同一條序列每次執行的過程都相同。指定文件的識別另由路徑計算，失敗時會印出當時的家目錄，
+// 以 MUNIN_TEST_HOME 指定同一個位置就能重播出逐位元組相同的檔案。
 // 單一種子重現：go test ./cmd/munin -run 'TestLifecycleKeepsItsPromises/seed=7$'。
 // 更多種子：MUNIN_LIFE_SEEDS=2000 go test ./cmd/munin -run TestLifecycleKeepsItsPromises。
 const (
@@ -111,6 +116,7 @@ func checkLife(t *testing.T, ops []lifeOp) []string {
 	if failed == nil {
 		return w.trail
 	}
+	home := w.f.home
 	for fewest := 0; fewest != len(ops); { // 重複拿掉不影響失敗的操作，直到不能再少
 		fewest = len(ops)
 		for i := len(ops) - 1; i >= 0; i-- {
@@ -120,7 +126,7 @@ func checkLife(t *testing.T, ops []lifeOp) []string {
 			}
 		}
 	}
-	t.Errorf("%s 違反 %s：%s\n最小操作序列：\n  %s\n最後一步的檔案差異：\n%s", t.Name(), failed.rule, failed.text, strings.Join(w.trail, "\n  "), w.diff())
+	t.Errorf("%s 違反 %s：%s\n重播：MUNIN_LIFE_SEEDS=%s MUNIN_TEST_HOME=%s go test ./cmd/munin -run '%s$'\n最小操作序列：\n  %s\n最後一步的檔案差異：\n%s", t.Name(), failed.rule, failed.text, os.Getenv("MUNIN_LIFE_SEEDS"), home, t.Name(), strings.Join(w.trail, "\n  "), w.diff())
 	return w.trail
 }
 
@@ -145,6 +151,7 @@ var lifeKinds = []struct {
 	{"匯入", 1, (*life).imports},
 	{"匯入對話", 2, (*life).chat},
 	{"匯入併入摘要", 2, (*life).merge},
+	{"合併的來源部分排除", 1, (*life).coalesced},
 	{"調整索引範圍", 1, (*life).rescope},
 	{"起始標記", 1, (*life).sealed},
 	{"保存同名同文", 2, (*life).again},
@@ -200,6 +207,7 @@ func lifeOps(r *rand.Rand) (ops []lifeOp) {
 type lifeFailure struct{ rule, text string }
 
 func playLife(t *testing.T, ops []lifeOp) (w *life, failed *lifeFailure) {
+	cryptotest.SetGlobalRandom(t, 13)
 	w = newLife(t)
 	defer func() {
 		switch r := recover().(type) {
@@ -1650,6 +1658,84 @@ func (w *life) merge(a, b, c int) bool {
 	return true
 }
 
+// coalesced 匯入三份內容相同而合為一項的文件，匯入讀完來源、等待鎖的期間遺忘或排除其中一部分。
+// 提供的一項只能由仍然有效的來源組成，與之後重新匯入的相同。
+func (w *life) coalesced(a, b, c int) bool {
+	if !w.importable() {
+		return false
+	}
+	out := 1 + a%7 // 各位元表示排除哪幾份
+	body := w.userBody(b, w.line(b))
+	title := fmt.Sprintf("合併%d", w.serial)
+	w.did("%s，排除 %03b", title, out)
+	texts, days, names := []string{"訊息 now here", "訊息 nowhere", "訊息 no where"}, []string{"2025-11-02", "2025-11-04", "2025-11-06"}, make([]string, 3)
+	for i := range texts {
+		texts[i] = fmt.Sprintf("%s%d。", texts[i], w.serial)
+		names[i] = fmt.Sprintf("part-%d-%d.md", w.serial, i)
+		w.f.document(w.t, names[i], days[i], "# "+title+"\n- "+texts[i]+"\n")
+	}
+	found := itemRefs.FindAllStringSubmatch(w.must(exitOK, "memory-import"), -1)
+	if len(found) != 1 || len(strings.Fields(found[0][1])) != 3 {
+		w.fail("既有行為", "三份文件應合為一項：%q", found)
+	}
+	refs, before, stopped := strings.Fields(found[0][1]), snapshot(w.t, w.f.home), false
+	for i, ref := range refs {
+		switch {
+		case out>>i&1 == 0:
+		case stopped:
+			w.must(exitOK, "memory-import-apply", "--item", ref, "--exclude")
+			id, _, _ := strings.Cut(ref, "@")
+			w.barred[id] = true
+		default: // 第一份以保存後遺忘排除
+			stopped = true
+			w.must(exitOK, "memory-import-apply", "--item", ref, "--kind", "preference", "--scope", "global", "--title", title, "--body", body)
+			var e *lifeEntry
+			w.settle(nil, nil, func(s lifeSection) *lifeEntry {
+				e = w.adopt(s)
+				w.lines("P2", e, s, textLines(body))
+				return e
+			})
+			w.stopUsing(e, 1)
+		}
+	}
+	after, files := snapshot(w.t, w.f.home), w.files()
+
+	restore(w.t, w.f.home, before)
+	unlock, err := memory.Lock(filepath.Join(w.root, "library.lock"))
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	done := make(chan string)
+	go func() {
+		code, text := w.run("memory-import")
+		done <- fmt.Sprintf("結束碼 %d\n%s", code, text)
+	}()
+	time.Sleep(100 * time.Millisecond) // 讀完來源需要的時間遠少於此，之後都在等待鎖
+	restore(w.t, w.f.home, after)
+	unlock()
+	during := <-done
+	w.sameFiles("P2", "匯入期間排除來源", files)
+	stable := "結束碼 0\n" + w.must(exitOK, "memory-import")
+	if during != stable {
+		w.fail("P1", "匯入期間排除來源後提供的內容與重新匯入不同：\n%s\n重新匯入：\n%s", during, stable)
+	}
+	for i := range refs {
+		for _, text := range []string{refs[i], texts[i], days[i], names[i]} {
+			if out>>i&1 == 1 && strings.Contains(during, text) {
+				w.fail("P1", "匯入仍提供已排除來源的 %q：\n%s", text, during)
+			}
+		}
+		if out>>i&1 == 0 {
+			if !strings.Contains(during, refs[i]) {
+				w.fail("既有行為", "其他來源 %s 應仍能匯入：\n%s", refs[i], during)
+			}
+			w.must(exitOK, "memory-import-apply", "--item", refs[i], "--skip")
+		}
+	}
+	lifeSeen["合併的來源部分排除"]++
+	return true
+}
+
 // rescope 由使用者移除一筆索引失效的範圍。來源仍屬於專案，或對話已排除時拒絕。
 func (w *life) rescope(a, b, _ int) bool {
 	source := ""
@@ -1698,12 +1784,15 @@ func (w *life) sealed(a, _, _ int) bool {
 		return false
 	}
 	file := readFile(w.t, w.place(e))
-	if a%2 == 0 || !strings.HasSuffix(file, e.raw) {
+	if last := strings.HasSuffix(file, e.raw); a%2 == 0 || !last {
 		mark := "\n## 手寫\n\n" + pemBegin + " PRIVATE KEY-----\nSEALED\n"
 		w.did("在另一段，")
 		w.edited(e, file+mark)
 		w.before = w.files()
 		w.stopUsing(e, 0)
+		if last && w.byID(e.id) == nil { // 須先復原另一筆，因此仍在隔離中，後面分隔的空行也隨它移出
+			mark = strings.TrimPrefix(mark, "\n")
+		}
 		text := readFile(w.t, w.place(e))
 		if !strings.HasSuffix(text, mark) {
 			w.fail("P2", "標記與之後的內容改變：\n%s", text)

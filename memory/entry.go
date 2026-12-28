@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"unicode"
 	"unicode/utf8"
 )
@@ -689,6 +690,10 @@ type fileEdit struct {
 	after      *Document
 	exists     bool
 	remove     bool // 改寫後沒有內容，不留下空檔
+
+	// 由 writeFiles 記下，供 unwrite 還原。
+	written bool
+	made    []string // 為這個檔案建立的目錄，上層在前
 }
 
 // prepareEdits 讀取並改寫檔案，執行寫入以前的全部檢查，不變更任何檔案，須持有記憶庫鎖。所有記憶檔案的寫入都經過這裡與 writeFiles。
@@ -737,35 +742,34 @@ func prepareEdits(dataRoot string, changes ...fileChange) ([]*fileEdit, error) {
 // ErrNotRestored 表示寫入到一半失敗，而且沒有完全還原。
 var ErrNotRestored = errors.New("已改寫的檔案未能全部還原，請使用者檢查")
 
-// writeFiles 寫入 prepareEdits 的結果。每個檔案都先在原目錄寫好暫存檔，確認能改寫才變更第一個檔案。
+// writeFiles 寫入 prepareEdits 的結果。每個檔案都先在原目錄寫好暫存檔，確認能改寫、也沒有被其他程式改過，才變更第一個檔案。
+// 記憶庫鎖擋不住使用者的編輯器，因此每個檔案在取代之前都再核對一次。最後一次核對與取代之間仍有極短的空隙，見 docs/memory-write.md。
 // 任何一步失敗時還原檔案、內容與目錄，但不還原權限、硬連結與 ready 的結果。ready 在確認之後、變更之前執行，可以為 nil。
 func writeFiles(edits []*fileEdit, ready func() error) (err error) {
 	// 複製後才略過沒有變化的檔案，呼叫端還要用原來的清單回報結果。
 	edits = slices.DeleteFunc(slices.Clone(edits), func(e *fileEdit) bool { return string(e.after.Bytes()) == string(e.before) })
-	var undo []func() error
 	defer func() {
 		if err == nil {
 			return
 		}
-		for _, step := range slices.Backward(undo) {
-			if failed := step(); failed != nil {
-				err = errors.Join(err, ErrNotRestored, failed)
-			}
+		if failed := unwrite(edits); failed != nil {
+			err = errors.Join(err, failed)
 		}
 	}()
 	temps := make([]string, len(edits))
 	for i, e := range edits {
-		dir, from := filepath.Dir(e.path), len(undo)
+		dir := filepath.Dir(e.path)
+		var missing []string
 		for at := dir; ; at = filepath.Dir(at) {
 			if _, err := os.Lstat(at); !errors.Is(err, fs.ErrNotExist) {
 				break
 			}
-			undo = slices.Insert(undo, from, func() error { // 上層在前，還原時才會由內而外移除
-				if err := os.Remove(at); !errors.Is(err, fs.ErrNotExist) {
-					return err
-				}
-				return nil // 還沒建立
-			})
+			missing = append(missing, at)
+		}
+		for _, at := range slices.Backward(missing) {
+			if os.Mkdir(at, 0o700) == nil { // 其他程式剛建立的不算，失敗的原因由 MkdirAll 回報
+				e.made = append(e.made, at)
+			}
 		}
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
@@ -780,33 +784,69 @@ func writeFiles(edits []*fileEdit, ready func() error) (err error) {
 			return err
 		}
 	}
+	for _, e := range edits {
+		if err := e.untouched(); err != nil {
+			return err
+		}
+	}
 	for i, e := range edits {
-		if err = BeforeWrite(e.real, e.remove); err == nil && e.remove {
+		if err := BeforeWrite(e.real, e.remove); err != nil {
+			return err
+		}
+		if err := e.untouched(); err != nil {
+			return err
+		}
+		if e.remove {
 			err = os.Remove(e.real)
-		} else if err == nil {
+		} else {
 			err = os.Rename(temps[i], e.real)
 		}
 		if err != nil {
 			return err
 		}
-		undo = append(undo, func() error {
-			if !e.exists {
-				return removeFile(e.real)
-			}
-			return WriteFileAtomic(e.real, e.before)
-		})
+		e.written = true
+	}
+	return nil
+}
+
+// untouched 確認檔案存不存在與內容都和準備時相同。使用者的編輯器可能把符號連結換成一般檔案，因此兩個位置都核對。
+func (e *fileEdit) untouched() error {
+	for _, at := range []string{e.path, e.real} {
+		data, err := os.ReadFile(at)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		if (err == nil) != e.exists || string(data) != string(e.before) {
+			return &fileError{e.path, "檔案在命令執行期間被其他程式改過，保留它目前的內容。請查看後重新執行：" + e.path}
+		}
 	}
 	return nil
 }
 
 // unwrite 還原 writeFiles 已完成的改寫，用於之後的步驟失敗時，仍須持有記憶庫鎖。
-func unwrite(edits []*fileEdit) error {
-	var back []*fileEdit
-	for _, e := range edits {
-		back = append(back, &fileEdit{path: e.path, real: e.real, before: e.after.Bytes(), after: ParseDocument(e.before), exists: !e.remove, remove: !e.exists})
+// 只還原仍是這次寫入的內容的檔案，之後又被其他程式改過的保留並回報。目錄只移除這次建立、現在是空的。
+func unwrite(edits []*fileEdit) (failed error) {
+	for _, e := range slices.Backward(edits) {
+		if !e.written {
+			continue
+		}
+		e.written = false
+		target := &fileEdit{path: e.path, real: e.real, before: e.before, exists: e.exists}
+		if target.untouched() == nil { // 使用者已自行改回
+			continue
+		}
+		failed = errors.Join(failed, writeFiles([]*fileEdit{{path: e.path, real: e.real, before: e.after.Bytes(), after: ParseDocument(e.before), exists: !e.remove, remove: !e.exists}}, nil))
 	}
-	if err := writeFiles(back, nil); err != nil {
-		return errors.Join(ErrNotRestored, err)
+	for _, e := range slices.Backward(edits) {
+		for _, dir := range slices.Backward(e.made) { // 上層在前，因此由內而外移除
+			if err := syscall.Rmdir(dir); err != nil && !errors.Is(err, fs.ErrNotExist) { // 不會移除檔案
+				failed = errors.Join(failed, &fs.PathError{Op: "remove", Path: dir, Err: err})
+			}
+		}
+		e.made = nil
+	}
+	if failed != nil {
+		return errors.Join(ErrNotRestored, failed)
 	}
 	return nil
 }

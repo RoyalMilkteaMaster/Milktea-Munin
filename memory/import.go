@@ -101,6 +101,21 @@ type Candidate struct {
 	More    bool     // 對話還有後續內容，處理後再次匯入時提供
 	Chat    bool
 	Related []StoredEntry // 先前由同一來源匯入，或文字相近的既有內容
+
+	parts []Candidate // 內容相同而合為一項的各個來源，每個都是完整的一項。只有一個來源時為 nil
+}
+
+// joined 將內容相同的各個來源合為一項，顯示第一個的文字、日期與相關內容，代號與原處則全部列出。
+func joined(parts []Candidate) Candidate {
+	c := parts[0]
+	if len(parts) == 1 {
+		return c
+	}
+	c.parts, c.Refs, c.At, c.Finds = parts, nil, nil, nil
+	for _, p := range parts {
+		c.Refs, c.At, c.Finds = append(c.Refs, p.Refs...), append(c.At, p.At...), append(c.Finds, p.Finds...)
+	}
+	return c
 }
 
 // ImportReport 只記錄實際發生的事。
@@ -838,15 +853,19 @@ func (s *importScan) considerNote(src ImportSource, item sourceItem, o origin) e
 		}
 		at, finds = []string{place}, []string{s.findCommand(code)}
 	}
+	offer := Candidate{Refs: []string{ref}, Source: src.Name(), Place: item.place, Project: o.project,
+		Date: day(item.time), Text: item.text, Hidden: at != nil, At: at, Finds: finds, Related: s.related(item.id, item.text, o)}
 	key := gist(item.text) + "\n" + strings.Join(append(o.scope(), item.mark), "\n")
 	if i, ok := s.groups[key]; ok && s.report.Candidates[i].Place == item.place {
 		c := &s.report.Candidates[i]
-		c.Refs, c.At, c.Finds = append(c.Refs, ref), append(c.At, at...), append(c.Finds, finds...)
+		if c.parts == nil {
+			c.parts = []Candidate{*c}
+		}
+		*c = joined(append(c.parts, offer))
 		return nil
 	}
 	s.groups[key] = len(s.report.Candidates)
-	s.report.Candidates = append(s.report.Candidates, Candidate{Refs: []string{ref}, Source: src.Name(), Place: item.place, Project: o.project,
-		Date: day(item.time), Text: item.text, Hidden: at != nil, At: at, Finds: finds, Related: s.related(item.id, item.text, o)})
+	s.report.Candidates = append(s.report.Candidates, offer)
 	return nil
 }
 

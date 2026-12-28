@@ -2,8 +2,6 @@ package memory
 
 import (
 	"errors"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 )
@@ -102,16 +100,8 @@ func SetChatScope(d ImportDecision) (err error) {
 		return save()
 	}
 	// 先改寫索引，最後才更新紀錄：讀取時兩者的限制都要符合，因此中斷時先前的限制仍然有效。
-	var changes, undo []fileChange
+	var changes []fileChange
 	for _, e := range entries {
-		before, err := os.ReadFile(filepath.Join(w.dataRoot, e.Path))
-		if err != nil {
-			return err
-		}
-		undo = append(undo, w.change(e.Path, func(doc *Document) error {
-			*doc = *ParseDocument(before)
-			return nil
-		}))
 		changes = append(changes, w.change(e.Path, func(doc *Document) error {
 			for _, current := range doc.Entries() {
 				if current.ID == e.ID {
@@ -122,14 +112,15 @@ func SetChatScope(d ImportDecision) (err error) {
 			return ErrVersionChanged
 		}))
 	}
-	if _, err := w.apply("", changes...); err != nil {
+	edits, err := prepareEdits(w.dataRoot, changes...)
+	if err != nil {
+		return err
+	}
+	if err := writeFiles(edits, nil); err != nil {
 		return err
 	}
 	if err := save(); err != nil {
-		if _, failed := w.apply("", undo...); failed != nil {
-			return errors.Join(err, ErrNotRestored, failed)
-		}
-		return err
+		return errors.Join(err, unwrite(edits))
 	}
 	return nil
 }

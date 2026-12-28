@@ -637,6 +637,7 @@ func TestOnlyTheSharedWriterChangesMemory(t *testing.T) {
 			"createIfMissing", "excludePrivate", "checkAccess", // memory-init 只建立缺少的檔案與補上 .gitignore
 			"removeFile",                                // 移除檔案的函式，使用它的每一處也要列在這裡
 			"saveForgotten", "exclude", "writer.forget", // 只移除這台電腦的復原紀錄、它的金鑰與匯入紀錄
+			"unwrite", // 還原時只移除這次建立、現在是空的目錄，檔案的還原仍經過 writeFiles
 		},
 		"cmd/munin": {"tellOnce"}, // 通知的紀錄，由主線的 notices.go 提供
 	}

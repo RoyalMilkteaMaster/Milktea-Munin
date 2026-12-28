@@ -935,6 +935,38 @@ func TestImportInProgressDoesNotShowForgottenContent(t *testing.T) {
 		wantContains(t, out, "結束碼 0", "待分類：1 項", "偏好深色主題與合成字型")
 		wantLacks(t, out, "可能相關的既有內容", "| 偏好合成字型")
 	})
+	// 標題、範圍與文字相同的來源合為一項，遺忘其中一個之後只能由其他來源提供。
+	texts, days := []string{"訊息 now here。", "訊息 nowhere"}, []string{"2026-01-02", "2026-01-04"}
+	for i, name := range []string{"合併的第一個來源", "合併的第二個來源", "合併的全部來源"} {
+		t.Run(name, func(t *testing.T) {
+			f := newImport(t)
+			f.document(t, "a.md", days[0], "# 相同\n- "+texts[0]+"\n")
+			f.document(t, "b.md", days[1], "# 相同\n- "+texts[1]+"\n")
+			_, items := wantWaiting(t, 1)
+			if len(items[0]) != 2 {
+				t.Fatal("兩個來源應合為一項", items)
+			}
+			out := during(t, f, func() {
+				var record []string
+				for k, ref := range items[0] {
+					if id, _, _ := strings.Cut(ref, "@"); k != 1-i {
+						record = append(record, `"`+id+`":{"excluded":true}`)
+					}
+				}
+				write(t, f.path(".munin", "import-record.json"), "{"+strings.Join(record, ",")+"}")
+			})
+			for k, ref := range items[0] {
+				if k == 1-i {
+					wantContains(t, out, "結束碼 0", "待分類：1 項", ref, texts[k], days[k])
+				} else {
+					wantLacks(t, out, ref, texts[k], days[k])
+				}
+			}
+			if again := munin(t, exitOK, "memory-import"); out != "結束碼 0\n"+again {
+				t.Errorf("與重新匯入不同：\n%s\n----\n%s", out, again)
+			}
+		})
+	}
 }
 
 // 確認代碼屬於特定的記憶庫、提交與遠端，等量替換也須重新確認。

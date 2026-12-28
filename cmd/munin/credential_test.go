@@ -1455,16 +1455,28 @@ func outcome(t *testing.T, home, masked string, code int, args []string) string 
 	t.Helper()
 	out := munin(t, code, args...)
 	files := snapshot(t, home)
+	// 摘要與鑑別碼只在各自的檔案與欄位中換掉，一般文字中相同的寫法仍須比較。
+	sums := map[string]*regexp.Regexp{
+		".md":             regexp.MustCompile(`(?m)^(<!-- munin \{.*"progress_sum":")[0-9a-f]+`),
+		"/forgotten.json": regexp.MustCompile(`([,{]"(?:rest|mac)":")[0-9a-f]+`), // 條目的文字在這裡是跳脫過的字串，不會符合
+	}
 	var lines []string
 	for _, name := range names(files) {
-		lines = append(lines, name+"\n"+strings.TrimSpace(strings.ReplaceAll(files[name], strings.TrimSpace(masked), "<遮蔽>")))
+		text := files[name]
+		for suffix, sum := range sums {
+			if strings.HasSuffix(name, suffix) {
+				text = sum.ReplaceAllString(text, "$1*")
+			}
+		}
+		lines = append(lines, name+"\n"+strings.TrimSpace(strings.ReplaceAll(text, strings.TrimSpace(masked), "<遮蔽>")))
 	}
-	normalize := regexp.MustCompile(`\b([mp]-)[0-9a-f]{16}\b|\b[0-9a-f]{64}\b|版本 [0-9a-f]{8}|範圍代碼：[0-9a-f]{16}|--confirm [0-9a-f]{16}|"(?:progress_sum|rest|mac)":"[0-9a-f]+"`)
+	normalize := regexp.MustCompile(`\b([mp]-)[0-9a-f]{16}\b|\b[0-9a-f]{64}\b|版本 [0-9a-f]{8}`)
+	codes := regexp.MustCompile(`(範圍代碼：|--confirm )[0-9a-f]{16}`) // 只出現在命令的輸出
 	for i := range lines {
 		lines[i] = normalize.ReplaceAllString(strings.ReplaceAll(lines[i], home, "<家目錄>"), "$1*")
 	}
 	slices.Sort(lines)
-	return normalize.ReplaceAllString(strings.ReplaceAll(out, home, "<家目錄>"), "$1*") + "\n" + strings.Join(lines, "\n")
+	return normalize.ReplaceAllString(codes.ReplaceAllString(strings.ReplaceAll(out, home, "<家目錄>"), "$1*"), "$1*") + "\n" + strings.Join(lines, "\n")
 }
 
 // 手動寫進概覽或當日摘要的憑證，project-show 不顯示，project-update 不沿用也不留下部分變更。

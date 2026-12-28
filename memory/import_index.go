@@ -332,20 +332,22 @@ func (s *importScan) dropForgotten(entries []StoredEntry, record importRecord) {
 	maps.DeleteFunc(s.changes, func(id string, _ importedItem) bool { return excluded(id) })
 	var left []Candidate
 	for _, c := range s.report.Candidates {
-		for i, ref := range slices.Backward(c.Refs) {
-			if id, _, _ := strings.Cut(ref, "@"); excluded(id) {
-				if len(c.At) == len(c.Refs) { // 有未提供的部分時，各來源的原處與代號一一對應
-					c.At, c.Finds = slices.Delete(c.At, i, i+1), slices.Delete(c.Finds, i, i+1)
-				}
-				c.Refs = slices.Delete(c.Refs, i, i+1)
-			}
+		if c.parts == nil {
+			c.parts = []Candidate{c}
 		}
+		// 合併時顯示的是第一個來源的文字與日期，它可能就是遺忘的一個，因此由留下的來源重新合併。
+		parts := slices.DeleteFunc(c.parts, func(p Candidate) bool {
+			id, _, _ := strings.Cut(p.Refs[0], "@")
+			return excluded(id)
+		})
+		if len(parts) == 0 {
+			continue
+		}
+		c = joined(parts)
 		c.Related = slices.DeleteFunc(c.Related, func(e StoredEntry) bool {
 			return !slices.ContainsFunc(entries, func(now StoredEntry) bool { return now.Version() == e.Version() })
 		})
-		if len(c.Refs) > 0 {
-			left = append(left, c)
-		}
+		left = append(left, c)
 	}
 	s.report.Candidates = left
 	s.report.Pending = s.countPending(entries)
