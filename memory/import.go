@@ -947,16 +947,56 @@ func (a *Access) placeOf(dir string) place {
 	if err != nil {
 		return place{}
 	}
+	// 可能的專案與核對授權用的是同一份：已認定時是 also，歸屬不明時是每一個候選。
+	others := slices.Clone(p.also)
 	if p.ID == "" && len(p.Candidates) > 0 {
-		return place{pending: p.pending}
+		others = slices.Clone(p.maybe)
 	}
-	return place{project: foldTag(cmp.Or(p.ID, None)), also: foldTag(strings.Join(p.also, "\n")), pending: p.pending}
+	at := place{project: foldTag(cmp.Or(p.ID, None)), pending: p.pending || p.unsettled}
+	if p.ID == "" && len(p.Candidates) > 0 {
+		at.project = "" // 歸屬不明：專案留空，授權採用最嚴的限制
+	}
+	// 工作目錄是經由某個專案登記的連結路徑記下來的，而那裡現在沒有認定為它（認定為另一個專案，或歸屬不明）：
+	// 這個來源仍歸給登記那個路徑的專案，與加上連結的規則以前相同；現在認定的專案與候選只加上限制。
+	// 否則專案搬進另一個專案、或它的路徑連到另一個專案之後，它原本的對話會改以另一個專案或全域建立索引。
+	if via := registeredVia(a.config, dir); via != "" && via != p.ID {
+		if p.ID != "" {
+			others = append(others, p.ID)
+		}
+		at.project, others = foldTag(via), slices.DeleteFunc(others, func(id string) bool { return id == via })
+		at.pending = p.pending // 沒有實際登記的三種暫不匯入照舊；有實際登記時，經由連結的對話歸給登記那個路徑的專案
+	}
+	slices.Sort(others)
+	at.also = foldTag(strings.Join(slices.Compact(others), "\n"))
+	return at
+}
+
+// registeredVia 回傳登記的路徑經過連結、而且在文字上包含 dir 的專案：dir 是經由它登記的路徑記下來的。
+// 取最長的一筆；沒有，或同樣長的有不同的專案時為空字串。以實際路徑記下來的目錄不在此列。
+func registeredVia(config map[string]json.RawMessage, dir string) (id string) {
+	locations, err := projectLocations(config)
+	if err != nil {
+		return ""
+	}
+	dir, longest := filepath.Clean(dir), 0
+	for _, l := range locations {
+		root := filepath.Clean(l.Root)
+		if dir != root && !strings.HasPrefix(dir, root+string(filepath.Separator)) || len(root) < longest || linkFree(root) {
+			continue
+		}
+		if len(root) == longest && l.Project != id {
+			id = ""
+			continue
+		}
+		id, longest = l.Project, len(root)
+	}
+	return id
 }
 
 // in 讓情境 c 套用這個位置的專案，以及另外適用的限制。
 func (p place) in(c Context) Context {
 	if c.Project, c.owners = p.project, nil; p.also != "" {
-		c.owners = [][]string{{scopeProject + p.project}}
+		c.owners = [][]string{{scopeProject + p.project}} // 歸屬不明時是沒有識別的專案，採用所有專案中最嚴的限制
 		for id := range strings.SplitSeq(p.also, "\n") {
 			c.owners = append(c.owners, []string{scopeProject + id})
 		}

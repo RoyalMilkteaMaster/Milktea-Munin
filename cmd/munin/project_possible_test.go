@@ -107,6 +107,21 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 			}
 			return world{copyTo(a, at("place", "x")), b, reg(b, "乙"), "", a}
 		},
+		"這裡已是乙實際的登記": func() world { // 乙的複本另外登記為乙：這個位置有實際的登記
+			b := newRepo(t, at("bp", "b"), "乙", "https://example.invalid/group/b.git")
+			idB := reg(b, "乙")
+			x := copyTo(b, at("place", "x"))
+			munin(t, exitOK, "project-update", "--dir", x, "--project", idB)
+			return world{x, b, idB, "", ""}
+		},
+		"這裡登記為乙，Git 紀錄已不相符": func() world { // 登記之後內容換成沒有 Git 的目錄：有實際的登記，歸屬不明
+			b := newRepo(t, at("bp", "b"), "乙", "https://example.invalid/group/b.git")
+			idB := reg(b, "乙")
+			x := copyTo(b, at("place", "x"))
+			munin(t, exitOK, "project-update", "--dir", x, "--project", idB)
+			must(os.RemoveAll(filepath.Join(x, ".git")))
+			return world{x, b, idB, "", ""}
+		},
 		"遠端相符的一個候選": func() world {
 			b := newRepo(t, at("bp", "b"), "乙", "https://example.invalid/b.git")
 			return world{copyTo(b, at("place", "x")), b, reg(b, "乙"), "", ""}
@@ -114,6 +129,10 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 	}
 	links := []string{"沒有連結的登記", "甲連到這裡", "甲、丁都連到這裡", "甲連到子目錄、丁連到上層"}
 	states := []string{"實際的目錄", "指到這裡的連結", "一般檔案", "指到一般檔案的連結", "失效的連結", "路徑不存在", "上層換成連結"}
+	full := os.Getenv("MUNIN_TEST_FULL") != "" || os.Getenv("MUNIN_POSSIBLE_RECORD") != ""
+	if !full { // 平常只跑有代表性的子集，判準相同；完整的列舉在 MUNIN_TEST_FULL=1 執行
+		states = []string{"實際的目錄", "指到這裡的連結", "一般檔案", "失效的連結"}
+	}
 	levels := map[string]int{"isolated": 0, "read-only": 1, "read-write": 2}
 	counts := map[string]int{}
 	results := map[string]possibleCell{}
@@ -239,11 +258,10 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 				for _, line := range strings.Split(string(index), "\n") {
 					if _, rest, ok := strings.Cut(line, `"scope":[`); ok {
 						scope, _, _ := strings.Cut(rest, "]")
-						scopes = append(scopes, names.Replace(strings.ReplaceAll(scope, `"`, "")))
+						scopes = append(scopes, strings.ReplaceAll(scope, `"`, ""))
 					}
 				}
-				slices.Sort(scopes)
-				cell.scopes = strings.Join(scopes, ";")
+				cell.scopes = canonScopes(scopes, names)
 				moved := call(s, "memory-import-apply", "--item", chat, "--scope", "project:"+w.idB, "--confirm") == exitOK
 				dropped := call(s, "memory-import-apply", "--item", chat, "--scope", "global", "--confirm") == exitOK
 				index, _ = os.ReadFile(at("agents-memory", "history", "2026-02.md"))
@@ -305,7 +323,7 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 				change[state]()
 				for _, limit := range limits {
 					for _, level := range []string{"isolated", "read-only"} {
-						if limit[1] == "" && level != "isolated" {
+						if (limit[1] == "" || !full) && level != "isolated" {
 							continue
 						}
 						name := fmt.Sprintf("%s｜%s｜乙的登記：%s｜%s %s", kin, link, state, limit[0], level)
@@ -349,7 +367,13 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 							same := state != "一般檔案" && state != "指到一般檔案的連結" && state != "指到這裡的連結"
 							for k := 6; k < 18; k++ {
 								// 乙登記的路徑不是目錄時，主線仍當作乙在原處；現在認得出這裡是搬來的乙，乙搜得到自己的對話。
-								if own := !same && show == "乙" && (k == 13 || k == 14); !own && got[k] > want.got[k] {
+								notDir := state == "一般檔案" || state == "指到一般檔案的連結"
+								// 第 12 項是甲搜尋早先就屬於甲的那一則：它在連結出現以前已經是 project:甲，甲搜得到不算變寬。
+								// 主線在乙的登記排在前面時會把它改歸給乙。
+								// 這裡是乙實際的登記時，以實際路徑記下的兩則對話屬於乙，乙搜得到；主線在甲的路徑連到子目錄時把它歸給甲
+								// （見 TestChatsRecordedThroughALinkedPathStayWithItsProject 的說明），這兩項不與主線比較。
+								registered := kin == "這裡已是乙實際的登記" && show == "乙"
+								if own := k == 12 || (notDir || registered) && show == "乙" && (k == 13 || k == 14); !own && got[k] > want.got[k] {
 									fail("比主線寬", "第 %d 項，主線 %v，目前 %v", k, want.got, got)
 								}
 							}
@@ -380,7 +404,7 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 		slices.Sort(lines)
 		write(t, path, strings.Join(lines, "\n")+"\n")
 	}
-	t.Logf("共 %d 格：%v", counts["格"], counts)
+	t.Logf("完整列舉：%v，共 %d 格：%v", full, counts["格"], counts)
 }
 
 // 同一個範本的兩個專案（根提交相同、都沒有遠端）其中一個搬走：另一個專案仍然可能是這裡。
