@@ -149,7 +149,7 @@ func (a *Access) readPreferenceFile(layer PreferenceLayer) (map[string]json.RawM
 }
 
 func readSettings(path string) (map[string]json.RawMessage, error) {
-	data, err := os.ReadFile(path)
+	data, err := readRegular(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return map[string]json.RawMessage{}, nil
 	}

@@ -19,7 +19,7 @@ const (
 
 func readConfig(runtimeRoot string) (map[string]json.RawMessage, error) {
 	path := filepath.Join(runtimeRoot, configFile)
-	data, err := os.ReadFile(path)
+	data, err := readRegular(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return map[string]json.RawMessage{}, nil
 	}

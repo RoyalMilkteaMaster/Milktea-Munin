@@ -165,7 +165,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 	}
 	for _, file := range files {
 		name := file.name
-		data, err := os.ReadFile(filepath.Join(r.dataRoot, filepath.FromSlash(name)))
+		data, err := readRegular(filepath.Join(r.dataRoot, filepath.FromSlash(name)))
 		if err != nil || !utf8.Valid(data) {
 			unreadable = append(unreadable, name)
 			continue

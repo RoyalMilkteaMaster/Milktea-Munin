@@ -236,7 +236,7 @@ func createIfMissing(path string, content []byte) (bool, error) {
 		if !info.Mode().IsRegular() {
 			return false, fmt.Errorf("%s 不是一般檔案，未變更", path)
 		}
-		existing, err := os.Open(path)
+		existing, err := openRegular(path)
 		if err != nil {
 			return false, err
 		}
@@ -267,7 +267,7 @@ func excludePrivate(root string, report *InitReport) error {
 		report.Added = append(report.Added, ".gitignore")
 		return nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := readRegular(path)
 	if err != nil {
 		return err
 	}

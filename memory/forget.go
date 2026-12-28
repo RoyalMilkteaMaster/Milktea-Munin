@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -133,7 +132,7 @@ func (f forgotten) signed(key []byte) forgotten {
 // recoveryKey 讀取復原紀錄的金鑰。還沒有時產生一把新的，fresh 為真，由 saveForgotten 保存。
 // 新的金鑰與任何現有的紀錄都不相符，因此金鑰遺失時，原有的紀錄會視為損壞並保留。
 func recoveryKey(runtimeRoot string) (key []byte, fresh bool, err error) {
-	data, err := os.ReadFile(filepath.Join(runtimeRoot, forgottenKeyFile))
+	data, err := readRegular(filepath.Join(runtimeRoot, forgottenKeyFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		key = make([]byte, sha256.Size)
 		rand.Read(key)
@@ -252,7 +251,7 @@ func holder(list []forgotten, id string, e StoredEntry) int {
 
 // loadForgotten 只回傳期限內的內容，changed 表示檔案中還有期滿的內容。
 func loadForgotten(runtimeRoot string, now time.Time) (list []forgotten, changed bool, err error) {
-	data, err := os.ReadFile(filepath.Join(runtimeRoot, forgottenFile))
+	data, err := readRegular(filepath.Join(runtimeRoot, forgottenFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, false, nil
 	}
@@ -359,7 +358,7 @@ func exclude(runtimeRoot string, items []string, on bool) (changed []string, und
 		return nil, undo, nil
 	}
 	path := filepath.Join(runtimeRoot, importRecordFile)
-	before, err := os.ReadFile(path)
+	before, err := readRegular(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, undo, err
 	}
@@ -475,7 +474,7 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 		return nil, err
 	}
 	record := filepath.Join(r.RuntimeRoot, forgottenFile)
-	stored, err := os.ReadFile(record)
+	stored, err := readRegular(record)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
@@ -718,7 +717,7 @@ func (w *writer) remaining(pieces, current []StoredEntry) (r Remaining, versions
 		if !d.Type().IsRegular() || w.access.Check(Read, Resource{Path: rel, Scope: locate(filepath.ToSlash(rel)).Scope}) != nil {
 			return nil
 		}
-		data, err := os.ReadFile(path)
+		data, err := readRegular(path)
 		if err != nil {
 			return nil
 		}

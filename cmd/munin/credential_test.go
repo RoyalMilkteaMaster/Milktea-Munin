@@ -1457,15 +1457,15 @@ func outcome(t *testing.T, home, masked string, code int, args []string) string 
 	files := snapshot(t, home)
 	// 摘要與鑑別碼只在各自的檔案與欄位中換掉，一般文字中相同的寫法仍須比較。
 	sums := map[string]*regexp.Regexp{
-		".md":             regexp.MustCompile(`(?m)^(<!-- munin \{.*"progress_sum":")[0-9a-f]+`),
-		"/forgotten.json": regexp.MustCompile(`([,{]"(?:rest|mac)":")[0-9a-f]+`), // 條目的文字在這裡是跳脫過的字串，不會符合
+		".md":             regexp.MustCompile(`(?m)^(<!-- munin \{.*"progress_sum":")[0-9a-f]+"`),
+		"/forgotten.json": regexp.MustCompile(`([,{]"(?:rest|mac)":")[0-9a-f]+"`), // 條目的文字在這裡是跳脫過的字串，不會符合
 	}
 	var lines []string
 	for _, name := range names(files) {
 		text := files[name]
 		for suffix, sum := range sums {
 			if strings.HasSuffix(name, suffix) {
-				text = sum.ReplaceAllString(text, "$1*")
+				text = sum.ReplaceAllString(text, `$1*"`)
 			}
 		}
 		lines = append(lines, name+"\n"+strings.TrimSpace(strings.ReplaceAll(text, strings.TrimSpace(masked), "<遮蔽>")))

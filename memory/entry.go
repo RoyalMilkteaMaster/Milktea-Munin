@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -685,7 +686,8 @@ func entryChange(dataRoot, path, seen string, e Entry) (fileChange, error) {
 
 // fileEdit 是一個檔案已通過全部檢查、尚未寫入的改寫。
 type fileEdit struct {
-	path, real string // real 是解開連結後的位置，寫入這裡才會保留使用者設定的符號連結
+	path, real string   // real 是解開連結後的位置，寫入這裡才會保留使用者設定的符號連結
+	links      []string // path 經過的每一個連結的指向，最後是實際位置，見 followLinks
 	before     []byte
 	after      *Document
 	exists     bool
@@ -693,7 +695,58 @@ type fileEdit struct {
 
 	// 由 writeFiles 記下，供 unwrite 還原。
 	written bool
-	made    []string // 為這個檔案建立的目錄，上層在前
+	made    []madeFolder // 為這個檔案建立的目錄，上層在前
+}
+
+// madeFolder 是這次建立的目錄。保持開啟，系統才不會把同一個識別再給別的目錄。程序結束或不再使用時自動關閉。
+type madeFolder struct {
+	path string
+	open *os.File
+}
+
+// ours 表示這個位置仍是這次建立的目錄，不是其他程式另外建立的同名目錄。
+func (m madeFolder) ours() bool {
+	made, err := m.open.Stat()
+	now, failed := os.Lstat(m.path)
+	return err == nil && failed == nil && os.SameFile(made, now)
+}
+
+// openRegular 與 os.Open 相同，但不開啟具名管道、裝置等特殊檔案。讀取它們可能一直等待，而命令正持有鎖。
+func openRegular(path string) (*os.File, error) {
+	special := func(info fs.FileInfo) error {
+		if info.Mode().IsRegular() || info.IsDir() { // 目錄由讀取回報原因
+			return nil
+		}
+		return &fs.PathError{Op: "read", Path: path, Err: errors.New("不是一般檔案，未讀取")}
+	}
+	if info, err := os.Stat(path); err == nil {
+		if err := special(info); err != nil {
+			return nil, err
+		}
+	}
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) // 辨識之後才被換成具名管道時也不等待
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err == nil {
+		err = special(info)
+	}
+	if err != nil {
+		file.Close()
+		return nil, err
+	}
+	return file, nil
+}
+
+// readRegular 與 os.ReadFile 相同，但不讀取特殊檔案。
+func readRegular(path string) ([]byte, error) {
+	file, err := openRegular(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return io.ReadAll(file)
 }
 
 // prepareEdits 讀取並改寫檔案，執行寫入以前的全部檢查，不變更任何檔案，須持有記憶庫鎖。所有記憶檔案的寫入都經過這裡與 writeFiles。
@@ -707,15 +760,22 @@ func prepareEdits(dataRoot string, changes ...fileChange) ([]*fileEdit, error) {
 		real := realPath(c.path)
 		i := slices.IndexFunc(edits, func(e *fileEdit) bool { return e.real == real })
 		if i < 0 {
-			data, err := os.ReadFile(c.path)
+			data, err := readRegular(c.path)
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return nil, err
+			}
+			if _, dangling := os.Lstat(c.path); err != nil && dangling == nil { // 寫入會取代使用者的連結
+				return nil, &fileError{c.path, "檔案是失效的符號連結，未變更。請使用者檢查連結：" + c.path}
 			}
 			doc, invalid := parseText(c.path, data)
 			if invalid != nil {
 				return nil, invalid
 			}
-			i, edits = len(edits), append(edits, &fileEdit{path: c.path, real: real, before: data, after: doc, exists: err == nil})
+			links, unsure := followLinks(c.path)
+			if unsure != nil {
+				return nil, unsure
+			}
+			i, edits = len(edits), append(edits, &fileEdit{path: c.path, real: real, links: links, before: data, after: doc, exists: err == nil})
 		}
 		if err := c.edit(edits[i].after); err != nil {
 			return nil, err
@@ -767,33 +827,52 @@ func writeFiles(edits []*fileEdit, ready func() error) (err error) {
 			missing = append(missing, at)
 		}
 		for _, at := range slices.Backward(missing) {
-			if os.Mkdir(at, 0o700) == nil { // 其他程式剛建立的不算，失敗的原因由 MkdirAll 回報
-				e.made = append(e.made, at)
+			if os.Mkdir(at, 0o700) != nil { // 其他程式剛建立的不算，失敗的原因由 MkdirAll 回報
+				continue
 			}
+			open, err := os.Open(at)
+			if err != nil {
+				return err
+			}
+			e.made = append(e.made, madeFolder{at, open})
 		}
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
+		folder, err := os.OpenRoot(filepath.Dir(e.real)) // 目錄被其他程式搬走時，仍能移除其中的暫存檔
+		if err != nil {
+			return err
+		}
+		defer folder.Close()
 		if temps[i], err = writeTemp(e.real, e.after.Bytes()); err != nil {
 			return err
 		}
-		defer os.Remove(temps[i])
+		defer folder.Remove(filepath.Base(temps[i]))
 	}
 	if ready != nil {
 		if err := ready(); err != nil {
 			return err
 		}
 	}
-	for _, e := range edits {
-		if err := e.untouched(); err != nil {
-			return err
+	untouched := func() error { // 每次都核對全部檔案，已寫入的須仍是寫入的結果，才不會在新的一份不見之後移除舊的
+		for _, e := range edits {
+			if e.written {
+				e = e.reverse()
+			}
+			if err := e.untouched(); err != nil {
+				return err
+			}
 		}
+		return nil
+	}
+	if err := untouched(); err != nil {
+		return err
 	}
 	for i, e := range edits {
 		if err := BeforeWrite(e.real, e.remove); err != nil {
 			return err
 		}
-		if err := e.untouched(); err != nil {
+		if err := untouched(); err != nil {
 			return err
 		}
 		if e.remove {
@@ -809,38 +888,65 @@ func writeFiles(edits []*fileEdit, ready func() error) (err error) {
 	return nil
 }
 
-// untouched 確認檔案存不存在與內容都和準備時相同。使用者的編輯器可能把符號連結換成一般檔案，因此兩個位置都核對。
+// reverse 是把寫入的結果改回原樣的改寫。
+func (e *fileEdit) reverse() *fileEdit {
+	return &fileEdit{path: e.path, real: e.real, links: e.links, before: e.after.Bytes(), after: ParseDocument(e.before), exists: !e.remove, remove: !e.exists}
+}
+
+// untouched 確認目前的目錄項目與準備時相同：經過的連結與它的指向、檔案存不存在、是不是一般檔案、內容，以及為它建立的目錄。
+// 只比內容不夠，例如連結換成內容相同的一般檔案時，寫入原本的位置之後，讀取仍會提供舊的內容。只改時間或權限不算。
 func (e *fileEdit) untouched() error {
-	for _, at := range []string{e.path, e.real} {
-		data, err := os.ReadFile(at)
-		if err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return err
-		}
-		if (err == nil) != e.exists || string(data) != string(e.before) {
-			return &fileError{e.path, "檔案在命令執行期間被其他程式改過，保留它目前的內容。請查看後重新執行：" + e.path}
-		}
+	changed := &fileError{e.path, "檔案在命令執行期間被其他程式改過，保留它目前的內容。請查看後重新執行：" + e.path}
+	if links, err := followLinks(e.path); err != nil || !slices.Equal(links, e.links) {
+		return changed
+	}
+	if slices.ContainsFunc(e.made, func(m madeFolder) bool { return !m.ours() }) {
+		return changed
+	}
+	info, err := os.Lstat(e.real)
+	switch {
+	case errors.Is(err, fs.ErrNotExist) && !e.exists:
+		return nil
+	case err != nil && !errors.Is(err, fs.ErrNotExist):
+		return err
+	case err != nil || !e.exists || !info.Mode().IsRegular():
+		return changed
+	}
+	data, err := readRegular(e.real)
+	if err != nil {
+		return err
+	}
+	if string(data) != string(e.before) {
+		return changed
 	}
 	return nil
 }
 
 // unwrite 還原 writeFiles 已完成的改寫，用於之後的步驟失敗時，仍須持有記憶庫鎖。
-// 只還原仍是這次寫入的內容的檔案，之後又被其他程式改過的保留並回報。目錄只移除這次建立、現在是空的。
+// 只還原仍是這次寫入的結果的檔案，之後又被其他程式改過的保留並回報。目錄只移除這次建立的那一個，而且須是空的。
 func unwrite(edits []*fileEdit) (failed error) {
 	for _, e := range slices.Backward(edits) {
 		if !e.written {
 			continue
 		}
 		e.written = false
-		target := &fileEdit{path: e.path, real: e.real, before: e.before, exists: e.exists}
+		target := &fileEdit{path: e.path, real: e.real, links: e.links, before: e.before, exists: e.exists}
 		if target.untouched() == nil { // 使用者已自行改回
 			continue
 		}
-		failed = errors.Join(failed, writeFiles([]*fileEdit{{path: e.path, real: e.real, before: e.after.Bytes(), after: ParseDocument(e.before), exists: !e.remove, remove: !e.exists}}, nil))
+		failed = errors.Join(failed, writeFiles([]*fileEdit{e.reverse()}, nil))
 	}
 	for _, e := range slices.Backward(edits) {
 		for _, dir := range slices.Backward(e.made) { // 上層在前，因此由內而外移除
-			if err := syscall.Rmdir(dir); err != nil && !errors.Is(err, fs.ErrNotExist) { // 不會移除檔案
-				failed = errors.Join(failed, &fs.PathError{Op: "remove", Path: dir, Err: err})
+			ours := dir.ours()
+			dir.open.Close() // Windows 不能移除開啟中的目錄
+			if _, err := os.Lstat(dir.path); errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if !ours {
+				failed = errors.Join(failed, &fileError{dir.path, "目錄在命令執行期間被其他程式換過，保留目前的目錄：" + dir.path})
+			} else if err := syscall.Rmdir(dir.path); err != nil { // 不會移除檔案
+				failed = errors.Join(failed, &fs.PathError{Op: "remove", Path: dir.path, Err: err})
 			}
 		}
 		e.made = nil
@@ -865,7 +971,7 @@ func maskedError(path string) error {
 
 // checkMasked 拒絕含起始標記的檔案。讀不到的檔案由之後的步驟回報。
 func checkMasked(path string) error {
-	if data, err := os.ReadFile(path); err == nil && hasPEM(string(data)) {
+	if data, err := readRegular(path); err == nil && hasPEM(string(data)) {
 		return maskedError(path)
 	}
 	return nil

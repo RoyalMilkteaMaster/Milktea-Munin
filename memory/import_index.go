@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -263,7 +262,7 @@ func (s *importScan) unreadIndexes() (places []string) {
 		if !past(f) {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(s.dataRoot, filepath.FromSlash(f.name)))
+		data, err := readRegular(filepath.Join(s.dataRoot, filepath.FromSlash(f.name)))
 		if err != nil || !utf8.Valid(data) {
 			add(f.name)
 			continue

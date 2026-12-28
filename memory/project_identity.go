@@ -466,7 +466,7 @@ func loadOverviews(dataRoot string) (overviews []Overview, broken []string, err 
 		if !isOverview(file.name) {
 			continue
 		}
-		data, err := os.ReadFile(full(file.name))
+		data, err := readRegular(full(file.name))
 		if err != nil {
 			return nil, nil, &unreadableFile{file.name, err}
 		}

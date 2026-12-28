@@ -167,7 +167,7 @@ func (r *sourceReader) readText(path string) (text string, modified time.Time, o
 	}
 	info, err := os.Stat(path)
 	if err == nil && info.Mode().IsRegular() {
-		data, readErr := os.ReadFile(path)
+		data, readErr := readRegular(path)
 		if readErr == nil && utf8.Valid(data) {
 			return toLF(strings.TrimPrefix(string(data), "\ufeff")), info.ModTime(), true
 		}
@@ -391,7 +391,7 @@ func (r *sourceReader) sessions(name *regexp.Regexp, sample string, kinds []stri
 			r.unreadable++
 			r.lost(item, "檔案無法讀取")
 		}
-		file, err := os.Open(path)
+		file, err := openRegular(path)
 		if err != nil {
 			failed()
 			return
@@ -504,7 +504,7 @@ func (i *sourceItem) fragment(data []byte, kinds []string) {
 }
 
 func (r *sourceReader) fileStamp(path string) string {
-	file, err := os.Open(path)
+	file, err := openRegular(path)
 	if err != nil {
 		return ""
 	}
@@ -830,7 +830,7 @@ func (r *sourceReader) exportFile(path string, open func(raw json.RawMessage, it
 	if !r.allowed(path) {
 		return errors.New("匯出檔不在授權的位置內")
 	}
-	file, err := os.Open(path)
+	file, err := openRegular(path)
 	if err != nil {
 		return err
 	}

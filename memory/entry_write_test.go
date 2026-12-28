@@ -31,7 +31,8 @@ func TestWriteFilesRestoresEverything(t *testing.T) {
 	}
 	edit := func(name, after string) *fileEdit {
 		data, err := os.ReadFile(at(name))
-		return &fileEdit{path: at(name), real: at(name), before: data, after: ParseDocument([]byte(after)), exists: err == nil, remove: after == ""}
+		links, _ := followLinks(at(name))
+		return &fileEdit{path: at(name), real: at(name), links: links, before: data, after: ParseDocument([]byte(after)), exists: err == nil, remove: after == ""}
 	}
 	edits := func() []*fileEdit {
 		return []*fileEdit{edit("a/b/new.md", "新"), edit("a/new.md", "新"), edit("old.md", "新"), edit("gone.md", ""), edit("same.md", "")}

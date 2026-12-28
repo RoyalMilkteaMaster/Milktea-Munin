@@ -258,7 +258,7 @@ const importKeyFile = "import-key"
 
 // loadImportKey 讀取金鑰。沒有時產生一組，寫入前由 saveKey 保存。
 func loadImportKey(runtimeRoot string) (key []byte, fresh bool, err error) {
-	data, err := os.ReadFile(filepath.Join(runtimeRoot, importKeyFile))
+	data, err := readRegular(filepath.Join(runtimeRoot, importKeyFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		key = make([]byte, sha256.Size)
 		_, err = rand.Read(key)

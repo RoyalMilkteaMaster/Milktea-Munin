@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -67,7 +66,7 @@ type importRecord map[string]importedItem
 
 func loadImportRecord(runtimeRoot string) (importRecord, error) {
 	record := importRecord{}
-	data, err := os.ReadFile(filepath.Join(runtimeRoot, importRecordFile))
+	data, err := readRegular(filepath.Join(runtimeRoot, importRecordFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		return record, nil
 	}
