@@ -778,6 +778,7 @@ func (w *writer) apply(id string, changes ...fileChange) (*StoredEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer closeFolders(edits)
 	if err := writeFiles(edits, nil); err != nil {
 		return nil, err
 	}

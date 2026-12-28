@@ -187,10 +187,27 @@ func (r sceneRun) reset() {
 	}
 	restore(r.t, r.home, r.base)
 	for name, dest := range r.links {
-		if os.Remove(r.path(name)) != nil || os.Symlink(dest, r.path(name)) != nil {
-			r.t.Fatal("無法建立符號連結", name)
+		os.Remove(r.path(name)) // 另一個名稱開始時沒有檔案
+		if err := os.Symlink(dest, r.path(name)); err != nil {
+			r.t.Fatal("無法建立符號連結", name, err)
 		}
 	}
+}
+
+// sameFile 是開始時與 name 指到同一個檔案的其他名稱，含實際的檔案。name 不是連結時沒有。
+func (r sceneRun) sameFile(name string) (names []string) {
+	dest, linked := r.links[name]
+	if !linked {
+		return nil
+	}
+	real, _ := filepath.Rel(r.home, dest)
+	names = append(names, filepath.ToSlash(real))
+	for other, to := range r.links {
+		if to == dest && other != name {
+			names = append(names, other)
+		}
+	}
+	return names
 }
 
 // play 在每次寫入或移除以前呼叫 hook，n 由 1 起算。
@@ -296,6 +313,9 @@ func (r sceneRun) symlink(dest, name string) bool {
 // stopPipe 是目前的具名管道，由 TestExternalEditsAreNeverLost 結束。
 var stopPipe func() bool
 
+// copied 是外部動作放進新目錄的檔案。
+var copied map[string]string
+
 var outsideActions = []outsideAction{
 	{"新增文字", func(r sceneRun, target string) bool {
 		if kind := r.kind(target); kind.IsDir() || kind&fs.ModeNamedPipe != 0 {
@@ -304,10 +324,10 @@ var outsideActions = []outsideAction{
 		data, _ := os.ReadFile(r.path(target))
 		write(r.t, r.path(target), string(data)+"\n"+externalLine+"\n")
 		return true
-	}, func(_ sceneRun, files map[string]string, target string) {
+	}, func(r sceneRun, files map[string]string, target string) {
 		files[target] += "\n" + externalLine + "\n"
-		if strings.HasSuffix(files[target+"@"], "/linked.txt") {
-			files[linkedName] = files[target]
+		for _, name := range r.sameFile(target) {
+			files[name] = files[target]
 		}
 	}, false},
 	{"移除檔案", func(r sceneRun, target string) bool {
@@ -383,33 +403,98 @@ var outsideActions = []outsideAction{
 		maps.DeleteFunc(files, func(name, _ string) bool { return strings.HasPrefix(name, target) })
 		files[target] = ""
 	}, true},
+	{"寫入後，新建的目錄換成內含相同檔案的另一個目錄", func(r sceneRun, target string) bool {
+		if _, old := r.base[target]; old || !strings.HasSuffix(target, "/") || !r.kind(target).IsDir() {
+			return false
+		}
+		entries, err := os.ReadDir(r.path(target))
+		r.must(err)
+		files := map[string]string{}
+		for _, e := range entries {
+			if e.Type().IsRegular() && strings.HasSuffix(e.Name(), ".md") {
+				files[target+e.Name()] = readFile(r.t, r.path(target+e.Name()))
+			}
+		}
+		if len(files) == 0 {
+			return false
+		}
+		r.must(os.Rename(r.path(target), r.path("away")), os.Mkdir(r.path(target), 0o700))
+		for name, text := range files {
+			write(r.t, r.path(name), text)
+		}
+		copied = files
+		return true
+	}, func(_ sceneRun, files map[string]string, target string) {
+		maps.DeleteFunc(files, func(name, _ string) bool { return strings.HasPrefix(name, target) })
+		files[target] = ""
+		maps.Copy(files, copied)
+	}, false},
 }
 
 // 在每一個寫入點，對這次會改變的每一個檔案、新建的目錄與一個無關的檔案，各做一次外部的動作，同時或之後另有寫入失敗。
 // 檔案開始時是符號連結的情況另做一輪。
 func TestExternalEditsAreNeverLost(t *testing.T) {
-	seen, kinds, wrong := map[string]int{}, map[string]int{}, map[string]int{}
+	seen, kinds, wrong, ran, skipped := map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}, map[string]int{}
 	for _, s := range writeScenes {
 		t.Run(s.name, func(t *testing.T) {
 			r := newSceneRun(t, s)
-			for _, target := range r.injectEverywhere(seen, kinds, wrong, "") {
-				if _, old := r.base[target]; old && !strings.HasSuffix(target, "/") {
-					linked := r
+			for _, target := range r.injectEverywhere(seen, kinds, wrong) {
+				if _, old := r.base[target]; !old || strings.HasSuffix(target, "/") {
+					continue
+				}
+				dir, elsewhere := path.Dir(target), "agents-memory/preferences/linked-real.md"
+				if dir == path.Dir(elsewhere) {
+					elsewhere = "agents-memory/linked-real.md"
+				}
+				for _, form := range []struct{ name, real, second string }{
+					{"目標不是 Markdown", linkedName, ""},
+					{"目標在同一個目錄而不是 Markdown", dir + "/linked-same.txt", ""},
+					{"目標是同一個目錄的 Markdown", dir + "/linked-real.md", ""},
+					{"目標是另一個目錄的 Markdown", elsewhere, ""},
+					{"兩個名稱指到同一個檔案", linkedName, dir + "/second-name.md"},
+				} {
+					linked, only := r, []string{target}
 					linked.base = maps.Clone(r.base)
-					linked.base[linkedName] = r.base[target]
-					linked.links = map[string]string{target: r.path(linkedName)}
-					linked.args = slices.Clone(r.args)
-					if i := slices.Index(r.args, "--confirm"); r.args[0] == "memory-purge" { // 範圍含檔案的位置，因此代碼不同
-						linked.reset()
-						linked.args[i+1] = field(t, munin(t, exitNeedsConfirm, r.args[:i]...), "範圍代碼：")
+					linked.base[form.real], linked.base[path.Dir(form.real)+"/"] = r.base[target], ""
+					linked.links = map[string]string{target: r.path(form.real)}
+					if form.second != "" {
+						linked.links[form.second], only = r.path(form.real), append(only, form.second)
 					}
-					linked.injectEverywhere(seen, kinds, wrong, target)
+					linked.args = slices.Clone(r.args)
+					linked.reset()
+					code := exitOK
+					if i := slices.Index(r.args, "--confirm"); r.args[0] == "memory-purge" { // 範圍含檔案的位置，因此代碼不同
+						out := ""
+						if code, out = safely(r.args[:i]...); code == exitNeedsConfirm {
+							linked.args[i+1], code = field(t, out, "範圍代碼："), exitOK
+						}
+					}
+					var out string
+					if code == exitOK {
+						code, out, _, _ = linked.play(func(int) error { return nil })
+					}
+					if code != exitOK { // 這個位置的 Markdown 另有規則，例如專案概覽與每日摘要的檔名
+						skipped[form.name]++
+						t.Logf("略過 %s（%s）：結束碼 %d，%.300s", form.name, target, code, out)
+						continue
+					}
+					ran[form.name]++
+					ran[s.name+"／"+form.name]++
+					linked.injectEverywhere(seen, kinds, wrong, only...)
 				}
 			}
 			r.reset()
 		})
 	}
 	t.Log(seen)
+	t.Log("開始時是連結的各種寫法，可以執行的檔案數", ran, "命令不接受而略過", skipped)
+	for _, must := range []string{"遺忘一筆", "徹底刪除"} { // Reviewer B 第 19 輪的反例 A
+		for _, form := range []string{"目標是另一個目錄的 Markdown", "兩個名稱指到同一個檔案"} {
+			if ran[must+"／"+form] == 0 {
+				t.Error("沒有測到", must, form)
+			}
+		}
+	}
 	t.Log("各動作的次數", kinds)
 	t.Log("各動作的不符", wrong)
 	if seen["成功"] == 0 || seen["失敗而沒有變更"] == 0 || seen["失敗而沒有完全還原"] == 0 || seen["遺忘成功後讀取"] == 0 {
@@ -423,21 +508,26 @@ func TestExternalEditsAreNeverLost(t *testing.T) {
 }
 
 // injectEverywhere 列舉全部外部動作，回傳這次會改變的檔案與新建的目錄。only 不為空字串時只對它執行。
-func (r sceneRun) injectEverywhere(seen, kinds, wrong map[string]int, only string) (targets []string) {
+func (r sceneRun) injectEverywhere(seen, kinds, wrong map[string]int, only ...string) (targets []string) {
 	t := r.t
 	t.Helper()
 	code, out, clean, points := r.play(func(int) error { return nil })
 	if code != exitOK || points == 0 || maps.Equal(inLibrary(r.base), inLibrary(clean)) {
 		t.Fatalf("munin %q 應成功並改變記憶庫，結束碼 %d，寫入 %d 次：\n%s", r.args, code, points, out)
 	}
-	if r.args[0] == "memory-forget" { // 判準本身要看得到遺忘以前的內容
+	if gone[r.args[0]] != "" { // 判準本身要看得到遺忘以前的內容
 		r.reset()
-		if served := strings.Join(r.stillServed(clean), "\n"); !strings.Contains(served, "memory-read") && !strings.Contains(served, "memory-history") || !strings.Contains(served, "memory-search --deep") {
-			t.Fatalf("遺忘以前應讀得到：%q", served)
+		served := strings.Join(r.stillServed(clean, nil), "\n")
+		// 概覽的檔案是連到其他目錄的連結時，一般讀取不提供那裡的進度，只有搜尋找得到。
+		if only == nil && !strings.Contains(served, "memory-read") && !strings.Contains(served, "memory-history") || !strings.Contains(served, "memory-search --deep") {
+			t.Fatalf("遺忘以前應讀得到，開始時的連結 %v：%q", r.links, served)
+		}
+		if !strings.Contains(served, "memory-read") && !strings.Contains(served, "memory-history") {
+			seen["這種寫法在遺忘以前只有搜尋讀得到"]++
 		}
 	}
 	for name, text := range inLibrary(clean) {
-		if old, ok := r.base[name]; !strings.HasSuffix(name, "@") && (!ok || old != text) && name != linkedName {
+		if old, ok := r.base[name]; !strings.HasSuffix(name, "@") && (!ok || old != text) {
 			targets = append(targets, name)
 		}
 	}
@@ -448,12 +538,12 @@ func (r sceneRun) injectEverywhere(seen, kinds, wrong map[string]int, only strin
 	}
 	slices.Sort(targets)
 	tries := append(slices.Clone(targets), "agents-memory/notes.md")
-	if only != "" {
-		tries = []string{only}
+	if only != nil {
+		tries = only
 	}
 	for _, target := range tries {
 		for _, action := range outsideActions {
-			if strings.HasSuffix(target, "/") != (action.name == "新建的目錄換成另一個空目錄") {
+			if strings.HasSuffix(target, "/") != strings.Contains(action.name, "新建的目錄") {
 				continue
 			}
 			for at := 1; at <= points; at++ {
@@ -518,6 +608,9 @@ func (r sceneRun) problem(clean, after map[string]string, target string, action 
 		files = inLibrary(files)
 		for name, dest := range r.links {
 			files[name+"@"] = dest
+			if text, ok := files[r.sameFile(name)[0]]; ok {
+				files[name] = text
+			}
 		}
 		action.want(r, files, target)
 		for name := range maps.Clone(files) {
@@ -540,6 +633,13 @@ func (r sceneRun) problem(clean, after map[string]string, target string, action 
 	}
 	if action.name == "新增文字" && !strings.Contains(now[target], externalLine) {
 		return "使用者新增的文字消失"
+	}
+	if strings.Contains(action.name, "內含相同檔案") {
+		for name, text := range copied {
+			if got, ok := now[name]; !ok || got != text {
+				return "使用者放進新目錄的 " + name + " 消失或改變"
+			}
+		}
 	}
 	for name := range now {
 		if _, old := r.base[name]; !old && strings.Contains(path.Base(name), ".md.") {
@@ -564,11 +664,14 @@ func (r sceneRun) problem(clean, after map[string]string, target string, action 
 			}
 		}
 		expected := want(clean)
-		if _, linked := r.links[target]; linked && now[linkedName] == r.base[linkedName] && expected[target+"@"] != r.path(linkedName) {
-			expected[linkedName] = r.base[linkedName] // 命令讀取以前就換掉，因此原本的目標不變
+		same := r.sameFile(target)
+		if dest, linked := r.links[target]; linked && now[same[0]] == r.base[same[0]] && expected[target+"@"] != dest {
+			for _, name := range same { // 命令讀取以前就換掉，因此原本的目標不變
+				expected[name] = r.base[same[0]]
+			}
 		}
 		for _, files := range []map[string]string{expected, now} { // 在命令讀取以前改寫的，新內容會接在它之後
-			for _, name := range []string{target, spareName, linkedName} {
+			for _, name := range append(same, target, spareName) {
 				if text, ok := files[name]; ok {
 					files[name] = sortedLines(text)
 				}
@@ -577,10 +680,10 @@ func (r sceneRun) problem(clean, after map[string]string, target string, action 
 		if !maps.Equal(expected, now) {
 			return "成功時應是原本的結果加上外部的改寫：\n" + changes(expected, now)
 		}
-		if r.args[0] == "memory-forget" {
-			seen["遺忘成功後讀取"]++
-			if served := r.stillServed(clean); served != nil {
-				return fmt.Sprintf("遺忘成功後仍提供遺忘的內容：%q", served)
+		if what := gone[r.args[0]]; what != "" {
+			seen[what+"成功後讀取"]++
+			if served := r.stillServed(clean, now); served != nil {
+				return fmt.Sprintf("%s成功後仍提供那一筆：%q", what, served)
 			}
 		}
 	case !strings.Contains(out, "未能全部還原") && !strings.Contains(out, "沒有寫入") && !strings.Contains(out, "無法寫入"):
@@ -599,7 +702,7 @@ func (r sceneRun) problem(clean, after map[string]string, target string, action 
 		kept := strings.Join(slices.Collect(maps.Values(now)), "\n") + after[recordName]
 		for name, text := range inLibrary(r.base) {
 			for _, e := range memory.ParseDocument([]byte(text)).Entries() {
-				if name != target && (r.links[target] == "" || name != linkedName) && !strings.Contains(kept, e.ID) {
+				if name != target && !slices.Contains(r.sameFile(target), name) && !strings.Contains(kept, e.ID) {
 					return "條目消失而且沒有復原的依據：" + e.Title
 				}
 			}
@@ -608,8 +711,11 @@ func (r sceneRun) problem(clean, after map[string]string, target string, action 
 	return ""
 }
 
-// stillServed 列出遺忘之後仍提供遺忘內容的命令，每一條讀取與匯入的路徑都要執行。
-func (r sceneRun) stillServed(clean map[string]string) (served []string) {
+// gone 是命令成功後，任何名稱與任何讀取路徑都不得再提供那一筆的命令。
+var gone = map[string]string{"memory-forget": "遺忘", "memory-purge": "徹底刪除"}
+
+// stillServed 列出遺忘或徹底刪除之後仍提供那一筆的檔案名稱與命令，每一條讀取與匯入的路徑都要執行。now 是之後的全部檔案，含連結的每一個名稱。
+func (r sceneRun) stillServed(clean, now map[string]string) (served []string) {
 	left := strings.Join(slices.Collect(maps.Values(inLibrary(clean))), "\n")
 	contexts := [][]string{nil}
 	var gone, words []string
@@ -641,6 +747,11 @@ func (r sceneRun) stillServed(clean map[string]string) (served []string) {
 		commands = append(commands, slices.Concat([]string{"memory-read", "--budget", "100000"}, context))
 		for _, word := range words {
 			commands = append(commands, slices.Concat([]string{"memory-search"}, context, []string{word}), slices.Concat([]string{"memory-search", "--deep", "--budget", "100000"}, context, []string{word}))
+		}
+	}
+	for name, text := range now {
+		if slices.ContainsFunc(gone, func(piece string) bool { return strings.Contains(text, piece) }) {
+			served = append(served, "檔案 "+name)
 		}
 	}
 	for _, args := range commands {
@@ -933,6 +1044,120 @@ func TestSavingRefusesSpecialEntries(t *testing.T) {
 			delete(after, ".gitignore")
 			delete(before, ".gitignore")
 			wantSame(t, before, after)
+		})
+	}
+}
+
+// 條目也能由另一個名稱讀到時，那個名稱變成獨立的檔案後不能回報成功，否則它仍提供那一筆（Reviewer B 第 19 輪的反例 A）。
+func TestStopsWhenAnotherNameOfTheFileIsReplaced(t *testing.T) {
+	for _, command := range []string{"memory-forget", "memory-purge"} {
+		for _, form := range []string{"連結的目標也是 Markdown", "另一個連結指到同一個檔案", "經由連結的目錄"} {
+			t.Run(command+"／"+form, func(t *testing.T) {
+				library := newMemory(t)
+				target := saved(t, "合成標題", "合成正文")
+				root, real := filepath.Join(library, "PREFERENCES.md"), filepath.Join(library, "preferences", "real.md")
+				data, other, written := readFile(t, root), root, real // other 是被換掉的名稱，written 是命令改寫的檔案
+				var err error
+				switch form {
+				case "連結的目標也是 Markdown":
+					err = errors.Join(os.MkdirAll(filepath.Dir(real), 0o700), os.Rename(root, real), os.Symlink(real, root))
+				case "另一個連結指到同一個檔案":
+					other, written = filepath.Join(library, "preferences", "second.md"), root
+					err = errors.Join(os.MkdirAll(filepath.Dir(other), 0o700), os.Symlink(root, other))
+				default:
+					other = filepath.Join(library, "also")
+					err = errors.Join(os.MkdirAll(filepath.Dir(real), 0o700), os.Rename(root, real), os.Symlink("preferences", other))
+				}
+				if err != nil {
+					t.Skip("無法建立符號連結", err)
+				}
+				args := append([]string{command}, target...)
+				if command == "memory-purge" {
+					args = []string{command, "--id", target[1], "--confirm", field(t, munin(t, exitNeedsConfirm, command, "--id", target[1]), "範圍代碼：")}
+				}
+				old, hit := memory.BeforeWrite, false
+				defer func() { memory.BeforeWrite = old }()
+				memory.BeforeWrite = func(at string, _ bool) error {
+					if hit || command == "memory-forget" && filepath.Base(at) != "forgotten.json" || command == "memory-purge" && at != written {
+						return nil
+					}
+					hit = true
+					if err := os.Remove(other); err != nil {
+						return err
+					}
+					if form == "經由連結的目錄" {
+						write(t, filepath.Join(other, "real.md"), data)
+					} else {
+						write(t, other, data)
+					}
+					return nil
+				}
+				code, out := safely(args...)
+				if !hit {
+					t.Fatal("沒有經過預期的寫入")
+				}
+				if code != exitFailed {
+					t.Errorf("結束碼 %d，預期 %d：\n%s", code, exitFailed, out)
+				}
+				wantContains(t, out, "被其他程式改過")
+				if readFile(t, written) != data {
+					t.Errorf("回報失敗，但已經改寫：\n%s", out)
+				}
+				memory.BeforeWrite = old
+				if code == exitOK { // 回報成功時，任何名稱都不得再提供
+					for _, read := range [][]string{{"memory-read"}, {"memory-search", "--deep", "合成正文"}} {
+						wantLacks(t, munin(t, exitOK, read...), "合成正文")
+					}
+				}
+			})
+		}
+	}
+}
+
+// 復原把檔案寫進新建的目錄之後，目錄被換成另一個同名目錄，裡面是內容相同的檔案（Reviewer B 第 19 輪的反例 B）。
+// 那個檔案不是這次寫的，還原時不能移除，也不能回報成功。
+func TestRestoringLeavesAReplacedFolderAlone(t *testing.T) {
+	scene := writeScenes[slices.IndexFunc(writeScenes, func(s writeScene) bool { return s.name == "復原到已移除的目錄" })]
+	for _, when := range []string{"寫入第二個檔案以前", "寫入第二個檔案以前，之後寫入失敗", "保存復原紀錄以前，之後寫入失敗"} {
+		t.Run(when, func(t *testing.T) {
+			library, args := scene.prepare(t)
+			old := memory.BeforeWrite
+			defer func() { memory.BeforeWrite = old }()
+			var first, text string
+			writes, swapped := 0, false
+			memory.BeforeWrite = func(at string, _ bool) error {
+				if strings.HasPrefix(at, library+string(filepath.Separator)) {
+					if writes++; writes == 1 {
+						first = at
+						return nil
+					}
+				}
+				late := strings.HasPrefix(when, "保存復原紀錄以前")
+				if swapped || late && filepath.Base(at) != "forgotten.json" || !late && writes != 2 {
+					return nil
+				}
+				swapped, text = true, readFile(t, first)
+				dir := filepath.Dir(first)
+				if err := errors.Join(os.Rename(dir, dir+".away"), os.Mkdir(dir, 0o700)); err != nil {
+					t.Fatal(err)
+				}
+				write(t, first, text)
+				if strings.HasSuffix(when, "之後寫入失敗") {
+					return errors.New("測試：磁碟不能寫入")
+				}
+				return nil
+			}
+			code, out := safely(args...)
+			if !swapped {
+				t.Fatal("沒有經過預期的寫入")
+			}
+			if data, err := os.ReadFile(first); err != nil || string(data) != text {
+				t.Errorf("其他程式放進新目錄的檔案消失或改變：%v\n%s", err, out)
+			}
+			if code != exitFailed {
+				t.Errorf("結束碼 %d，預期 %d：\n%s", code, exitFailed, out)
+			}
+			wantContains(t, out, "被其他程式換過", "未能全部還原")
 		})
 	}
 }

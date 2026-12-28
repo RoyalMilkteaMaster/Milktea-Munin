@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 
 	"milktea-munin/templates"
 )
@@ -285,7 +286,7 @@ func excludePrivate(root string, report *InitReport) error {
 		report.Kept = append(report.Kept, ".gitignore")
 		return nil
 	}
-	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|syscall.O_NONBLOCK, 0) // 檢查之後才被換成具名管道時也不等待
 	if err != nil {
 		return err
 	}

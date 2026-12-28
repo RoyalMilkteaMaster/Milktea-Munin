@@ -36,7 +36,7 @@ func ConnectedAccount(runtimeRoot, guidance string) string {
 }
 
 func hasMarker(guidance string) bool {
-	text, err := os.ReadFile(guidance)
+	text, err := readRegular(guidance)
 	return err == nil && strings.Contains(string(text), GuidanceMarker)
 }
 
@@ -82,7 +82,7 @@ func checkPlatforms(home, runtimeRoot string, report *InitReport) {
 			}
 			found = true
 			account := fmt.Sprintf("%s（%s）", p.name, folder)
-			guidance, err := os.ReadFile(filepath.Join(folder, p.guidance))
+			guidance, err := readRegular(filepath.Join(folder, p.guidance))
 			switch {
 			case err != nil && !errors.Is(err, fs.ErrNotExist):
 				report.Gaps = append(report.Gaps, account+"：無法讀取全域指引，不能確認是否接入")

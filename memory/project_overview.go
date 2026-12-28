@@ -150,6 +150,7 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	if err != nil {
 		return p, false, err
 	}
+	defer closeFolders(edits)
 	unchanged := !changed && p.Overview != nil
 	if unchanged {
 		edits = nil

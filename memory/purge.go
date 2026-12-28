@@ -101,6 +101,7 @@ func Purge(r LifecycleRequest, code string) (_ *PurgeReport, err error) {
 	if err != nil {
 		return nil, err
 	}
+	defer closeFolders(p.edits)
 	if err := writeFiles(p.edits, nil); err != nil {
 		return nil, errors.Join(err, include())
 	}

@@ -116,6 +116,7 @@ func SetChatScope(d ImportDecision) (err error) {
 	if err != nil {
 		return err
 	}
+	defer closeFolders(edits)
 	if err := writeFiles(edits, nil); err != nil {
 		return err
 	}

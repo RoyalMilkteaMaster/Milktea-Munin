@@ -457,6 +457,7 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer closeFolders(edits)
 	if !f.check(w.dataRoot, edits) {
 		return nil, InvalidInput("這筆或一併停用的內容，寫法無法保證復原後相同，未變更。請先整理條目註解，或查看範圍後徹底刪除：munin memory-purge --id " + r.ID)
 	}
@@ -1030,6 +1031,7 @@ func Restore(r LifecycleRequest) (_ *WriteResult, err error) {
 	if err != nil {
 		return nil, err
 	}
+	defer closeFolders(edits)
 	if err := writeFiles(edits, nil); err != nil {
 		return nil, err
 	}
