@@ -2017,6 +2017,63 @@ func TestNotesNameOnlyRecordsThatExist(t *testing.T) {
 	}
 }
 
+// 受保護對象在 Git 其他位置的版本，正文也受保護：把那個版本複製成只換識別的條目，再新增引用它的條目，兩者都只留在這台設備。
+// 每一種位置 × 複製到新檔或維持原檔名 × 保護已經記下或與那個版本在同一次同步才算出，各一格。對照組先讓那個版本出現在工作檔。
+// 保護在看到那個版本的那一次同步就記下。
+func TestCopiesOfGuardedVersionsElsewhereStayHere(t *testing.T) {
+	first := plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"})
+	second := plainEntry("m-0c01", "乙", "SYNTHETIC_SECOND", []string{"user:2026-01-05"})
+	for _, place := range []string{"索引", "分支:other", "stash", "工作樹", "合併", "對照：工作檔"} {
+		for _, name := range []string{"decisions/d.md", "decisions/b.md", "首次/decisions/d.md", "首次/decisions/b.md"} { // 複製到新檔，或維持原檔名
+			t.Run(place+"/"+name, func(t *testing.T) {
+				library := guardedLibrary
+				if rest, fresh := strings.CutPrefix(name, "首次/"); fresh { // 這時還沒有任何保護的紀錄
+					library, name = trimmedLibrary, rest
+				}
+				held, other, remote := library(t, false, first, "memory:m-0c01")
+				if place == "對照：工作檔" {
+					put(t, held, map[string]string{"decisions/b.md": second})
+				} else {
+					aside(t, held, place, "decisions/b.md", second)
+				}
+				syncNow(t, exitOK, "--project", "none")
+				texts := map[any]bool{} // 同一個識別的保護各記下甲版與乙版的正文
+				for _, one := range limitRecords(t, held) {
+					if one["place"] == "guard" && one["id"] == "m-0c01" {
+						texts[one["text"]] = true
+					}
+				}
+				if len(texts) < 2 && held.read(t, "decisions/b.md") == first {
+					t.Errorf("第一次同步沒有記下另一個版本正文的保護：%v", limitRecords(t, held))
+				}
+				put(t, held, map[string]string{
+					name:             strings.Replace(second, "m-0c01", "m-0c05", 1),
+					"decisions/e.md": plainEntry("m-0c06", "戊", "SYNTHETIC_E", []string{"memory:m-0c05"}),
+				})
+				for range 2 {
+					wantContains(t, syncNow(t, exitOK, "--project", "none"), "標為 guard")
+					wantOnlyHere(t, held, other, remote, "SYNTHETIC_SECOND", "SYNTHETIC_E", "SYNTHETIC_B", "SYNTHETIC_C")
+					if list := limitRecords(t, held); !guarded(list, "m-0c05") {
+						t.Errorf("紀錄沒有複製那一筆的保護：%v", list)
+					}
+				}
+			})
+		}
+	}
+}
+
+// 界線：整份刪除 sync-limits.json 之後，這台不再知道有哪些保護，原本受保護的內容照一般內容同步。
+// 這個測試記下 docs/git-sync.md 寫的界線，讓文件與行為不會各自改變；它不是要求的行為。
+func TestLosingEveryLimitRecordEndsGuards(t *testing.T) {
+	held, other, remote := guardedLibrary(t, false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01")
+	wantOnlyHere(t, held, other, remote, "SYNTHETIC_B", "SYNTHETIC_C")
+	if err := os.Remove(filepath.Join(held.home, ".munin", "sync-limits.json")); err != nil {
+		t.Fatal(err)
+	}
+	wantMissing(t, syncNow(t, exitOK, "--project", "none"), "標為 guard", "受授權限制")
+	wantContains(t, published(t, remote), "SYNTHETIC_B", "SYNTHETIC_C")
+}
+
 // 受保護對象在 Git 任何位置的版本都不進入遠端，引用它的內容也不同步，直接與間接的都一樣。
 // 每一種位置 × 送出、完整接收、讀取觸發接收各有一格。這台的工作檔始終是受保護的那一份。
 func TestGuardedVersionsElsewhereNeverSync(t *testing.T) {
@@ -2133,6 +2190,7 @@ func TestPropertyGuardedTextNeverReachesTheRemote(t *testing.T) {
 		}
 		held, other, remote := guardedLibrary(t, false, first.text(), pick(r, "memory:m-0c01", "file:decisions/b.md"))
 		entries, markers, serial := []*guardEntry{&first}, []string{"SYNTHETIC_B"}, 0
+		var asides [][2]string // 放在其他位置的版本：識別與全文
 		next := func() int { serial++; return serial }
 		checks := 0
 		check := func(step string) {
@@ -2191,7 +2249,7 @@ func TestPropertyGuardedTextNeverReachesTheRemote(t *testing.T) {
 		for range 4 + r.Intn(7) {
 			e := pick(r, entries...)
 			old, step, write := e.name, "", true
-			switch at := r.Intn(max(1, len(e.sources))); r.Intn(23) {
+			switch at := r.Intn(max(1, len(e.sources))); r.Intn(25) {
 			case 0, 1: // 等價的寫法
 				if len(e.sources) > 0 {
 					s := &e.sources[at]
@@ -2264,8 +2322,17 @@ func TestPropertyGuardedTextNeverReachesTheRemote(t *testing.T) {
 					variant := fmt.Sprintf("SYNTHETIC_X%d", next())
 					markers = append(markers, variant)
 					where := pick(r, "索引", fmt.Sprintf("分支:side%d", next()))
-					aside(t, held, where, e.name, plainEntry(e.id, e.title, variant, []string{"memory:m-0c50"}))
+					text := plainEntry(e.id, e.title, variant, []string{"memory:m-0c50"})
+					aside(t, held, where, e.name, text)
+					asides = append(asides, [2]string{e.id, text})
 					step, write = "另一個版本放進"+where, false
+				}
+			case 23, 24: // 把受保護對象在其他位置的版本逐位元組複製成新的檔案，只換識別
+				if len(asides) > 0 {
+					copied := pick(r, asides...)
+					fresh := fmt.Sprintf(`"id":"m-0d%02d"`, next())
+					put(t, held, map[string]string{fmt.Sprintf("decisions/dup%d.md", next()): strings.Replace(copied[1], `"id":"`+copied[0]+`"`, fresh, 1)})
+					step, write = "複製其他位置的版本並只換識別", false
 				}
 			}
 			if step == "" {
@@ -2291,7 +2358,8 @@ func TestPropertyGuardedTextNeverReachesTheRemote(t *testing.T) {
 
 const readOnlyProject = "p-00000000000000bb"
 
-// aside 把一個檔案的另一個版本放進 Git 的某個位置，不動這個工作樹的檔案。where 是「索引」「stash」或「分支:<名稱>」。
+// aside 把一個檔案的另一個版本放進 Git 的某個位置，不動這個工作樹的檔案。
+// where 是「索引」「stash」「分支:<名稱>」「工作樹」（另一個工作樹的 HEAD）或「合併」（另一個工作樹進行中的合併）。
 func aside(t *testing.T, d device, where, name, text string) {
 	t.Helper()
 	author := []string{"-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid"}
@@ -2315,7 +2383,16 @@ func aside(t *testing.T, d device, where, name, text string) {
 		gitIn(t, folder, append(slices.Clone(author), "stash", "push", "-q")...)
 	} else {
 		gitIn(t, folder, append(slices.Clone(author), "commit", "-qm", "synthetic")...)
-		d.git(t, "update-ref", "refs/heads/"+strings.TrimPrefix(where, "分支:"), strings.TrimSpace(gitIn(t, folder, "rev-parse", "HEAD")))
+		id := strings.TrimSpace(gitIn(t, folder, "rev-parse", "HEAD"))
+		switch where {
+		case "工作樹":
+			return
+		case "合併":
+			gitIn(t, folder, "reset", "-q", "--hard", strings.TrimSpace(d.git(t, "rev-parse", "HEAD")))
+			write(t, filepath.Join(strings.TrimSpace(gitIn(t, folder, "rev-parse", "--absolute-git-dir")), "MERGE_HEAD"), id+"\n")
+			return
+		}
+		d.git(t, "update-ref", "refs/heads/"+strings.TrimPrefix(where, "分支:"), id)
 	}
 	d.git(t, "worktree", "remove", "--force", folder)
 }

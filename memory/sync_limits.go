@@ -138,7 +138,6 @@ func (s *syncRun) trace() error {
 	if err != nil {
 		return err
 	}
-	disk := len(now)
 	now = append(now, tips...)
 	past, err := s.pastPieces(history)
 	if err != nil {
@@ -146,7 +145,6 @@ func (s *syncRun) trace() error {
 	}
 
 	// 受限的版本所在的位置仍有同一筆時，以現在的為準。只剩其他位置的版本不算，因為受限的那一份是被刪除，不是改為可以同步。
-	work := now[:disk] // 磁碟上的檔案。其餘是 Git 中其他位置現在的內容
 	var gone []origin
 	p.gonePrivate, p.goneProjects, p.guards, p.lost = nil, map[string]bool{}, nil, false
 	guarded := map[string]bool{}
@@ -164,11 +162,12 @@ func (s *syncRun) trace() error {
 		}
 	}
 	// follow：換了識別、正文或檔案的同一筆，以新的樣子繼續保護。新的樣子又認得其他段落時一併加入，直到不再增加。
+	// 看的是限制所用的同一份現在的版本，不只工作檔：同一個識別留在索引、其他分支或 stash 的版本，正文也要認得。
 	follow := func() {
 		for count := -1; count != len(p.guards); {
 			count = len(p.guards)
 			for _, r := range slices.Clone(p.guards) {
-				for _, c := range work {
+				for _, c := range now {
 					if c.ID != "" && r.covers(c) {
 						protect(limitRecord{Place: guard, Path: plainSource(c.path), ID: plainSource(c.ID), Text: guardText(c)})
 					}
