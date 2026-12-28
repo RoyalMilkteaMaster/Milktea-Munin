@@ -29,6 +29,7 @@ type origin struct {
 	owners   []string // 授權不允許的範圍，由 owners 取得
 	local    bool     // 只能留在這台電腦
 	project  string   // 它是這個專案的本機限定概覽
+	link     bool     // 它是經連結到達的位置，sources 是在同一個版本解到底的實際位置
 }
 
 func (o origin) own() limit {
@@ -54,7 +55,17 @@ func (o origin) names() (list []string) {
 // origins 是受限的識別與檔案，都已由 plainSource 整理。零值表示沒有任何限制。
 type origins struct {
 	limits  map[string]limit
+	direct  map[string]limit // 同上，但不計經連結到達的位置；連結的實際位置只看這一份
 	longest int
+}
+
+// seenBy 是一筆內容查詢它的來源時用的限制。連結已經在自己的版本解到底，實際位置在那個版本一定不是連結，
+// 所以只看那個位置的內容；否則同一個路徑在別的版本改成連結時，兩個不曾同時存在的版本會被接在一起。
+func (o origins) seenBy(one origin) map[string]limit {
+	if one.link {
+		return o.direct
+	}
+	return o.limits
 }
 
 // owners 是條目自己的範圍，以及來源直接寫出的專案、帳號、AI 與環境中，授權不允許的。
@@ -93,7 +104,7 @@ func traceOrigins(seen []origin) origins {
 			known[name], longest = true, max(longest, len(name))
 		}
 	}
-	found := map[string]limit{}
+	found, direct := map[string]limit{}, map[string]limit{}
 	cited := make([][]string, len(seen))
 	for i, one := range seen {
 		for _, source := range one.sources {
@@ -107,18 +118,21 @@ func traceOrigins(seen []origin) origins {
 	for again := true; again; { // 限制只會變嚴，因此一定會停
 		again = false
 		for i, one := range seen {
-			level := one.own()
+			level, from := one.own(), origins{limits: found, direct: direct}.seenBy(one)
 			for _, name := range cited[i] {
-				level = max(level, found[name])
+				level = max(level, from[name])
 			}
 			for _, name := range names[i] {
 				if level > found[name] {
 					found[name], again = level, true
 				}
+				if !one.link && level > direct[name] {
+					direct[name], again = level, true
+				}
 			}
 		}
 	}
-	return origins{found, longest}
+	return origins{found, direct, longest}
 }
 
 // of 是這些來源加起來的限制。

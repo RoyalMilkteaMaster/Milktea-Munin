@@ -2477,6 +2477,16 @@ func TestLinkHistoryFollowsEachCommit(t *testing.T) {
 		"對照：目錄的連結刪除之後才加入受限的檔案": {steps: []linkStep{folderLink, {remove: []string{dir}}, addReal, dropReal}, cite: "file:" + dir + "/real.md"},
 		"對照：鏈的中間在一般的檔案之間改指":    {steps: []linkStep{chain, {files: map[string]string{"topics/plain2.md": free}, links: map[string]string{mid: "../topics/plain2.md"}}, toPlain}, cite: "file:" + b},
 		"對照：目錄的連結之後加入一般的檔案":    {steps: []linkStep{folderLink, {files: map[string]string{"topics/more.md": syncforms.LinkEntry("m-0c24", "global", "SYNTHETIC_MORE")}}}, cite: "file:" + dir + "/more.md"},
+		"目錄的連結之下有不是 Markdown 的連結，中途改指本機限定內容的整份副本": {steps: []linkStep{
+			{files: map[string]string{"topics/plain.md": free, "topics/copy.md": copied}, links: map[string]string{dir: "../topics", "topics/l.txt": "plain.md"}},
+			{links: map[string]string{"topics/l.txt": "copy.md"}}, {links: map[string]string{"topics/l.txt": "plain.md"}}}, cite: "file:" + dir + "/l.txt", blocked: true},
+		// Reviewer B 的重現：連結與它經過的路徑都刪除之後，同一個路徑才變成指向受限檔案的連結，兩者不曾同時存在
+		"對照：連結經過的路徑刪除之後，被重新用來指向受限的檔案": {steps: []linkStep{chain,
+			{files: map[string]string{"topics/once.md": free}, links: map[string]string{mid: "../topics/once.md"}},
+			{remove: []string{b, mid, "topics/once.md"}}, {links: map[string]string{"topics/once.md": "real.md"}}, {remove: []string{"topics/once.md"}}}, cite: "file:" + b},
+		"對照：連結經過的路徑刪除之後，被重新用來指向一般的檔案": {steps: []linkStep{chain,
+			{files: map[string]string{"topics/once.md": free}, links: map[string]string{mid: "../topics/once.md"}},
+			{remove: []string{b, mid, "topics/once.md"}}, {links: map[string]string{"topics/once.md": "plain.md"}}}, cite: "file:" + b},
 		"對照：受限的檔案只在另一條分支，連結沒有併過去": {steps: []linkStep{{files: chain.files, links: map[string]string{mid: "../topics/plain.md"}}, {links: map[string]string{b: "mid.md"}}, {remove: []string{b}}}, merged: []linkStep{toReal, toPlain},
 			cite: "file:" + b},
 	} {

@@ -31,6 +31,7 @@ type limitRecord struct {
 	Local    bool     `json:"local,omitempty"`    // 本機限定
 	Project  string   `json:"project,omitempty"`  // 它是這個專案的本機限定概覽
 	Gone     bool     `json:"gone,omitempty"`     // 已經找不到
+	Link     bool     `json:"link,omitempty"`     // 它是經連結到達的位置，見 origin.link
 	Text     string   `json:"text,omitempty"`     // guard：當時正文的雜湊
 }
 
@@ -84,7 +85,7 @@ func guardFor(c piece) limitRecord {
 func (r limitRecord) key() [3]string { return [3]string{r.ID, r.Path, r.Text} }
 
 func (r limitRecord) origin(owners []string) origin {
-	return origin{place: r.Place, path: r.Path, id: r.ID, sources: r.Cites, mentions: r.Mentions, owners: owners, local: r.Local, project: r.Project}
+	return origin{place: r.Place, path: r.Path, id: r.ID, sources: r.Cites, mentions: r.Mentions, owners: owners, local: r.Local, project: r.Project, link: r.Link}
 }
 
 // trace 以這台看得到的全部內容計算來源的限制：工作目錄與 private/ 的每一個檔案、Git 中每一處現在的內容與全部歷史，
@@ -372,17 +373,24 @@ func (p *syncPolicy) records(seen, gone []origin) []limitRecord {
 	merged := map[[3]string]*limitRecord{}
 	keep := func(one origin, missing bool) {
 		key := [3]string{one.place, plainSource(one.path), plainSource(one.id)}
-		if one.place == lost || one.place == guard || len(one.names()) == 0 || max(one.own(), p.origins.of(one.sources)) == unlimited {
+		limits, level := p.origins.seenBy(one), one.own()
+		for _, source := range one.sources {
+			for name := range phrases(source, p.origins.longest) {
+				level = max(level, limits[name])
+			}
+		}
+		if one.place == lost || one.place == guard || len(one.names()) == 0 || level == unlimited {
 			return
 		}
 		r := merged[key]
 		if r == nil {
-			r = &limitRecord{Place: key[0], Path: key[1], ID: key[2], Gone: missing}
+			r = &limitRecord{Place: key[0], Path: key[1], ID: key[2], Gone: missing, Link: one.link}
 			merged[key] = r
 		}
+		r.Link = r.Link && one.link // 同一個位置另有不是連結的來源時，照一般的來源處理
 		for _, source := range one.sources {
 			for name := range phrases(source, p.origins.longest) {
-				if p.origins.limits[name] != unlimited {
+				if limits[name] != unlimited {
 					r.Cites = append(r.Cites, name)
 				}
 			}
@@ -411,10 +419,11 @@ func (p *syncPolicy) records(seen, gone []origin) []limitRecord {
 	return list
 }
 
-// everyFile 列舉工作目錄與 private/ 的每一個檔案，不分副檔名。讀不到的在 seen 中，視為本機限定。經連結到達的位置以實際位置為來源。
+// everyFile 列舉工作目錄與 private/ 的每一個檔案，不分副檔名。讀不到的在 seen 中，視為本機限定。
+// 連結與經它到達的每個位置由 linkOrigins 解開，與 Git 中的連結用同一段程式。
 func (s *syncRun) everyFile() (files []*diskFile, seen []origin, err error) {
 	p := s.policy
-	var names []string
+	var names, dirs []string
 	for name, data := range p.privateData {
 		files = append(files, &diskFile{name: name, data: data})
 	}
@@ -422,7 +431,7 @@ func (s *syncRun) everyFile() (files []*diskFile, seen []origin, err error) {
 		names = append(names, "private/"+name)
 		seen = append(seen, origin{path: "private/" + name, local: true})
 	}
-	links := p.links
+	links := map[string][]byte{} // 連結與它的內容
 	err = filepath.WalkDir(s.repo.root, func(full string, d fs.DirEntry, err error) error {
 		rel, relErr := filepath.Rel(s.repo.root, full)
 		if relErr != nil || rel == "." {
@@ -431,16 +440,20 @@ func (s *syncRun) everyFile() (files []*diskFile, seen []origin, err error) {
 		name := filepath.ToSlash(rel)
 		switch {
 		case d != nil && d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0:
-			_, broken := os.Stat(full)
-			if target, err := filepath.Rel(s.repo.root, realPath(full)); err == nil && broken == nil && filepath.IsLocal(target) {
-				links[name] = filepath.ToSlash(target)
-			} else { // 記憶庫以外或讀不到的內容不會同步
+			to, err := os.Readlink(full)
+			if inside, relErr := filepath.Rel(s.repo.root, to); err == nil && filepath.IsAbs(to) && relErr == nil && filepath.IsLocal(inside) {
+				to = strings.Repeat("../", strings.Count(name, "/")) + inside // 寫成絕對路徑但仍在記憶庫內
+			}
+			if err != nil { // 無法得知指向哪裡的內容不會同步
 				seen = append(seen, origin{path: name, local: true})
+			} else {
+				links[name] = []byte(filepath.ToSlash(to))
 			}
 			return nil
 		case d != nil && d.IsDir() && (namedPrivate(name) || strings.EqualFold(name, ".git")):
 			return fs.SkipDir
 		case err == nil && d.IsDir():
+			dirs = append(dirs, name)
 			return nil
 		}
 		names = append(names, name)
@@ -456,12 +469,23 @@ func (s *syncRun) everyFile() (files []*diskFile, seen []origin, err error) {
 		files = append(files, file)
 		return nil
 	})
-	for name, target := range links {
-		seen = append(seen, origin{path: name, sources: []string{target}})
-		for _, file := range names {
-			if rest, inside := strings.CutPrefix("/"+file, strings.TrimSuffix("/"+target, "/.")+"/"); inside {
-				seen = append(seen, origin{path: name + "/" + rest, sources: []string{file}})
-			}
+	for name, real := range p.links { // 讀取記憶庫時經連結到達的 Markdown
+		seen = append(seen, origin{path: name, sources: []string{real}, link: true})
+	}
+	if len(links) > 0 {
+		tree := gitTree{}
+		for _, name := range names {
+			tree[name] = gitFile{mode: "100644"}
+		}
+		for name := range links {
+			tree[name] = gitFile{"120000", name}
+		}
+		at := newLinkTree(tree)
+		for _, dir := range dirs { // 空的目錄也是連結可以到達的位置
+			at.count(dir+"/", 1)
+		}
+		for name := range links {
+			seen = append(seen, linkOrigins("", name, at, links)...)
 		}
 	}
 	return files, seen, err
@@ -568,35 +592,49 @@ func (s *syncRun) stateLinks(states []gitState) (links []origin, err error) {
 // linkTree 是一個版本的檔案清單，另記下其中的目錄與連結，用來照檔案系統的規則解開連結。
 type linkTree struct {
 	files gitTree
-	dirs  map[string]int // 每個目錄之下的檔案數
+	dirs  map[string]int            // 每個目錄之下的檔案數
+	kids  map[string]map[string]int // 每個目錄之下的項目，根目錄是空字串
 	links map[string]bool
 }
 
 func newLinkTree(tree gitTree) *linkTree {
-	t := &linkTree{gitTree{}, map[string]int{}, map[string]bool{}}
+	t := &linkTree{gitTree{}, map[string]int{}, map[string]map[string]int{}, map[string]bool{}}
 	for name, file := range tree {
 		t.set(name, file)
 	}
 	return t
 }
 
-// set 放入、取代或刪除（零值）一個檔案，回傳原有的。
-func (t *linkTree) set(name string, file gitFile) (old gitFile) {
-	old = t.files[name]
-	count := func(by int) {
-		for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
-			if t.dirs[dir] += by; t.dirs[dir] == 0 {
-				delete(t.dirs, dir)
+// count 增減一個路徑的每一層上層目錄。name 以斜線結尾時是一個空的目錄。
+func (t *linkTree) count(name string, by int) {
+	for dir, base := path.Split(name); ; dir, base = path.Split(dir) {
+		dir = strings.TrimSuffix(dir, "/")
+		if base != "" {
+			if t.kids[dir] == nil {
+				t.kids[dir] = map[string]int{}
+			}
+			if t.kids[dir][base] += by; t.kids[dir][base] == 0 {
+				delete(t.kids[dir], base)
 			}
 		}
+		if dir == "" {
+			return
+		}
+		if t.dirs[dir] += by; t.dirs[dir] == 0 {
+			delete(t.dirs, dir)
+		}
 	}
-	if old.mode != "" {
-		count(-1)
+}
+
+// set 放入、取代或刪除（零值）一個檔案，回傳原有的。
+func (t *linkTree) set(name string, file gitFile) (old gitFile) {
+	if old = t.files[name]; old.mode != "" {
+		t.count(name, -1)
 		delete(t.files, name)
 		delete(t.links, name)
 	}
 	if file.mode != "" {
-		count(1)
+		t.count(name, 1)
 		if t.files[name] = file; file.link() {
 			t.links[name] = true
 		}
@@ -640,81 +678,37 @@ func (t *linkTree) resolve(name string, contents map[string][]byte) (target stri
 	return target, file || target == "" || t.dirs[target] > 0
 }
 
-// linkOrigins 是 Git 中的一個符號連結作為來源時的樣子，與同樣的連結放在工作檔時相同：目標以同一個版本的內容為準。
-// 找得到時，經連結到達的位置以實際位置為來源（見 everyFile）；目標是目錄時，再照讀取記憶庫的規則走進去，
-// 經其中的連結才到得了的 Markdown 也各有一筆（見 markdownFiles）。指向記憶庫以外、找不到目標或繞不出來時，視為本機限定。
-func linkOrigins(place, name string, t *linkTree, contents map[string][]byte) []origin {
-	target, ok := t.resolve(name, contents)
-	if !ok {
-		return []origin{{place: place, path: name, local: true}}
-	}
-	list := []origin{{place: place, path: name, sources: []string{cmp.Or(target, ".")}}}
-	if _, file := t.files[target]; file {
-		return list
-	}
-	inside := "" // 指向記憶庫的根目錄時，其中每個檔案都算
-	if target != "" {
-		inside = target + "/"
-	}
-	nested := false
-	for file, entry := range t.files {
-		if rest, ok := strings.CutPrefix(file, inside); ok && !entry.link() {
-			list = append(list, origin{place: place, path: name + "/" + rest, sources: []string{file}})
-		} else if ok {
-			nested = true
-		}
-	}
-	// 目錄之下沒有其他連結時，走進去能到的就是上面列的檔案；有的時候才照 markdownFiles 的走法再列一次。
-	if parents := append([]string{""}, parentsOf(name)...); !nested || target == "" || slices.Contains(parents, target) {
-		return list
-	}
-	entries, listed := map[string][]string{}, map[string]bool{} // 每個目錄之下的項目
-	for file := range t.files {
-		for dir, base := path.Split(file); ; dir, base = path.Split(strings.TrimSuffix(dir, "/")) {
-			dir = strings.TrimSuffix(dir, "/")
-			if listed[path.Join(dir, base)] { // 這一層與更上層都已經列過
-				break
-			}
-			listed[path.Join(dir, base)], entries[dir] = true, append(entries[dir], base)
-			if dir == "" {
-				break
+// linkOrigins 是一個符號連結作為來源時的樣子，工作檔與 Git 的每個版本都用它：目標以同一個版本的內容為準。
+// 連結本身以實際位置為來源；目標是目錄時照檔案系統走進去，其下的每個檔案與每個連結各有一筆，不分副檔名，
+// 其中的連結同樣解到底，指向目錄的再走進去。指向記憶庫以外、找不到目標或繞不出來的，視為本機限定。
+// 正在走的目錄不再走第二次。繞回那個目錄之後的路徑可以一直重複、列不完，因此繞回的那個名稱與繞不出來的連結一樣
+// 視為本機限定，以它開頭的來源一併受限，寧可多擋。
+func linkOrigins(place, name string, t *linkTree, contents map[string][]byte) (list []origin) {
+	var reach func(name, at string, inside []string)
+	reach = func(name, at string, inside []string) { // name 是經連結到達的名稱，at 是它在這個版本的路徑
+		real, linked := at, t.files[at].link()
+		if linked {
+			var ok bool
+			if real, ok = t.resolve(at, contents); !ok {
+				list = append(list, origin{place: place, path: name, local: true})
+				return
 			}
 		}
-	}
-	var walk func(name, real string, parents []string)
-	walk = func(name, real string, parents []string) {
-		parents = append(slices.Clone(parents), real)
-		for _, entry := range entries[real] {
-			name, real := path.Join(name, entry), path.Join(real, entry)
-			if neverRead(name) {
-				continue
-			}
-			file, single := t.files[real]
-			if file.link() {
-				if real, ok = t.resolve(real, contents); !ok || real == "" || neverRead(real) {
-					continue
-				}
-				_, single = t.files[real]
-			}
-			switch {
-			case !single:
-				if !slices.Contains(parents, real) { // 略過繞回上層的連結
-					walk(name, real, parents)
-				}
-			case strings.EqualFold(path.Ext(name), ".md") && t.files[real].regular():
-				list = append(list, origin{place: place, path: name, sources: []string{real}})
+		if _, file := t.files[real]; file || linked {
+			if list = append(list, origin{place: place, path: name, sources: []string{cmp.Or(real, ".")}, link: true}); file {
+				return
 			}
 		}
+		if slices.Contains(inside, real) {
+			list = append(list, origin{place: place, path: name, local: true})
+			return
+		}
+		inside = append(slices.Clone(inside), real)
+		for entry := range t.kids[real] {
+			reach(path.Join(name, entry), path.Join(real, entry), inside)
+		}
 	}
-	walk(name, target, append([]string{""}, parentsOf(name)...))
-	return list
-}
-
-// parentsOf 是一個路徑的每一層上層目錄，由外而內。
-func parentsOf(name string) (list []string) {
-	for dir := path.Dir(name); dir != "."; dir = path.Dir(dir) {
-		list = append([]string{dir}, list...)
-	}
+	reach(name, name, nil)
 	return list
 }
 
@@ -723,7 +717,7 @@ func parentsOf(name string) (list []string) {
 // 做法是取每個提交相對於第一個上一個提交的變更，由根提交沿著先後重放檔案清單，有增刪或連結改動的提交才重新解開。
 // shortcut: 沿第一個上一個提交遞迴，深度等於最長的一串提交；歷史達數十萬個提交時改為自己管理堆疊。
 // shortcut: 每個有增刪的提交都把當時的每個連結重新解開，指向目錄的連結要列出其下的檔案，成本是「有增刪的提交數 × 目錄內的檔案數」；
-// 量到 1,100 個提交各在連結所指的目錄新增一個檔案時多約 0.15 秒。達數千個時改為只處理有變動的部分。
+// 量到 1,100 個提交各在連結所指的目錄新增一個檔案時多約 0.2 秒，3,000 個時約 2 到 4 秒。再多時改為只處理有變動的部分。
 func (s *syncRun) pastLinkOrigins(commits []string) ([]origin, error) {
 	changes, err := s.repo.firstParentChanges(commits)
 	if err != nil {

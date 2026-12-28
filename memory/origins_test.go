@@ -240,6 +240,135 @@ func TestLinksInGitResolveLikeWorkFiles(t *testing.T) {
 	}
 }
 
+// 連結解開的結果以實際的檔案系統為準。隨機建立目錄、各種副檔名的檔案與連結（指向檔案、目錄、另一個連結、
+// 不存在的位置、記憶庫以外、繞回上層，相對或絕對路徑），由 everyFile 列出經連結到達的每個位置；
+// 另外只用 os 與 EvalSymlinks 走一次，兩邊必須逐筆相同：到達的名稱、實際位置，以及哪些視為本機限定。
+func TestLinkOriginsMatchTheFileSystem(t *testing.T) {
+	dirs := []string{"a", "b", "c", "a/x", "b/y", "empty"}
+	targets := []string{"../a", "../b", "..", ".", "x", "../a/x", "f.md", "../a/f.md", "../b/g.txt", "../c/none.md", "none", "l1", "../a/l1", "../b/l2",
+		"../a/x/../../b", "../a/f.md/../g.txt", "../none/../a/f.md", ".././b//g.txt", "../../outside.md", "../empty"}
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(outside, []byte("SYNTHETIC\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for seed := range 40 {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			r, root := rand.New(rand.NewSource(int64(seed))), realPath(t.TempDir())
+			for _, dir := range dirs {
+				if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(dir)), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, dir := range dirs[:5] {
+				for _, name := range []string{"f.md", "g.txt"} {
+					if r.Intn(3) > 0 {
+						os.WriteFile(filepath.Join(root, filepath.FromSlash(dir), name), []byte("SYNTHETIC\n"), 0o600)
+					}
+				}
+			}
+			for range 2 + r.Intn(6) {
+				name := filepath.Join(root, filepath.FromSlash(dirs[r.Intn(5)]), fmt.Sprint("l", 1+r.Intn(3), []string{"", ".md", ".txt"}[r.Intn(3)]))
+				target := filepath.FromSlash(targets[r.Intn(len(targets))])
+				switch r.Intn(12) {
+				case 0: // 寫成絕對路徑，仍在記憶庫內
+					target = filepath.Join(root, "a", "f.md")
+				case 1:
+					target = outside
+				}
+				if err := os.Symlink(target, name); err != nil && !errors.Is(err, os.ErrExist) {
+					t.Skip("這個環境不能建立符號連結：", err)
+				}
+			}
+			var want []string // 只用檔案系統走一次
+			local := func(name string) { want = append(want, name+" 本機限定") }
+			var reach func(name string, inside []string)
+			reach = func(name string, inside []string) {
+				full := filepath.Join(root, filepath.FromSlash(name))
+				info, err := os.Lstat(full)
+				if err != nil {
+					t.Fatal(err)
+				}
+				real, err := filepath.EvalSymlinks(full)
+				rel, relErr := filepath.Rel(root, real)
+				if err != nil || relErr != nil || !filepath.IsLocal(rel) {
+					local(name)
+					return
+				}
+				rel = filepath.ToSlash(rel)
+				target, _ := os.Stat(real)
+				if info.Mode()&os.ModeSymlink != 0 || !target.IsDir() {
+					if want = append(want, name+" ← "+rel); !target.IsDir() {
+						return
+					}
+				}
+				if slices.Contains(inside, rel) { // 繞回正在走的目錄：之後的路徑列不完，這個名稱視為本機限定
+					local(name)
+					return
+				}
+				entries, err := os.ReadDir(real)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, entry := range entries {
+					reach(name+"/"+entry.Name(), append(slices.Clone(inside), rel))
+				}
+			}
+			filepath.WalkDir(root, func(full string, d os.DirEntry, err error) error {
+				if rel, _ := filepath.Rel(root, full); err == nil && d.Type()&os.ModeSymlink != 0 {
+					reach(filepath.ToSlash(rel), nil)
+				}
+				return err
+			})
+			s := syncRun{policy: newSyncPolicy(&Access{dataRoot: root}), repo: &repository{root: root}}
+			_, seen, err := s.everyFile()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, one := range seen {
+				if one.local {
+					got = append(got, one.path+" 本機限定")
+				}
+				if !one.local || len(one.sources) > 0 {
+					got = append(got, one.path+" ← "+strings.Join(one.sources, ","))
+				}
+			}
+			slices.Sort(got)
+			slices.Sort(want)
+			if got, want = slices.Compact(got), slices.Compact(want); len(want) == 0 || !slices.Equal(got, want) {
+				t.Errorf("解開的結果\n%s\n檔案系統是\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+			}
+		})
+	}
+}
+
+// 連結的實際位置只接到那個位置的內容，不接到同一個路徑在別的版本的連結；一般的引用仍然經過連結。
+func TestLinkTargetsDoNotChainThroughOtherLinks(t *testing.T) {
+	held := origin{path: "topics/real.md", owners: []string{"project:p-00000000000000aa"}}
+	for name, c := range map[string]struct {
+		seen []origin
+		want map[string]limit
+	}{
+		"連結指向受限的內容": {[]origin{held, {path: "decisions/b.md", sources: []string{"topics/real.md"}, link: true}},
+			map[string]limit{"topics/real.md": forbidden, "decisions/b.md": forbidden}},
+		"實際位置在別的版本是指向受限內容的連結": {[]origin{held, {path: "decisions/b.md", sources: []string{"topics/once.md"}, link: true},
+			{path: "topics/once.md", sources: []string{"topics/real.md"}, link: true}},
+			map[string]limit{"topics/real.md": forbidden, "topics/once.md": forbidden}},
+		"實際位置在別的版本有受限的內容": {[]origin{{path: "decisions/b.md", sources: []string{"topics/once.md"}, link: true},
+			{path: "topics/once.md", owners: []string{"project:p-00000000000000aa"}}},
+			map[string]limit{"topics/once.md": forbidden, "decisions/b.md": forbidden}},
+		"一般的內容引用連結": {[]origin{held, {path: "topics/once.md", sources: []string{"topics/real.md"}, link: true},
+			{path: "decisions/e.md", id: "m-0c06", sources: []string{"file:topics/once.md"}}},
+			map[string]limit{"topics/real.md": forbidden, "topics/once.md": forbidden, "decisions/e.md": forbidden, "m-0c06": forbidden}},
+		"失效的連結": {[]origin{{path: "decisions/b.md", local: true, link: true}, {path: "decisions/e.md", sources: []string{"file:decisions/b.md"}}},
+			map[string]limit{"decisions/b.md": localOnly, "decisions/e.md": localOnly}},
+	} {
+		if got := traceOrigins(c.seen).limits; !maps.Equal(got, c.want) {
+			t.Errorf("%s：受限的來源 %v，預期 %v", name, got, c.want)
+		}
+	}
+}
+
 // 歷史的重放與逐一讀出每個提交的檔案清單再解開，得到完全相同的結果。隨機的歷史含連結的增刪與改指、
 // 一般檔案的增刪與改寫、分支與合併；合併使連結與目標只在合併的提交同時存在的情形也在其中。
 func TestPastLinksMatchEveryCommit(t *testing.T) {
