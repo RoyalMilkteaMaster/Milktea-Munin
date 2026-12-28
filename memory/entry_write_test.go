@@ -88,3 +88,52 @@ func TestWriteFilesRestoresEverything(t *testing.T) {
 		t.Errorf("寫入結果不符：%v", after)
 	}
 }
+
+// 同一批的兩個檔案經由不同的名稱（其中一個經過目錄連結）寫進同一個新建的目錄，之後目錄被換成內容相同的另一個（Reviewer B 第 20 輪）。
+// 目錄的歸屬依實際位置判斷，兩個檔案都不是這次寫的，還原時不能移除。
+func TestSharedNewFolderIsKnownByEveryName(t *testing.T) {
+	for _, name := range []string{"相同的名稱", "經過連結的名稱"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			top, alias := filepath.Join(root, "top"), filepath.Join(root, "top")
+			if err := os.Mkdir(top, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if name == "經過連結的名稱" {
+				if alias = filepath.Join(root, "alias"); os.Symlink(top, alias) != nil {
+					t.Skip("無法建立符號連結")
+				}
+			}
+			dir := filepath.Join(top, "batch")
+			one, two := filepath.Join(dir, "one.md"), filepath.Join(alias, "batch", "two.md")
+			change := func(path, text string) fileChange {
+				return fileChange{path, func(doc *Document) error { *doc = *ParseDocument([]byte(text)); return nil }}
+			}
+			edits, err := prepareEdits(root, change(one, "一"), change(two, "二"), change(filepath.Join(root, "last.md"), "三"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeFolders(edits)
+			old := BeforeWrite
+			defer func() { BeforeWrite = old }()
+			BeforeWrite = func(path string, _ bool) error {
+				if filepath.Base(path) != "last.md" {
+					return nil
+				}
+				if len(edits[0].inside) != 1 || len(edits[1].inside) != 1 {
+					t.Errorf("兩個檔案都要記下所在的新建目錄：%d、%d", len(edits[0].inside), len(edits[1].inside))
+				}
+				err := errors.Join(os.Rename(dir, dir+".other"), os.Mkdir(dir, 0o700), os.WriteFile(one, []byte("一"), 0o600), os.WriteFile(two, []byte("二"), 0o600))
+				return errors.Join(err, errors.New("測試：磁碟不能寫入"))
+			}
+			if err := writeFiles(edits, nil); err == nil {
+				t.Fatal("應失敗")
+			}
+			for path, text := range map[string]string{one: "一", two: "二"} {
+				if data, err := os.ReadFile(path); err != nil || string(data) != text {
+					t.Errorf("其他程式的檔案消失或改變：%s %v", path, err)
+				}
+			}
+		})
+	}
+}

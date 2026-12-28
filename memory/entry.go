@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"unicode"
 	"unicode/utf8"
@@ -647,7 +648,48 @@ func SaveEntry(runtimeRoot, path, seen string, e Entry) (err error) {
 // lockLibrary 取得記憶庫的跨程序寫入鎖，持有者內部改用 saveEntry。需要同時改設定時，先取得本鎖。
 // shortcut: 只協調使用同一個 Runtime Root 的程序，不同 Runtime Root 共用實體記憶庫時由 Ticket 08 的單一執行者處理。
 func lockLibrary(runtimeRoot string) (unlock func(), err error) {
-	return Lock(filepath.Join(runtimeRoot, "library.lock"))
+	release, err := Lock(filepath.Join(runtimeRoot, "library.lock"))
+	if err != nil {
+		return nil, err
+	}
+	forget := func(held int) {
+		firstSeen.Lock()
+		firstSeen.held, firstSeen.names = firstSeen.held+held, nil
+		firstSeen.Unlock()
+	}
+	forget(1)
+	return func() { forget(-1); release() }, nil
+}
+
+// firstSeen 是持有記憶庫鎖之後第一次列舉時看到的每一個名稱與它經過的連結：記憶庫的實際位置 → 檔案的實際位置 → 名稱。
+// 它是之後準備與核對的基準。準備時才重新取得的話，讀取之後被換掉的名稱會被當成原本就是那樣。取得與釋放鎖時清除。
+// shortcut: 以套件變數由 markdownFiles 帶到 prepareEdits，所有讀取與寫入的路徑才不必各自傳遞；同一個程序要同時持有兩把記憶庫鎖時改為由呼叫端傳遞。
+var firstSeen struct {
+	sync.Mutex
+	held  int
+	names map[string]map[string][]seenName
+}
+
+// AfterListing 在列舉記憶庫的檔案之後呼叫。只供測試模擬其他程式在讀取與準備之間的改動，正式執行時不改變。
+var AfterListing = func(root string) {}
+
+// sawFiles 記下第一次列舉的結果，見 firstSeen。
+func sawFiles(root, realRoot string, files []markdown) {
+	firstSeen.Lock()
+	defer firstSeen.Unlock()
+	if firstSeen.held == 0 || firstSeen.names[realRoot] != nil {
+		return
+	}
+	seen := map[string][]seenName{}
+	for _, f := range files {
+		name, real := filepath.Join(root, filepath.FromSlash(f.name)), filepath.Join(realRoot, filepath.FromSlash(f.real))
+		links, _ := followLinks(name)
+		seen[real] = append(seen[real], seenName{name, links})
+	}
+	if firstSeen.names == nil {
+		firstSeen.names = map[string]map[string][]seenName{}
+	}
+	firstSeen.names[realRoot] = seen
 }
 
 func saveEntry(dataRoot, path, seen string, e Entry) error {
@@ -779,11 +821,27 @@ func prepareEdits(dataRoot string, changes ...fileChange) ([]*fileEdit, error) {
 	var edits []*fileEdit
 	files, _, _ := markdownFiles(dataRoot)
 	realRoot := realPath(dataRoot)
+	firstSeen.Lock()
+	seen := firstSeen.names[realRoot]
+	firstSeen.Unlock()
+	changed := func(path string) error {
+		return &fileError{path, "檔案在命令執行期間被其他程式改過，保留它目前的內容。請查看後重新執行：" + path}
+	}
+	first := map[string]string{} // 第一次讀取時的名稱 → 當時的實際位置
+	for real, names := range seen {
+		for _, n := range names {
+			first[n.path] = real
+		}
+	}
 	name := func(e *fileEdit, path string) error {
 		if slices.ContainsFunc(e.names, func(n seenName) bool { return n.path == path }) {
 			return nil
 		}
 		links, unsure := followLinks(path)
+		// 第一次讀取時這個名稱指到別的檔案，或列舉之後才被換掉。指向相同的已在基準中，不會到這裡。
+		if was, known := first[path]; unsure == nil && (known && was != e.real || realPath(path) != e.real) {
+			return changed(path)
+		}
 		e.names = append(e.names, seenName{path, links})
 		return unsure
 	}
@@ -806,6 +864,12 @@ func prepareEdits(dataRoot string, changes ...fileChange) ([]*fileEdit, error) {
 				return nil, invalid
 			}
 			i, edits = len(edits), append(edits, &fileEdit{path: c.path, real: real, before: data, after: doc, exists: err == nil})
+			for _, n := range seen[real] { // 基準是第一次讀取時的名稱與指向，現在不同或檔案已經不在，就是讀取之後被改過
+				if links, failed := followLinks(n.path); err != nil || failed != nil || !slices.Equal(links, n.links) || realPath(n.path) != real {
+					return nil, changed(n.path)
+				}
+				edits[i].names = append(edits[i].names, n)
+			}
 			if err := name(edits[i], c.path); err != nil {
 				return nil, err
 			}
@@ -895,12 +959,21 @@ func writeFiles(edits []*fileEdit, ready func() error) (err error) {
 		}
 		defer folder.Remove(filepath.Base(temps[i]))
 	}
+	var made []madeFolder
 	for _, e := range edits {
-		for _, other := range edits {
-			for _, m := range other.made {
-				if strings.HasPrefix(e.path, m.path+string(filepath.Separator)) {
+		made = append(made, e.made...)
+	}
+	// 依實際位置與目錄的識別判斷，不比較路徑的文字：同一個目錄可以經由連結以不同的名稱到達。
+	for _, e := range edits {
+		for dir := filepath.Dir(e.real); len(made) > 0; dir = filepath.Dir(dir) {
+			at, err := os.Stat(dir)
+			for _, m := range made {
+				if info, failed := m.open.Stat(); err == nil && failed == nil && os.SameFile(info, at) {
 					e.inside = append(e.inside, m)
 				}
+			}
+			if dir == filepath.Dir(dir) {
+				break
 			}
 		}
 	}
@@ -940,6 +1013,15 @@ func writeFiles(edits []*fileEdit, ready func() error) (err error) {
 		}
 		e.written = true
 	}
+	firstSeen.Lock()
+	for _, e := range edits { // 這次自己移除的檔案，之後不再以它為基準
+		for _, seen := range firstSeen.names {
+			if e.remove {
+				delete(seen, e.real)
+			}
+		}
+	}
+	firstSeen.Unlock()
 	return nil
 }
 

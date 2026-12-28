@@ -904,6 +904,8 @@ func markdownFiles(root string) (files []markdown, unreadable, blocked []string)
 	for i, f := range files {
 		files[i].aliases = sameFile(same[key(f)], f.info)
 	}
+	sawFiles(root, realRoot, files)
+	AfterListing(root)
 	return files, unreadable, blocked
 }
 
