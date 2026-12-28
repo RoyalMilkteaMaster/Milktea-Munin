@@ -139,14 +139,13 @@ func (p *syncPolicy) plan(now []piece, disk int, visible map[[2]string]bool) rel
 				ready[i], notes[i] = false, append(notes[i], fmt.Sprintf("第 %d 個來源找不到對象", n+1))
 			}
 		}
-		at := Resource{Path: filepath.FromSlash(c.path), Scope: c.Scope}
-		if p.access.Check(Write, at) != nil || len(p.access.owners(Write, c.Entry)) > 0 {
-			if ready[i] = false; p.access.Check(Read, at) != nil || len(p.access.owners(Read, c.Entry)) > 0 {
-				notes[i] = nil // 不能說出它在哪裡
-				unseen++
-				continue
-			}
-			notes[i] = append(notes[i], "這次對話對它的範圍沒有寫入權")
+		if !p.shown(c) {
+			ready[i], notes[i] = false, nil // 不能說出它在哪裡
+			unseen++
+			continue
+		}
+		if p.access.Check(Write, Resource{Path: filepath.FromSlash(c.path), Scope: c.Scope}) != nil || len(p.access.owners(Write, c.Entry)) > 0 {
+			ready[i], notes[i] = false, append(notes[i], "這次對話對它的範圍沒有寫入權")
 		}
 		if len(notes[i]) == 0 {
 			notes[i] = []string{"沒有來源，由使用者本人看過內容後決定"}
@@ -175,7 +174,8 @@ func (p *syncPolicy) plan(now []piece, disk int, visible map[[2]string]bool) rel
 			}
 		}
 	}
-	var yes, no, bound []string
+	var yes, no []releaseLine
+	var bound []string
 	order := make([]int, len(work))
 	for i := range work {
 		order[i] = i
@@ -188,17 +188,19 @@ func (p *syncPolicy) plan(now []piece, disk int, visible map[[2]string]bool) rel
 		if !guarded(i) || notes[i] == nil {
 			continue
 		}
-		line := "  - " + c.path
-		if c.ID != "" {
-			line += "　" + c.ID
-		}
-		switch line += "　" + strings.Join(notes[i], "、"); {
+		switch {
 		case freed(i):
-			yes, bound = append(yes, line), append(bound, fmt.Sprintf("%s\x00%d\x00%s", c.path, c.at, c.raw))
+			if line, ok := p.describe(c, strings.Join(notes[i], "、")); ok {
+				yes, bound = append(yes, line), append(bound, fmt.Sprintf("%s\x00%d\x00%s", c.path, c.at, c.raw))
+			}
 		case ready[i]:
-			no = append(no, line+"。同一個檔案或同一筆內容還有其他部分不能放行")
+			if line, ok := p.describe(c, strings.Join(notes[i], "、")+"。同一個檔案或同一筆內容還有其他部分不能放行"); ok {
+				no = append(no, line)
+			}
 		default:
-			no = append(no, line)
+			if line, ok := p.describe(c, strings.Join(notes[i], "、")); ok {
+				no = append(no, line)
+			}
 		}
 	}
 	plan := releasePlan{free: map[string]string{}}
@@ -214,42 +216,34 @@ func (p *syncPolicy) plan(now []piece, disk int, visible map[[2]string]bool) rel
 			}
 		}
 		plan.code = digest(strings.Join(append(bound, names...), "\x01"))[:10]
-		plan.text = "下列受保護的內容可以放行。放行後會同步到遠端，已送出的內容無法收回：\n" + strings.Join(yes, "\n") + "\n"
+		plan.text = "下列受保護的內容可以放行。放行後會同步到遠端，已送出的內容無法收回：\n" + releaseText(yes)
 	}
 	if len(no) > 0 {
-		plan.text += "下列還不能放行，須先移除或改正無法確認的來源：\n" + strings.Join(no, "\n") + "\n"
+		plan.text += "下列還不能放行，須先移除或改正無法確認的來源：\n" + releaseText(no)
 	}
 	// 不在工作檔的版本如實列出。它們確認以前，保護仍然往下傳。
 	here, listed := map[string]bool{}, map[string]bool{}
 	for _, c := range work {
 		here[contentKey(c)] = true
 	}
-	var elsewhere []string
+	var elsewhere []releaseLine
 	for _, c := range now[disk:] {
-		line := "  - " + c.path
-		if c.ID != "" {
-			line += "　" + c.ID
+		key := contentKey(c) + "\x00" + c.path
+		if !waiting(c) || here[contentKey(c)] || listed[key] {
+			continue
 		}
-		var places []string
-		for _, place := range p.seenAt[contentKey(c)] {
-			if label := versionPlace(place); !slices.Contains(places, label) {
-				places = append(places, label)
-			}
-		}
+		listed[key] = true
+		places := slices.Clone(p.seenAt[contentKey(c)])
 		slices.Sort(places)
-		if line += "　" + strings.Join(places, "、"); !waiting(c) || here[contentKey(c)] || listed[line] {
-			continue
-		}
-		at := Resource{Path: filepath.FromSlash(c.path), Scope: c.Scope}
-		if listed[line] = true; p.access.Check(Read, at) != nil || len(p.access.owners(Read, c.Entry)) > 0 {
+		if line, ok := p.describe(c, strings.Join(slices.Compact(places), "、")); ok {
+			elsewhere = append(elsewhere, line)
+		} else {
 			unseen++
-			continue
 		}
-		elsewhere = append(elsewhere, line)
 	}
 	if len(elsewhere) > 0 {
-		slices.Sort(elsewhere)
-		plan.text += "下列受保護的版本不在這台的工作檔，這台不能直接放行。它們確認以前，引用同一筆內容的條目不會同步：\n" + strings.Join(elsewhere, "\n") + "\n" +
+		slices.SortFunc(elsewhere, func(a, b releaseLine) int { return cmp.Compare(a.text, b.text) })
+		plan.text += "下列受保護的版本不在這台的工作檔，這台不能直接放行。它們確認以前，引用同一筆內容的條目不會同步：\n" + releaseText(elsewhere) +
 			"處理方式：其他設備送來的版本，請使用者以 git show <名稱>:<檔案> 查看。要採用時把這台的檔案改成相同的內容；這台原有的內容要保留時，另存成新的條目。再重新預覽。" +
 			"索引、其他分支、stash 或其他工作樹中的版本，取出到工作檔後重新預覽，或移除那個版本\n"
 	}
@@ -266,17 +260,57 @@ func (p *syncPolicy) plan(now []piece, disk int, visible map[[2]string]bool) rel
 
 const noGuards = "目前沒有受保護的內容，不需要放行"
 
-// versionPlace 說明一個現在的版本在哪裡。
-func versionPlace(place string) string {
+// versionPlace 說明一個現在的版本在哪裡。種類在列舉時就已經記下，不從名稱猜。
+func versionPlace(kind, place string) string {
+	switch kind {
+	case kindIndex:
+		return "Git 的索引（" + place + "）"
+	case kindStash:
+		return "stash（" + place + "）"
+	case kindHead:
+		return "目前的提交（" + place + "）"
+	case kindOperation:
+		return "進行中的操作（" + place + "）"
+	}
 	switch {
 	case place == receivedRef:
 		return "其他設備的變更尚未套用時，這台保留的版本"
 	case strings.HasPrefix(place, "refs/remotes/"):
 		return "其他設備送來的版本（" + place + "）"
-	case strings.HasSuffix(place, "index"):
-		return "Git 的索引（" + place + "）"
+	case strings.HasPrefix(place, "refs/heads/"):
+		return "分支 " + strings.TrimPrefix(place, "refs/heads/")
 	}
 	return "這台 Git 中的 " + place
+}
+
+// releaseLine 是預覽中說到一段內容的一行。只有 describe 能建立，因此每一行都經過 shown。
+type releaseLine struct{ text string }
+
+// shown 是預覽的每一行共用的查看判斷：這次對話能不能知道這一段內容在哪裡。
+// 它自己的範圍要可讀，沿著來源一路引用到的內容也都要可讀。來源的傳遞就是限制與同步所用的同一份，見 trace 的 p.hidden。
+// 不能知道的只計入數量，不輸出檔名、識別、位置或來源。
+func (p *syncPolicy) shown(c piece) bool {
+	at := Resource{Path: filepath.FromSlash(c.path), Scope: c.Scope}
+	return p.access.Check(Read, at) == nil && len(p.access.owners(Read, c.Entry)) == 0 && p.hidden.of(c.Sources) == unlimited
+}
+
+// describe 是唯一把一段內容寫進預覽的地方。
+func (p *syncPolicy) describe(c piece, note string) (releaseLine, bool) {
+	if !p.shown(c) {
+		return releaseLine{}, false
+	}
+	line := "  - " + c.path
+	if c.ID != "" {
+		line += "　" + c.ID
+	}
+	return releaseLine{line + "　" + note}, true
+}
+
+func releaseText(lines []releaseLine) (text string) {
+	for _, line := range lines {
+		text += line.text + "\n"
+	}
+	return text
 }
 
 func (r limitRecord) key() [3]string { return [3]string{r.ID, r.Path, r.Text} }
@@ -359,17 +393,17 @@ func (s *syncRun) trace() error {
 		}
 	}
 	p.released = maps.Clone(earlier)
-	base, list, verified := seen, []limitRecord(nil), false
+	base, list, verified, refused := seen, []limitRecord(nil), false, false
 settle: // 核對代碼之後重算一次
 	seen = slices.Clone(base)
 	var gone []origin
-	p.gonePrivate, p.goneProjects, p.guards, p.lost = nil, map[string]bool{}, nil, false
+	p.gonePrivate, p.goneProjects, p.guards, p.lost, p.away = nil, map[string]bool{}, nil, false, map[[3]string]bool{}
 	guarded, handled := map[string]bool{}, map[string]bool{}
 	// satisfied 表示 guard 保護的內容在每一處現在的版本都是放行過的那一份，此時它才不再讓引用它的內容受限。
 	// 現在的版本就是限制所用的同一份列舉：工作檔、每個 ref、每個工作樹的 HEAD 與索引、進行中的操作、stash，以及剛取得的遠端。
-	satisfied := func(r limitRecord) bool {
+	satisfiedIn := func(r limitRecord, list []piece) bool {
 		any := false
-		for _, c := range now {
+		for _, c := range list {
 			if namedPrivate(c.path) || !r.covers(c) {
 				continue
 			}
@@ -380,6 +414,8 @@ settle: // 核對代碼之後重算一次
 		}
 		return any
 	}
+	satisfied := func(r limitRecord) bool { return satisfiedIn(r, now) }
+	var away []origin // 工作檔都放行過、只有其他位置還有未確認版本的保護
 	protect := func(r limitRecord) {
 		if slices.ContainsFunc(p.guards, func(old limitRecord) bool { return old.key() == r.key() }) {
 			return
@@ -388,14 +424,20 @@ settle: // 核對代碼之後重算一次
 			return
 		}
 		// 受限的名稱是它的識別與當時的檔案，加上受保護的內容現在所在的位置。檔案中的內容都放行過時不再算。
-		p.lost, guarded[cmp.Or(r.ID, r.Path)] = true, true
-		if gone = append(gone, origin{place: guard, id: r.ID}); !handled[r.Path] {
-			gone = append(gone, origin{place: guard, path: r.Path})
+		names := []origin{{place: guard, id: r.ID}}
+		if !handled[r.Path] {
+			names = append(names, origin{place: guard, path: r.Path})
 		}
 		for _, c := range now {
 			if r.covers(c) {
-				gone = append(gone, origin{place: guard, path: c.path, id: c.ID})
+				names = append(names, origin{place: guard, path: c.path, id: c.ID})
 			}
+		}
+		if guarded[cmp.Or(r.ID, r.Path)] = true; satisfiedIn(r, work) { // 來源還在，只是別處有未確認的版本
+			p.away[r.key()] = true
+			away = append(away, names...)
+		} else {
+			p.lost, gone = true, append(gone, names...)
 		}
 	}
 	for _, r := range records {
@@ -408,10 +450,15 @@ settle: // 核對代碼之後重算一次
 			protect(r)
 		}
 	}
-	for _, r := range slices.Clone(p.guards) { // 換了識別、正文或檔案的同一筆，以新的樣子繼續保護
-		for _, c := range work {
-			if c.ID != "" && r.covers(c) {
-				protect(limitRecord{Place: guard, Path: plainSource(c.path), ID: plainSource(c.ID), Text: guardText(c)})
+	// 換了識別、正文或檔案的同一筆，以新的樣子繼續保護。新的樣子又認得其他段落時一併加入，直到不再增加，
+	// 否則同樣的內容下一次核對會多出保護，算出不同的代碼。
+	for count := -1; count != len(p.guards); {
+		count = len(p.guards)
+		for _, r := range slices.Clone(p.guards) {
+			for _, c := range work {
+				if c.ID != "" && r.covers(c) {
+					protect(limitRecord{Place: guard, Path: plainSource(c.path), ID: plainSource(c.ID), Text: guardText(c)})
+				}
 			}
 		}
 	}
@@ -531,8 +578,17 @@ settle: // 核對代碼之後重算一次
 			}
 		}
 	}
-	p.origins = traceOrigins(append(slices.Clone(seen), gone...))
+	p.origins = traceOrigins(slices.Concat(seen, gone, away))
+	if p.elsewhere = len(away) > 0; p.elsewhere {
+		p.settled = traceOrigins(append(slices.Clone(seen), gone...))
+	}
 	if p.writers {
+		p.hidden = traceWith(append(slices.Clone(seen), gone...), func(o origin) limit { // 這次對話不能查看的來源，沿著同一份來源關係傳遞
+			if len(o.owners) > 0 {
+				return forbidden
+			}
+			return unlimited
+		})
 		p.writable = traceWith(seen, func(o origin) limit {
 			if len(o.writers) > 0 {
 				return forbidden
@@ -549,12 +605,13 @@ settle: // 核對代碼之後重算一次
 		switch {
 		case s.ReleaseCode == "":
 			return &NeedsConfirmation{plan.text}
-		case s.ReleaseCode != plan.code && s.applied && s.committed:
-			return &NeedsConfirmation{"先前確認的內容已經提交到本機，尚未送出。之後內容又有變動，變動後的內容仍受保護，沒有繼續同步。請使用者依下列預覽重新確認。\n" + plan.text}
-		case s.ReleaseCode != plan.code && s.applied:
-			return &NeedsConfirmation{"確認已經保存，但確認的內容沒有提交到本機，因為同一個檔案還有其他不能同步的內容。之後內容又有變動，變動後的內容仍受保護，沒有繼續同步。請使用者依下列預覽重新確認。\n" + plan.text}
-		case s.ReleaseCode != plan.code:
-			return &NeedsConfirmation{"代碼與目前的內容不符，沒有放行，也沒有繼續同步。請使用者依下列預覽重新確認。\n" + plan.text}
+		case s.ReleaseCode != plan.code && s.applied && !refused:
+			// 附帶的預覽要與此刻單獨執行預覽相同，因此以已經保存的狀態重算一次。
+			refused = true
+			maps.Copy(p.released, s.releasing)
+			goto settle
+		case s.ReleaseCode != plan.code || refused:
+			return &NeedsConfirmation{s.refusal() + plan.text}
 		}
 		if verified = true; s.applying {
 			s.releasing = plan.free
@@ -566,6 +623,21 @@ settle: // 核對代碼之後重算一次
 		s.pending = func() error { return keepLimits(s.RuntimeRoot, saved, list) }
 	}
 	return nil
+}
+
+// refusal 說明確認被拒時實際已經發生的事。提交的段數由 releasedInHead 以確認時記下的摘要核對，不知道的原因不說。
+func (s *syncRun) refusal() string {
+	const after = "之後內容又有變動，變動後的內容仍受保護，沒有繼續同步。請使用者依下列預覽重新確認。\n"
+	switch total := len(s.releasing); {
+	case !s.applied:
+		return "代碼與目前的內容不符，沒有放行，也沒有繼續同步。請使用者依下列預覽重新確認。\n"
+	case s.committed == total:
+		return "先前確認的內容已經提交到本機，尚未送出。" + after
+	case s.committed == 0:
+		return "確認已經保存，但確認的內容沒有提交到本機。" + after
+	default:
+		return fmt.Sprintf("確認已經保存。確認的 %d 段內容中，%d 段已提交到本機，%d 段沒有提交。", total, s.committed, total-s.committed) + after
+	}
 }
 
 // keepPending 保存 trace 算出的限制。確認放行時，取得記憶庫的鎖並通過全部的執行條件以後才保存，在那之前什麼都不寫。
@@ -784,7 +856,7 @@ func (s *syncRun) stored(states []gitState, mark func(place string, one origin))
 					mark(place, origin{path: c.path, id: c.ID})
 				}
 				if s.Release { // 預覽要說明每一個版本在哪裡
-					s.policy.seenAt[contentKey(c)] = append(s.policy.seenAt[contentKey(c)], at.place)
+					s.policy.seenAt[contentKey(c)] = append(s.policy.seenAt[contentKey(c)], versionPlace(at.kind, at.place))
 				}
 				if c.place = place; !read[key] {
 					now = append(now, c)

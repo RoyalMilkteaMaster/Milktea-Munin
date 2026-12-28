@@ -106,6 +106,10 @@ type syncPolicy struct {
 	released     map[string]string   // 使用者放行過的內容，見 contentKey。值是它所在的檔案
 	writable     origins             // 這次對話沒有寫入權的來源，只在放行時計算
 	writers      bool                // 計算 writable
+	hidden       origins             // 這次對話不能查看的來源，只在放行時計算，見 shown
+	elsewhere    bool                // 有保護只因為別處還有未確認的版本而未滿足
+	away         map[[3]string]bool  // 那些保護
+	settled      origins             // elsewhere 時：不含那些保護的限制
 	seenAt       map[string][]string // 放行時：每一份內容出現在 Git 的哪些位置，見 contentKey
 }
 
@@ -299,6 +303,7 @@ type heldReason struct {
 	text       string
 	restricted bool // 授權限制，不列出檔名
 	gone       bool // 來源已經找不到，依先前確定的限制
+	elsewhere  bool // 引用的受保護內容在別處還有未確認的版本
 	outside    bool // 使用者沒有選擇同步這類內容，不逐檔回報
 }
 
@@ -409,10 +414,14 @@ func (p *syncPolicy) restricted(name string, data []byte) *heldReason {
 	}
 	for _, c := range piecesOf(name, data) {
 		if own := len(p.access.owners(Sync, c.Entry)) > 0; own || p.origins.of(c.Sources) == forbidden {
-			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true, gone: !own && p.present.of(c.Sources) != forbidden}
+			gone := !own && p.present.of(c.Sources) != forbidden
+			away := gone && p.elsewhere && p.settled.of(c.Sources) != forbidden // 來源還在，只是別處有未確認的版本
+			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true, gone: gone && !away, elsewhere: away}
 		}
 		if _, free := p.released[contentKey(c)]; !free && slices.ContainsFunc(p.guards, func(r limitRecord) bool { return r.covers(c) }) {
-			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true, gone: true}
+			// 工作檔已經放行過時，這是同一筆內容另一個沒有確認的版本，來源並沒有消失。
+			away := slices.ContainsFunc(p.guards, func(r limitRecord) bool { return r.covers(c) && p.away[r.key()] })
+			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true, gone: !away, elsewhere: away}
 		}
 	}
 	return nil
