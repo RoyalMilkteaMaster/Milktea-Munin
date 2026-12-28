@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"milktea-munin/memory"
+	"milktea-munin/tests/syncforms"
 )
 
 // 同步的授權：條目的範圍或任一來源屬於不得同步的對象時，不進 Git 也不接收。等鎖之後以當下的設定為準。
@@ -2261,54 +2262,32 @@ func TestFencedHeadingsInHistoryAreOneEntry(t *testing.T) {
 // 受保護的那一段只換識別的複製被擋下，只有開頭相同、內容不同的一般條目照常同步。
 func TestGuardDigestsDoNotDependOnPlace(t *testing.T) {
 	first := plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"})
-	unchanged := func(text string) string { return text }
-	forms := []struct {
-		name, body string
-		file       func(text string) string // 整個檔案的變形
-	}{
-		{"一般段落", "SYNTHETIC_M\n第二行", unchanged},
-		{"反引號圍欄，有語言，裡面有標題行", "```md\n## ALPHA\nSYNTHETIC_M\n```", unchanged},
-		{"反引號圍欄，沒有語言", "```\n## ALPHA\nSYNTHETIC_M\n```", unchanged},
-		{"圍欄裡有識別註解的樣子", "```md\n<!-- munin {\"id\":\"m-0c99\"} -->\n## ALPHA\nSYNTHETIC_M\n```", unchanged},
-		{"圍欄沒有關閉", "```md\n## ALPHA\nSYNTHETIC_M", unchanged},
-		{"波浪號圍欄", "~~~\n## ALPHA\nSYNTHETIC_M\n~~~", unchanged},
-		{"縮排的程式碼", "說明\n\n    ## ALPHA\n    SYNTHETIC_M", unchanged},
-		{"圍欄巢狀", "````md\n```\n## ALPHA\n```\n## BETA\nSYNTHETIC_M\n````", unchanged},
-		{"段落前後有空行", "\n\nSYNTHETIC_M\n\n第二段\n\n", unchanged},
-		{"檔尾沒有換行", "```md\n## ALPHA\nSYNTHETIC_M\n```", func(text string) string { return strings.TrimRight(text, "\n") }},
-		{"CRLF", "```md\n## ALPHA\nSYNTHETIC_M\n```", func(text string) string { return strings.ReplaceAll(text, "\n", "\r\n") }},
-	}
 	places := []string{"工作檔", "索引", "分支", "歷史"}
-	for _, form := range forms {
-		digests := map[string]string{}
-		version := form.file(plainEntry("m-0c01", "乙", form.body, []string{"user:2026-01-05"}))
+	for _, form := range syncforms.All() {
+		var workDigest string
+		version := form.Version
 		for _, place := range places {
-			t.Run(form.name+"/"+place, func(t *testing.T) {
+			t.Run(form.Name+"/"+place, func(t *testing.T) {
 				held, other, remote := guardedLibrary(t, false, first, "memory:m-0c01")
 				before := guardTexts(t, held, "m-0c01")
-				switch place {
-				case "工作檔":
-					put(t, held, map[string]string{"decisions/b.md": version})
-				case "索引":
-					aside(t, held, "索引", "decisions/b.md", version)
-				case "分支":
-					aside(t, held, "分支:other", "decisions/b.md", version)
-				case "歷史":
-					buried(t, held, "分支", "decisions/b.md", version)
-				}
+				putVersion(t, held, place, version)
 				syncNow(t, exitOK, "--project", "none")
 				added := slices.DeleteFunc(guardTexts(t, held, "m-0c01"), func(text string) bool { return slices.Contains(before, text) })
 				if len(added) != 1 {
 					t.Fatalf("這個版本應該記下一個正文摘要，實際 %v", added)
 				}
-				digests[place] = added[0]
+				if place == "工作檔" {
+					workDigest = added[0]
+				} else if workDigest != "" && added[0] != workDigest {
+					t.Errorf("摘要 %q 與工作檔的 %q 不同", added[0], workDigest)
+				}
 				put(t, held, map[string]string{
 					"decisions/d.md": strings.Replace(version, "m-0c01", "m-0c05", 1),
 					"decisions/f.md": strings.NewReplacer("m-0c01", "m-0c08", "SYNTHETIC_M", "SYNTHETIC_FREE").Replace(version),
 				})
 				for range 2 {
 					syncNow(t, exitOK, "--project", "none")
-					if !strings.Contains(form.body, "<!-- munin") { // 有對應不到條目的識別註解的檔案，依既有規則本來就不同步
+					if !form.Stray && !form.Isolated { // 無法對應的註解與隔離內容本來就不同步
 						wantContains(t, published(t, remote), "SYNTHETIC_FREE")
 					}
 					wantOnlyHere(t, held, other, remote, "SYNTHETIC_M", "SYNTHETIC_B", "SYNTHETIC_C")
@@ -2318,10 +2297,99 @@ func TestGuardDigestsDoNotDependOnPlace(t *testing.T) {
 				}
 			})
 		}
-		for _, place := range places[1:] {
-			if digests[place] != digests[places[0]] || digests[place] == "" {
-				t.Errorf("%s：%s 的摘要 %q 與工作檔的 %q 不同", form.name, place, digests[place], digests[places[0]])
-			}
+	}
+}
+
+func putVersion(t *testing.T, d device, place, version string) {
+	t.Helper()
+	const name = "decisions/b.md"
+	switch place {
+	case "工作檔":
+		put(t, d, map[string]string{name: version})
+	case "索引":
+		aside(t, d, "索引", name, version)
+	case "分支":
+		aside(t, d, "分支:other", name, version)
+	case "歷史":
+		buried(t, d, "分支", name, version)
+	default:
+		t.Fatal(place)
+	}
+}
+
+// 這一組不先建立保護，否則 guard 會掩蓋來源判定的錯誤。檔案受限不一定代表其中的全域條目受限。
+func TestOriginLimitsDoNotDependOnPlace(t *testing.T) {
+	for _, form := range syncforms.All() {
+		for _, place := range []string{"工作檔", "索引", "分支", "歷史"} {
+			t.Run(form.Name+"/"+place, func(t *testing.T) {
+				held, other, remote := twoDevices(t, nil)
+				held.use(t)
+				memoryAccess(t, exitOK, "--limit", syncforms.Project+"=isolated")
+				if form.PrivateCopy {
+					put(t, held, map[string]string{"private/whole.txt": form.Version})
+				}
+				putVersion(t, held, place, form.Version)
+				put(t, held, map[string]string{
+					"decisions/file.md": plainEntry("m-0c06", "檔案", "SYNTHETIC_BY_FILE", []string{"file:decisions/b.md"}),
+					"decisions/id.md":   plainEntry("m-0c07", "識別", "SYNTHETIC_BY_ID", []string{"memory:m-0c01"}),
+				})
+				syncNow(t, exitOK, "--project", "none")
+				all := published(t, remote)
+				other.use(t)
+				syncNow(t, exitOK, "--project", "none")
+				check := func(file, marker string, blocked bool) {
+					t.Helper()
+					text, exists := other.text("decisions/" + file + ".md")
+					if strings.Contains(all, marker) == blocked || exists == blocked || exists && !strings.Contains(text, marker) {
+						t.Errorf("%s：預期受限 %t，遠端有正文 %t，第二台有檔案 %t，內容 %q", file, blocked, strings.Contains(all, marker), exists, text)
+					}
+				}
+				check("file", "SYNTHETIC_BY_FILE", form.FileOnly || form.Isolated || form.PrivateCopy)
+				check("id", "SYNTHETIC_BY_ID", form.Isolated || form.PrivateCopy)
+			})
+		}
+	}
+}
+
+// B31：識別註解跨過標題，隔離專案只出現在後半。檔案只留在 other 的父提交。
+func TestCrossSectionOriginsInHistory(t *testing.T) {
+	const marker = "QUOTE_OF_SYNTHETIC_CROSS"
+	for _, heading := range []string{"##", "##\tSPLIT", "## SPLIT"} {
+		for _, action := range []string{"送出", "推送前", "memory-sync", "memory-read"} {
+			t.Run(strings.ReplaceAll(heading, "\t", "Tab")+"/"+action, func(t *testing.T) {
+				held, other, remote := twoDevices(t, nil)
+				held.use(t)
+				memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+				buried(t, held, "分支", "decisions/b.md", syncforms.CrossComment(heading))
+				files := map[string]string{
+					"decisions/e.md": plainEntry("m-0c06", "摘錄", marker, []string{"file:decisions/b.md"}),
+				}
+				switch action {
+				case "送出", "推送前":
+					put(t, held, files)
+					if action == "推送前" {
+						held.git(t, "add", "decisions/e.md")
+						held.git(t, "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-qm", "synthetic")
+						wantContains(t, syncNow(t, exitNeedsConfirm, "--project", "none"), "授權受限的內容")
+					} else {
+						wantContains(t, syncNow(t, exitOK, "--project", "none"), "1 個檔案受授權限制")
+					}
+					wantOnlyHere(t, held, other, remote, marker)
+				default:
+					other.use(t)
+					files["decisions/free.md"] = plainEntry("m-0c07", "一般", "SYNTHETIC_FREE", nil)
+					put(t, other, files)
+					syncNow(t, exitOK, "--project", "none")
+					wantContains(t, published(t, remote), marker)
+					held.use(t)
+					out := munin(t, exitOK, action, "--project", "none")
+					wantMissing(t, out, marker)
+					wantContains(t, held.read(t, "decisions/free.md"), "SYNTHETIC_FREE")
+					if _, ok := held.text("decisions/e.md"); ok {
+						t.Error("接收了引用歷史中隔離來源的條目")
+					}
+				}
+			})
 		}
 	}
 }

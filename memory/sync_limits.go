@@ -65,18 +65,19 @@ func keepLimits(runtimeRoot string, before, now []limitRecord) error {
 const anywhere, lost, guard, released = "past", "lost", "guard", "released"
 
 // covers 表示 guard 保護這一段。被指到的是檔案時，檔案中的每一段都算；被指到的是條目時，以識別或正文認得，因此只換其中一項仍是同一筆。
-func (r limitRecord) covers(c piece) bool {
+func (r limitRecord) covers(c limitRecord) bool {
 	if r.ID == "" && r.Text == "" {
-		return r.Path == plainSource(c.path)
+		return r.Path == c.Path
 	}
-	return r.ID != "" && r.ID == plainSource(c.ID) || r.Text != "" && r.Text == guardText(c)
+	return r.ID != "" && r.ID == c.ID || r.Text != "" && r.Text == c.Text
 }
 
-func guardText(c piece) string {
-	if c.text == "" {
-		return ""
+func guardFor(c piece) limitRecord {
+	r := limitRecord{Place: guard, Path: plainSource(c.path), ID: plainSource(c.ID)}
+	if c.text != "" {
+		r.Text = digest(c.text)
 	}
-	return digest(c.text)
+	return r
 }
 
 func (r limitRecord) key() [3]string { return [3]string{r.ID, r.Path, r.Text} }
@@ -149,6 +150,7 @@ func (s *syncRun) trace() error {
 	p.gonePrivate, p.goneProjects, p.guards, p.lost = nil, map[string]bool{}, nil, false
 	// 保護看的範圍與限制相同，不只工作檔：同一個識別留在索引、其他分支、stash 或歷史中的版本，正文也要認得。
 	every := slices.Concat(now, past)
+	var candidates []limitRecord
 	guarded := map[string]bool{}
 	protect := func(r limitRecord) {
 		if slices.ContainsFunc(p.guards, func(old limitRecord) bool { return old.key() == r.key() }) {
@@ -157,8 +159,16 @@ func (s *syncRun) trace() error {
 		// 受限的名稱是它的識別與當時的檔案，加上受保護的內容現在所在的位置。
 		p.guards, p.lost, guarded[cmp.Or(r.ID, r.Path)] = append(p.guards, r), true, true
 		gone = append(gone, origin{place: guard, id: r.ID}, origin{place: guard, path: r.Path})
-		for _, c := range every {
-			if r.covers(c) {
+		// 第一次需要保護時才算摘要，同一段不必為每筆保護重新計算。
+		if candidates == nil {
+			candidates = make([]limitRecord, len(every))
+			for i, c := range every {
+				candidates[i] = guardFor(c)
+			}
+		}
+		for i := range candidates {
+			if r.covers(candidates[i]) {
+				c := every[i]
 				gone = append(gone, origin{place: guard, path: c.path, id: c.ID})
 			}
 		}
@@ -168,9 +178,9 @@ func (s *syncRun) trace() error {
 		for count := -1; count != len(p.guards); {
 			count = len(p.guards)
 			for _, r := range slices.Clone(p.guards) {
-				for _, c := range every {
-					if c.ID != "" && r.covers(c) {
-						protect(limitRecord{Place: guard, Path: plainSource(c.path), ID: plainSource(c.ID), Text: guardText(c)})
+				for i := range candidates {
+					if every[i].ID != "" && r.covers(candidates[i]) {
+						protect(candidates[i])
 					}
 				}
 			}
@@ -220,7 +230,7 @@ func (s *syncRun) trace() error {
 		}
 		for _, c := range here {
 			if c.ID != "" {
-				protect(limitRecord{Place: guard, Path: plainSource(c.path), ID: plainSource(c.ID), Text: guardText(c)})
+				protect(guardFor(c))
 			}
 		}
 		if slices.ContainsFunc(here, func(c piece) bool { return name != plainSource(c.ID) }) { // 被指到的是檔案
@@ -339,7 +349,8 @@ func (p *syncPolicy) origin(c piece) origin {
 
 // staysLocal 表示一段內容本身就只能留在這台電腦，尚未加上來源的限制。
 func (p *syncPolicy) staysLocal(c piece) bool {
-	return c.path != "" && classify(c.path) == classNever || p.privateText[c.text] || p.fromPrivateProject(c.Entry) || p.mentionsPrivate(c.full)
+	return c.path != "" && classify(c.path) == classNever || p.privateText[c.whole] || p.privateText[c.text] ||
+		p.fromPrivateProject(c.Entry) || p.mentionsPrivate(c.full)
 }
 
 // records 是要保存的限制。找不到的來源一直保留，因為引用它的內容可能只是暫時移走。
@@ -443,14 +454,14 @@ func (s *syncRun) everyFile() (files []*diskFile, seen []origin, err error) {
 	return files, seen, err
 }
 
-// current 解析工作目錄與 private/ 的檔案，與 private/ 相同的複本加入 seen。
+// current 解析工作目錄與 private/ 的檔案。硬連結由檔案系統辨識，內容相同的複本一律由 staysLocal 判定。
 func (s *syncRun) current(files []*diskFile, seen *[]origin) (now []piece) {
 	for _, file := range files {
 		if file.pieces == nil {
 			file.pieces = piecesOf(file.name, file.data)
 		}
 		now = append(now, file.pieces...)
-		if !namedPrivate(file.name) && s.policy.fromPrivate(file.name, file.data) {
+		if !namedPrivate(file.name) && s.policy.privateLink(file.name) {
 			for _, c := range file.pieces {
 				*seen = append(*seen, origin{path: file.name, id: c.ID, local: true})
 			}
@@ -536,8 +547,7 @@ func (s *syncRun) everyVersion(states []gitState) ([]introducedFile, error) {
 	return s.versions, nil
 }
 
-// pastPieces 是每個版本中的每一段，相同檔案中沒有改過的段落只列一次。
-// 為了不重複解析，每個版本先依標題切開再解析，程式碼區塊中的標題也會切開，只會多列。
+// pastPieces 與 stored 共用完整檔案的解析結果。註解可能跨段，同一路徑只有整份原文相同才算同一版。
 func (s *syncRun) pastPieces(files []introducedFile) ([]piece, error) {
 	if s.past != nil {
 		return s.past, nil
@@ -551,18 +561,15 @@ func (s *syncRun) pastPieces(files []introducedFile) ([]piece, error) {
 	}
 	known := map[[2]string]bool{}
 	for _, file := range files {
-		parts := []string{string(s.repo.contents[file.id])}
-		if strings.EqualFold(filepath.Ext(file.path), ".md") {
-			parts = splitSections(parts[0]) // 與工作檔同一個規則。相同的段落在許多版本中重複，只解析一次
+		list := s.pieces(file.path, file.gitFile)
+		key := [2]string{file.path, file.id}
+		if known[key] {
+			continue
 		}
-		for _, part := range parts {
-			if key := [2]string{file.path, strings.TrimRight(part, blank)}; !known[key] {
-				known[key] = true
-				for _, c := range piecesOf(file.path, []byte(part)) {
-					c.place = anywhere
-					s.past = append(s.past, c)
-				}
-			}
+		known[key] = true
+		for _, c := range list {
+			c.place = anywhere
+			s.past = append(s.past, c)
 		}
 	}
 	return s.past, nil

@@ -8,14 +8,19 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
+
+	"milktea-munin/tests/syncforms"
 )
 
-// 切段只有一處，就是 entry.go 的 splitSections：工作檔、Git 各位置與歷史中的版本得到的段落因此相同。
-// 套件內其他程式不得出現含「##」的字串，不得使用切段的狀態 nextFence 與 commentAfter；
-// isHeading 只能用在下列已知的位置，它們判斷的是已經切好的一段的第一行。
+// 輔助守門只查 memory 套件中 entry.go 與測試以外的檔案：含 ## 的字串常值、
+// nextFence、commentAfter，以及每個檔案的 isHeading 識別字數量。
+// 看不出正規式等價寫法、字串串接、數字位元組、白名單內等量改寫，也不查 entry.go 或 cmd/munin。
+// 是否真的得到相同結果，由各位置的解析與同步行為測試核對。
 func TestSectionsAreSplitInOnePlace(t *testing.T) {
 	known := map[string]int{"sync_merge.go": 2, "write.go": 1}
 	if found := secondSplitters(t, ".", known); len(found) > 0 {
@@ -25,6 +30,7 @@ func TestSectionsAreSplitInOnePlace(t *testing.T) {
 	dir := t.TempDir()
 	for name, code := range map[string]string{
 		"literal.go": "package memory\n\nimport \"strings\"\n\nfunc a(text string) []string { return strings.Split(text, \"\\n## \") }\n",
+		"after.go":   "package memory\n\nfunc d(lines []string) string { return commentAfter(lines, 0) }\n",
 		"fence.go":   "package memory\n\nfunc b(line string) string { return nextFence(\"\", line) }\n",
 		"heading.go": "package memory\n\nfunc c(line string) bool { return isHeading(line) }\n",
 	} {
@@ -32,8 +38,15 @@ func TestSectionsAreSplitInOnePlace(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if found := secondSplitters(t, dir, known); len(found) != 3 {
-		t.Errorf("注入三種自行切段的寫法，守門指出 %d 種：\n%s", len(found), strings.Join(found, "\n"))
+	// 樣本沒有任何獲准使用 isHeading 的檔案。
+	want := []string{
+		"after.go：使用 commentAfter",
+		"fence.go：使用 nextFence",
+		`literal.go：字串 "\n## "`,
+		"heading.go：isHeading 出現 1 次，預期 0 次",
+	}
+	if found := secondSplitters(t, dir, nil); !slices.Equal(found, want) {
+		t.Errorf("注入後指出 %q，預期 %q", found, want)
 	}
 }
 
@@ -44,6 +57,9 @@ func secondSplitters(t *testing.T, dir string, known map[string]int) (found []st
 		t.Fatalf("讀不到原始碼：%v", err)
 	}
 	headings := map[string]int{}
+	for name := range known {
+		headings[name] = 0 // 白名單中的檔案若消失也要檢查
+	}
 	for _, name := range names {
 		base := filepath.Base(name)
 		if base == "entry.go" || strings.HasSuffix(base, "_test.go") {
@@ -58,12 +74,12 @@ func secondSplitters(t *testing.T, dir string, known map[string]int) (found []st
 			switch node := node.(type) {
 			case *ast.BasicLit:
 				if text, err := strconv.Unquote(node.Value); node.Kind == token.STRING && err == nil && strings.Contains(text, "##") {
-					found = append(found, fmt.Sprintf("%s：字串 %s", files.Position(node.Pos()), node.Value))
+					found = append(found, fmt.Sprintf("%s：字串 %s", base, node.Value))
 				}
 			case *ast.Ident:
 				switch node.Name {
 				case "nextFence", "commentAfter":
-					found = append(found, fmt.Sprintf("%s：使用 %s", files.Position(node.Pos()), node.Name))
+					found = append(found, fmt.Sprintf("%s：使用 %s", base, node.Name))
 				case "isHeading":
 					headings[base]++
 				}
@@ -71,10 +87,94 @@ func secondSplitters(t *testing.T, dir string, known map[string]int) (found []st
 			return true
 		})
 	}
-	if !maps.Equal(headings, known) {
-		found = append(found, fmt.Sprintf("isHeading 的使用位置 %v 與已知的 %v 不同", headings, known))
+	for _, name := range slices.Sorted(maps.Keys(headings)) {
+		if headings[name] != known[name] {
+			found = append(found, fmt.Sprintf("%s：isHeading 出現 %d 次，預期 %d 次", name, headings[name], known[name]))
+		}
 	}
 	return found
+}
+
+// 同一份原文在各位置的完整結果。只略去紀錄用的位置名稱，保留各段順序、原文、識別、來源、
+// 範圍、解碼後的全文，以及無法對應的註解所產生的額外範圍。實際 Git 與兩台設備的行為另由 cmd/munin 核對。
+func TestVersionResultsDoNotDependOnPlace(t *testing.T) {
+	const name = "decisions/b.md"
+	for _, form := range syncforms.All() {
+		data := []byte(form.Version)
+		want := piecesOf(name, data)
+		for _, place := range []string{"工作檔", "索引", "分支", "歷史"} {
+			t.Run(form.Name+"/"+place, func(t *testing.T) {
+				p := newSyncPolicy(&Access{settings: AccessSettings{Limits: map[string]Level{syncforms.Project: Isolated}}})
+				if form.PrivateCopy {
+					p.privateText[plainText(form.Version)] = true
+				}
+				file := gitFile{mode: "100644", id: "blob"}
+				s := syncRun{policy: p, repo: &repository{contents: map[string][]byte{file.id: data}}}
+				var got []piece
+				var seen []origin
+				var err error
+				switch place {
+				case "工作檔":
+					got = s.current([]*diskFile{{name: name, data: data}}, &seen)
+				case "索引", "分支":
+					at := gitState{place: place, tree: gitTree{name: file}}
+					got, err = s.stored([]gitState{at}, func(string, origin) {})
+				case "歷史":
+					got, err = s.pastPieces([]introducedFile{{path: name, gitFile: file}})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i, c := range got {
+					seen = append(seen, p.origin(c))
+					got[i].place = ""
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("各段或註解範圍不同：%+v，整份原文應為 %+v", got, want)
+				}
+				if stray := strayComments(parseSections(form.Version), form.Version); (stray != nil) != form.Stray {
+					t.Errorf("無法對應的註解 %q，預期有註解 %t", stray, form.Stray)
+				}
+				limits := map[string]limit{}
+				switch {
+				case form.FileOnly:
+					limits[name] = forbidden
+				case form.Isolated:
+					limits[name], limits["m-0c01"] = forbidden, forbidden
+				case form.PrivateCopy:
+					limits[name], limits["m-0c01"] = localOnly, localOnly
+				}
+				if actual := traceOrigins(seen).limits; !maps.Equal(actual, limits) {
+					t.Errorf("受限來源 %v，預期 %v", actual, limits)
+				}
+			})
+		}
+	}
+}
+
+// 兩版共用相同的前半段，第二版只在註解後半加入隔離範圍。相同 blob 在不同路徑也各有自己的來源名稱。
+func TestHistoryKeepsDistinctVersionsAndPaths(t *testing.T) {
+	const a, b = "decisions/a.md", "decisions/b.md"
+	text := syncforms.CrossComment("##")
+	contents := map[string][]byte{
+		"first":  []byte(strings.Replace(text, syncforms.Project, "global", 1)),
+		"second": []byte(text),
+	}
+	s := syncRun{repo: &repository{contents: contents}}
+	version := func(name, id string) introducedFile {
+		return introducedFile{path: name, gitFile: gitFile{mode: "100644", id: id}}
+	}
+	got, err := s.pastPieces([]introducedFile{version(a, "first"), version(a, "second"), version(a, "first"), version(b, "second")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range got {
+		got[i].place = ""
+	}
+	want := slices.Concat(piecesOf(a, contents["first"]), piecesOf(a, contents["second"]), piecesOf(b, contents["second"]))
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("歷史的完整結果為 %+v，預期 %+v", got, want)
+	}
 }
 
 // 限制的傳遞不需要 Git，也能用於本機的讀取與保存。

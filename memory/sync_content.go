@@ -277,8 +277,12 @@ func sectionText(s section) string {
 
 // fromPrivate 表示內容就是 private/ 的檔案，不論是硬連結或整份複製。
 func (p *syncPolicy) fromPrivate(name string, data []byte) bool {
-	if p.privateText[plainText(string(data))] {
-		return true
+	return p.privateText[plainText(string(data))] || p.privateLink(name)
+}
+
+func (p *syncPolicy) privateLink(name string) bool {
+	if len(p.privateInfo) == 0 {
+		return false
 	}
 	info, err := os.Stat(filepath.Join(p.access.dataRoot, filepath.FromSlash(name)))
 	return err == nil && slices.ContainsFunc(p.privateInfo, func(private fs.FileInfo) bool { return os.SameFile(info, private) })
@@ -364,32 +368,36 @@ func (p *syncPolicy) change(name string, data []byte, before ...[]byte) *heldRea
 type piece struct {
 	Entry
 	path, text, full string
+	whole            string // 所在檔案的完整文字，供辨識整份本機限定副本
 	place            string // 見 anywhere
 }
 
 // piecesOf 列出一個檔案的每一段，起始標記之後的也在內。無法解析的註解、設定與需求檔以其中出現的專案識別為範圍。
 func piecesOf(name string, data []byte) (list []piece) {
 	text := string(data)
+	whole := plainText(text)
 	switch {
 	case strings.EqualFold(path.Ext(name), ".md"), name == "":
 		doc := parseSections(text) // 起始標記之後的範圍也決定能不能說出檔名
 		for _, s := range doc.sections {
 			e := sectionOf(name, s)
 			full, _ := e.allText()
-			list = append(list, piece{e, name, sectionText(s), searchable(name + "\n" + s.raw + "\n" + full), ""})
+			list = append(list, piece{Entry: e, path: name, text: sectionText(s), full: searchable(name + "\n" + s.raw + "\n" + full)})
 		}
 		if stray := strayComments(doc, text); stray != nil {
 			list = append(list, piece{Entry: Entry{Scope: mentionedProjects(strings.Join(stray, "\n"))}, path: name})
 		}
 	default:
-		whole := plainText(text)
 		if file, err := decodePortable(data); err == nil { // 識別可能以跳脫字元寫成
 			text += "\n" + strings.Join(valueLines("", file), "\n")
 		}
-		list = append(list, piece{Entry{Scope: mentionedProjects(text)}, name, whole, searchable(name + "\n" + text), ""})
+		list = append(list, piece{Entry: Entry{Scope: mentionedProjects(text)}, path: name, text: whole, full: searchable(name + "\n" + text)})
 	}
 	if len(list) == 0 {
 		list = []piece{{path: name}}
+	}
+	for i := range list {
+		list[i].whole = whole
 	}
 	return list
 }
@@ -406,8 +414,11 @@ func (p *syncPolicy) restricted(name string, data []byte) *heldReason {
 		if own := len(p.access.owners(Sync, c.Entry)) > 0; own || p.origins.of(c.Sources) == forbidden {
 			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true, gone: !own && p.present.of(c.Sources) != forbidden}
 		}
-		if slices.ContainsFunc(p.guards, func(r limitRecord) bool { return r.covers(c) }) {
-			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true, gone: true}
+		if len(p.guards) > 0 {
+			candidate := guardFor(c)
+			if slices.ContainsFunc(p.guards, func(r limitRecord) bool { return r.covers(candidate) }) {
+				return &heldReason{text: "內容或來源的授權不允許同步", restricted: true, gone: true}
+			}
 		}
 	}
 	return nil
