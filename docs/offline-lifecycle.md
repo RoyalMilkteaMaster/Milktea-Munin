@@ -52,7 +52,7 @@ go test -count=1 ./tests/offline-lifecycle
 | 乙機的索引同步回甲機 | 甲機查得到來源、期間與訊息數，不匯入，不提供原文，也沒有乙機查找時附上的對話主題 | `TestTheOtherDeviceDecidesForItself` |
 | 乙機照匯入的輸出保存，生效的寫入策略為預設（匯出檔、指定文件與原生記憶，各有遺忘與徹底刪除） | **直接生效，同步後兩台的日常讀取都再供應。** 待分類清單沒有提到曾被遺忘 | `TestSavingAgainBringsItBack` |
 | 同上，乙機生效的寫入策略為 `manual` | 兩台都只有待確認，日常讀取不供應 | 同上 |
-| 甲機設了全域的 `manual`，但還沒同步、`sync_content` 為 `memory-only`，或乙機另有本機或專案設定 | **乙機仍直接生效。** 乙機的 `munin memory-policy` 顯示實際生效的策略與層級 | `TestManualMustBeInEffectWhereItIsSaved` |
+| 甲機設了全域的 `manual`，但還沒同步、`sync_content` 為 `memory-only`，或乙機另有本機或專案設定使 `mixed` 生效 | **乙機仍直接生效。** 乙機的 `munin memory-policy` 顯示實際生效的策略與層級 | `TestManualMustBeInEffectWhereItIsSaved` |
 | 乙機的 `history_import` 為預設的 `index` | 匯入與 Keeper 使用的 `memory.Import` 只建立索引，待分類 0 項，仍提供原文 | `TestIndexOnlyImportListsNothing` |
 | 乙機先同步並匯入過，甲機遺忘後再同步，對話沒有新訊息（`full` 與 `index` 都是） | 沒有待分類，也沒有索引，但 `memory-history` 仍提供原文。以對話識別排除有效。識別可由遺忘以前的來源、甲機的徹底刪除預覽或 Git 歷史查得 | `TestNothingToExcludeStillReadsTheOriginal` |
 | 同一台電腦的兩個環境共用一份記憶庫，其中一個遺忘 | 另一個仍列出、仍提供原文，須另外排除。以兩個家目錄模擬 | `TestEachEnvironmentExcludesForItself` |
