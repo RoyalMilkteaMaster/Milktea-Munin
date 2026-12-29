@@ -201,8 +201,12 @@ func printSyncResult(w io.Writer, r *memory.SyncResult) int {
 	} else {
 		fmt.Fprintf(w, "遠端：%s\n", r.Remote)
 	}
-	restricted := 0
+	restricted, unverified := 0, 0
 	for _, held := range r.Held {
+		if held.Unverified {
+			unverified++
+			continue
+		}
 		if held.Path == "" {
 			restricted++
 			continue
@@ -219,6 +223,9 @@ func printSyncResult(w io.Writer, r *memory.SyncResult) int {
 	}
 	if restricted > 0 {
 		fmt.Fprintf(w, "未納入同步：另有 %d 個檔案受授權限制\n", restricted)
+	}
+	if unverified > 0 {
+		fmt.Fprintf(w, "未納入同步或未套用：另有 %d 個檔案，內容無法解析、無法讀取，或不是 Munin 核對過授權的記憶，不列出名稱與原因。%s\n", unverified, memory.UnnamedAdvice)
 	}
 	for _, note := range r.Notes {
 		fmt.Fprintf(w, "注意：%s\n", note)

@@ -251,7 +251,7 @@ func (h health) notices() (list []notice) {
 		switch h.sync.Error {
 		case "":
 		case "storage":
-			add("failed:git-sync:storage", urgent, "本機：Git 版本管理未能完成，記憶檔案仍保留")
+			add("failed:git-sync:storage", urgent, "本機：Git 版本管理未能完成，記憶檔案仍保留，執行 munin memory-sync 查看原因")
 		default:
 			add("failed:git-sync:"+h.sync.Error, ordinary, "遠端：尚未同步（%s），本機內容仍保留", h.sync.Error)
 		}

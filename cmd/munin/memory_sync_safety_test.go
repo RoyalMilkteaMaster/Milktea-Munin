@@ -88,7 +88,6 @@ func TestUnsafeFilesStayOnThisDevice(t *testing.T) {
 		"decisions/d-isolated.md": entryText("m-0005", "decision", "四", "可公開的一筆。", active) + "\n" + scoped,
 		"decisions/e-conflict.md": "# 筆記\n<<<<<<< HEAD\n甲\n=======\n乙\n>>>>>>> x\n",
 		"decisions/f-ref.md":      entryText("m-0006", "decision", "五", "見 m-00000000000000ff", active),
-		"decisions/g-broken.md":   "## 壞\n<!-- munin {\"id\": -->\n",
 		"keeper.json":             "{",
 		"decisions/ok.md":         entryText("m-0007", "decision", "六", "合成決策。", active),
 	} {
@@ -96,11 +95,11 @@ func TestUnsafeFilesStayOnThisDevice(t *testing.T) {
 	}
 	out := connectRemote(t, remote)
 	wantContains(t, out, "decisions/a-secret.md，疑似含憑證", "b-path.md，含這台電腦", "c-users.md，含這台電腦", "e-conflict.md，含未處理的 Git 衝突標記",
-		"f-ref.md，引用本機限定", "g-broken.md，條目註解無法解析", "keeper.json，格式無法解析", "另有 1 個檔案受授權限制", "遠端：已同步")
-	wantMissing(t, out, "d-isolated", "隔離標題")
+		"f-ref.md，引用本機限定", "另有 1 個檔案受授權限制", unverifiedFiles(1), "遠端：已同步")
+	wantMissing(t, out, "d-isolated", "隔離標題", "keeper.json") // 格式壞掉的檔案沒有核對過授權，這台有隔離的專案，所以只計數量
 	files := remoteFiles(t, remote)
 	wantContains(t, files, "decisions/ok.md")
-	wantMissing(t, files, "a-secret", "b-path", "c-users", "d-isolated", "e-conflict", "f-ref", "g-broken", "keeper.json")
+	wantMissing(t, files, "a-secret", "b-path", "c-users", "d-isolated", "e-conflict", "f-ref", "keeper.json")
 	wantMissing(t, published(t, remote), "可公開的一筆", "合成隔離內容", "synthetic-value")
 
 	write(t, filepath.Join(d.library, "decisions", "a-secret.md"), entryText("m-0002", "decision", "一", "憑證改放在密碼管理工具。", active))

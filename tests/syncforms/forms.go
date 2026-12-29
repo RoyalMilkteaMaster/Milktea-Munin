@@ -16,7 +16,7 @@ func CrossComment(heading string) string {
 
 type Form struct {
 	Name, Version string
-	Stray         bool // 整份檔案有無法對應的識別註解
+	Stray         bool // 有段落帶著註解，卻無法確定它是哪一筆：放在工作檔時整個同步停止，在 Git 的其他位置時那個檔案不送出也不接收
 	FileOnly      bool // 隔離範圍只在無法對應的註解，條目本身可引用
 	Isolated      bool // 條目本身的範圍或來源受限
 	PrivateCopy   bool // 整份檔案與 private/ 的非 Markdown 檔相同

@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -13,7 +14,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"time"
 )
 
 // limitsFile 記下這台曾經確定受限的來源，因此來源刪除後，引用它的內容仍不同步。
@@ -44,7 +44,7 @@ func readLimits(runtimeRoot string) (list []limitRecord, err error) {
 		err = json.Unmarshal(data, &list)
 	}
 	if err != nil { // 不能當成沒有限制
-		return nil, fmt.Errorf("無法讀取本機狀態目錄的 %s，不能確認哪些內容受到限制，未提交也未推送：%w", limitsFile, err)
+		return nil, fmt.Errorf("無法讀取本機狀態目錄的 %s，不能確認哪些內容受到限制，同步因此停止，尚未完成的步驟不再繼續：%w", limitsFile, err)
 	}
 	return list, nil
 }
@@ -106,9 +106,17 @@ func (s *syncRun) trace() error {
 	if err != nil {
 		return err
 	}
+	// 工作檔有段落帶著條目註解卻無法確定身分時，限制、保護與搬移都無從判定，整個同步停止。
+	// 說明能不能指出檔案，要看這個檔案完整的來源限制（它引用的內容可能屬於被隔離的對象），因此算完來源才回報，見下面兩處。
+	found := slices.Clone(p.unsure)
+	for _, file := range files {
+		if strings.EqualFold(path.Ext(file.name), ".md") && !namedPrivate(file.name) && len(file.uncertain()) > 0 {
+			found = append(found, file)
+		}
+	}
 	var states []gitState
 	var history []introducedFile
-	if HasRepository(s.dataRoot) {
+	if HasRepository(s.root) {
 		if states, err = s.repo.states(); err != nil {
 			return err
 		}
@@ -128,7 +136,8 @@ func (s *syncRun) trace() error {
 		!slices.ContainsFunc(states, func(at gitState) bool { return anyKey(at.tree, never) }) &&
 		!slices.ContainsFunc(history, func(file introducedFile) bool { return never(file.path) }) &&
 		!slices.ContainsFunc(slices.Concat(links, s.pastLinks), func(one origin) bool { return one.local }) {
-		return nil
+		p.traced = true // 沒有任何限制要追蹤
+		return p.unsureError(found)
 	}
 	now := s.current(files, &seen)
 	visible := map[[2]string]bool{} // 位置與其中現在看得到的識別、檔案
@@ -320,7 +329,10 @@ func (s *syncRun) trace() error {
 		}
 	}
 	follow() // 剩下的紀錄剛指出的對象也要在這一次就跟上，保存的保護才與這次判定用的相同
-	p.origins = traceOrigins(append(slices.Clone(seen), gone...))
+	p.origins, p.traced = traceOrigins(append(slices.Clone(seen), gone...)), true
+	if err := p.unsureError(found); err != nil { // 停止時不保存這次算出的紀錄：無法確定的段落原本的識別與來源都不在其中
+		return err
+	}
 	list := p.records(seen, gone)
 	p.goneRecords = slices.ContainsFunc(list, func(r limitRecord) bool { return r.Gone })
 	if !chosen && !slices.ContainsFunc(list, func(r limitRecord) bool { return len(r.Cites) > 0 }) {
@@ -340,7 +352,7 @@ func anyKey(tree gitTree, check func(string) bool) bool {
 
 // origin 是一段內容作為來源時的樣子。
 func (p *syncPolicy) origin(c piece) origin {
-	one := origin{place: c.place, path: c.path, id: c.ID, sources: c.Sources, owners: p.access.owners(Sync, c.Entry), local: p.staysLocal(c)}
+	one := origin{place: c.place, path: c.path, id: c.ID, sources: c.Sources, owners: p.owners(c.Entry), local: p.staysLocal(c)}
 	if one.local && !namedPrivate(c.path) {
 		for _, name := range slices.Concat(p.private, p.gonePrivate) {
 			if strings.Contains(c.full, name) {
@@ -364,7 +376,7 @@ func (p *syncPolicy) origin(c piece) origin {
 // staysLocal 表示一段內容本身就只能留在這台電腦，尚未加上來源的限制。
 func (p *syncPolicy) staysLocal(c piece) bool {
 	return c.path != "" && classify(c.path) == classNever || p.privateText[c.whole] || p.privateText[c.text] ||
-		p.fromPrivateProject(c.Entry) || p.mentionsPrivate(c.full)
+		p.fromPrivateProject(c.Entry) || p.mentionsPrivate(c.full) || c.unsure
 }
 
 // records 是要保存的限制。找不到的來源一直保留，因為引用它的內容可能只是暫時移走。
@@ -425,7 +437,11 @@ func (s *syncRun) everyFile() (files []*diskFile, seen []origin, err error) {
 	p := s.policy
 	var names, dirs []string
 	for name, data := range p.privateData {
-		files = append(files, &diskFile{name: name, data: data})
+		if file := p.privateDisk[name]; file != nil { // 沿用已經解析過的結果
+			files = append(files, file)
+		} else {
+			files = append(files, &diskFile{name: name, data: data})
+		}
 	}
 	for name := range p.privateFiles {
 		names = append(names, "private/"+name)
@@ -457,7 +473,7 @@ func (s *syncRun) everyFile() (files []*diskFile, seen []origin, err error) {
 			seen = append(seen, origin{path: name, local: true})
 			return fs.SkipDir
 		}
-		file, err := s.readFile(name, full, d)
+		file, err := p.disk.read(name, full) // 與 private/ 共用，見 openSyncPolicy
 		if err != nil {
 			seen = append(seen, origin{path: name, local: true})
 			return nil
@@ -485,18 +501,20 @@ func (s *syncRun) everyFile() (files []*diskFile, seen []origin, err error) {
 }
 
 // workLinks 是工作目錄現在的檔案清單與其中每個連結的內容，交給 resolve 在記憶庫之內解開。只讀連結本身，不跟著它走。
-// denied 是讀不到的目錄。
-func workLinks(root string) (t *linkTree, links map[string][]byte, denied map[string]bool, err error) {
-	t, links, denied = newLinkTree(nil), map[string][]byte{}, map[string]bool{}
+// root 須是已經解開的實體目錄（見 syncRun.root）：它本身是連結時走不進去，會得到空的清單，因此當成錯誤。
+func workLinks(root string) (t *linkTree, links map[string][]byte, err error) {
+	t, links = newLinkTree(nil), map[string][]byte{}
 	err = filepath.WalkDir(root, func(full string, d fs.DirEntry, err error) error {
 		rel, relErr := filepath.Rel(root, full)
 		if relErr != nil || rel == "." {
+			if err == nil && relErr == nil && !d.IsDir() {
+				err = fmt.Errorf("%s 不是實際的目錄", root)
+			}
 			return errors.Join(err, relErr)
 		}
 		name := filepath.ToSlash(rel)
 		switch {
-		case err != nil:
-			denied[name] = true
+		case err != nil: // 讀不到的目錄
 			t.count(name+"/", 1)
 			return fs.SkipDir
 		case d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0:
@@ -512,19 +530,15 @@ func workLinks(root string) (t *linkTree, links map[string][]byte, denied map[st
 		}
 		return nil
 	})
-	return t, links, denied, err
+	return t, links, err
 }
 
 // insideMarkdown 是同步自己的 Markdown 列舉。規則與各命令共用的 markdownFiles 相同，差別只在連結由 resolve 在記憶庫之內解開：
-// 離開記憶庫的連結不算任何檔案的名稱，也不讀它的目標，與失效的連結、讀不到的目錄一起列在 unreadable。
+// 離開記憶庫的連結不算任何檔案的名稱，也不讀它的目標，與失效的連結一樣略過。
 // 跟著作業系統解開時，只把記憶庫以外的別名改指，哪些檔案算本機限定就會跟著改變。
-func insideMarkdown(root string, t *linkTree, links map[string][]byte, denied map[string]bool) (files []markdown, unreadable []string) {
+func insideMarkdown(root string, t *linkTree, links map[string][]byte) (files []markdown) {
 	var walk func(at markdown, parents []string)
 	walk = func(at markdown, parents []string) {
-		if denied[at.real] {
-			unreadable = append(unreadable, at.name)
-			return
-		}
 		parents = append(slices.Clone(parents), at.real)
 		for _, entry := range slices.Sorted(maps.Keys(t.kids[at.real])) {
 			f := markdown{name: path.Join(at.name, entry), real: path.Join(at.real, entry)}
@@ -534,25 +548,17 @@ func insideMarkdown(root string, t *linkTree, links map[string][]byte, denied ma
 			linked := t.files[f.real].link()
 			if linked {
 				real, ok, _ := t.resolve(f.real, links)
-				if f.real = real; !ok {
-					unreadable = append(unreadable, f.name)
+				if f.real = real; !ok || neverRead(real) {
 					continue
 				}
 			}
-			_, file := t.files[f.real]
-			switch isMarkdown := strings.EqualFold(path.Ext(f.name), ".md"); {
-			case file && !isMarkdown:
-			case linked && neverRead(f.real):
-				unreadable = append(unreadable, f.name)
-			case !file:
+			if _, file := t.files[f.real]; !file {
 				if !slices.Contains(parents, f.real) { // 略過繞回上層的連結
 					walk(f, parents)
 				}
-			default:
+			} else if strings.EqualFold(path.Ext(f.name), ".md") {
 				info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(f.real)))
-				if f.info = info; err != nil {
-					unreadable = append(unreadable, f.name)
-				} else if info.Mode().IsRegular() {
+				if f.info = info; err == nil && info.Mode().IsRegular() {
 					files = append(files, f)
 				}
 			}
@@ -567,7 +573,7 @@ func insideMarkdown(root string, t *linkTree, links map[string][]byte, denied ma
 	for i, f := range files {
 		files[i].aliases = sameFile(same[key(f)], f.info)
 	}
-	return files, unreadable
+	return files
 }
 
 // viaLink 表示 name 在工作目錄中是連結，或要經過連結才到得了。只看記憶庫內每一層本身，不跟著連結走：
@@ -603,32 +609,62 @@ func (s *syncRun) current(files []*diskFile, seen *[]origin) (now []piece) {
 	return now
 }
 
-// diskFile 是讀過的檔案，大小與時間沒有改變就不重讀。
+// diskFile 是讀過的檔案與由它算出的結果。
 type diskFile struct {
 	name   string
-	size   int64
-	time   time.Time
 	data   []byte
 	pieces []piece // 由 current 解析
+
+	// 以下由各自的方法在第一次需要時算出，之後沿用。
+	doc     *Document
+	text    *string
+	checked bool
+	unsure  []unsureAt
 }
 
-func (s *syncRun) readFile(name, full string, d fs.DirEntry) (*diskFile, error) {
-	info, err := d.Info()
-	if err != nil {
-		return nil, err
+// sections 是檔案切段並解析的結果，起始標記之後的也在內。
+func (f *diskFile) sections() *Document {
+	if f.doc == nil {
+		f.doc = parseSections(string(f.data))
 	}
-	if old := s.disk[name]; old != nil && old.size == info.Size() && old.time.Equal(info.ModTime()) {
-		return old, nil
+	return f.doc
+}
+
+// plain 是整份檔案的文字，供辨識整份本機限定的副本。
+func (f *diskFile) plain() string {
+	if f.text == nil {
+		text := plainText(string(f.data))
+		f.text = &text
 	}
+	return *f.text
+}
+
+// uncertain 是檔案中無法確定身分的段落，見 uncertain。
+func (f *diskFile) uncertain() []unsureAt {
+	if !f.checked { // 工作檔很多，解析的結果用完就放掉，只留下結論；private/ 的檔案另由 sections 留著
+		doc := f.doc
+		if doc == nil {
+			doc = parseSections(string(f.data))
+		}
+		f.checked, f.unsure = true, unsureIn(doc)
+	}
+	return f.unsure
+}
+
+// diskCache 記下讀過的檔案，以名稱為鍵，讓解析的結果可以沿用。每次都重新讀取，內容完全相同才沿用：
+// 大小與修改時間都可以不變而內容不同，等待鎖的期間被換掉的檔案必須以換過之後的內容判定。
+type diskCache map[string]*diskFile
+
+func (c diskCache) read(name, full string) (*diskFile, error) {
 	data, err := readRegular(full)
 	if err != nil {
+		delete(c, name)
 		return nil, err
 	}
-	if s.disk == nil {
-		s.disk = map[string]*diskFile{}
+	if old := c[name]; old == nil || !bytes.Equal(old.data, data) {
+		c[name] = &diskFile{name: name, data: data}
 	}
-	s.disk[name] = &diskFile{name: name, size: info.Size(), time: info.ModTime(), data: data}
-	return s.disk[name], nil
+	return c[name], nil
 }
 
 // stored 是 Git 中每一處現在的內容。mark 記下每個位置有哪些，相同的檔案只列一次。

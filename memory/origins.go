@@ -58,18 +58,19 @@ type origins struct {
 	limits  map[string]limit
 	direct  map[string]limit // 同上，但不計經連結到達的位置；連結的實際位置只看這一份
 	outside map[string]bool  // 指向記憶庫以外的連結
-	stored  map[string]bool  // 其中在 Git 的某一處或歷史裡也是這樣的；只改工作檔的連結時，那個版本仍然算數
+	staged  map[string]bool  // 其中在 Git 的暫存區也是這樣的；改了工作檔的連結還要更新暫存區
+	stored  map[string]bool  // 其中在 Git 的提交（任何 ref、stash 或歷史）也是這樣的；那個版本改不掉，仍然算數
 	longest int
 }
 
-// leaves 表示這些來源直接寫到了指向記憶庫以外的連結，stored 表示其中有 Git 裡的版本。
-func (o origins) leaves(sources []string) (outside, stored bool) {
+// leaves 表示這些來源直接寫到了指向記憶庫以外的連結，staged 與 stored 表示其中有 Git 的暫存區或提交裡的版本。
+func (o origins) leaves(sources []string) (outside, staged, stored bool) {
 	for _, source := range sources {
 		for name := range phrases(source, o.longest) {
-			outside, stored = outside || o.outside[name], stored || o.stored[name]
+			outside, staged, stored = outside || o.outside[name], staged || o.staged[name], stored || o.stored[name]
 		}
 	}
-	return outside, stored
+	return outside, staged, stored
 }
 
 // seenBy 是一筆內容查詢它的來源時用的限制。連結已經在自己的版本解到底，實際位置在那個版本一定不是連結，
@@ -109,14 +110,16 @@ func (a *Access) limited(op Operation, scope []string) (list []string) {
 
 // traceOrigins 沿著來源把限制傳到底，不限層數，互相引用也會結束。seen 須包含這台看得到的全部內容，含 private/。
 func traceOrigins(seen []origin) origins {
-	known, outside, stored, longest := map[string]bool{}, map[string]bool{}, map[string]bool{}, 0
+	known, outside, staged, stored, longest := map[string]bool{}, map[string]bool{}, map[string]bool{}, map[string]bool{}, 0
 	names := make([][]string, len(seen))
 	for i, one := range seen {
 		names[i] = one.names()
 		for _, name := range names[i] {
 			known[name], longest = true, max(longest, len(name))
 			outside[name] = outside[name] || one.outside
-			stored[name] = stored[name] || one.outside && one.place != ""
+			index := !strings.HasPrefix(one.place, "refs/") && path.Base(one.place) == "index" // 見 repository.statesIn
+			staged[name] = staged[name] || one.outside && index
+			stored[name] = stored[name] || one.outside && one.place != "" && !index
 		}
 	}
 	found, direct := map[string]limit{}, map[string]limit{}
@@ -147,7 +150,7 @@ func traceOrigins(seen []origin) origins {
 			}
 		}
 	}
-	return origins{found, direct, outside, stored, longest}
+	return origins{found, direct, outside, staged, stored, longest}
 }
 
 // of 是這些來源加起來的限制。
