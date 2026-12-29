@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io/fs"
 	"maps"
 	"os"
@@ -44,7 +43,7 @@ func readLimits(runtimeRoot string) (list []limitRecord, err error) {
 		err = json.Unmarshal(data, &list)
 	}
 	if err != nil { // 不能當成沒有限制
-		return nil, fmt.Errorf("無法讀取本機狀態目錄的 %s，不能確認哪些內容受到限制，同步因此停止，尚未完成的步驟不再繼續：%w", limitsFile, err)
+		return nil, told("無法讀取本機狀態目錄的 "+limitsFile+"，不能確認哪些內容受到限制，同步因此停止，尚未完成的步驟不再繼續", err)
 	}
 	return list, nil
 }
@@ -508,7 +507,7 @@ func workLinks(root string) (t *linkTree, links map[string][]byte, err error) {
 		rel, relErr := filepath.Rel(root, full)
 		if relErr != nil || rel == "." {
 			if err == nil && relErr == nil && !d.IsDir() {
-				err = fmt.Errorf("%s 不是實際的目錄", root)
+				err = told(either(root, "記憶庫的位置") + " 不是實際的目錄")
 			}
 			return errors.Join(err, relErr)
 		}
