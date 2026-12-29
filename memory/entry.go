@@ -160,6 +160,7 @@ type Entry struct {
 	Exceptions []string `json:"exceptions,omitempty"`
 	Replaces   string   `json:"replaces,omitempty"`     // 待確認條目採用後要更新的條目識別
 	Sum        string   `json:"progress_sum,omitempty"` // project-update 寫入整筆時的摘要，見 automatic
+	Excluded   bool     `json:"excluded,omitempty"`     // 排除記號，不是記憶，見 exclusion.go
 
 	heading string // 原文的標題行，標題沒有要修改時原樣寫回
 

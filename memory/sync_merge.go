@@ -29,12 +29,14 @@ type merged struct {
 	joined int        // 兩邊都有新增、已並列保留的手寫內容
 	linked [][]string // 同一筆條目涉及的檔案，不論哪一方搬移，須一起採用
 	stuck  []string   // 有同一筆條目兩方不同、而其中一方不提供內容的檔案，無法合併，見 mergeBlock
+
+	local map[string]bool // 這台改放在 private/ 的條目識別，它們從共用位置移除不是刪除
 }
 
 // mergeLibrary 以條目為單位合併三份內容，不使用 Git 的文字合併。三者都是「路徑 → 內容」。
 // 同一筆的矛盾修改保留雙方：先到遠端的一方為現值，另一方成為待確認條目，與 05 的版本衝突相同。
-func mergeLibrary(base, ours, theirs map[string][]byte, show func(string) string) (*merged, error) {
-	result := &merged{show: show, files: map[string][]byte{}}
+func mergeLibrary(base, ours, theirs map[string][]byte, show func(string) string, local map[string]bool) (*merged, error) {
+	result := &merged{show: show, local: local, files: map[string][]byte{}}
 	var documents []string
 	for _, name := range slices.Sorted(maps.Keys(joinKeys(base, ours, theirs))) {
 		b, o, t := base[name], ours[name], theirs[name]
@@ -209,6 +211,7 @@ func (m *merged) mergeDocuments(names []string, base, ours, theirs map[string][]
 	if err := m.settleTopics(final); err != nil {
 		return err
 	}
+	m.dropExcluded(final)
 
 	for _, name := range names {
 		var list []*block
@@ -322,6 +325,9 @@ func (m *merged) mergeBlock(b, o, t *block) ([]*block, error) {
 	case is(b, t):
 		return []*block{mark(o, true)}, nil
 	case o == nil || t == nil:
+		if setAsideOnly(b, cmp.Or(o, t)) && !(o == nil && m.local[b.id]) {
+			return nil, nil // 沒有新內容，以刪除為準，否則遺忘的原文會留在封存裡
+		}
 		return m.keepDeleted(cmp.Or(o, t), o != nil)
 	case o.id == "":
 		return m.mergeHandwritten(b, o, t)
@@ -362,6 +368,19 @@ func (m *merged) mergeBlock(b, o, t *block) ([]*block, error) {
 	return []*block{winner, kept}, nil
 }
 
+// setAsideOnly 表示 next 與共同版本 b 相比只封存或搬到別的檔案。狀態與位置以外的任何不同，包含適用範圍，都是實質修改。
+func setAsideOnly(b, next *block) bool {
+	if b == nil || b.entry == nil || next.entry == nil {
+		return false
+	}
+	old, now := judged(b), judged(next)
+	if now.Status != old.Status && !(old.Status == "active" && now.Status == "archived") {
+		return false
+	}
+	old.Status, now.Status = "", ""
+	return old.Title == now.Title && old.Body == now.Body && old.meta() == now.meta() && sameExtra(old, now) && sameExtra(now, old)
+}
+
 func judged(b *block) Entry { return judge(markdown{name: b.path, real: b.path}, *b.entry) }
 
 // outranks 決定矛盾時是否改以這台的內容為現值：已封存的不因另一方的修改恢復，重大禁止不因另一方降級而失效。
@@ -376,6 +395,9 @@ func outranks(o, t *block) bool {
 // joinEntries 合併同一筆中不互相矛盾的修改：來源取聯集，每日摘要另可並列雙方新增的進度。
 func joinEntries(b, o, t *block) (Entry, bool) {
 	mine, e := *o.entry, *t.entry
+	if mine.Excluded && e.Excluded { // 兩台各自為同一筆寫下的記號，任一個都算數
+		mine.Scope = e.Scope
+	}
 	if mine.Kind != e.Kind || mine.Status != e.Status || mine.Replaces != e.Replaces || !slices.Equal(mine.Scope, e.Scope) {
 		return e, false
 	}
@@ -533,6 +555,30 @@ func (m *merged) settleTopics(final map[string][]*block) error {
 		replace(loser, kept)
 	}
 	return nil
+}
+
+// dropExcluded 移除已有排除記號的對話的歷史索引，例如另一台在取得記號以前自己建立的。記號與索引的檔案須一起採用。
+func (m *merged) dropExcluded(final map[string][]*block) {
+	var marks []*block
+	for _, list := range final {
+		for _, item := range list {
+			if item.entry != nil && item.entry.Excluded {
+				marks = append(marks, item)
+			}
+		}
+	}
+	for key, list := range final {
+		final[key] = slices.DeleteFunc(list, func(item *block) bool {
+			if item.entry == nil || item.entry.Excluded || judged(item).Kind != "history" {
+				return false
+			}
+			i := slices.IndexFunc(marks, func(mark *block) bool { return overlaps(chatsOf(*mark.entry), chatsOf(*item.entry)) })
+			if i >= 0 {
+				m.linked = append(m.linked, []string{marks[i].path, item.path})
+			}
+			return i >= 0
+		})
+	}
 }
 
 // added 回傳 next 在 base 各行之前與結尾新增的行。base 有任何一行被改動或移除時為 nil。

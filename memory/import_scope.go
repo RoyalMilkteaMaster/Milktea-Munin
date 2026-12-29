@@ -81,6 +81,7 @@ func SetChatScope(d ImportDecision) (err error) {
 	if err != nil {
 		return err
 	}
+	w.addExcluded(record)
 	if !record[id].same(known) {
 		return errRaced
 	}

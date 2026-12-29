@@ -280,6 +280,7 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 		return nil, err
 	}
 	s.entries = w.entries
+	w.addExcluded(s.record)
 	s.taken = importedFrom(s.entries)
 	locations, err := projectLocations(config)
 	if err != nil {
@@ -1856,6 +1857,7 @@ func (i *imported) unprocessed(w *writer) error {
 			return err
 		}
 	}
+	w.addExcluded(record)
 	i.taken = importedFrom(w.entries)
 	for id, version := range i.items {
 		item, recorded := record[id]

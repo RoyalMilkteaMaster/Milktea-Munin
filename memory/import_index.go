@@ -398,6 +398,7 @@ func (s *importScan) commit() error {
 	if err != nil {
 		return err
 	}
+	w.addExcluded(before)
 	s.dropForgotten(w.entries, before)
 	if !s.changed(s.planned) { // 沒有要寫入的內容，但即將提供讀到的內容
 		return nil

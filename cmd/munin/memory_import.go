@@ -125,6 +125,7 @@ func runMemoryImport(args []string, stdout, stderr io.Writer) int {
 	// 使用者看得到才清除，沒有送出或被遮蔽時下次再告知。清除失敗也會再告知一次，不影響這次的結果。
 	sent, _ := deliver(stdout, "")
 	_ = memory.ClearScopeNotices(runtimeRoot, r.Context, toldScopes(sent, report.Notices))
+	syncChange(stdout, runtimeRoot, r.Context)
 	return exitOK
 }
 
@@ -493,7 +494,11 @@ func runMemoryImportApply(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout, "已略過：未保存內容，既有記憶未變更")
 		return exitOK
 	}
-	return printWriteResult(stdout, result, d.NotSecret)
+	code := printWriteResult(stdout, result, d.NotSecret)
+	if code == exitOK {
+		syncChange(stdout, d.RuntimeRoot, d.Context)
+	}
+	return code
 }
 
 func setChatScope(d memory.ImportDecision, context memory.Context, stdout, stderr io.Writer) int {
@@ -506,6 +511,7 @@ func setChatScope(d memory.ImportDecision, context memory.Context, stdout, stder
 		return importFailure(err, stdout, stderr)
 	}
 	fmt.Fprintf(stdout, "已更新範圍：%s。下次匯入會重新核對來源\n其他設備也有這個對話時，須在每一台各確認一次，否則會再加回限制\n", strings.Join(d.Entry.Scope, "、"))
+	syncChange(stdout, d.RuntimeRoot, d.Context)
 	return exitOK
 }
 

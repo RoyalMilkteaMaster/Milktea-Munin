@@ -97,7 +97,7 @@ func Purge(r LifecycleRequest, code string) (_ *PurgeReport, err error) {
 	}
 
 	rest := p.without()
-	_, include, err := exclude(r.RuntimeRoot, p.sources, true)
+	_, include, err := exclude(r.RuntimeRoot, p.sources, true, p.pieces)
 	if err != nil {
 		return nil, err
 	}

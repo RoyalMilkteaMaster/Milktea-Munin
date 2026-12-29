@@ -281,13 +281,15 @@ func TestPurgeNeedsTheExactScopeAndListsWhatItCannotClear(t *testing.T) {
 	wantContains(t, out, "範圍已改變")
 	wantSame(t, before, snapshot(t, f.home))
 
-	head := gitIn(t, f.library, "rev-parse", "HEAD")
+	head := strings.TrimSpace(gitIn(t, f.library, "rev-parse", "HEAD"))
 	out = lifecycle(t, exitOK, "memory-purge", id, "--confirm", field(t, out, "範圍代碼："))
 	wantContains(t, out, "已清除", "無法由 Munin 清除", "Git 歷史", "其他設備", "指定文件", "PREFERENCES.md~")
 	wantLacks(t, readFile(t, filepath.Join(f.library, "PREFERENCES.md")), "深色")
 	wantLacks(t, munin(t, exitOK, "memory-search", "--deep", "深色"), "偏好深色主題")
 	wantContains(t, munin(t, exitOK, "memory-restore"), "可復原：0 筆")
-	if gitIn(t, f.library, "rev-parse", "HEAD") != head || !strings.Contains(gitIn(t, f.library, "show", "HEAD:PREFERENCES.md"), "深色") {
+	// 成功後的同步另外提交移除，原有的提交仍在歷史中。
+	wantLacks(t, gitIn(t, f.library, "show", "HEAD:PREFERENCES.md"), "深色")
+	if strings.TrimSpace(gitIn(t, f.library, "rev-parse", "HEAD^")) != head || !strings.Contains(gitIn(t, f.library, "show", head+":PREFERENCES.md"), "深色") {
 		t.Error("不應改寫 Git 歷史，也不應宣稱已清除")
 	}
 	out, _ = wantWaiting(t, 1)
@@ -1145,7 +1147,7 @@ func TestAccessCannotChangeUnderneathAPurge(t *testing.T) {
 		reached, resume := pausedGit(t, "--reflog", 3)
 		done := background(confirmed...)
 		reached()
-		replacement := strings.TrimSpace(gitIn(t, f.library, "commit-tree", "HEAD^{tree}", "-m", "other"))
+		replacement := strings.TrimSpace(gitIn(t, f.library, "commit-tree", "HEAD^^{tree}", "-m", "other")) // 遺忘後的同步已提交移除，上一個提交才含有內容
 		gitIn(t, f.library, "tag", "other", replacement)
 		resume()
 		wantContains(t, <-done, "結束碼 3", "範圍已改變")

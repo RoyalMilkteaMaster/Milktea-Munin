@@ -24,7 +24,7 @@
 | 讀取前 | `munin memory-read` | 有遠端時取得其他設備的內容，不提交也不推送，最多等 8 秒，失敗時以本機內容繼續。這台有尚未送出的提交時不合併，由 `munin notices` 提醒 |
 | `start` | 平台或使用者 | 完整同步 |
 | `end` | 平台指引 | 完整同步 |
-| `change` | `memory-write`、`project-update`、`memory-pending --accept` 或 `--discard`、`requirement-backup --apply` 成功後 | 提交本機，有遠端時最多等 8 秒。剛才連不上時，五分鐘內只提交本機 |
+| `change` | `memory-write`、`project-update`、`memory-pending --accept` 或 `--discard`、`requirement-backup --apply`、`memory-archive`（含 `--undo`）、`memory-forget`、`memory-restore --id`、確認後的 `memory-purge --id`、`memory-import`，以及 `memory-import-apply` 保存或調整範圍成功後 | 提交本機，有遠端時最多等 8 秒。剛才連不上時，五分鐘內只提交本機 |
 | `reconnect` | 平台或使用者 | 完整同步 |
 | `schedule` | Keeper 的 `git-sync` 工作 | 有本機變更、未送出內容、遠端更新或待決事項改變時才執行 |
 
@@ -42,6 +42,7 @@
 | 內容 | `standard` | `memory-only` | `with-history` |
 |---|---|---|---|
 | 正式記憶 | ✓ | ✓ | ✓ |
+| `archive/excluded/` 的[排除記號](memory-lifecycle.md#排除記號) | ✓ | ✓ | ✓ |
 | `daily/` 工作摘要 | ✓ | | ✓ |
 | 歷史索引：有來源的 `history` 條目 | ✓ | | ✓ |
 | 標有 `"filtered":true` 的 `history` 條目（經授權且已篩選的歷史） | | | 該筆所屬專案的 `history_import` 為 `full` 時 ✓ |
@@ -145,7 +146,9 @@
 | 不同條目、不同檔案、不同設定欄位或需求項目 | 各自生效 |
 | 同一筆的來源、同一天摘要各自新增的進度、手寫內容各自新增的行 | 並列保留 |
 | 同一筆的矛盾修改，或各自新增同主題的不同內容 | 先到遠端的一方為現值，另一方為 `pending`，由 `munin memory-pending` 決定 |
-| 一方刪除、另一方修改 | 修改的內容成為 `pending`，不自行恢復 |
+| 一方刪除、另一方修改 | 修改的內容成為 `pending`，不自行恢復。改適用範圍、來源或自訂欄位也算修改 |
+| 一方刪除、另一方只封存或搬到其他檔案 | 以刪除為準，不留在封存。這台只是改放在 `private/` 時不算刪除，相關檔案照[判定](#判定)等待 |
+| 對話已有[排除記號](memory-lifecycle.md#排除記號)，另一方有它的歷史索引 | 不保留索引 |
 | 一方封存，或一方把紅燈降級 | 維持封存與紅燈，另一方為 `pending` |
 | 設定或需求的同一欄位 | 先到的一方生效，另一方記在該檔的 `sync_conflicts`，先前尚未決定的版本也保留並加上編號。`sync_` 開頭的設定採較嚴的一方。使用者改好欄位後刪除該鍵 |
 

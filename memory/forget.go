@@ -373,9 +373,11 @@ func RemoveExpired(runtimeRoot string, now time.Time) (err error) {
 
 // exclude 設定或解除來源項目的排除，回傳實際改變的項目。須持有記憶庫鎖。
 // 排除時會一併清掉對話的主題與情境，因此以 undo 放回原本的紀錄，不能只解除排除。
-func exclude(runtimeRoot string, items []string, on bool) (changed []string, undo func() error, err error) {
+// entries 是這次移出或放回的條目，記在它所屬對話的 Gone。
+func exclude(runtimeRoot string, items []string, on bool, entries []StoredEntry) (changed []string, undo func() error, err error) {
 	undo = func() error { return nil }
-	if len(items) == 0 {
+	entries = slices.DeleteFunc(slices.Clone(entries), func(e StoredEntry) bool { return !slices.ContainsFunc(sourceItems(e), isChat) })
+	if len(items)+len(entries) == 0 {
 		return nil, undo, nil
 	}
 	path := filepath.Join(runtimeRoot, importRecordFile)
@@ -384,6 +386,19 @@ func exclude(runtimeRoot string, items []string, on bool) (changed []string, und
 		return nil, undo, err
 	}
 	err = updateImportRecord(runtimeRoot, func(record importRecord) {
+		for _, e := range entries {
+			for _, id := range sourceItems(e) {
+				item := record[id]
+				if on && isChat(id) {
+					item.Gone = mergeSources(item.Gone, e.ID)
+				} else if item.Gone = missing([]string{e.ID}, item.Gone); len(item.Gone) == 0 {
+					item.Gone = nil
+				}
+				if record[id] = item; item.same(importedItem{}) {
+					delete(record, id)
+				}
+			}
+		}
 		for _, id := range items {
 			item := record[id]
 			if item.Excluded == on {
@@ -522,7 +537,7 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 	if slices.ContainsFunc(old, damaged) && (!f.alone() || len(sources) > 0 || !slices.ContainsFunc(old, func(f forgotten) bool { return !damaged(f) })) {
 		return nil, errors.New("隔離中有無法確認的復原紀錄，現在遺忘不能保證之後可以復原，未變更任何資料。請先處理那些紀錄再遺忘。" + DamagedHelp)
 	}
-	added, include, err := exclude(r.RuntimeRoot, sources, true)
+	added, include, err := exclude(r.RuntimeRoot, sources, true, pieces)
 	if err != nil {
 		return nil, err
 	}
@@ -955,6 +970,11 @@ func Recoverables(runtimeRoot string, c Context, now time.Time) (found []Recover
 	if err := checkLocalLimits(runtimeRoot); err != nil {
 		return nil, nil, err
 	}
+	entries, _, _, err := loadEntries(access.dataRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+	_, marks := splitExcluded(entries)
 	list, _, err := loadForgotten(runtimeRoot, now)
 	damaged = unreadable(list, access)
 	for _, f := range list {
@@ -963,7 +983,7 @@ func Recoverables(runtimeRoot string, c Context, now time.Time) (found []Recover
 		}
 		if e := f.Items[0].entry(); access.offers(e) {
 			blocked := len(damaged) > 0 && (!f.alone() || list[latest(list, f.ID)].damaged != nil)
-			found = append(found, Recoverable{access.listed(e), f.until(), blocked, holder(list, f.ID, e) >= 0})
+			found = append(found, Recoverable{access.listed(e), f.until(), blocked, holder(list, f.ID, e) >= 0 || excludedElsewhere(marks, f, e)})
 		}
 	}
 	return found, damaged, err
@@ -1005,6 +1025,9 @@ func Restore(r LifecycleRequest) (_ *WriteResult, err error) {
 	if j := holder(rest, r.ID, e); j >= 0 {
 		return nil, InvalidInput("這筆衍生自仍在遺忘中的" + w.named(rest[j].Items[0].entry()) + "，放回會讓那筆內容重新出現，未變更。請先復原那一筆")
 	}
+	if excludedElsewhere(w.excluded, f, e) {
+		return nil, InvalidInput("這筆索引的對話另有內容在其他設備遺忘，放回會讓它重新出現，未變更。請先在那一台復原並同步")
+	}
 	// 另一批損壞時，不能確認這一批是否也依據它的內容，只復原確定無關的一筆。
 	if !f.alone() && slices.ContainsFunc(rest, func(other forgotten) bool { return other.damaged != nil }) {
 		return nil, fmt.Errorf("%w。損壞的是另一次遺忘，無法確認這一筆是否與它有關", errDamaged)
@@ -1024,6 +1047,7 @@ func Restore(r LifecycleRequest) (_ *WriteResult, err error) {
 	// 衍生內容若也來自另一筆仍在遺忘中的內容，連同來源排除改由那一筆持有。
 	var notes []string
 	var changes []fileChange
+	var back []StoredEntry
 	for _, s := range f.Items {
 		item := s.entry()
 		if j := holder(rest, r.ID, item); j >= 0 {
@@ -1033,9 +1057,18 @@ func Restore(r LifecycleRequest) (_ *WriteResult, err error) {
 			case !s.same(rest[j].Items[i]): // 另一個版本，留在自己的一次遺忘中
 				rest = append(rest, forgotten{ID: item.ID, At: f.At, Items: []setAside{s}})
 			}
-			notes = []string{"相關的索引或摘要也來自另一筆仍在遺忘中的內容，到那一筆也復原時才放回"}
+			notes = mergeSources(notes, "相關的索引或摘要也來自另一筆仍在遺忘中的內容，到那一筆也復原時才放回")
 			continue
 		}
+		if excludedElsewhere(w.excluded, f, item) {
+			rest = append(rest, forgotten{ID: item.ID, At: f.At, Items: []setAside{s}})
+			notes = append(notes, "相關的歷史索引沒有放回：同一個對話另有內容在其他設備遺忘。在那一台復原並同步之後，可在這台以 munin memory-restore --id "+w.access.settings.id(item.ID)+" 放回")
+			continue
+		}
+		if i := slices.IndexFunc(w.excluded, func(mark StoredEntry) bool { return mark.ID == exclusionID(item.ID) }); i >= 0 {
+			changes = append(changes, w.removal(&w.excluded[i]))
+		}
+		back = append(back, item)
 		change, err := w.putBack(s, item)
 		if err != nil {
 			return nil, err
@@ -1068,7 +1101,7 @@ func Restore(r LifecycleRequest) (_ *WriteResult, err error) {
 	if err := writeFiles(edits, nil); err != nil {
 		return nil, err
 	}
-	_, include, err := exclude(r.RuntimeRoot, excluded, false)
+	_, include, err := exclude(r.RuntimeRoot, excluded, false, back)
 	if err == nil {
 		if err = saveForgotten(r.RuntimeRoot, rest); err != nil {
 			err = errors.Join(err, include())
