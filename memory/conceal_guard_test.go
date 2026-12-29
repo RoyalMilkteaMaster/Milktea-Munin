@@ -18,6 +18,7 @@ import (
 var notEntries = map[string]string{
 	"readConfig": "本機設定", "UpdateAccessSettings": "本機設定", "Access.SetPreference": "本機設定與記憶庫根目錄的設定值",
 	"readSettings": "記憶庫根目錄的設定值，檔名固定", "WriteFileAtomic": "只寫呼叫端指定的位置，由呼叫它的函式負責",
+	"ReadRegular": "只讀呼叫端指定的位置，由呼叫它的函式負責",
 	"openLibrary": "只看記憶庫本身是否存在", "HasRemote": "只看記憶庫的 .git", "TryLock": "Runtime Root 的鎖",
 	"Access.recordedLevel": "Runtime Root 的對話紀錄", "Access.recordChat": "Runtime Root 的對話紀錄",
 	"Access.brokenLink": "只檢查呼叫端給的路徑", "realPath": "只檢查呼叫端給的路徑", "EnteredPath": "使用者輸入的路徑，不列舉檔案",

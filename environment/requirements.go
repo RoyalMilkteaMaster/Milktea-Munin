@@ -299,9 +299,12 @@ type document struct {
 	changed bool
 }
 
+// readFile 讀取清單。只供測試在兩次讀取之間模擬其他程式的改動，正式執行時不改變。
+var readFile = memory.ReadRegular
+
 func loadDocument(path string) (*document, error) {
 	d := &document{path: path}
-	raw, err := os.ReadFile(path)
+	raw, err := readFile(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return d, nil
 	}
@@ -448,7 +451,7 @@ func (d *document) save() error {
 		return err
 	}
 	// 盤點期間使用者或其他程式可能已改動檔案，不以舊內容覆寫。
-	current, err := os.ReadFile(d.path)
+	current, err := readFile(d.path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
@@ -464,7 +467,7 @@ func (d *document) save() error {
 // 移開以前先寫好原本的內容並試過連結，空間不足或檔案系統不支援時檔案留在原處，不會移開後放不回去。
 func (d *document) restore() (err error) {
 	changed := fmt.Errorf("檔案已被其他修改或刪除，保留現況，請使用者檢查：%s", shown(d.path))
-	if current, err := os.ReadFile(d.path); errors.Is(err, fs.ErrNotExist) || err == nil && !bytes.Equal(current, d.written) {
+	if current, err := readFile(d.path); errors.Is(err, fs.ErrNotExist) || err == nil && !bytes.Equal(current, d.written) {
 		return changed
 	} else if err != nil {
 		return err
@@ -503,7 +506,7 @@ func (d *document) restore() (err error) {
 		}
 		return fmt.Errorf("%w。%s：%w", changed, kept, err)
 	}
-	current, err := os.ReadFile(aside)
+	current, err := readFile(aside)
 	if err != nil {
 		return stuck(err)
 	}

@@ -19,6 +19,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"milktea-munin/memory"
 )
 
 var (
@@ -264,7 +266,7 @@ func CheckPackage(file string, markers []string) (names, problems []string, err 
 	if asset == nil {
 		return nil, nil, fmt.Errorf("%s 不是 munin_<版本>_<系統>_<架構>.zip", filepath.Base(file))
 	}
-	data, err := os.ReadFile(file)
+	data, err := memory.ReadRegular(file)
 	if err != nil {
 		return nil, nil, err
 	}

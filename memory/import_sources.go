@@ -168,7 +168,7 @@ func AllowImportSource(runtimeRoot string, s ImportSource, confirmed bool) (err 
 			return nil
 		}
 		if !confirmed {
-			question := fmt.Sprintf("是否由你本人授權 Munin 讀取%s？範圍：%s。\n位置：%s", s.Name(), s.ImportRange, s.Path)
+			question := fmt.Sprintf("是否由你本人授權 Munin 讀取%s？範圍：%s。\n位置：%s", s.Name(), s.ImportRange, strictSettings(config).entered(s.Path))
 			if s.Format != "document" {
 				question += "\n注意：隨拋聊天只依環境標識、指定的工作目錄與 Munin 的紀錄辨識，沒有這些依據的隨拋內容無法辨識，會一併讀取"
 			}

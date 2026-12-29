@@ -17,6 +17,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"milktea-munin/memory"
 )
 
 // Item 是本機偵測到的一個項目，只存在 Runtime Root。
@@ -619,7 +621,7 @@ func (s server) source() (source, version string) {
 // tomlTables 取出 [name.項目] 表格。
 // shortcut: 只解析單行的 command、args、url，跨行寫法的來源會留空，由使用者補充。
 func tomlTables(path, name, kind string) ([]Item, error) {
-	data, err := os.ReadFile(path)
+	data, err := memory.ReadRegular(path)
 	if err != nil {
 		return nil, err
 	}
@@ -698,7 +700,7 @@ func skills(path string) ([]Item, error) {
 		folder := filepath.Join(path, entry.Name())
 		if _, err := os.Stat(filepath.Join(folder, "SKILL.md")); err == nil {
 			if slices.Contains(muninSkills, entry.Name()) {
-				text, _ := os.ReadFile(filepath.Join(folder, "SKILL.md")) // 無法讀取時照常列出，由使用者確認
+				text, _ := memory.ReadRegular(filepath.Join(folder, "SKILL.md")) // 無法讀取時照常列出，由使用者確認
 				if bytes.Contains(text, []byte(muninEntry)) {
 					continue
 				}
@@ -828,7 +830,7 @@ func orcaPreferences(folder string) ([]Item, error) {
 }
 
 func readJSON(path string, value any) error {
-	data, err := os.ReadFile(path)
+	data, err := memory.ReadRegular(path)
 	if err != nil {
 		return err
 	}

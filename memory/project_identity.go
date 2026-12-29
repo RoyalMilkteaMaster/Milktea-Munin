@@ -317,7 +317,7 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 	if info, err := os.Stat(dir); err != nil {
 		return nil, err
 	} else if !info.IsDir() {
-		return nil, fmt.Errorf("%s 不是目錄", dir)
+		return nil, &fileError{dir, dir + " 不是目錄"}
 	}
 
 	s, err := findRoot(dir, locations)
@@ -722,7 +722,7 @@ func findRoot(dir string, locations []location) (s standing, err error) {
 func worktree(dir string) (location, error) {
 	out, err := git(dir, "rev-parse", "--git-common-dir")
 	if err != nil || len(out) != 1 {
-		return location{}, fmt.Errorf("無法讀取 %s 的 Git 資料，不能辨識專案：%v", dir, err)
+		return location{}, &fileError{dir, fmt.Sprintf("無法讀取 %s 的 Git 資料，不能辨識專案：%v", dir, err)}
 	}
 	common := filepath.FromSlash(out[0])
 	if !filepath.IsAbs(common) {

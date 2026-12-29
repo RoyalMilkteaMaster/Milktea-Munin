@@ -991,6 +991,9 @@ func readRegular(path string) ([]byte, error) {
 	return io.ReadAll(file)
 }
 
+// ReadRegular 供其他模組讀取使用者指定的檔案與本機狀態，與 os.ReadFile 相同，但遇到具名管道、裝置等特殊檔案時不等待，直接回報錯誤。
+func ReadRegular(path string) ([]byte, error) { return readRegular(path) }
+
 // prepareEdits 讀取並改寫檔案，執行寫入以前的全部檢查，不變更任何檔案，須持有記憶庫鎖。所有記憶檔案的寫入都經過這裡與 writeFiles。
 // 一項操作的全部改寫須一次傳入。不同名稱指向同一個檔案時依序合成一次，後者才不會蓋過前者。
 func prepareEdits(dataRoot string, changes ...fileChange) ([]*fileEdit, error) {

@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -52,12 +51,12 @@ func runRequirementBackup(args []string, stdout, stderr io.Writer) int {
 			Now:      now(), Scan: scanEnvironment, Mode: *mode, Profile: *profile,
 		}
 		if *list != "" {
-			if o.UserList, err = os.ReadFile(*list); err != nil {
+			if o.UserList, err = memory.ReadRegular(*list); err != nil {
 				return nil, err
 			}
 		}
 		if *apply != "" {
-			if o.Decisions, err = os.ReadFile(*apply); err != nil {
+			if o.Decisions, err = memory.ReadRegular(*apply); err != nil {
 				return nil, err
 			}
 		}

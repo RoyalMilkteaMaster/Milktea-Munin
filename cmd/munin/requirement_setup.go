@@ -58,7 +58,7 @@ func runRequirementSetup(args []string, stdout, stderr io.Writer) int {
 			return nil, err
 		}
 		if *apply != "" {
-			data, err := os.ReadFile(*apply)
+			data, err := memory.ReadRegular(*apply)
 			if err != nil {
 				return nil, err
 			}
