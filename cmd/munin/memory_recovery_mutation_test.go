@@ -937,9 +937,8 @@ func shouldLeave(before map[string]string, record, id, what string, normal acted
 		if json.Unmarshal([]byte(before[importName]), &imports) == nil {
 			for _, item := range batch.Items {
 				found, _ := parseSections("", item.Text)
-				var id string
 				var sources []string
-				_, _ = json.Unmarshal(found[0].fields["id"], &id), json.Unmarshal(found[0].fields["sources"], &sources)
+				_ = json.Unmarshal(found[0].fields["sources"], &sources)
 				for _, source := range sources {
 					source, _, _ = strings.Cut(source, "@") // 索引的來源另記讀到的位置
 					if storedChat.MatchString(source) {
@@ -947,9 +946,6 @@ func shouldLeave(before map[string]string, record, id, what string, normal acted
 							imports[source] = map[string]any{}
 						}
 						imports[source]["excluded"] = true
-						if gone, _ := imports[source]["gone"].([]any); !slices.Contains(gone, any(id)) {
-							imports[source]["gone"] = append(gone, id)
-						}
 					}
 				}
 			}
@@ -985,21 +981,6 @@ func shouldLeave(before map[string]string, record, id, what string, normal acted
 
 	var imports map[string]map[string]any // 解除因這次遺忘而設定的排除
 	if json.Unmarshal([]byte(files[importName]), &imports) == nil {
-		for _, item := range batch.Items { // 放回的條目不再算是由這台移出的
-			found, _ := parseSections("", item.Text)
-			var id string
-			var sources []string
-			_, _ = json.Unmarshal(found[0].fields["id"], &id), json.Unmarshal(found[0].fields["sources"], &sources)
-			for _, source := range sources {
-				source, _, _ = strings.Cut(source, "@")
-				gone, _ := imports[source]["gone"].([]any)
-				if gone = slices.DeleteFunc(gone, func(one any) bool { return one == id }); len(gone) > 0 {
-					imports[source]["gone"] = gone
-				} else {
-					delete(imports[source], "gone")
-				}
-			}
-		}
 		for _, source := range batch.Excluded {
 			if delete(imports[source], "excluded"); len(imports[source]) == 0 {
 				delete(imports, source)

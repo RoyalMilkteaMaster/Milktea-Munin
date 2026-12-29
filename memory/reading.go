@@ -156,6 +156,8 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 	}
 
 	topics := &indexTopics{runtimeRoot: q.RuntimeRoot}
+	marks, marksErr := loadExclusions(r.dataRoot)
+	topics.marks = marks
 	files, unreadable, blocked := markdownFiles(r.dataRoot)
 	for _, name := range blocked {
 		damaged(name, "連結指向記憶庫以外或不供讀取的位置，內容未提供")
@@ -213,6 +215,9 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 			e, own := section.judged, section.own
 			e.Scope = topics.scope(e) // 判定之後才加上這台電腦已知的限制，只會更嚴
 			if access.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: e.Scope}) != nil {
+				continue
+			}
+			if marks.retires(e) || marksErr != nil && isImportedIndex(e) {
 				continue
 			}
 			fits := match(e.Scope, viewer, q.Domains)
@@ -298,6 +303,9 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 	free := slices.Clone(r.Gaps[before:])
 	for _, name := range unreadable {
 		damaged(name, "無法讀取")
+	}
+	if marksErr != nil && q.Deep {
+		r.addGap(exclusionFolder, "排除記號無法讀取，歷史索引都沒有提供")
 	}
 	if topics.damaged && q.Deep {
 		r.addGap(importRecordFile, "匯入紀錄無法讀取，歷史索引只顯示來源與日期，也無法用主題查找")

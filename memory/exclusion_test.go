@@ -51,8 +51,8 @@ func TestMarksSyncedWhileWaitingAreRespected(t *testing.T) {
 			done := make(chan error)
 			go func() { done <- x.run(c, ref) }()
 			time.Sleep(200 * time.Millisecond)
-			c.write(filepath.Join(c.library, filepath.FromSlash(exclusionFolder), "m-00000000000000ee.md"),
-				"## 不再匯入的對話\n<!-- munin {\"id\":\"m-00000000000000ee\",\"kind\":\"decision\",\"scope\":[\"global\"],\"sources\":[\""+c.item+"\"],\"status\":\"archived\",\"excluded\":true} -->\n")
+			mark := exclusionFile(c.item)
+			c.write(filepath.Join(c.library, filepath.FromSlash(mark)), string(exclusionData(mark)))
 			before := c.files()
 			unlock()
 			if err := <-done; !errors.Is(err, x.want) {

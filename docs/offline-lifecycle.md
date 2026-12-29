@@ -10,7 +10,7 @@
 go test -count=1 ./tests/offline-lifecycle
 ```
 
-需要 Linux 或 macOS、Go 與 Git，約 25 秒。原生 Windows 不編譯這個套件。以 root 執行時略過儲存中斷的測試。
+需要 Linux 或 macOS、Go 與 Git，約 30 秒。原生 Windows 不編譯這個套件。以 root 執行時略過儲存中斷的測試。
 
 - 每台設備是一組獨立的暫存目錄：家目錄、本機狀態目錄、記憶庫與專案的位置都不同，執行編譯後的 `munin`。
 - 遠端是暫存目錄下的本機 bare repo。離線以移走它模擬。
@@ -40,22 +40,33 @@ go test -count=1 ./tests/offline-lifecycle
 
 ## 遺忘的對話與另一台的重匯
 
-遺忘已同步的對話內容時，記憶庫留下只有識別的[排除記號](memory-lifecycle.md#排除記號)，另一台的匯入、Keeper 使用的索引重建與同步合併都採用。測試以 `memory.Import(Kind: ImportChats)` 核對 Keeper 走的路徑，沒有啟動 Keeper。
+遺忘已同步的對話內容時，記憶庫留下只有雜湊的[排除記號](memory-lifecycle.md#排除記號)，一個對話一個。另一台的匯入、Keeper 使用的索引重建與讀取都採用。測試以 `memory.Import(Kind: ImportChats)` 核對 Keeper 走的路徑，沒有啟動 Keeper。
 
 | 情形 | 結果 | 測試 |
 |---|---|---|
-| 另一台在遺忘後第一次匯入，或遺忘後才接入 | 不列出，不建索引 | `TestForgottenChatStaysGoneOnTheOtherDevice` |
-| 另一台在遺忘前離線建了自己的索引 | 同步時移除 | 同上 |
-| 遺忘後對話有新訊息 | 新訊息也不匯入。另一台取得記號前已建的索引在同步時移除 | 同上 |
+| 另一台在遺忘後第一次匯入，或遺忘後才接入 | 不列出，不建索引，不提供原文 | `TestForgottenChatStaysGoneOnTheOtherDevice` |
+| 另一台在遺忘前離線建了自己的索引，或遺忘後對話有新訊息 | 索引停止提供，檔案不變。新訊息也不匯入 | 同上 |
+| 另一台改過索引 | 修改保留。改過正文的仍查得到，只改範圍的停止提供 | `TestEditedIndexSurvivesTheMark` |
 | 一台遺忘後復原 | 記號移除，兩台恢復索引並可再匯入 | `TestForgetAndRestoreOnBothDevices` |
-| 兩台同時遺忘同一筆，其中一台復原 | 條目回到兩台，復原的一台可再匯入。另一台自己的遺忘還在，復原以前不匯入 | 同上 |
-| 兩台遺忘同一筆，其中一台先改過適用範圍 | 記號合併為同一個。一台復原後記號移除，那一台可再匯入。同一識別已有不同內容，因此**另一台不能復原自己的版本，也維持不匯入** | 同上 |
-| 兩台各遺忘同一對話的不同條目，其中一台復原 | 那一筆放回，索引先不放回，兩台都不匯入。全部復原後恢復 | 同上 |
-| 一台遺忘又復原，另一台離線遺忘同一筆 | 以遺忘為準，兩台都不供應也不匯入，直到另一台復原 | 同上 |
+| 兩台遺忘同一筆，其中一台復原 | 條目回到兩台，**兩台都仍不匯入，也不提供索引**，直到另一台也復原 | 同上 |
+| 兩台遺忘同一筆，其中一台先改過適用範圍 | 同上。改過的一台先遺忘對方復原的版本，再復原，就能恢復 | 同上 |
+| 兩台各遺忘同一對話的不同條目，或各自匯入、各自遺忘 | 任一台都可先復原自己的一筆，不互相等待。全部復原後恢復匯入與索引 | 同上 |
+| 同一台遺忘同一對話的兩筆，只復原一筆 | 兩台仍不匯入，直到兩筆都復原 | 同上 |
+| 一台遺忘又復原，另一台離線遺忘同一筆，兩次遺忘在同一秒提交 | 以遺忘為準，兩台都不供應也不匯入，直到另一台復原 | 同上 |
 | 徹底刪除 | 與遺忘相同，不能復原 | 同上 |
+| 一次復原多筆 | 移除的記號不算大量刪除，不另外詢問 | `TestRestoringManyIsNotAMassDeletion` |
 | 匯入、保存或調整範圍等待寫入時，同步取得記號 | 以記號為準，不保存也不建索引 | `memory` 套件的 `TestMarksSyncedWhileWaitingAreRespected` |
-| 只同步正式記憶（`memory-only`） | 正式記憶的記號仍同步，歷史索引與它的記號不進 Git | `TestExclusionFollowsMemoryOnly` |
+| 兩台都只同步正式記憶（`memory-only`） | 記號仍同步，歷史索引不進 Git。另一台已有自己的索引時也收得到 | `TestExclusionFollowsMemoryOnly` |
+| `archive/excluded` 是連結（庫內或庫外）或不能寫入 | 移除不提交也不推送，並說明原因。目標不讀也不寫。修好後一起送出 | `TestRemovalWaitsWhenTheMarkCannotBeWritten` |
+| 接收的一台的 `archive/excluded` 是連結 | 以 Git 中已取得的記號為準，不匯入 | `TestLinkedFolderStillRespectsReceivedMarks` |
+| 遺忘後、同步前中斷 | Keeper 的核對仍判定需要同步，記號與移除一起送出 | `TestInterruptedForgetIsSyncedByKeeper` |
+| 匯入紀錄損壞 | 無關的內容照常同步。需要由它判定的移除停止同步 | `TestDamagedImportRecordStopsOnlyWhatNeedsIt` |
 | 遺忘的內容是本機限定、所屬專案曾隔離而沒有同步，或所在檔案不能同步 | 識別不進 Git，執行遺忘的電腦不再匯入，**另一台照常列為待分類** | `TestForgettingLeavesNothingNewInGit` |
+| 已同步的條目先移到 `private/` 再遺忘 | 不留記號，不論移動有沒有同步過。另一台照常匯入 | `TestForgettingWhatWasMovedToPrivateLeavesNoMark` |
+| 遺忘時無法判定同步的範圍 | 照常遺忘，說明沒有留下記號 | `TestForgetSaysWhenItCannotLeaveAMark` |
+| 條目有自訂欄位 `"excluded":true`，或記號的檔案內容不完整、不在該位置 | 不是記號。條目照常查找、遺忘與同步 | `TestOnlyTheExactMarkExcludes` |
+| 平台或專案受隔離，讀不到原文的對話 | 有沒有記號時，讀取、查找、匯入、原文與復原清單的輸出完全相同 | `TestMarksSayNothingAboutOtherProjects` |
+| 改接到另一個記憶庫 | 先前的記號不帶過去 | `TestMarksStayInTheirOwnLibrary` |
 | 使用者以 `--exclude` 排除 | 只在那台有效，不留記號 | `TestOwnExclusionStaysOnThisDevice` |
 | 來源是指定文件或原生記憶 | 識別含檔案位置，**另一台視為另一個項目，仍列為待分類**，沒有人決定就不保存 | `TestForgottenNoteIsOnlyOfferedOnTheOtherDevice`（指定文件） |
 
@@ -65,9 +76,10 @@ go test -count=1 ./tests/offline-lifecycle
 - **另一台要同步過才會停止使用。** 執行遺忘的電腦離線、設為手動同步或 `sync_storage=local`，或另一台還沒有取得時，另一台仍提供原本的內容。
 - 遺忘不改寫 Git 歷史，舊提交仍含原本的內容。
 - 另一台離線修改時只改了標題，待確認內容就仍含遺忘的正文，查找時也會列出。確定不要時，請捨棄。
-- 另一台的 `import-record.json` 可能仍留有它自己匯入時的對話主題。這份紀錄只在那台電腦，索引移除後查找不會顯示。
+- 另一台的 `import-record.json` 可能仍留有它自己匯入時的對話主題。這份紀錄只在那台電腦，有排除記號時查找不會顯示。
 - 條目還沒提交到 Git 就遺忘，或在較早的版本已遺忘時，沒有記號，另一台仍會列為待分類。
-- 期滿或徹底刪除後記號仍在。解除方式見[排除記號](memory-lifecycle.md#排除記號)。
+- 期滿或徹底刪除後記號仍在，而且不能解除，見[排除記號](memory-lifecycle.md#排除記號)。
+- 一台復原到另一台下次同步之間，記號暫時不在。期間復原的一台可能匯入新訊息，記號補回後停止提供索引，但已保存的內容不變。
 
 ## 尚未驗證
 

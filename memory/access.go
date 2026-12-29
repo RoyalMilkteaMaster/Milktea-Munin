@@ -546,6 +546,9 @@ var categories = []string{"private", "memory.md", "user.md", "preferences.md", "
 
 // known 是已確認可讀的檔案位置。名稱含隔離專案的識別時仍只說分類。
 func (s AccessSettings) known(name string) string {
+	if classify(name) == classExcluded { // 名稱是對話識別的雜湊，不讓任何對話由它推知其他對話
+		return exclusionFolder
+	}
 	if s.names(name) {
 		return s.place(name)
 	}

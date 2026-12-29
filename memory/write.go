@@ -85,7 +85,6 @@ type writer struct {
 	dataRoot  string
 	access    *Access
 	entries   []StoredEntry
-	excluded  []StoredEntry // 排除記號，見 exclusion.go
 	broken    []StoredEntry // 未能讀取或條目註解有問題的檔案，見 loadEntries
 	masked    []StoredEntry // 有內容在 PEM 起始標記之後的位置，見 loadEntries
 	notSecret bool
@@ -345,7 +344,6 @@ func (w *writer) load() (err error) {
 		}
 		return err
 	}
-	w.entries, w.excluded = splitExcluded(w.entries)
 	if w.local {
 		if err := checkLocalLimits(w.access.runtimeRoot); err != nil {
 			return err

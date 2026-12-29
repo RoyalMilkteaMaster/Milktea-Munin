@@ -121,7 +121,7 @@ func (d *device) write(path, text string) {
 
 func (d *device) runtimeRoot() string { return filepath.Join(d.home, ".munin") }
 
-// entries 是記憶庫中指定狀態的條目，status 為空時不限。排除記號不是記憶，另由 marks 列出。
+// entries 是記憶庫中指定狀態的條目，status 為空時不限。
 func (d *device) entries(status string) (found []memory.Entry) {
 	d.t.Helper()
 	d.must(filepath.WalkDir(d.library, func(path string, f fs.DirEntry, err error) error {
@@ -138,7 +138,7 @@ func (d *device) entries(status string) (found []memory.Entry) {
 		}
 		return nil
 	}))
-	return slices.DeleteFunc(found, func(e memory.Entry) bool { return e.Excluded || status != "" && e.Status != status })
+	return slices.DeleteFunc(found, func(e memory.Entry) bool { return status != "" && e.Status != status })
 }
 
 // titled 取得唯一一筆有效且標題相同的條目。

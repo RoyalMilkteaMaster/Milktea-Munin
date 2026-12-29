@@ -870,7 +870,8 @@ func (s *syncRun) plan() (*localPlan, error) {
 		}
 		old := s.repo.content(p.tree, name)
 		current, exists := work[name]
-		if tracked {
+		counted := classify(name) != classExcluded // 復原會移除記號，它們也不該稀釋其他檔案的比例
+		if tracked && counted {
 			eligible++
 		}
 		if current.held != nil {
@@ -900,10 +901,13 @@ func (s *syncRun) plan() (*localPlan, error) {
 			}
 			continue
 		}
-		if !exists {
+		if !exists && counted {
 			deleted++
 		}
 		p.put[name] = current.data
+	}
+	if err := s.unmarked(p); err != nil {
+		return nil, err
 	}
 	next := maps.Clone(kept)
 	for name, data := range p.put {
@@ -984,16 +988,10 @@ func (s *syncRun) commitLocal() error {
 	if err := s.catchUp(); err != nil {
 		return err
 	}
+	s.placeMarks()
 	p, err := s.plan()
 	if err != nil {
 		return err
-	}
-	if marked, err := s.markExcluded(p); err != nil {
-		return err
-	} else if marked { // 記號與移除在同一次提交
-		if p, err = s.plan(); err != nil {
-			return err
-		}
 	}
 	s.result.Held = p.held
 	for _, text := range p.notes {
@@ -1009,7 +1007,7 @@ func (s *syncRun) commitLocal() error {
 	if err := s.storeAll(next, p.put); err != nil {
 		return err
 	}
-	commit, err := s.repo.commitTree(next, "munin: 保存本機變更", p.head)
+	commit, err := s.repo.commitTree(next, "munin: 保存本機變更\n\n"+NewID("c-"), p.head) // 兩台在同一秒的相同修改仍是兩個提交，合併才看得出各自改過
 	if err != nil {
 		return err
 	}
@@ -1235,7 +1233,7 @@ func (s *syncRun) merge(theirs string) error {
 			return &NeedsConfirmation{"兩台設備都改了 " + s.shown(name) + "，其中一方是連結或子模組，無法合併。請使用者以 Git 自行合併後再同步"}
 		}
 	}
-	m, err := mergeLibrary(files[0], files[1], files[2], s.shown, s.policy.privateIDs)
+	m, err := s.mergeLibrary(files[0], files[1], files[2])
 	if err == nil && len(m.stuck) > 0 {
 		err = &NeedsConfirmation{"兩台設備已提交的內容有同一筆條目，其中一方的註解或正文無法解析，無法合併。請使用者以 Git 查看兩方的版本並修正後再同步"}
 	}
@@ -1403,7 +1401,7 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 			}
 		}
 	}
-	m, err := mergeLibrary(base, ours, theirs, s.shown, s.policy.privateIDs)
+	m, err := s.mergeLibrary(base, ours, theirs)
 	if err != nil {
 		return nil, err
 	}

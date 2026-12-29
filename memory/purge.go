@@ -25,7 +25,8 @@ type PurgeReport struct {
 	Dailies []StoredEntry // Clear 中隨概覽清除的每日摘要，由 Munin 寫入，可能含同一天較早的進度
 	Keep    []string      // Munin 無法清除或無法確認的副本
 	Remaining
-	Remote RemoteState
+	Unmarked bool // 無法判定能不能留下排除記號
+	Remote   RemoteState
 }
 
 // purgeScope 是確認代碼綁定的全部項目，其中任何一項改變都須重新確認。
@@ -97,7 +98,9 @@ func Purge(r LifecycleRequest, code string) (_ *PurgeReport, err error) {
 	}
 
 	rest := p.without()
-	_, include, err := exclude(r.RuntimeRoot, p.sources, true, p.pieces)
+	marks := w.marking(p.current)
+	p.report.Unmarked = marks.unknown
+	_, include, err := exclude(r.RuntimeRoot, p.sources, true, marks.record())
 	if err != nil {
 		return nil, err
 	}

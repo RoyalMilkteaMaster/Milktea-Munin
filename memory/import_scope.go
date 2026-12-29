@@ -49,6 +49,9 @@ func SetChatScope(d ImportDecision) (err error) {
 	if invalid := InvalidInput(""); err != nil && (!errors.As(err, &invalid) || errors.Is(err, errOutside)) {
 		return err
 	}
+	if s.marks.has(id) { // 通過來源的授權之後才說
+		return errExcluded
+	}
 	origins := []Context{}
 	limited := slices.Clone(known.Scope) // 紀錄與既有索引上的限制
 	for _, e := range indexesOf(s.entries)[id] {
@@ -81,8 +84,11 @@ func SetChatScope(d ImportDecision) (err error) {
 	if err != nil {
 		return err
 	}
-	w.addExcluded(record)
-	if !record[id].same(known) {
+	marks, err := loadExclusions(w.dataRoot)
+	if err != nil {
+		return err
+	}
+	if !record[id].same(known) || marks.has(id) {
 		return errRaced
 	}
 	entries := indexesOf(w.entries)[id]

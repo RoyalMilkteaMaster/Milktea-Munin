@@ -211,7 +211,6 @@ func (m *merged) mergeDocuments(names []string, base, ours, theirs map[string][]
 	if err := m.settleTopics(final); err != nil {
 		return err
 	}
-	m.dropExcluded(final)
 
 	for _, name := range names {
 		var list []*block
@@ -395,9 +394,6 @@ func outranks(o, t *block) bool {
 // joinEntries 合併同一筆中不互相矛盾的修改：來源取聯集，每日摘要另可並列雙方新增的進度。
 func joinEntries(b, o, t *block) (Entry, bool) {
 	mine, e := *o.entry, *t.entry
-	if mine.Excluded && e.Excluded { // 兩台各自為同一筆寫下的記號，任一個都算數
-		mine.Scope = e.Scope
-	}
 	if mine.Kind != e.Kind || mine.Status != e.Status || mine.Replaces != e.Replaces || !slices.Equal(mine.Scope, e.Scope) {
 		return e, false
 	}
@@ -555,30 +551,6 @@ func (m *merged) settleTopics(final map[string][]*block) error {
 		replace(loser, kept)
 	}
 	return nil
-}
-
-// dropExcluded 移除已有排除記號的對話的歷史索引，例如另一台在取得記號以前自己建立的。記號與索引的檔案須一起採用。
-func (m *merged) dropExcluded(final map[string][]*block) {
-	var marks []*block
-	for _, list := range final {
-		for _, item := range list {
-			if item.entry != nil && item.entry.Excluded {
-				marks = append(marks, item)
-			}
-		}
-	}
-	for key, list := range final {
-		final[key] = slices.DeleteFunc(list, func(item *block) bool {
-			if item.entry == nil || item.entry.Excluded || judged(item).Kind != "history" {
-				return false
-			}
-			i := slices.IndexFunc(marks, func(mark *block) bool { return overlaps(chatsOf(*mark.entry), chatsOf(*item.entry)) })
-			if i >= 0 {
-				m.linked = append(m.linked, []string{marks[i].path, item.path})
-			}
-			return i >= 0
-		})
-	}
 }
 
 // added 回傳 next 在 base 各行之前與結尾新增的行。base 有任何一行被改動或移除時為 nil。

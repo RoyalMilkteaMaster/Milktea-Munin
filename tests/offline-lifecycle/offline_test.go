@@ -4,6 +4,7 @@ package offline
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -338,11 +339,12 @@ func (d *device) wantGone(where string) {
 	lacks(d.t, where+"的讀取", d.munin(0, "memory-read"), "合成編輯器")
 	out := d.munin(0, "memory-import")
 	lacks(d.t, where+"的重匯", out, "合成編輯器", d.chatRef())
-	for _, e := range d.entries("") {
-		if slices.ContainsFunc(e.Sources, func(s string) bool { return strings.HasPrefix(s, d.chatRef()) }) {
-			d.t.Errorf("%s不應再有這個對話的條目或索引：%+v", where, e)
+	for _, e := range d.entries("") { // 另一台自己建立的索引可以留在檔案中，只是不提供
+		if e.Kind != "history" && slices.ContainsFunc(e.Sources, func(s string) bool { return strings.HasPrefix(s, d.chatRef()) }) {
+			d.t.Errorf("%s不應再有這個對話的條目：%+v", where, e)
 		}
 	}
+	has(d.t, where+"的原文", d.munin(2, "memory-history", d.chatRef()), "這個項目已排除")
 }
 
 // marks 是記憶庫中排除記號的檔案。
@@ -522,7 +524,7 @@ func TestForgettingAnOverviewListsTheMergedDaily(t *testing.T) {
 
 var newMessage = chat(chatEditor, "合成編輯器對話", "我偏好合成編輯器。", "合成編輯器改用新版。")
 
-// 遺忘的對話不經另一台復活：不再匯入的識別跟著記憶庫走。記號只有識別、範圍與來源，而且識別原本就在 Git。
+// 遺忘的對話不經另一台復活：不再匯入的識別跟著記憶庫走。記號只有對話識別的雜湊，而且識別原本就在 Git。
 func TestForgottenChatStaysGoneOnTheOtherDevice(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
@@ -531,7 +533,7 @@ func TestForgottenChatStaysGoneOnTheOtherDevice(t *testing.T) {
 	}{
 		{"乙機第一次匯入", func(b *device) { b.sync() }, func(*device) {}},
 		{"遺忘以前乙機離線建了自己的索引", func(b *device) {
-			b.munin(0, "settings", "--set", "sync_timing=manual", "--layer", "local")
+			b.manual()
 			b.munin(0, "memory-import")
 		}, func(*device) {}},
 		{"乙機匯入過而對話有新訊息", func(b *device) { b.sync(); b.munin(0, "memory-import") }, func(b *device) { b.export(newMessage, theme) }},
@@ -548,33 +550,38 @@ func TestForgottenChatStaysGoneOnTheOtherDevice(t *testing.T) {
 			c.after(b)
 			b.sync()
 			b.wantGone("乙機")
-			has(t, "乙機的原文", b.munin(2, "memory-history", b.chatRef()), "這個項目已排除")
+			b.export(chat(chatEditor, "合成編輯器對話", "我偏好合成編輯器。", "合成代碼 "+secret), theme)
+			has(t, "乙機不再讀取新訊息", b.munin(0, "memory-import"), "疑似含憑證而未提供：0 處")
 			b.sync()
 			a.sync()
 			a.wantGone("甲機")
 			has(t, "乙機的同源資料", b.munin(0, "memory-search", "--deep", "主題"), "使用合成主題。")
 
-			third := newDevice(t, "third", b.git("remote", "get-url", "origin")[:len(b.git("remote", "get-url", "origin"))-1]) // 遺忘之後才接入
+			third := newDevice(t, "third", strings.TrimSpace(b.git("remote", "get-url", "origin"))) // 遺忘之後才接入
 			third.export(newMessage, theme)
 			third.allowExport()
 			third.wantGone("新接入的設備")
 
 			marks := b.marks()
-			if len(marks) != 2 { // 遺忘的一筆與它的索引
-				t.Fatalf("排除記號應為 2 個：%v", marks)
+			if len(marks) != 1 {
+				t.Fatalf("排除記號應為 1 個：%v", marks)
 			}
-			for _, file := range marks {
-				data, err := os.ReadFile(file)
-				b.must(err)
-				id := strings.TrimSuffix(filepath.Base(file), ".md")
-				if want := "## 不再匯入的對話\n<!-- munin {\"id\":\"" + id + `","kind":"decision","scope":["global"],"sources":["` + b.chatRef() + `"],"status":"archived","excluded":true} -->` + "\n"; string(data) != want {
-					t.Errorf("記號只應有識別、範圍與來源：\n%s", data)
-				}
-				lacks(t, "記號不是記憶", b.munin(0, "memory-search", "--deep", "不再匯入的對話")+b.munin(0, "memory-read"), id)
-				b.munin(2, "memory-forget", "--id", id, "--seen", strings.Repeat("0", 64))
+			data, err := os.ReadFile(marks[0])
+			b.must(err)
+			id := strings.TrimSuffix(filepath.Base(marks[0]), ".json")
+			if want := `{"version":1,"excluded":"` + id + `"}` + "\n"; string(data) != want {
+				t.Errorf("記號只應有對話識別的雜湊：\n%s", data)
 			}
+			lacks(t, "記號不是記憶", b.munin(0, "memory-search", "--deep", id)+b.munin(0, "memory-search", "--deep", "excluded")+b.munin(0, "memory-read")+b.munin(0, "memory-import"), id)
+			b.munin(2, "memory-forget", "--id", id, "--seen", strings.Repeat("0", 64))
 		})
 	}
+}
+
+// manual 讓這台只在 memory-sync 時同步，模擬離線的一段時間。
+func (d *device) manual() {
+	d.t.Helper()
+	d.munin(0, "settings", "--set", "sync_timing=manual", "--layer", "local")
 }
 
 // offersNew 表示對話的新訊息會列為待分類。
@@ -584,30 +591,48 @@ func (d *device) offersNew() bool {
 	return strings.Contains(d.munin(0, "memory-import"), "合成編輯器改用新版。")
 }
 
+// hasIndex 表示查找會提供這個對話的歷史索引。
 func (d *device) hasIndex() bool {
 	d.t.Helper()
-	return slices.ContainsFunc(d.entries("active"), func(e memory.Entry) bool { return e.Kind == "history" && slices.Contains(e.Sources, d.chatRef()) })
+	return strings.Contains(d.munin(0, "memory-search", "--deep", d.chatRef()), "memory-history "+d.chatRef())
+}
+
+// settled 由 from 開始輪流同步，直到兩台內容相同，再核對兩台的記號數量，以及是否提供索引與再匯入。
+func settled(t *testing.T, where string, from, to *device, excluded bool) {
+	t.Helper()
+	from.sync()
+	to.sync()
+	from.sync()
+	for name, d := range map[string]*device{"先同步的一台": from, "另一台": to} {
+		if n := len(d.marks()); (n == 1) != excluded || n > 1 {
+			t.Errorf("%s：%s的記號有 %d 個", where, name, n)
+		}
+		if d.hasIndex() == excluded {
+			t.Errorf("%s：%s提供索引為 %v", where, name, !excluded)
+		}
+		if d.offersNew() == excluded {
+			t.Errorf("%s：%s再匯入為 %v", where, name, !excluded)
+		}
+	}
 }
 
 // 兩台的遺忘與復原交錯時，只要還有一台沒有復原，對話就不再匯入。
 func TestForgetAndRestoreOnBothDevices(t *testing.T) {
 	t.Parallel()
-	restore := func(d *device, id string) string { return d.munin(0, "memory-restore", "--id", id) }
+	restore := func(d *device, id string) string {
+		d.t.Helper()
+		return d.munin(0, "memory-restore", "--id", id)
+	}
 
 	t.Run("一台遺忘後復原", func(t *testing.T) {
 		a, b, e := importedPair(t)
 		b.sync()
 		a.on("memory-forget", e)
-		a.sync()
-		b.sync()
+		settled(t, "遺忘", a, b, true)
 		restore(a, e.ID)
-		b.sync()
-		for name, d := range map[string]*device{"甲機": a, "乙機": b} {
-			if len(d.marks()) != 0 || !d.hasIndex() || !d.offersNew() {
-				t.Errorf("%s 應恢復索引並可再匯入：%v", name, d.marks())
-			}
-			d.titled("編輯器")
-		}
+		settled(t, "復原", a, b, false)
+		a.titled("編輯器")
+		b.titled("編輯器")
 	})
 
 	t.Run("兩台同時遺忘同一筆", func(t *testing.T) {
@@ -615,24 +640,15 @@ func TestForgetAndRestoreOnBothDevices(t *testing.T) {
 		b.sync()
 		a.on("memory-forget", e)
 		b.on("memory-forget", e)
-		a.sync()
-		b.sync()
-		a.sync()
-		if a.wantGone("甲機"); len(a.marks()) != 2 {
-			t.Errorf("兩台的記號應相同，實際為 %v", a.marks())
-		}
+		settled(t, "都遺忘", a, b, true)
 		restore(a, e.ID)
-		b.sync()
+		settled(t, "甲機復原", a, b, true)
 		b.titled("編輯器")
-		if !a.offersNew() || b.offersNew() {
-			t.Error("甲機復原後可再匯入，乙機自己的遺忘還沒有復原，不應匯入")
-		}
 		restore(b, e.ID)
-		if !b.offersNew() {
-			t.Error("乙機也復原後可再匯入")
-		}
+		settled(t, "都復原", b, a, false)
 	})
 
+	// 另一台復原後同一識別已有不同內容，自己的版本不能直接復原。先遺忘現在的一筆再復原它，就算處理完畢。
 	t.Run("一台改了適用範圍後遺忘同一筆", func(t *testing.T) {
 		a, b, e := importedPair(t)
 		b.sync()
@@ -642,20 +658,16 @@ func TestForgetAndRestoreOnBothDevices(t *testing.T) {
 		b.on("memory-forget", b.titled("編輯器"))
 		a.on("memory-forget", e)
 		plug()
-		a.sync()
-		b.sync()
-		a.sync()
-		for name, d := range map[string]*device{"甲機": a, "乙機": b} {
-			if d.wantGone(name); len(d.marks()) != 2 || len(d.entries("pending")) != 0 {
-				t.Errorf("%s 的記號應合併為同一個，不成為待確認：%v", name, d.marks())
-			}
+		settled(t, "都遺忘", a, b, true)
+		if n := len(a.entries("pending")) + len(b.entries("pending")); n != 0 {
+			t.Errorf("記號相同，不應成為待確認：%d 筆", n)
 		}
 		restore(a, e.ID)
-		b.sync()
-		if len(a.marks())+len(b.marks()) != 0 || !a.offersNew() || b.offersNew() {
-			t.Errorf("甲機復原後記號應全部移除，甲機可再匯入：%v %v", a.marks(), b.marks())
-		}
+		settled(t, "甲機復原", a, b, true)
 		has(t, "乙機復原自己改過的版本", b.munin(2, "memory-restore", "--id", e.ID), "相同識別但內容不同")
+		b.on("memory-forget", b.titled("編輯器"))
+		restore(b, e.ID)
+		settled(t, "乙機處理完畢", b, a, false)
 	})
 
 	t.Run("兩台各遺忘同一對話的不同條目", func(t *testing.T) {
@@ -669,47 +681,84 @@ func TestForgetAndRestoreOnBothDevices(t *testing.T) {
 		b.sync()
 		a.on("memory-forget", first)
 		b.on("memory-forget", second)
-		a.sync()
-		b.sync()
-		a.sync()
-		a.wantGone("甲機")
-
-		out := restore(a, first.ID)
-		has(t, "甲機復原", out, "已復原", "相關的歷史索引沒有放回")
-		index := regexp.MustCompile(`--id (m-[0-9a-f]{16}) 放回`).FindStringSubmatch(out)[1]
-		has(t, "甲機的復原清單", a.munin(0, "memory-restore"), index, "須先復原它所依據的另一筆")
-		has(t, "甲機先復原索引", a.munin(2, "memory-restore", "--id", index), "在其他設備遺忘")
-		b.sync()
-		a.titled("編輯器")
-		if a.hasIndex() || b.hasIndex() || a.offersNew() || b.offersNew() {
-			t.Error("乙機還沒有復原，對話不應恢復匯入，也不應有索引")
-		}
+		settled(t, "都遺忘", a, b, true)
+		restore(a, first.ID)
+		settled(t, "甲機復原", a, b, true)
 		restore(b, second.ID)
-		a.sync()
-		restore(a, index)
-		if !a.hasIndex() || !b.hasIndex() || !a.offersNew() || !b.offersNew() || len(a.marks()) != 0 {
-			t.Errorf("全部復原後應恢復匯入：%v", a.marks())
+		settled(t, "都復原", b, a, false)
+		a.titled("編輯器")
+		a.titled("快捷鍵")
+	})
+
+	t.Run("同一台遺忘同一對話的兩筆，只復原一筆", func(t *testing.T) {
+		a, b, _ := pair(t)
+		for _, d := range []*device{a, b} {
+			d.export(editor)
+			d.allowExport()
+		}
+		first := a.save("合成編輯器", "編輯器", "使用合成編輯器。", "--scope", "global", "--more")
+		second := a.save("合成編輯器", "快捷鍵", "使用合成快捷鍵。")
+		b.sync()
+		a.on("memory-forget", first)
+		a.on("memory-forget", second)
+		settled(t, "都遺忘", a, b, true)
+		a.manual()
+		if restore(a, second.ID); len(a.marks()) != 1 {
+			t.Error("還有一筆沒有復原，記號不應移除")
+		}
+		settled(t, "復原一筆", a, b, true)
+		restore(a, first.ID)
+		settled(t, "都復原", a, b, false)
+	})
+
+	t.Run("兩台各自匯入各自遺忘再各自復原", func(t *testing.T) {
+		for _, order := range []string{"甲機先復原", "乙機先復原"} {
+			a, b, _ := pair(t)
+			for _, d := range []*device{a, b} {
+				d.manual()
+				d.export(editor)
+				d.allowExport()
+			}
+			mine := a.save("合成編輯器", "編輯器", "使用合成編輯器。")
+			other := b.save("合成編輯器", "快捷鍵", "使用合成快捷鍵。")
+			a.commitOnly()
+			b.commitOnly()
+			a.on("memory-forget", mine)
+			b.on("memory-forget", other)
+			settled(t, order+"，都遺忘", a, b, true)
+			one, id, two, last := a, mine.ID, b, other.ID
+			if order == "乙機先復原" {
+				one, id, two, last = b, other.ID, a, mine.ID
+			}
+			lacks(t, order, restore(one, id), "沒有放回")
+			settled(t, order, one, two, true)
+			lacks(t, order, restore(two, last), "沒有放回")
+			settled(t, order+"，都復原", two, one, false)
+			a.titled("編輯器")
+			a.titled("快捷鍵")
 		}
 	})
 
-	t.Run("一台復原而另一台離線遺忘", func(t *testing.T) {
+	// 兩台在同一秒做相同的遺忘，內容、上一個提交與時間都相同。時間由測試固定，不靠碰巧。
+	t.Run("一台復原而另一台離線在同一秒遺忘", func(t *testing.T) {
 		a, b, e := importedPair(t)
 		b.sync()
-		b.munin(0, "settings", "--set", "sync_timing=manual", "--layer", "local")
+		a.freeze()
+		b.freeze()
+		plug := unplug(t, strings.TrimSpace(b.git("remote", "get-url", "origin")))
 		b.on("memory-forget", e)
-		b.prefer("乙機另記", "合成的獨立內容。") // 否則兩台在同一秒的提交完全相同，會是同一個提交
 		a.on("memory-forget", e)
+		if x, y := a.git("log", "-1", "--format=%T %P %ct"), b.git("log", "-1", "--format=%T %P %ct"); x != y {
+			t.Fatalf("測試須讓兩個提交的內容、上一個提交與時間都相同：%s %s", x, y)
+		}
+		plug()
 		restore(a, e.ID)
-		b.sync()
-		a.sync()
+		settled(t, "甲機復原", b, a, true)
 		a.wantGone("復原的甲機")
 		b.wantGone("遺忘的乙機")
 		restore(b, e.ID)
-		b.sync()
-		a.sync()
-		if a.titled("編輯器"); !a.offersNew() || !b.offersNew() {
-			t.Error("乙機復原後兩台都可再匯入")
-		}
+		settled(t, "乙機也復原", b, a, false)
+		a.titled("編輯器")
 	})
 
 	t.Run("徹底刪除", func(t *testing.T) {
@@ -723,25 +772,307 @@ func TestForgetAndRestoreOnBothDevices(t *testing.T) {
 	})
 }
 
-// 只同步正式記憶時，歷史索引不進 Git，記號仍隨遺忘的條目同步。
+// commitOnly 在連不上遠端時同步，只提交到本機。
+func (d *device) commitOnly() {
+	d.t.Helper()
+	plug := unplug(d.t, strings.TrimSpace(d.git("remote", "get-url", "origin")))
+	defer plug()
+	d.munin(1, "memory-sync")
+}
+
+// freeze 讓這台之後的 Git 提交都在同一個時間。
+func (d *device) freeze() {
+	d.t.Helper()
+	git, err := exec.LookPath("git")
+	d.must(err)
+	at := filepath.Join(d.bin, "git")
+	d.must(os.Remove(at))
+	const now = "2027-01-01T00:00:00Z"
+	d.write(at, "#!/bin/sh\nGIT_AUTHOR_DATE="+now+" GIT_COMMITTER_DATE="+now+" exec '"+git+"' \"$@\"\n")
+	d.must(os.Chmod(at, 0o700))
+}
+
+// 只同步正式記憶時，歷史索引不進 Git，記號仍隨遺忘的條目同步，乙機已有自己的索引也收得到。
 func TestExclusionFollowsMemoryOnly(t *testing.T) {
 	t.Parallel()
-	a, b, remote := pair(t)
-	a.munin(0, "settings", "--set", "sync_content=memory-only", "--confirm")
-	a.sync()
+	for _, imported := range []bool{false, true} {
+		a, b, remote := pair(t)
+		for _, d := range []*device{a, b} { // 這個模式不同步設定，因此各自選擇
+			d.munin(0, "settings", "--set", "sync_content=memory-only", "--confirm")
+			d.export(editor)
+			d.allowExport()
+		}
+		e := a.save("合成編輯器", "編輯器", "使用合成編輯器。")
+		b.sync()
+		if imported {
+			b.munin(0, "memory-import")
+		}
+		if b.hasIndex() != imported {
+			t.Fatalf("乙機的索引應為 %v", imported)
+		}
+		a.on("memory-forget", e)
+		b.sync()
+		b.wantGone("乙機")
+		if n := len(b.marks()); n != 1 || b.offersNew() {
+			t.Errorf("乙機應收到記號，也不再匯入新訊息，實際 %d 個", n)
+		}
+		lacks(t, "遠端歷史", published(a, remote), "history/20")
+		a.munin(0, "memory-restore", "--id", e.ID)
+		b.sync()
+		if len(b.marks()) != 0 || !b.offersNew() || !b.hasIndex() {
+			t.Error("復原後乙機應可再匯入，並有自己的索引")
+		}
+	}
+}
+
+// A09：乙機改過的索引在記號到達時不能無聲消失。加了備註的仍查得到，只改範圍的留在檔案中，復原後恢復。
+func TestEditedIndexSurvivesTheMark(t *testing.T) {
+	t.Parallel()
+	for _, own := range []bool{false, true} { // 乙機自己建立的索引，或由甲機同步來的
+		for name, edit := range map[string]func(text string) string{
+			"加備註": func(text string) string {
+				return strings.Replace(text, "則訊息\n", "則訊息\n- 備註：乙機的備註。\n", 1)
+			},
+			"改範圍": func(text string) string {
+				return strings.Replace(text, `"scope":["global"]`, `"scope":["domain:synthetic"]`, 1)
+			},
+		} {
+			a, b, _ := pair(t)
+			for _, d := range []*device{a, b} {
+				d.export(editor)
+				d.allowExport()
+			}
+			e := a.save("合成編輯器", "編輯器", "使用合成編輯器。")
+			if own {
+				b.manual()
+				b.munin(0, "memory-import")
+			} else {
+				b.sync()
+			}
+			files, err := filepath.Glob(filepath.Join(b.library, "history", "*.md"))
+			b.must(err)
+			if len(files) != 1 {
+				t.Fatalf("應有一個索引檔：%v", files)
+			}
+			text, err := os.ReadFile(files[0])
+			b.must(err)
+			changed := edit(string(text))
+			if changed == string(text) {
+				t.Fatalf("%s沒有改到索引：\n%s", name, text)
+			}
+			b.write(files[0], changed)
+			a.on("memory-forget", e)
+			b.munin(0, "memory-read") // 只取得內容時也一樣
+			b.sync()
+			a.sync()
+			b.sync()
+			mark := map[string]string{"加備註": "乙機的備註。", "改範圍": `"scope":["domain:synthetic"]`}[name]
+			for who, d := range map[string]*device{"甲機": a, "乙機": b} {
+				has(t, who+"的記憶庫（"+name+"）", d.texts(), mark)
+				lacks(t, who+"的日常讀取", d.munin(0, "memory-read"), d.chatRef(), "乙機的備註")
+				lacks(t, who+"的重匯", d.munin(0, "memory-import"), "合成編輯器")
+			}
+			if name == "加備註" {
+				found := b.munin(0, "memory-search", "--deep", "乙機的備註")
+				has(t, "乙機的查找", found, mark)
+				lacks(t, "乙機的查找", found, "合成編輯器對話")
+			}
+		}
+	}
+}
+
+// 遺忘當時已移到 private/ 的內容是本機限定，不留記號，不論移動有沒有同步過。
+func TestForgettingWhatWasMovedToPrivateLeavesNoMark(t *testing.T) {
+	t.Parallel()
+	for _, synced := range []bool{false, true} {
+		for _, content := range []string{"standard", "memory-only"} {
+			a, b, remote := pair(t)
+			for _, d := range []*device{a, b} {
+				d.munin(0, "settings", "--set", "sync_content="+content, "--confirm")
+				d.export(editor)
+				d.allowExport()
+			}
+			a.save("合成編輯器", "編輯器", "使用合成編輯器。")
+			b.sync()
+			shared := filepath.Join(a.library, "PREFERENCES.md")
+			text, err := os.ReadFile(shared)
+			a.must(err)
+			at := strings.Index(string(text), "## 編輯器")
+			a.write(filepath.Join(a.library, "private", "PREFERENCES.md"), string(text[at:]))
+			a.write(shared, string(text[:at]))
+			if synced {
+				a.sync()
+			}
+			a.on("memory-forget", a.titled("編輯器"))
+			a.sync()
+			b.sync()
+			lacks(t, "遠端歷史", published(a, remote), exclusion)
+			if len(a.marks())+len(b.marks()) != 0 {
+				t.Errorf("不應有記號：%v %v", a.marks(), b.marks())
+			}
+			lacks(t, "甲機的重匯", a.munin(0, "memory-import"), "合成編輯器")
+			has(t, "乙機的原文", b.munin(0, "memory-history", b.chatRef()), "我偏好合成編輯器。")
+		}
+	}
+}
+
+// 記號不能安全寫入時，移除也不提交、不推送並說明原因。連結的目標不讀也不寫，因此庫外的狀態不改變結果。
+func TestRemovalWaitsWhenTheMarkCannotBeWritten(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct{ name, place, target string }{
+		{"庫內", "archive/excluded", "../topics/elsewhere"},
+		{"上一層在庫內", "archive", "topics/elsewhere"},
+		{"庫外是空的", "archive/excluded", "outside"},
+		{"庫外已有同名的目錄", "archive/excluded", "outside"},
+		{"不能寫入", "archive/excluded", ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			a, b, e := importedPair(t)
+			b.sync()
+			outside := filepath.Join(a.home, "outside")
+			a.must(os.MkdirAll(outside, 0o700))
+			a.must(os.MkdirAll(filepath.Join(a.library, "topics", "elsewhere"), 0o700))
+			place := filepath.Join(a.library, filepath.FromSlash(c.place))
+			a.must(os.MkdirAll(filepath.Dir(place), 0o700))
+			_ = os.RemoveAll(place)
+			switch c.target {
+			case "":
+				a.write(place, "使用者的檔案\n")
+			case "outside":
+				a.must(os.Symlink(outside, place))
+			default:
+				a.must(os.Symlink(filepath.FromSlash(c.target), place))
+			}
+			if c.name == "庫外已有同名的目錄" {
+				a.must(os.MkdirAll(filepath.Join(outside, markName), 0o700))
+			}
+			listed := func() string {
+				return a.run(0, "/bin/ls", "-lR", outside, filepath.Join(a.library, "topics"))
+			}
+			before := listed()
+			head := a.git("rev-parse", "HEAD")
+			has(t, "遺忘", a.on("memory-forget", e), "本機：已停止使用")
+			has(t, "甲機的同步", a.sync(), "未納入同步：PREFERENCES.md", "archive/excluded 是連結或無法寫入", "沒有提交也沒有推送")
+			if now := a.git("rev-parse", "HEAD"); now != head {
+				t.Errorf("移除不應提交：%s", a.git("show", "--stat", "HEAD"))
+			}
+			if now := listed(); now != before {
+				t.Errorf("連結的目標不應改變：\n%s\n%s", before, now)
+			}
+			a.wantGone("甲機")
+			b.sync()
+			b.titled("編輯器")
+			a.munin(0, "memory-restore", "--id", e.ID) // 位置有問題時仍可復原
+			a.on("memory-forget", a.titled("編輯器"))
+
+			a.must(os.Remove(place))
+			settled(t, "改回實際的資料夾", a, b, true)
+			b.wantGone("乙機")
+		})
+	}
+}
+
+// markName 是 chatRef 的記號，由定義另行算出。
+const markName = "0da2b7ced2644276.json"
+
+// 一般條目的自訂欄位不是記號，同名的檔案放在其他位置或內容不完整也不是。
+func TestOnlyTheExactMarkExcludes(t *testing.T) {
+	t.Parallel()
+	a, b, _ := pair(t)
+	a.prefer("回覆語言", "使用繁體中文回覆。")
+	path := filepath.Join(a.library, "PREFERENCES.md")
+	text, err := os.ReadFile(path)
+	a.must(err)
+	a.write(path, strings.Replace(string(text), `"status":"active"`, `"status":"active","excluded":true`, 1))
+	a.write(filepath.Join(a.library, "topics", markName), `{"version":1,"excluded":"`+strings.TrimSuffix(markName, ".json")+`"}`+"\n")
+	a.write(filepath.Join(a.library, "archive", "excluded", markName), `{"version":1}`+"\n")
+	a.export(editor)
+	a.allowExport()
+	has(t, "重匯", a.munin(0, "memory-import"), "合成編輯器")
+	has(t, "同步", a.sync(), "不是 Munin 產生的排除記號")
+	a.munin(0, "memory-access", "--limit", "project:p-0123456789abcdef=isolated", "--confirm")
+	out := a.munin(0, "memory-sync", "--project", "none")
+	has(t, "有隔離對象時的同步", out, "未納入同步：archive/excluded，不是 Munin")
+	lacks(t, "有隔離對象時的同步", out, strings.TrimSuffix(markName, ".json"))
+	a.munin(0, "memory-access", "--limit", "project:p-0123456789abcdef=read-write", "--confirm")
 	b.sync()
 	for _, d := range []*device{a, b} {
-		d.export(editor)
-		d.allowExport()
+		has(t, "查找", d.munin(0, "memory-search", "回覆"), "使用繁體中文回覆。")
 	}
-	e := a.save("合成編輯器", "編輯器", "使用合成編輯器。")
-	a.on("memory-forget", e)
+	has(t, "遺忘", b.on("memory-forget", b.titled("回覆語言")), "已停止使用")
+	a.sync()
+	lacks(t, "甲機", a.texts(), "使用繁體中文回覆。")
+}
+
+// 匯入紀錄損壞時，只有須由它判定的移除才停止同步。
+func TestDamagedImportRecordStopsOnlyWhatNeedsIt(t *testing.T) {
+	t.Parallel()
+	a, b, e := importedPair(t)
 	b.sync()
-	b.wantGone("乙機")
-	if n := len(b.marks()); n != 1 {
-		t.Errorf("應只有正式記憶的一個記號，實際 %d 個", n)
+	record := filepath.Join(a.runtimeRoot(), "import-record.json")
+	good, err := os.ReadFile(record)
+	a.must(err)
+	a.write(record, "{")
+	a.write(filepath.Join(a.library, "topics", "normal.md"), "手寫的一般內容。\n")
+	a.sync()
+	b.sync()
+	has(t, "乙機", b.texts(), "手寫的一般內容。")
+	a.write(record, string(good))
+
+	a.manual()
+	a.on("memory-forget", e)
+	good, err = os.ReadFile(record)
+	a.must(err)
+	head := a.git("rev-parse", "HEAD")
+	a.write(record, "{")
+	has(t, "需要判定的移除", a.munin(1, "memory-sync"), "import-record.json")
+	if a.git("rev-parse", "HEAD") != head {
+		t.Error("不能判定時不應提交")
 	}
-	lacks(t, "遠端歷史", published(a, remote), "history/20")
+	a.write(record, string(good))
+	settled(t, "修好之後", a, b, true)
+}
+
+// 記號不帶範圍，因此專案隔離之後照常隨最後一台的復原移除，不碰隔離的內容。隔離的對話看不出有沒有記號。
+func TestMarksSayNothingAboutOtherProjects(t *testing.T) {
+	t.Parallel()
+	outputs := map[bool]string{}
+	for _, marked := range []bool{false, true} {
+		a, b, _ := pair(t)
+		for _, d := range []*device{a, b} {
+			d.export(editor)
+			d.allowExport()
+			d.write(filepath.Join(d.home, "work", "app", "README.md"), "合成專案\n")
+		}
+		project := regexp.MustCompile(`p-[0-9a-f]{16}`).FindString(a.munin(0, "project-update", "--dir", a.home+"/work/app", "--name", "合成專案"))
+		e := a.save("合成編輯器", "編輯器", "使用合成編輯器。", "--scope", "project:"+project)
+		b.sync()
+		a.on("memory-forget", e)
+		b.sync()
+		if len(b.marks()) != 1 {
+			t.Fatal("乙機應有記號")
+		}
+		if !marked { // 其他內容都相同，只少了記號
+			b.must(os.Remove(b.marks()[0]))
+		}
+		// 乙機先隔離這個平台，再隔離這個專案。讀不到原文的對話不能由訊息得知它已在另一台遺忘。
+		b.manual()
+		all := ""
+		for _, limit := range []string{"ai:claude", "project:" + project} {
+			b.munin(0, "memory-access", "--limit", limit+"=isolated", "--confirm")
+			for _, args := range [][]string{{"memory-read"}, {"memory-search", "--deep", "合成"}, {"memory-history", b.chatRef()}, {"memory-import"}, {"memory-pending"}, {"memory-restore"}} {
+				args = slices.Concat(args[:1], []string{"--ai", "codex", "--account", "none", "--project", "none"}, args[1:])
+				out, _ := b.command(program, args...).CombinedOutput()
+				all += strings.Join(args, " ") + "\n" + string(out)
+			}
+		}
+		has(t, "輸出", all, "內容來源的授權不允許這項操作", "來自隨拋聊天 1 項")
+		outputs[marked] = strings.ReplaceAll(strings.ReplaceAll(all, b.home, ""), project, "")
+		lacks(t, "輸出", all, strings.TrimSuffix(markName, ".json"))
+	}
+	if outputs[false] != outputs[true] {
+		t.Errorf("有沒有記號時的輸出應相同：\n%s\n----\n%s", outputs[false], outputs[true])
+	}
 }
 
 // 識別原本沒有進 Git 時，遺忘也不會把它帶進去。另一台因此照現況列為待分類。
@@ -955,5 +1286,122 @@ func TestForgottenNoteIsOnlyOfferedOnTheOtherDevice(t *testing.T) {
 	b.sync()
 	if found := b.entries(""); len(found) != 0 || len(a.marks())+len(b.marks()) != 0 {
 		t.Errorf("沒有人決定時不應保存：%+v", found)
+	}
+}
+
+// 乙機的位置是連結時，記號寫不進來，仍以 Git 中已取得的為準，連結的目標不影響結果。
+func TestLinkedFolderStillRespectsReceivedMarks(t *testing.T) {
+	t.Parallel()
+	for _, place := range []string{"archive/excluded", "archive"} {
+		a, b, e := importedPair(t)
+		b.sync()
+		outside := filepath.Join(b.home, "outside")
+		b.must(os.MkdirAll(filepath.Join(outside, "excluded"), 0o700))
+		link := filepath.Join(b.library, filepath.FromSlash(place))
+		b.must(os.MkdirAll(filepath.Dir(link), 0o700))
+		b.must(os.Symlink(outside, link))
+		a.on("memory-forget", e)
+		has(t, "乙機的同步", b.sync(), "這台電腦的這個位置是連結")
+		b.wantGone("乙機")
+		if b.offersNew() {
+			t.Error("乙機不應再匯入")
+		}
+		if files, err := os.ReadDir(filepath.Join(outside, "excluded")); err != nil || len(files) != 0 {
+			t.Errorf("不應寫入連結的目標：%v %v", files, err)
+		}
+	}
+}
+
+// 遺忘之後、同步以前中斷時，Keeper 仍知道有內容要同步，補同步時一起留下記號。
+func TestInterruptedForgetIsSyncedByKeeper(t *testing.T) {
+	t.Parallel()
+	a, b, e := importedPair(t)
+	b.sync()
+	none := memory.Context{AI: memory.None, Account: memory.None, Project: memory.None, Environment: environment.Current(), Ephemeral: "0"}
+	_, err := memory.Forget(memory.LifecycleRequest{RuntimeRoot: a.runtimeRoot(), Context: none, ID: e.ID, Seen: e.Version(), Now: time.Now()}, memory.ForgetEntry)
+	a.must(err)
+	if len(a.marks()) != 0 {
+		t.Fatal("這時還沒有同步，不應有記號")
+	}
+	device, err := os.ReadFile(filepath.Join(a.library, ".git", "munin-executor"))
+	a.must(err)
+	needed, err := memory.SyncNeeded(t.Context(), memory.SyncRequest{RuntimeRoot: a.runtimeRoot(), Context: none, Device: strings.TrimSpace(string(device)), Timeout: 20 * time.Second, Now: time.Now()})
+	if a.must(err); !needed {
+		t.Error("應需要同步")
+	}
+	settled(t, "補同步", a, b, true)
+}
+
+// 改接另一個記憶庫後，先前記憶庫的對話識別不會進入它的 Git。
+func TestMarksStayInTheirOwnLibrary(t *testing.T) {
+	t.Parallel()
+	a, _, e := importedPair(t)
+	a.on("memory-forget", e)
+	if len(a.marks()) != 1 {
+		t.Fatal("原本的記憶庫應有記號")
+	}
+	first, other := a.library, bareRemote(t)
+	a.library = newDevice(t, "another-memory", other).library
+	a.munin(0, "memory-init", "--data-root", a.library, "--confirm")
+	a.munin(0, "memory-sync", "--take-over")
+	a.prefer("回覆語言", "使用繁體中文回覆。")
+	a.sync()
+	if len(a.marks()) != 0 {
+		t.Errorf("不應帶到另一個記憶庫：%v", a.marks())
+	}
+	lacks(t, "另一個遠端", published(a, other), exclusion)
+	a.library = first
+	a.munin(0, "memory-init", "--data-root", a.library, "--confirm")
+	a.munin(0, "memory-restore", "--id", e.ID)
+	if len(a.marks()) != 0 {
+		t.Error("接回之後仍可復原並移除記號")
+	}
+}
+
+// 同步的範圍無法判定時照常遺忘，不留記號，並告訴使用者。
+func TestForgetSaysWhenItCannotLeaveAMark(t *testing.T) {
+	t.Parallel()
+	a, _, e := importedPair(t)
+	a.must(os.MkdirAll(filepath.Join(a.library, "private"), 0o700))
+	link := filepath.Join(a.library, "private", "elsewhere")
+	a.must(os.Symlink("../topics", link))
+	has(t, "遺忘", a.on("memory-forget", e), "本機：已停止使用", "沒有為其他設備留下排除記號")
+	a.must(os.Remove(link))
+	a.sync()
+	if len(a.marks()) != 0 {
+		t.Errorf("判定只在遺忘的當下：%v", a.marks())
+	}
+}
+
+// 一次復原多筆時移除的記號不算誤刪，不需要另外確認。
+func TestRestoringManyIsNotAMassDeletion(t *testing.T) {
+	t.Parallel()
+	a, _, _ := pair(t)
+	var chats []string
+	for i := range 9 {
+		chats = append(chats, chat("00000000-0000-4000-8000-00000000010"+string(rune('0'+i)), "合成對話", "我偏好合成項目"+string(rune('甲'+i))+"。"))
+	}
+	a.export(chats...)
+	a.allowExport()
+	var saved []memory.Entry
+	for i := range chats {
+		name := "合成項目" + string(rune('甲'+i))
+		saved = append(saved, a.save(name, name, "使用"+name+"。"))
+	}
+	a.manual()
+	a.sync()
+	for _, e := range saved {
+		a.on("memory-forget", e)
+	}
+	a.sync()
+	if len(a.marks()) != len(chats) {
+		t.Fatalf("每個對話應有一個記號：%v", a.marks())
+	}
+	for _, e := range saved {
+		a.munin(0, "memory-restore", "--id", e.ID)
+	}
+	has(t, "同步", a.sync(), "遠端：已同步")
+	if len(a.marks()) != 0 {
+		t.Errorf("記號應全部移除：%v", a.marks())
 	}
 }

@@ -26,7 +26,9 @@ type importedItem struct {
 	Hidden   int    `json:"hidden,omitempty"`   // 疑似含憑證而沒有提供的訊息數，不重讀時仍能告知
 	Excluded bool   `json:"excluded,omitempty"` // 不論內容是否改變都不再匯入，遺忘時由此防止同源項目回來
 
-	Gone []string `json:"gone,omitempty"` // 由這台遺忘或徹底刪除、來自這個對話的條目識別，同步據此留下排除記號，見 exclusion.go
+	// 由這台移出、須留下排除記號的條目識別，以及當時的提交，見 exclusion.go。
+	Gone    []string `json:"gone,omitempty"`
+	Library string   `json:"library,omitempty"`
 
 	Open   bool     `json:"open,omitempty"`   // 上次完整判斷沒有任何遮蔽，之後也沒有讀到遮蔽。沒有時都當成可能有
 	From   []string `json:"from,omitempty"`   // 提供過副本，或與未完成的核對有關的來源。沒有時表示不知道

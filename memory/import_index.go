@@ -346,8 +346,8 @@ func (s *importScan) changed(p *indexPlan) bool {
 var errRaced = errors.New("部分對話同時由另一個程序處理，這次沒有更新，請重新執行")
 
 // dropForgotten 以鎖內的紀錄與條目更新要寫入與輸出的結果，讀取來源期間遺忘或排除的內容都不再出現。
-func (s *importScan) dropForgotten(entries []StoredEntry, record importRecord) {
-	excluded := func(id string) bool { return record[id].Excluded && !s.record[id].Excluded }
+func (s *importScan) dropForgotten(entries []StoredEntry, record importRecord, marks exclusions) {
+	excluded := func(id string) bool { return record[id].Excluded && !s.record[id].Excluded || marks.has(id) }
 	maps.DeleteFunc(s.views, func(id string, _ *chatView) bool { return excluded(id) })
 	maps.DeleteFunc(s.changes, func(id string, _ importedItem) bool { return excluded(id) })
 	var left []Candidate
@@ -398,8 +398,11 @@ func (s *importScan) commit() error {
 	if err != nil {
 		return err
 	}
-	w.addExcluded(before)
-	s.dropForgotten(w.entries, before)
+	marks, err := loadExclusions(w.dataRoot)
+	if err != nil {
+		return err
+	}
+	s.dropForgotten(w.entries, before, marks)
 	if !s.changed(s.planned) { // 沒有要寫入的內容，但即將提供讀到的內容
 		return nil
 	}

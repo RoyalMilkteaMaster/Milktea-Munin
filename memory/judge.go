@@ -92,8 +92,6 @@ func pieces(file markdown, data []byte) (list []judgedPiece) {
 		p := judgedPiece{section: s}
 		switch {
 		case s.hidden || s.broken != intact:
-		case s.entry != nil && s.entry.Excluded:
-			continue
 		case s.entry != nil:
 			p.judged, p.own = judge(file, *s.entry), judgeAt(file, *s.entry)
 		default:

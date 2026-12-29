@@ -40,6 +40,7 @@ const (
 	classHistory                   // 歷史索引與歷史內容，由內容區分
 	classPortable                  // 可攜需求與核准設定
 	classIgnore                    // .gitignore
+	classExcluded                  // 排除記號，見 exclusion.go
 )
 
 var (
@@ -57,6 +58,8 @@ func classify(name string) syncClass {
 		return classIgnore
 	case portableFiles.MatchString(name):
 		return classPortable
+	case exclusionFiles.MatchString(name):
+		return classExcluded
 	case top == "environment": // 其餘是這台電腦的盤點與快照
 		return classNever
 	case neverRead(name) || !strings.EqualFold(path.Ext(name), ".md"):
@@ -372,6 +375,14 @@ func held(text string) *heldReason { return &heldReason{text: text} }
 // verdict 是「能不能進 Git」唯一的判定，nil 才可以。預設拒絕：分類不明、無法解析或無法核對授權的都有原因。
 // 目前的工作檔、既有提交、合併結果與其他設備送來的內容都經過這裡，呼叫端不另外放行。
 func (p *syncPolicy) verdict(name string, data []byte) *heldReason {
+	if reason := p.barred(name, data); reason != nil {
+		return reason
+	}
+	return p.outside(name, data)
+}
+
+// barred 是 verdict 中與使用者選擇的同步內容無關的部分。
+func (p *syncPolicy) barred(name string, data []byte) *heldReason {
 	class, text := classify(name), string(data)
 	switch class {
 	case classNever:
@@ -394,16 +405,18 @@ func (p *syncPolicy) verdict(name string, data []byte) *heldReason {
 	switch class {
 	case classIgnore:
 		return nil
+	case classExcluded:
+		if !bytes.Equal(data, exclusionData(name)) {
+			return held("不是 Munin 產生的排除記號")
+		}
 	case classPortable:
 		if reason := p.portable(name, data); reason != nil {
 			return reason
 		}
 	default:
-		if reason := p.document(name, text); reason != nil {
-			return reason
-		}
+		return p.document(name, text)
 	}
-	return p.outside(name, data)
+	return nil
 }
 
 // change 判定一項變更。取代或刪除受限的內容也是處理該範圍，因此原有的版本同樣核對授權。data 為 nil 表示刪除。
@@ -695,6 +708,8 @@ func (p *syncPolicy) outside(name string, data []byte) *heldReason {
 	switch class := classify(name); {
 	case class == classPortable:
 		chosen = more
+	case class == classExcluded:
+		chosen = p.memoryEnabled
 	case class.markdown():
 		chosen = p.memoryEnabled && (more || class == classFormal)
 		for _, s := range parseSections(string(data)).sections {
