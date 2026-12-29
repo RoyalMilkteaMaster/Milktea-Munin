@@ -128,6 +128,13 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 			check(failure, exitFailed, "未變更授權", "memory-access", "--limit", secret+"=read-only")
 			check(flags, exitUsage, "未顯示", "memory-access", "--limit", "account:x="+secret)
 			munin(t, exitOK, "memory-access", "--limit", "account:"+secret+"=read-write", "--confirm")
+			check(where, exitOK, "受限期間|"+hidden, "memory-access", "--list")
+			if err := memory.UpdateConfig(filepath.Join(home, ".munin"), func(config map[string]json.RawMessage) error {
+				delete(config, "access_periods") // 手動加入的限制不知道何時開始，之後的匯入會全部排除
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
 			munin(t, exitOK, "memory-access", "--remove-ephemeral-dir", filepath.Join(home, "隨拋"), "--confirm") // 既有的項目可以移除
 			wantContains(t, munin(t, exitOK, "memory-access", "--list"), "隨拋工作目錄：無")
 

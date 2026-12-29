@@ -154,15 +154,16 @@ type importScan struct {
 	entries  []StoredEntry
 	taken    map[string]string // 由條目來源得知已匯入的版本
 	roots    []string
-	settings string            // 影響處理方式的設定，改變時重新核對所有對話
-	guard    string            // 來源授權、存取限制與偏好，寫入前須與讀取時相同
-	special  []string          // 另有設定的專案
-	projects map[string]place  // 工作目錄的狀態，見 place
-	accounts map[string]string // 來源所屬的帳號
-	chats    map[string]bool   // 判斷過的對話，識別的雜湊
-	relied   map[string]*basis // 各項目已登記的判斷依據，見 rely
-	checked  *checkedBasis     // 最近一次 hold 核對過的依據
-	held     bool              // 正在 hold 內
+	settings string               // 影響處理方式的設定，改變時重新核對所有對話
+	guard    string               // 來源授權、存取限制與偏好，寫入前須與讀取時相同
+	special  []string             // 另有設定的專案
+	projects map[string]place     // 工作目錄的狀態，見 place
+	accounts map[string]string    // 來源所屬的帳號
+	starts   map[string]time.Time // 原生記憶的來源對話何時開始，見 startOf
+	chats    map[string]bool      // 判斷過的對話，識別的雜湊
+	relied   map[string]*basis    // 各項目已登記的判斷依據，見 rely
+	checked  *checkedBasis        // 最近一次 hold 核對過的依據
+	held     bool                 // 正在 hold 內
 	key      []byte
 	keyFresh bool // 金鑰尚未保存
 	keyUsed  bool
@@ -246,7 +247,89 @@ func (o itemOrigin) allowed(a *Access, op Operation) error {
 	if o.pending {
 		return errPending
 	}
-	return a.Check(op, Resource{Path: LocalState, Scope: o.scope(), Origins: o.contexts})
+	return a.Check(op, o.resource())
+}
+
+func (o itemOrigin) resource() Resource {
+	return Resource{Path: LocalState, Scope: o.scope(), Origins: o.contexts}
+}
+
+// errPast 表示項目沒有受限期間以外的內容，見 importable。
+var errPast = &Restricted{"這一項是授權受限期間的內容，放寬之後也不匯入"}
+
+// importable 去除受限期間的內容，沒有剩下時為 false。對話逐則依訊息的時間判斷，時間不明的不匯入。
+// 其他項目只有整個檔案的修改時間：限制開始以前就沒有再修改的可以匯入。之後修改過的分不出哪些是受限期間寫的，
+// 只有標明來源對話，而且那個對話在受限期間結束以後才開始時，才確定都是之後的內容。
+func (s *importScan) importable(src ImportSource, item *sourceItem, o itemOrigin) (bool, error) {
+	periods := s.access.pastLimits(o.resource())
+	if len(periods) == 0 {
+		return true, nil
+	}
+	if importFormats[src.Format].chats {
+		total := len(item.messages)
+		if item.messages = slices.DeleteFunc(item.messages, func(m message) bool {
+			return slices.ContainsFunc(periods, func(p LimitPeriod) bool { return p.covers(m.time) })
+		}); len(item.messages) < total {
+			item.title, item.partial = "", true // 平台的標題可能取自受限期間
+		}
+		return len(item.messages) > 0 || total == 0, nil
+	}
+	periods = slices.DeleteFunc(periods, func(p LimitPeriod) bool { return item.time.Before(p.From) })
+	if len(periods) == 0 {
+		return true, nil
+	}
+	started, err := s.startOf(importFormats[src.Format].ai, item.conversation)
+	return !started.IsZero() && !slices.ContainsFunc(periods, func(p LimitPeriod) bool { return p.To.IsZero() || started.Before(p.To) }), err
+}
+
+// startOf 由已授權的對話來源取得一個對話最早的時間。找不到、沒有完整讀取或有時間不明的訊息時為零值。
+func (s *importScan) startOf(ai, conversation string) (time.Time, error) {
+	if start, known := s.starts[conversation]; known || conversation == "" {
+		return start, nil
+	}
+	var start time.Time
+	unsure := false
+	for _, src := range s.sources {
+		f := importFormats[src.Format]
+		if !f.chats || f.ai != ai || s.own(src.Path) {
+			continue
+		}
+		if on, err := s.enabled(src); err != nil {
+			return time.Time{}, err
+		} else if !on {
+			continue
+		}
+		r := &sourceReader{source: src, tag: f.ai + chatTag, roots: s.roots, own: s.own, mark: s.digest,
+			skip: func(item *sourceItem, _ func() string) bool {
+				return !strings.EqualFold(item.conversation, conversation)
+			},
+			lost:    func(sourceItem, string) { unsure = true },
+			missing: func(string) { unsure = true },
+			strange: func(json.RawMessage) { unsure = true },
+		}
+		r.yield = func(item sourceItem) {
+			unsure = unsure || item.broken != ""
+			for _, m := range item.messages {
+				unsure = unsure || m.time.IsZero()
+				if start.IsZero() || m.time.Before(start) {
+					start = m.time
+				}
+			}
+		}
+		if err := f.read(r); err != nil {
+			unsure = true
+		}
+	}
+	if unsure {
+		start = time.Time{}
+	}
+	s.starts[conversation] = start
+	return start, nil
+}
+
+// own 表示路徑屬於 Munin 自己的資料，不能作為來源。
+func (s *importScan) own(path string) bool {
+	return contains(s.dataRoot, path) || contains(s.RuntimeRoot, path)
 }
 
 func newImportScan(r ImportRequest) (*importScan, error) {
@@ -258,7 +341,7 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 		return nil, err
 	}
 	r.Context = r.Context.outside()
-	s := &importScan{ImportRequest: r, dataRoot: dataRoot, report: &ImportReport{}, projects: map[string]place{}, accounts: map[string]string{}, chats: map[string]bool{}, relied: map[string]*basis{},
+	s := &importScan{ImportRequest: r, dataRoot: dataRoot, report: &ImportReport{}, projects: map[string]place{}, accounts: map[string]string{}, starts: map[string]time.Time{}, chats: map[string]bool{}, relied: map[string]*basis{},
 		seen: map[string]bool{}, files: map[string]*hiddenFile{}, changes: map[string]importedItem{}, groups: map[string]int{},
 		due: map[string]bool{}, copies: map[string][]chatCopy{}, views: map[string]*chatView{}, failed: map[string]*readFailure{}, zone: zoneData()}
 	if s.access, err = openAccess(r.RuntimeRoot, config, r.Context); err != nil { // 與來源、記憶庫位置取自同一份設定
@@ -299,7 +382,7 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 	}
 	s.special = slices.Sorted(maps.Keys(projects))
 	s.settings = shortHash(string(config[keyPreferences]), string(shared[keyPreferences]), string(shared[keyProjectPreferences]), string(config[keyProjectLocations]),
-		string(config[keyAccessLimits]), string(config[keyEphemeralAccess]), string(config[keyEphemeralDirs]))
+		string(config[keyAccessLimits]), string(config[keyAccessPeriods]), string(config[keyEphemeralAccess]), string(config[keyEphemeralDirs]))
 	s.guard = importGuard(config, shared)
 	s.ephemeral, err = ephemeralChats(r.RuntimeRoot)
 	return s, err
@@ -308,7 +391,7 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 // importGuard 是決定能讀取與寫入什麼的設定，處理期間改變時須停止。
 func importGuard(config, shared map[string]json.RawMessage) string {
 	var parts []string
-	for _, key := range []string{keyDataRoot, keyMemoryEnabled, keyImportSources, keyAccessLimits, keyEphemeralAccess, keyEphemeralDirs, keyPreferences, keyProjectLocations} {
+	for _, key := range []string{keyDataRoot, keyMemoryEnabled, keyImportSources, keyAccessLimits, keyAccessPeriods, keyEphemeralAccess, keyEphemeralDirs, keyPreferences, keyProjectLocations} {
 		parts = append(parts, string(config[key]))
 	}
 	return shortHash(append(parts, string(shared[keyPreferences]), string(shared[keyProjectPreferences]))...)
@@ -848,14 +931,13 @@ func (s *importScan) recheck() error {
 func (s *importScan) read(src ImportSource, skip func(item *sourceItem, stamp func() string) bool, gap func(string), use func(sourceItem) error) (failed error) {
 	name := src.Name() + "（" + src.Path + "）"
 	f, ok := importFormats[src.Format]
-	own := func(path string) bool { return contains(s.dataRoot, path) || contains(s.RuntimeRoot, path) }
-	if !ok || own(src.Path) {
+	if !ok || s.own(src.Path) {
 		gap(name + "：不是可用的來源")
 		return nil
 	}
 	asked := s.selected(src, f)
 	objects, ids := 0, map[string]bool{}
-	r := &sourceReader{source: src, tag: src.Format, roots: s.roots, own: own, skip: skip, mark: s.digest}
+	r := &sourceReader{source: src, tag: src.Format, roots: s.roots, own: s.own, skip: skip, mark: s.digest}
 	// 讀到的每一個項目都經過這裡，因此在這裡登記它所在的來源、工作目錄與對話，不靠之後的各條路徑記得登記。
 	seen := func(item sourceItem) {
 		b := basis{sources: []string{src.ID()}, dirs: item.dirs}
@@ -1077,6 +1159,16 @@ func (s *importScan) consider(src ImportSource, item sourceItem, asked bool) err
 	o.outside = covered && !src.coversProjects(o.owners)
 	asked = asked && covered && s.matches(src, item, o)
 	allowed := covered && !o.outside && o.allowed(s.access, Write) == nil
+	if allowed {
+		var err error
+		total := len(item.messages)
+		if allowed, err = s.importable(src, &item, o); err != nil {
+			return err
+		}
+		if asked && (!allowed || len(item.messages) < total) {
+			s.gap("有內容屬於授權受限的期間，放寬之後仍不匯入。以 munin memory-access --list 查看期間")
+		}
+	}
 	if chat && item.broken != "" && !s.surelyBarred(src, item, o, Write) {
 		s.fail(&readFailure{src: src, item: item, reason: item.broken, asked: asked || !covered && s.selected(src, importFormats[src.Format])})
 	}
@@ -1558,7 +1650,7 @@ func (s *importScan) find(ids []string, op Operation, use func(copies []chatCopy
 		s.recall(id)
 	}
 	skip := func(item *sourceItem, _ func() string) bool { return !wanted[item.id] }
-	found, outside := map[string][]chatCopy{}, map[string]bool{}
+	found, outside, past := map[string][]chatCopy{}, map[string]bool{}, map[string]bool{}
 	for _, src := range s.sources {
 		f := importFormats[src.Format]
 		if !slices.ContainsFunc(ids, func(id string) bool {
@@ -1585,6 +1677,16 @@ func (s *importScan) find(ids []string, op Operation, use func(copies []chatCopy
 			if err := o.allowed(s.access, op); err != nil {
 				return err
 			}
+			if op == Write { // 明確讀取原文不是匯入，只看目前的授權
+				ok, err := s.importable(src, &item, o)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					past[item.id] = true
+					return nil
+				}
+			}
 			found[item.id] = append(found[item.id], chatCopy{source: src, item: item, origin: o})
 			return nil
 		})
@@ -1599,6 +1701,9 @@ func (s *importScan) find(ids []string, op Operation, use func(copies []chatCopy
 		}
 		if outside[id] {
 			return errOutside
+		}
+		if len(copies) == 0 && past[id] {
+			return errPast
 		}
 		if len(copies) == 0 {
 			return InvalidInput("這台電腦已授權的來源中沒有指定的項目。來源已不存在（例如平台自動清除舊對話）、已改變、已撤回授權，或屬於另一台設備")

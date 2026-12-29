@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -50,7 +51,13 @@ func TestAccessLimitsFromCommandLine(t *testing.T) {
 	memoryAccess(t, exitOK, "--limit", "project:p-a=read-write", "--confirm")
 	wantContains(t, memoryAccess(t, exitOK, chat...), "目前授權：read-only")
 	wantContains(t, memoryInit(t, exitOK), "新增：無")
-	wantContains(t, memoryAccess(t, exitOK, "--list"), "account:codex/work=read-only")
+	list := memoryAccess(t, exitOK, "--list")
+	wantContains(t, list, "account:codex/work=read-only", "受限期間")
+	for _, period := range []string{`project:p-a：\d{4}-\d\d-\d\d \d\d:\d\d:\d\d 至 \d{4}-`, `account:codex/work：\d{4}-\d\d-\d\d \d\d:\d\d:\d\d 至 仍受限`} {
+		if !regexp.MustCompile(period).MatchString(list) {
+			t.Errorf("沒有列出受限期間 %s：\n%s", period, list)
+		}
+	}
 }
 
 func TestEphemeralChatFromCommandLine(t *testing.T) {
@@ -109,7 +116,7 @@ func TestEquivalentTargetsAreTheSameLimit(t *testing.T) {
 	chat := []string{"--ai", "codex", "--account", "codex/work", "--project", "p-a", "--environment", "wsl"}
 	memoryAccess(t, exitOK, "--limit", "Project: P-A=isolated")
 	memoryAccess(t, exitOK, "--limit", "project:p-a=read-write", "--confirm")
-	if out := memoryAccess(t, exitOK, "--list"); strings.Contains(strings.ToLower(out), "p-a") {
+	if out := memoryAccess(t, exitOK, "--list"); strings.Contains(strings.ToLower(out), "p-a=") { // 受限過的期間仍會列出
 		t.Errorf("解除後仍有等價的限制：\n%s", out)
 	}
 	wantContains(t, memoryAccess(t, exitOK, chat...), "目前授權：read-write")

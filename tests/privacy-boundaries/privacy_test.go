@@ -3,9 +3,11 @@ package privacy
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -67,6 +69,11 @@ func conflicting(n int, scope, body string) string {
 	return fmt.Sprintf("## 互相矛盾的規則\n<!-- munin {\"id\":\"m-%016x\",\"kind\":\"rule\",\"scope\":[%q],\"sources\":[\"user:2026-01-05\"],\"status\":\"active\"} -->\n%s\n\n", n, scope, body)
 }
 
+// undecided 是一組與受限對象無關、待 AI 判斷的規則，每個 n 是新的一組。
+func undecided(n int, scope string) string {
+	return conflicting(n, scope, fmt.Sprintf("一般規則 %d 一", n)) + conflicting(n+1, scope, fmt.Sprintf("一般規則 %d 二", n))
+}
+
 // save 保存一筆使用者要求記住的內容，回傳條目識別。
 func (r chatroom) save(kind, title, body string, more ...string) string {
 	r.t.Helper()
@@ -110,7 +117,7 @@ func TestRoomsKeepTheirAccess(t *testing.T) {
 				t.Parallel()
 				c, second, private := newComputer(t), newComputer(t), newRemote(t)
 				normal := c.room(chatID(1), filepath.Join(c.home, "projects", "normal"))
-				normal.project("一般專案")
+				ordinary := "project:" + normal.project("一般專案")
 				normal.save("preference", "共用偏好", "SHAREDBODY")
 				normal.munin(0, "settings", "--confirm", "--set", "history_import=full") // 匯入時列出原文，才看得出有沒有排除
 
@@ -133,6 +140,7 @@ func TestRoomsKeepTheirAccess(t *testing.T) {
 					limit = []string{"--limit", target + "=" + level}
 					c.add("RULES.md", conflicting(0xa1, target, "BEFORELIMIT 一")+conflicting(0xa2, target, "BEFORELIMIT 二"))
 				}
+				c.add("RULES.md", undecided(0xc1, ordinary)) // Keeper 才會啟動 AI
 				normal.munin(0, append([]string{"memory-access", "--confirm"}, limit...)...)
 
 				// 在聊天室中工作：讀取背景、要求記住、交接、更新進度，最後由平台保存原文與原生記憶。
@@ -156,9 +164,14 @@ func TestRoomsKeepTheirAccess(t *testing.T) {
 					}
 					room.munin(code, "project-update", "--progress", "ROOMPROGRESS", "--seen", seen)
 				}
-				room.talk("2026-01-05", "ROOMTALK")
+				room.say(time.Now(), "ROOMTALK")
 				room.note("ROOMNOTE")
 				normal.talk("2026-01-05", "NORMALTALK")
+				if target != "" { // 從未執行 munin 的對話，只能由匯入判定
+					silent := c.room(chatID(5), room.dir, room.env...)
+					silent.say(time.Now(), "ROOMTALK SILENT")
+					silent.note("ROOMNOTE SILENT")
+				}
 				if way == "隨拋目錄" { // 從未執行 munin 的對話只能依工作目錄辨識，沒有紀錄時最多為唯讀
 					c.room(chatID(5), filepath.Join(room.dir, "sub")).talk("2026-01-05", "SILENTTALK")
 				}
@@ -171,14 +184,23 @@ func TestRoomsKeepTheirAccess(t *testing.T) {
 				listed := other.munin(0, "memory-import")
 				has(t, "匯入", listed, "NORMALTALK")
 				lacks(t, "匯入", listed, "SILENTTALK")
+				barred := []string{"ROOMTALK", "ROOMNOTE", restricted}
 				if open {
-					has(t, "匯入", listed, "ROOMTALK", "ROOMNOTE")
+					has(t, "匯入", listed, barred[:2]...)
+				} else {
+					lacks(t, "匯入", listed, barred...)
 				}
 				c.connect(private)
 				c.enable()
 				c.wake()
 				c.wake()
 				second.connect(private)
+
+				saw := c.read(filepath.Join(c.state, "ai-saw"))
+				has(t, "Keeper 啟動的 AI 執行的匯入", saw, "NORMALTALK")
+				if open {
+					has(t, "Keeper 啟動的 AI 執行的匯入", saw, barred[:2]...)
+				}
 
 				words := []string{"SHAREDBODY", "ROOMTITLE", "ROOMWRITE", "ROOMDAILY", "ROOMPROGRESS", "ROOMTALK", "ROOMNOTE", "SILENTTALK"}
 				check := func(asker chatroom) {
@@ -195,11 +217,12 @@ func TestRoomsKeepTheirAccess(t *testing.T) {
 					if open {
 						return
 					}
-					lacksAll(t, "其他聊天室", said, words[1:]...)
-					lacksAll(t, "這台電腦", c.everywhere(), words[1:]...)
-					lacks(t, "遠端", objects(t, private), words[1:]...)
-					lacksAll(t, "另一台電腦", second.everywhere(), words[1:]...)
-					lacksAll(t, "另一台電腦的聊天室", elsewhere, words[1:]...)
+					marks := append(words[1:len(words):len(words)], restricted) // 受限的對話也不留下識別
+					lacksAll(t, "其他聊天室", said, marks...)
+					lacksAll(t, "這台電腦", c.everywhere(), marks...)
+					lacks(t, "遠端", objects(t, private), marks...)
+					lacksAll(t, "另一台電腦", second.everywhere(), marks...)
+					lacksAll(t, "另一台電腦的聊天室", elsewhere, marks...)
 					if target != "" && level == "isolated" { // 隔離以前的內容仍在記憶庫，但不外流，識別也不出現
 						hidden := []string{"BEFORELIMIT", target[strings.Index(target, ":")+1:]}
 						lacksAll(t, "其他聊天室", said, hidden...)
@@ -221,8 +244,32 @@ func TestRoomsKeepTheirAccess(t *testing.T) {
 					has(t, "另一台電腦", second.read(filepath.Join(second.library(), "PREFERENCES.md")), "ROOMWRITE")
 					return
 				}
-				if !strings.HasPrefix(way, "隨拋") {
-					return // 帳號與專案的限制以目前的設定為準，見 results.md
+				if target != "" {
+					// 之後放寬為可讀寫：限制期間的對話與原生記憶仍不匯入，之後的照常匯入。
+					other.munin(0, "memory-access", "--confirm", "--limit", target+"=read-write")
+					later := c.room(chatID(8), room.dir, room.env...)
+					later.say(time.Now().Add(2*time.Second), "AFTERTALK")
+					later.note("AFTERNOTE")
+					listed := other.munin(0, "memory-import")
+					has(t, "放寬後匯入", listed, "AFTERTALK", "AFTERNOTE", "授權受限的期間")
+					lacks(t, "放寬後匯入", listed, barred...)
+					c.add("RULES.md", undecided(0xc3, ordinary))
+					c.wake()
+					c.sync()
+					second.sync()
+					has(t, "放寬後的 Keeper", c.read(filepath.Join(c.state, "ai-saw")), "AFTERTALK", "AFTERNOTE")
+					level = "read-only" // 限制以前的內容又可以取用
+					check(other)
+
+					// 同一個對話之後的訊息可以匯入，索引只描述這一部分。
+					room.say(time.Now().Add(2*time.Second), "LATERTALK")
+					listed = other.munin(0, "memory-import")
+					has(t, "同一個對話", listed, "LATERTALK")
+					lacks(t, "同一個對話", listed, barred[:2]...)
+					index := c.read(filepath.Join(c.library(), "history", time.Now().Format("2006-01")+".md"))
+					has(t, "索引", index, restricted)
+					lacks(t, "索引", index, "2 則訊息")
+					return
 				}
 
 				// 之後放寬設定，並取消標識：同一個聊天室仍不能寫入，它的內容也不會在之後的匯入與維護中補寫。
@@ -244,6 +291,15 @@ func TestRoomsKeepTheirAccess(t *testing.T) {
 	}
 }
 
+// localOnly 把專案的概覽移到 private/，回傳它在記憶庫的相對位置。
+func (c *computer) localOnly(project string) (overview string) {
+	c.t.Helper()
+	overview = filepath.Join("project-overviews", project+".md")
+	c.must(os.MkdirAll(filepath.Join(c.library(), "private", "project-overviews"), 0o700))
+	c.must(os.Rename(filepath.Join(c.library(), overview), filepath.Join(c.library(), "private", overview)))
+	return overview
+}
+
 // localWords 是本機限定的正文、標題與由它衍生的內容。
 var localWords = []string{"LOCALTITLE", "LOCALBODY", "LOCALSUMMARY", "LOCALPROGRESS", "LOCALCHOICE", "LOCALTALK", "LOCALSAVED", "DERIVEDBYID", "DERIVEDBYFILE", "DERIVEDBYTEXT", "DERIVEDTWICE", "DERIVEDCOPY"}
 
@@ -254,9 +310,7 @@ func TestLocalOnlyStaysOnThisComputer(t *testing.T) {
 	a.project("SHAREDSUMMARY")
 	b := c.room(chatID(2), filepath.Join(c.home, "projects", "beta"))
 	hidden := b.project("LOCALSUMMARY")
-	overview := filepath.Join("project-overviews", hidden+".md")
-	c.must(os.MkdirAll(filepath.Join(c.library(), "private", "project-overviews"), 0o700))
-	c.must(os.Rename(filepath.Join(c.library(), overview), filepath.Join(c.library(), "private", overview)))
+	c.localOnly(hidden)
 	b.munin(0, "project-update", "--progress", "LOCALPROGRESS", "--seen", field(t, b.munin(0, "project-show"), "版本"))
 
 	a.save("preference", "共用偏好", "SHAREDBODY")
@@ -369,7 +423,7 @@ func TestSharedBecomesLocalOnly(t *testing.T) {
 	lacksAll(t, "另一台電腦目前的檔案", files(t, second.library(), ".git"), "MOVED")
 	lacks(t, "另一台電腦", b.munin(0, "memory-search", "--deep", "MOVEDOLD"), "MOVED")
 	// 說明屬實：舊的提交仍可取得，之後的更新則從未送出。
-	for where, dir := range map[string]string{"遠端": private, "另一台的 Git": second.library()} {
+	for where, dir := range map[string]string{"這台的 Git": c.library(), "遠端": private, "另一台的 Git": second.library()} {
 		has(t, where, objects(t, dir), "MOVEDOLD")
 		lacks(t, where, objects(t, dir), "MOVEDNEW", "CITESNEW")
 	}
@@ -381,6 +435,7 @@ func TestSharedBecomesLocalOnly(t *testing.T) {
 	lacks(t, "遠端目前的內容", git(t, private, "grep", "-h", "-e", "", "main"), "MOVED", "CITES")
 	lacksAll(t, "另一台電腦目前的檔案", files(t, second.library(), ".git"), "MOVED", "CITES")
 	lacks(t, "遠端", objects(t, private), "MOVEDNEW", "CITESNEW")
+	lacks(t, "這台的 Git", objects(t, c.library()), "MOVEDNEW", "CITESNEW") // 已提交而沒有推送也算
 }
 
 // 已同步的專案改為本機限定後，它的對話索引隨下一次匯入移到 private/，不再送出新的內容，舊的提交與副本仍在並有說明。
@@ -405,9 +460,7 @@ func TestSharedProjectBecomesLocalOnly(t *testing.T) {
 	has(t, "改為本機限定以前", was, shared, moved)
 	chat := regexp.MustCompile(moved + `.*?(claude-chat:[0-9a-f]{16})`).FindStringSubmatch(was)[1]
 
-	overview := filepath.Join("project-overviews", moved+".md")
-	c.must(os.MkdirAll(filepath.Join(c.library(), "private", "project-overviews"), 0o700))
-	c.must(os.Rename(filepath.Join(c.library(), overview), filepath.Join(c.library(), "private", overview)))
+	overview := c.localOnly(moved)
 	b.talk("2026-03-07", "之後的訊息")
 	c.room(chatID(4), b.dir).talk("2026-04-08", "之後的對話")
 	c.wake()
@@ -424,7 +477,7 @@ func TestSharedProjectBecomesLocalOnly(t *testing.T) {
 	has(t, "遠端目前的內容", current, shared)
 	lacks(t, "遠端目前的內容", current, moved, chat)
 	lacksAll(t, "另一台電腦目前的檔案", files(t, second.library(), ".git"), moved, chat)
-	for where, dir := range map[string]string{"遠端": private, "另一台的 Git": second.library()} {
+	for where, dir := range map[string]string{"這台的 Git": c.library(), "遠端": private, "另一台的 Git": second.library()} {
 		has(t, where, objects(t, dir), chat) // 說明屬實：舊的提交仍可取得
 		lacks(t, where, objects(t, dir), "2026-03", "2026-04")
 	}
@@ -447,7 +500,62 @@ func TestSharedProjectBecomesLocalOnly(t *testing.T) {
 		t.Errorf("本機的索引不應改變：\n%s", after)
 	}
 	c.sync()
-	lacks(t, "遠端", objects(t, private), "2026-03", "2026-04", "2026-05", "2026-06", "我的標題")
+	for where, dir := range map[string]string{"這台的 Git": c.library(), "遠端": private} {
+		lacks(t, where, objects(t, dir), "2026-03", "2026-04", "2026-05", "2026-06", "我的標題")
+	}
+}
+
+// 已建立而還沒有同步過的索引與每日摘要，在概覽改為本機限定後先同步、後匯入（Keeper 一次喚醒也是這個順序），同樣不送出。
+// 同一個月份檔中其他專案的索引一起等待，匯入移走之後恢復同步。
+func TestUnsyncedIndexIsHeldUntilItMoves(t *testing.T) {
+	for _, way := range []string{"使用者", "Keeper"} {
+		t.Run(way, func(t *testing.T) {
+			t.Parallel()
+			c, second, private := newComputer(t), newComputer(t), newRemote(t)
+			a := c.room(chatID(1), filepath.Join(c.home, "projects", "alpha"))
+			b := c.room(chatID(2), filepath.Join(c.home, "projects", "beta"))
+			timing := func(value string) {
+				c.room("setup", c.home).munin(0, "settings", "--project", "none", "--confirm", "--set", "sync_timing="+value)
+			}
+			if way == "Keeper" { // 建立專案時不自動同步，第一次送出由之後的喚醒執行
+				c.connect(private)
+				c.enable()
+				timing("manual")
+			}
+			shared, hidden := a.project("一般專案"), b.project("HIDDENSUMMARY")
+			b.munin(0, "project-update", "--progress", "HIDDENPROGRESS", "--seen", field(t, b.munin(0, "project-show"), "版本"))
+			has(t, "共用位置的每日摘要", strings.Join(slices.Collect(maps.Values(files(t, filepath.Join(c.library(), "daily")))), "\n"), "HIDDENPROGRESS")
+			a.talk("2026-02-05", "一般對話")
+			b.talk("2026-02-03", "本機限定的對話")
+			b.talk("2026-02-17", "本機限定的對話，之後")
+			c.room(chatID(3), a.dir).allow(".claude")
+			c.room(chatID(3), a.dir).munin(0, "memory-import")
+			const month = "history/2026-02.md"
+			index := c.read(filepath.Join(c.library(), month))
+			traces := []string{hidden, regexp.MustCompile(hidden + `.*?(claude-chat:[0-9a-f]{16})`).FindStringSubmatch(index)[1], "2026-02-03", "2026-02-17", "2 則訊息", "HIDDENSUMMARY", "HIDDENPROGRESS"}
+			has(t, "移走以前", index, append(traces[:5:5], shared)...)
+
+			lacks(t, "遠端", objects(t, private), traces...) // 確認索引還沒有同步過
+			c.localOnly(hidden)
+			if way == "Keeper" {
+				timing("auto")
+				c.wake()
+			} else {
+				c.connect(private)
+				has(t, "同步", c.sync(), "未納入同步："+month, "衍生自本機限定的專案概覽")
+				lacks(t, "遠端", objects(t, private), shared+"\"],\"sources\":[\"claude-chat")
+				a.munin(0, "memory-import")
+			}
+			lacks(t, "遠端", objects(t, private), traces...)
+			has(t, "原機", c.read(filepath.Join(c.library(), "private", month)), traces[:5]...)
+			lacks(t, "同步", c.sync(), "未納入同步："+month)
+			second.connect(private)
+			has(t, "另一台電腦", second.read(filepath.Join(second.library(), month)), shared, "2026-02-05")
+			lacks(t, "遠端", objects(t, private), traces...)
+			lacks(t, "這台的 Git", objects(t, c.library()), traces...)
+			lacksAll(t, "另一台電腦", second.everywhere(), traces...)
+		})
+	}
 }
 
 // 專案的授權先收緊為唯讀、再收緊為隔離。同一個聊天室與其他聊天室的下一次存取、匯入、Keeper 與同步立即受限，並說明已送出的內容無法收回。
@@ -495,8 +603,19 @@ func TestTightenedAccessAppliesAtOnce(t *testing.T) {
 	write(1, "requested", "TARGETLATER", "TARGETLATER")
 	x.talk("2026-01-06", "TARGETLATER 之後的訊息")
 	index := c.read(filepath.Join(c.library(), "history", "2026-01.md"))
-	other.munin(0, "memory-import")
+	saw := len(c.read(filepath.Join(c.state, "ai-saw")))
+	c.add("RULES.md", undecided(0xc1, "global"))
+	listed := other.munin(0, "memory-import")
 	c.wake()
+	// 這個階段的輸出與紀錄在下面清除以前先核對。唯讀的既有內容仍可讀取，之後的不行。
+	has(t, "唯讀之後 Keeper 啟動的 AI", c.read(filepath.Join(c.state, "ai-saw"))[saw:], "已讀取來源")
+	lacks(t, "唯讀之後的匯入", listed, "TARGETLATER")
+	lacksAll(t, "唯讀之後的排程與 AI", files(t, c.state), "TARGETLATER")
+	for _, dir := range []string{"keeper", "logs"} {
+		lacksAll(t, "唯讀之後的 "+dir, files(t, filepath.Join(c.home, ".munin", dir)), "TARGETLATER", "TARGETTALK", "TARGETBODY")
+	}
+	lacksAll(t, "唯讀之後的記憶庫", files(t, c.library(), ".git"), "TARGETLATER")
+	lacks(t, "唯讀之後的 Git", objects(t, c.library()), "TARGETLATER")
 	if after := c.read(filepath.Join(c.library(), "history", "2026-01.md")); after != index {
 		t.Errorf("唯讀之後仍更新索引：\n%s", after)
 	}
@@ -542,45 +661,48 @@ func TestImportSaysWhatCannotBeRecognised(t *testing.T) {
 	lacks(t, "文件", r.munin(3, "memory-import-source", "--allow", "document", "--path", filepath.Join(c.home, "notes.md")), "隨拋")
 }
 
-// 放寬專案的唯讀限制以前，說明限制期間的內容之後可以匯入與避免的方法。照說明做時確實不匯入。
-func TestLooseningSaysWhatBecomesImportable(t *testing.T) {
-	for _, avoid := range []bool{false, true} {
-		c := newComputer(t)
-		room := c.room(chatID(1), filepath.Join(c.home, "projects", "room"))
-		target := "project:" + room.project("合成專案")
-		other := c.room(chatID(2), filepath.Join(c.home, "projects", "other"))
-		other.project("一般專案")
-		other.munin(0, "settings", "--confirm", "--set", "history_import=full")
-		other.munin(0, "memory-access", "--limit", target+"=read-only")
-		room.talk("2026-01-05", "WHILELIMITED")
-		room.note("NOTELIMITED")
-		at := time.Date(2026, 1, 5, 12, 0, 0, 0, time.Local)
-		c.must(os.Chtimes(filepath.Join(room.platform(), "memory", room.id+".md"), at, at))
-		other.allow(".claude")
-		lacks(t, "放寬以前", other.munin(0, "memory-import"), "WHILELIMITED", "NOTELIMITED")
+// 放寬以前說明限制期間的內容仍不匯入。同一個對話與原生記憶在限制以前、期間與之後的部分分開處理，期間會列出。
+func TestLooseningSaysWhatStaysOut(t *testing.T) {
+	c := newComputer(t)
+	room := c.room(chatID(1), filepath.Join(c.home, "projects", "room"))
+	target := "project:" + room.project("合成專案")
+	other := c.room(chatID(2), filepath.Join(c.home, "projects", "other"))
+	other.project("一般專案")
+	other.munin(0, "settings", "--confirm", "--set", "history_import=full")
+	unnamed := func(name string, at time.Time) { // 沒有標明來源對話，只有檔案的修改時間
+		path := filepath.Join(room.platform(), "memory", name+".md")
+		c.write(path, "- "+name+"\n")
+		c.must(os.Chtimes(path, at, at))
+	}
+	room.talk("2026-01-05", "BEFORELIMIT")
+	unnamed("NOTEBEFORE", time.Date(2026, 1, 5, 12, 0, 0, 0, time.UTC))
+	other.munin(0, "memory-access", "--limit", target+"=read-only")
+	room.say(time.Now(), "WHILELIMITED")
+	unnamed("NOTELIMITED", time.Now())
+	other.allow(".claude")
+	lacks(t, "放寬以前", other.munin(0, "memory-import"), "BEFORELIMIT", "WHILELIMITED", "NOTEBEFORE", "NOTELIMITED")
 
-		loosen := []string{"memory-access", "--limit", target + "=read-write"}
-		has(t, "放寬的確認", other.munin(3, loosen...), "限制期間的對話與原生記憶，放寬後就可以匯入", "--since")
-		if avoid {
-			for _, kind := range []string{"claude-sessions", "claude-memory"} {
-				other.munin(0, "memory-import-source", "--allow", kind, "--path", filepath.Join(c.home, ".claude", "projects"), "--since", "2026-01-10", "--confirm")
-			}
-		}
-		other.munin(0, append(loosen, "--confirm")...)
-		room.talk("2026-01-12", "AFTERLOOSENING")
-		listed := other.munin(0, "memory-import")
-		has(t, "放寬以後", listed, "AFTERLOOSENING")
-		if avoid {
-			lacks(t, "照說明避免", listed, "WHILELIMITED", "NOTELIMITED")
-			lacksAll(t, "照說明避免", files(t, c.library(), ".git"), "2026-01-05")
-		} else {
-			has(t, "放寬以後", listed, "WHILELIMITED", "NOTELIMITED")
-		}
-		// 不能寫入的放寬與隨拋聊天沒有這個影響，不說明。
-		other.munin(0, "memory-access", "--limit", target+"=isolated")
-		for _, args := range [][]string{{"--limit", target + "=read-only"}, {"--ephemeral", "read-write"}} {
-			lacks(t, "放寬的確認", other.munin(3, append([]string{"memory-access"}, args...)...), "就可以匯入")
-		}
+	loosen := []string{"memory-access", "--limit", target + "=read-write"}
+	has(t, "放寬的確認", other.munin(3, loosen...), "限制期間的對話與原生記憶，放寬後仍不會匯入，這段期間記下後不能清除")
+	has(t, "受限期間", other.munin(0, "memory-access", "--list"), target+"：", "至 仍受限")
+	has(t, "放寬", other.munin(0, append(loosen, "--confirm")...), "在放寬之後也不會匯入")
+	has(t, "受限期間", other.munin(0, "memory-access", "--list"), "受限期間", target+"：")
+	room.say(time.Now().Add(2*time.Second), "AFTERLOOSENING")
+	unnamed("NOTEAFTER", time.Now().Add(2*time.Second)) // 分不出哪些是限制期間寫的
+	listed := other.munin(0, "memory-import")
+	has(t, "放寬以後", listed, "BEFORELIMIT", "NOTEBEFORE", "授權受限的期間")
+	lacks(t, "放寬以後", listed, "WHILELIMITED", "NOTELIMITED", "NOTEAFTER")
+	// 期間前後的內容不相連，因此分兩次列出。
+	other.munin(0, "memory-import-apply", "--skip", "--item", regexp.MustCompile(`claude-chat:\S+`).FindString(listed))
+	listed = other.munin(0, "memory-import")
+	has(t, "處理前段以後", listed, "AFTERLOOSENING")
+	lacks(t, "處理前段以後", listed, "WHILELIMITED")
+	has(t, "索引", c.read(filepath.Join(c.library(), "history", "2026-01.md")), "2 則訊息")
+
+	// 不能寫入的放寬與隨拋聊天沒有這個影響，不說明。
+	other.munin(0, "memory-access", "--limit", target+"=isolated")
+	for _, args := range [][]string{{"--limit", target + "=read-only"}, {"--ephemeral", "read-write"}} {
+		lacks(t, "放寬的確認", other.munin(3, append([]string{"memory-access"}, args...)...), "仍不會匯入")
 	}
 }
 
@@ -588,17 +710,22 @@ func TestLooseningSaysWhatBecomesImportable(t *testing.T) {
 func TestCodexContentKeepsItsAccess(t *testing.T) {
 	c, second, private := newComputer(t), newComputer(t), newRemote(t)
 	codex := filepath.Join(c.home, ".codex")
-	c.write(filepath.Join(codex, "memories", "MEMORY.md"), "# 合成\n\n- CODEXNOTE\n")
+	memories := filepath.Join(codex, "memories", "MEMORY.md")
+	c.write(memories, "# 合成\n\n- CODEXNOTE\n")
+	old := time.Date(2026, 1, 5, 12, 0, 0, 0, time.UTC)
+	c.must(os.Chtimes(memories, old, old))
 	a := c.room(chatID(1), filepath.Join(c.home, "projects", "open"))
 	a.project("一般專案")
 	a.save("preference", "共用偏好", "SHAREDBODY")
 	a.munin(0, "settings", "--confirm", "--set", "history_import=full")
+	now := time.Now()
 	talk := func(n int, dir, text string) {
 		t.Helper()
+		stamp := now.UTC().Format(time.RFC3339Nano)
 		out := ""
 		for _, line := range []map[string]any{
-			{"type": "session_meta", "timestamp": "2026-02-03T00:00:00Z", "payload": map[string]any{"cwd": dir, "source": "cli"}},
-			{"type": "response_item", "timestamp": "2026-02-03T12:00:00Z", "payload": map[string]any{"type": "message", "role": "user",
+			{"type": "session_meta", "timestamp": stamp, "payload": map[string]any{"cwd": dir, "source": "cli"}},
+			{"type": "response_item", "timestamp": stamp, "payload": map[string]any{"type": "message", "role": "user",
 				"content": []any{map[string]any{"type": "input_text", "text": text}}}},
 		} {
 			data, err := json.Marshal(line)
@@ -627,6 +754,10 @@ func TestCodexContentKeepsItsAccess(t *testing.T) {
 		c.write(filepath.Join(c.library(), "private", overview), "# 沒有條目註解的概覽\n") // 從未同步過，只能由位置得知
 		c.must(os.Remove(filepath.Join(c.library(), overview)))
 	}
+	now = time.Now() // 限制開始之後
+	for i, level := range []string{"read-only", "isolated"} {
+		talk(20+i, filepath.Join(c.home, "projects", level), "CODEX-"+level)
+	}
 	talk(30, a.dir, "CODEX-open")
 	talk(31, a.dir, "CODEX-ephemeral")
 	thrown := chatroom{c, "", a.dir, []string{"CODEX_THREAD_ID=" + chatID(31), "MUNIN_EPHEMERAL=1"}}
@@ -636,17 +767,19 @@ func TestCodexContentKeepsItsAccess(t *testing.T) {
 	has(t, "匯入", listed, "CODEX-open", "CODEX-private")
 	barred := []string{"CODEX-read-only", "CODEX-isolated", "CODEX-ephemeral", "CODEXNOTE"} // 設有專案限制時，歸屬不明的原生記憶不匯入
 	lacks(t, "匯入", listed, barred...)
+	month := now.Format("2006-01") + ".md"
+	has(t, "剛匯入時本機限定專案的索引", c.read(filepath.Join(c.library(), "private", "history", month)), ids["private"]) // 不靠之後的同步與匯入修正
 	c.connect(private)
 	c.enable()
 	c.wake()
 	c.sync()
 	second.connect(private)
 
-	index := c.read(filepath.Join(c.library(), "history", "2026-02.md"))
+	index := c.read(filepath.Join(c.library(), "history", month))
 	if n := strings.Count(index, "<!-- munin "); n != 1 {
 		t.Errorf("共用的索引應只有一般對話，實際 %d 筆：\n%s", n, index)
 	}
-	has(t, "本機限定專案的索引", c.read(filepath.Join(c.library(), "private", "history", "2026-02.md")), ids["private"], "codex-chat:")
+	has(t, "本機限定專案的索引", c.read(filepath.Join(c.library(), "private", "history", month)), ids["private"], "codex-chat:")
 	kept := c.everywhere()
 	for name := range kept {
 		if strings.HasPrefix(name, ".codex") {
@@ -658,4 +791,16 @@ func TestCodexContentKeepsItsAccess(t *testing.T) {
 	has(t, "遠端", remote, "SHAREDBODY", "codex-chat:")
 	lacks(t, "遠端", remote, append(barred, "CODEX-private", ids["private"], ids["isolated"])...)
 	lacksAll(t, "另一台電腦", second.everywhere(), append(barred, "CODEX-private", ids["private"], ids["isolated"])...)
+
+	// 放寬之後，限制期間的對話仍不匯入，之後的照常匯入。原生記憶在限制以前就沒有再修改的可以匯入，修改過的不行。
+	for _, level := range []string{"read-only", "isolated"} {
+		a.munin(0, "memory-access", "--confirm", "--limit", "project:"+ids[level]+"=read-write")
+	}
+	now = time.Now().Add(2 * time.Second)
+	talk(40, filepath.Join(c.home, "projects", "read-only"), "CODEX-later")
+	listed = a.munin(0, "memory-import")
+	has(t, "放寬後匯入", listed, "CODEX-later", "CODEXNOTE")
+	lacks(t, "放寬後匯入", listed, barred[:3]...)
+	c.write(memories, "# 合成\n\n- CODEXNOTE\n- CODEXEDITED\n")
+	lacks(t, "放寬後匯入", a.munin(0, "memory-import"), "CODEXNOTE", "CODEXEDITED")
 }

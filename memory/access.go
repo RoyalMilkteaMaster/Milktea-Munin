@@ -139,7 +139,7 @@ func OpenAccess(runtimeRoot string, c Context) (_ *Access, err error) {
 }
 
 // accessKeys 是授權所依據的設定。
-var accessKeys = []string{keyDataRoot, keyMemoryEnabled, keyProjectLocations, keyAccessLimits, keyEphemeralAccess, keyEphemeralDirs}
+var accessKeys = []string{keyDataRoot, keyMemoryEnabled, keyProjectLocations, keyAccessLimits, keyAccessPeriods, keyEphemeralAccess, keyEphemeralDirs}
 
 var errAccessChanged = &Restricted{"接入的記憶庫或授權設定已改變，請重新執行"}
 
@@ -329,6 +329,20 @@ func (a *Access) contextLevel(c Context, unrecorded Level) Level {
 		return min(level, unrecorded, a.settings.Ephemeral)
 	}
 	return level
+}
+
+// pastLimits 是 r 的來源與範圍受限過的期間。以每段期間的對象當作唯一的限制，用與目前的限制相同的規則核對，
+// 因此無法辨識或歸屬不明時同樣從嚴。隨拋聊天另有紀錄，不在這裡。
+func (a *Access) pastLimits(r Resource) (periods []LimitPeriod) {
+	for _, p := range a.settings.Periods {
+		then := Access{settings: AccessSettings{Limits: map[string]Level{p.Target: ReadOnly}}}
+		if then.scopeLevel(r.Scope) < ReadWrite || slices.ContainsFunc(r.Origins, func(c Context) bool {
+			return slices.ContainsFunc(c.dimensions(), func(d dimension) bool { return then.limitIn(c, d) < ReadWrite })
+		}) {
+			periods = append(periods, p)
+		}
+	}
+	return periods
 }
 
 // limitIn 是 c 的一類識別適用的等級。

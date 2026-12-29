@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"milktea-munin/environment"
 	"milktea-munin/memory"
@@ -193,6 +194,7 @@ func changeAccess(runtimeRoot string, changes []func(*memory.AccessSettings), co
 	}
 	fmt.Fprintln(stdout, "已更新這台電腦的授權設定，之後每次存取都會套用。")
 	fmt.Fprintln(stdout, "已送入既有對話的內容、Git 歷史與其他設備的副本不會因此收回。")
+	fmt.Fprintln(stdout, "受限期間會記下而且不能清除，期間內的對話與原生記憶在放寬之後也不會匯入，以 --list 查看。")
 	return exitOK
 }
 
@@ -200,6 +202,19 @@ func printAccessSettings(w io.Writer, s memory.AccessSettings) {
 	fmt.Fprintln(w, "未列出的帳號、專案與環境可讀寫")
 	for _, target := range slices.Sorted(maps.Keys(s.Limits)) {
 		fmt.Fprintf(w, "  %s=%s\n", target, s.Limits[target])
+	}
+	if len(s.Periods) > 0 {
+		fmt.Fprintln(w, "受限期間，其中的對話與原生記憶不會匯入，不能清除：")
+	}
+	for _, p := range s.Periods {
+		from, to := "開始時間不明", "仍受限"
+		if !p.From.IsZero() {
+			from = p.From.Local().Format(time.DateTime)
+		}
+		if !p.To.IsZero() {
+			to = p.To.Local().Format(time.DateTime)
+		}
+		fmt.Fprintf(w, "  %s：%s 至 %s\n", p.Target, from, to)
 	}
 	fmt.Fprintf(w, "隨拋聊天：%s\n", s.Ephemeral)
 	fmt.Fprintf(w, "隨拋工作目錄：%s\n", listOrNone(s.EphemeralDirs))

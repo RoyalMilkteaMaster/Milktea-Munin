@@ -526,8 +526,12 @@ func (p *syncPolicy) fromPrivateProject(e Entry) bool {
 	return fromProject(e, p.privateProjects) || fromProject(e, p.goneProjects)
 }
 
+// fromProject 核對每日摘要與對話索引的全部專案範圍，以及任何內容的來源。索引可能屬於多個專案。
 func fromProject(e Entry, projects map[string]bool) bool {
-	return e.Kind == "daily" && projects[projectOf(e)] || slices.ContainsFunc(e.Sources, func(source string) bool {
+	return (e.Kind == "daily" || e.Kind == "history") && (projects[projectOf(e)] || slices.ContainsFunc(e.Scope, func(tag string) bool {
+		kind, id := splitTag(tag)
+		return kind+":" == scopeProject && projects[id]
+	})) || slices.ContainsFunc(e.Sources, func(source string) bool {
 		return slices.ContainsFunc(sourceForms(source), func(text string) bool {
 			kind, id := splitTag(text)
 			return kind+":" == scopeProject && projects[id]

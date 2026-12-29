@@ -8,10 +8,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 const (
 	keyAccessLimits    = "access_limits"
+	keyAccessPeriods   = "access_periods"
 	keyEphemeralAccess = "ephemeral_access"
 	keyEphemeralDirs   = "ephemeral_dirs"
 )
@@ -24,6 +26,20 @@ type AccessSettings struct {
 	Limits        map[string]Level // 例如 "project:p-synthetic"，未列出的對象可讀寫
 	Ephemeral     Level            // 隨拋聊天的等級，預設唯讀
 	EphemeralDirs []string         // 使用者指定的隨拋工作目錄，其中的對話都視為隨拋聊天
+	Periods       []LimitPeriod    // 各對象受限過的期間，由 UpdateAccessSettings 記下，不能清除
+}
+
+// LimitPeriod 是一個對象不能寫入的期間。限制放寬之後，這段期間的內容仍不匯入。
+// shortcut: 期間不會清除，每次收緊再放寬多一筆，數量造成負擔時再合併。
+type LimitPeriod struct {
+	Target string    `json:"target"`        // 與 Limits 的對象相同
+	From   time.Time `json:"from,omitzero"` // 零值表示不知道何時開始，例如限制由使用者直接寫入設定檔
+	To     time.Time `json:"to,omitzero"`   // 零值表示還沒有結束
+}
+
+// covers 表示 at 在這段期間內。時間不明時視為在內。
+func (p LimitPeriod) covers(at time.Time) bool {
+	return at.IsZero() || !at.Before(p.From) && (p.To.IsZero() || at.Before(p.To))
 }
 
 // ReadAccessSettings 讀取授權設定。內容無效時回報錯誤，不退回較寬的預設。
@@ -39,7 +55,7 @@ func decodeAccessSettings(config map[string]json.RawMessage) (AccessSettings, er
 	s := AccessSettings{Ephemeral: ReadOnly}
 	var limits map[string]Level
 	for key, target := range map[string]any{
-		keyAccessLimits: &limits, keyEphemeralAccess: &s.Ephemeral, keyEphemeralDirs: &s.EphemeralDirs,
+		keyAccessLimits: &limits, keyAccessPeriods: &s.Periods, keyEphemeralAccess: &s.Ephemeral, keyEphemeralDirs: &s.EphemeralDirs,
 	} {
 		if err := decodeKey(config, key, target); err != nil {
 			return s, err
@@ -90,12 +106,13 @@ func UpdateAccessSettings(runtimeRoot string, confirmed bool, change func(*Acces
 		if !confirmed && s.widens(current) {
 			question := "這項變更會放寬記憶的存取範圍，是否由你本人確認？"
 			if s.opens(current) {
-				question += "\n注意：限制期間的對話與原生記憶，放寬後就可以匯入，只有隨拋聊天會沿用當時的等級。不想匯入時，放寬以前先以 munin memory-import-source --allow <種類> --since <放寬之後的日期> 重新授權各個來源，較早的內容就不再讀取"
+				question += "\n注意：限制期間的對話與原生記憶，放寬後仍不會匯入，這段期間記下後不能清除。沒有標明來源對話的原生記憶與文件只有檔案的修改時間，限制開始之後修改過的都不匯入。需要的內容請由使用者要求記住"
 			}
 			return &NeedsConfirmation{question}
 		}
+		s.Periods = s.periodsSince(current, time.Now())
 		for key, value := range map[string]any{
-			keyAccessLimits: s.Limits, keyEphemeralAccess: s.Ephemeral, keyEphemeralDirs: s.EphemeralDirs,
+			keyAccessLimits: s.Limits, keyAccessPeriods: s.Periods, keyEphemeralAccess: s.Ephemeral, keyEphemeralDirs: s.EphemeralDirs,
 		} {
 			if config[key], err = json.Marshal(value); err != nil {
 				return err
@@ -103,6 +120,27 @@ func UpdateAccessSettings(runtimeRoot string, confirmed bool, change func(*Acces
 		}
 		return nil
 	})
+}
+
+// periodsSince 由 current 的期間加上這次的變更：新的限制從 now 開始，解除的到 now 為止。只記到秒，前後都取較長的一邊，因為平台的時間可能較粗。
+func (s AccessSettings) periodsSince(current AccessSettings, now time.Time) []LimitPeriod {
+	now = now.UTC().Truncate(time.Second)
+	periods := slices.Clone(current.Periods)
+	begin := func(limits map[string]Level, from time.Time) {
+		for _, target := range slices.Sorted(maps.Keys(limits)) {
+			if limits[target] < ReadWrite && !slices.ContainsFunc(periods, func(p LimitPeriod) bool { return p.To.IsZero() && canonicalTag(p.Target) == target }) {
+				periods = append(periods, LimitPeriod{Target: target, From: from})
+			}
+		}
+	}
+	begin(current.Limits, time.Time{})
+	for i, p := range periods {
+		if level, limited := s.Limits[canonicalTag(p.Target)]; p.To.IsZero() && (!limited || level == ReadWrite) {
+			periods[i].To = now.Add(time.Second)
+		}
+	}
+	begin(s.Limits, now)
+	return periods
 }
 
 // SetLimit 設定或解除一個對象的限制，寫法不同的同一對象視為同一項。
@@ -124,7 +162,11 @@ func (s *AccessSettings) SetEphemeralDir(dir string, ephemeral bool) {
 }
 
 func (s AccessSettings) validate() error {
-	for target := range s.Limits {
+	targets := slices.Collect(maps.Keys(s.Limits))
+	for _, p := range s.Periods {
+		targets = append(targets, p.Target)
+	}
+	for _, target := range targets {
 		kind, id := splitTag(target)
 		if !slices.Contains(limitKinds, kind) || id == "" || id == None {
 			return fmt.Errorf("限制對象 %q 無效，格式為 類型:識別，類型須為 %s", target, strings.Join(limitKinds, "、"))
@@ -149,7 +191,7 @@ func (s AccessSettings) widens(current AccessSettings) bool {
 	})
 }
 
-// opens 表示有對象由不可寫入改為可寫入，它在限制期間的內容因此可以匯入。
+// opens 表示有對象由不可寫入改為可寫入，須說明它在限制期間的內容仍不匯入。
 func (s AccessSettings) opens(current AccessSettings) bool {
 	for target, level := range current.Limits {
 		if next, ok := s.Limits[target]; level < ReadWrite && (!ok || next == ReadWrite) {

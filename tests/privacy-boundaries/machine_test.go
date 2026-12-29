@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"milktea-munin/tests/hosttrap"
 )
@@ -47,7 +48,7 @@ case "$1" in
 -) exec /bin/cat > "$S/crontab";;
 esac`,
 	"npm": `exit 1`, "orca-ide": `exit 1`, "systemctl": `exit 1`, "powershell.exe": `exit 1`,
-	// 替代的 AI 依指示查詢狀態後回報，讀到的內容留在 $S/ai-saw。
+	// 替代的 AI 依指示查詢狀態與匯入後回報，讀到的內容留在 $S/ai-saw。
 	"claude": `
 [ "$1" = -p ] || exit 9
 echo "$*" >> "$S/ai"
@@ -56,6 +57,7 @@ export CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=keeper-synthetic
 munin="$HOME/.munin/app/munin"
 "$munin" keeper-status --runtime-root "$HOME/.munin" > "$S/ai-now"
 /bin/cat "$S/ai-now" >> "$S/ai-saw"
+"$munin" memory-import --project none >> "$S/ai-saw" 2>&1
 for task in $(/bin/sed -n 's/^待 AI 判斷：\([a-z-]*\) .*/\1/p' "$S/ai-now"); do
   "$munin" keeper-done --runtime-root "$HOME/.munin" "$task" >> "$S/ai-saw" 2>&1
 done`,
@@ -169,13 +171,21 @@ func (r chatroom) munin(wantCode int, args ...string) string {
 	return r.run(wantCode, filepath.Join(r.home, ".munin", "app", "munin"), args...)
 }
 
-// talk 模擬平台保存這個聊天室的對話原文。
+// talk 模擬平台保存這個聊天室在某一天的對話原文。
 func (r chatroom) talk(day string, texts ...string) {
+	r.t.Helper()
+	at, err := time.Parse(time.DateOnly, day)
+	r.must(err)
+	r.say(at.Add(12*time.Hour), texts...)
+}
+
+// say 與 talk 相同，但指明時間。限制依實際的時間生效，與它有關的對話須使用現在的時間。
+func (r chatroom) say(at time.Time, texts ...string) {
 	r.t.Helper()
 	path := filepath.Join(r.platform(), r.id+".jsonl")
 	old, _ := os.ReadFile(path)
 	for i, text := range texts {
-		line, _ := json.Marshal(map[string]any{"type": "user", "cwd": r.dir, "sessionId": r.id, "timestamp": fmt.Sprintf("%sT12:%02d:00Z", day, i),
+		line, _ := json.Marshal(map[string]any{"type": "user", "cwd": r.dir, "sessionId": r.id, "timestamp": at.Add(time.Duration(i) * time.Minute).UTC().Format(time.RFC3339Nano),
 			"message": map[string]any{"role": "user", "content": text}})
 		old = append(append(old, line...), '\n')
 	}
