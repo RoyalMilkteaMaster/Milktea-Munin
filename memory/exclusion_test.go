@@ -1,10 +1,12 @@
 package memory
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"maps"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -52,15 +54,28 @@ func TestMarksSyncedWhileWaitingAreRespected(t *testing.T) {
 			go func() { done <- x.run(c, ref) }()
 			time.Sleep(200 * time.Millisecond)
 			mark := exclusionFile(c.item)
-			c.write(filepath.Join(c.library, filepath.FromSlash(mark)), string(exclusionData(mark)))
 			before := c.files()
+			repo := openRepository(context.Background(), c.library)
+			for _, args := range [][]string{{"init", "-q"}, {"symbolic-ref", "HEAD", "refs/heads/main"}} {
+				_, err := repo.run(nil, args...)
+				c.must(err)
+			}
+			repo = openRepository(context.Background(), c.library)
+			blob, err := repo.store(exclusionData(mark))
+			c.must(err)
+			commit, err := repo.commitTree(gitTree{mark: blob}, "synthetic")
+			c.must(err)
+			_, err = repo.run(nil, "update-ref", "HEAD", commit)
+			c.must(err)
 			unlock()
 			if err := <-done; !errors.Is(err, x.want) {
 				t.Errorf("結果為 %v，應為 %v", err, x.want)
 			}
 			after := c.files()
 			for _, files := range []map[string]string{before, after} { // 匯入可記下自己的進度與金鑰
-				maps.DeleteFunc(files, func(path, _ string) bool { return filepath.Dir(path) == c.runtimeRoot })
+				maps.DeleteFunc(files, func(path, _ string) bool {
+					return filepath.Dir(path) == c.runtimeRoot || strings.Contains(path, "/.git/")
+				})
 			}
 			if !maps.Equal(before, after) {
 				t.Errorf("記憶庫不應改變：%v", after)

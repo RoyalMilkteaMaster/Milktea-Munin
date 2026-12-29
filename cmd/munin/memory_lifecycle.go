@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"milktea-munin/keeper"
 	"milktea-munin/memory"
 )
 
@@ -22,6 +23,10 @@ const archivedText = "已封存（%s），退出日常讀取，以 munin memory-
 // lifecycleFlags 登記封存、遺忘與徹底刪除共用的參數。
 func lifecycleFlags(name string) (flags *flag.FlagSet, r *memory.LifecycleRequest, context *memory.Context) {
 	r = &memory.LifecycleRequest{Now: now()}
+	r.Device = func() string {
+		device, _ := keeper.LocalDevice(r.RuntimeRoot)
+		return device.ID
+	}
 	flags = flag.NewFlagSet(name, flag.ContinueOnError)
 	context = contextFlags(flags)
 	flags.StringVar(&r.ID, "id", "", "條目`識別`")
@@ -134,9 +139,9 @@ func printForgotten(w io.Writer, r *memory.ForgetResult) {
 	printRemaining(w, r.Remaining)
 }
 
-func printUnmarked(w io.Writer, unmarked bool) {
-	if unmarked {
-		fmt.Fprintln(w, "注意：目前無法判定同步的範圍，因此沒有為其他設備留下排除記號，其他設備仍可能再次匯入。執行 munin memory-sync 可查看原因")
+func printUnmarked(w io.Writer, why string) {
+	if why != "" {
+		fmt.Fprintf(w, "注意：%s，因此沒有為其他設備留下排除記號。已同步的部分會從 Git 移除，但其他設備仍可能再次匯入同一個對話\n", why)
 	}
 }
 

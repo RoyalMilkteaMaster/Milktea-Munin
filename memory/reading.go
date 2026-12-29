@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -156,8 +157,8 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 	}
 
 	topics := &indexTopics{runtimeRoot: q.RuntimeRoot}
-	marks, marksErr := loadExclusions(r.dataRoot)
-	topics.marks = marks
+	loadMarks := sync.OnceValues(func() (exclusions, error) { return loadExclusions(q.RuntimeRoot, r.dataRoot) }) // 要提供索引時才需要
+	var marksErr error
 	files, unreadable, blocked := markdownFiles(r.dataRoot)
 	for _, name := range blocked {
 		damaged(name, "連結指向記憶庫以外或不供讀取的位置，內容未提供")
@@ -217,9 +218,6 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 			if access.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: e.Scope}) != nil {
 				continue
 			}
-			if marks.retires(e) || marksErr != nil && isImportedIndex(e) {
-				continue
-			}
 			fits := match(e.Scope, viewer, q.Domains)
 			if fits == matchNo {
 				if !masked && e.Level == "red" && !e.deep() && q.Stage != Lookup {
@@ -235,6 +233,11 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 			}
 			if q.Stage != Lookup && e.deep() && own.deep() && own.unclear != unclearStatus {
 				continue // 只有查找會用到
+			}
+			if e.Kind == "history" {
+				if topics.marks, marksErr = loadMarks(); topics.marks.retires(e) || marksErr != nil && isImportedIndex(e) {
+					continue
+				}
 			}
 			// 以上只判定原始條目，這裡決定最終的形式。之後的比對、缺口與輸出只使用 f。
 			f := serve(e, name, fits, topics, access)

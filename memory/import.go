@@ -281,7 +281,7 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 		return nil, err
 	}
 	s.entries = w.entries
-	if s.marks, err = loadExclusions(dataRoot); err != nil {
+	if s.marks, err = loadExclusions(r.RuntimeRoot, dataRoot); err != nil {
 		return nil, err
 	}
 	s.taken = importedFrom(s.entries)
@@ -1868,7 +1868,7 @@ func (i *imported) unprocessed(w *writer) error {
 			return err
 		}
 	}
-	marks, err := loadExclusions(w.dataRoot)
+	marks, err := loadExclusions(w.access.runtimeRoot, w.dataRoot)
 	if err != nil {
 		return err
 	}

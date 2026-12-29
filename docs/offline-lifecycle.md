@@ -51,22 +51,34 @@ go test -count=1 ./tests/offline-lifecycle
 | 兩台遺忘同一筆，其中一台復原 | 條目回到兩台，**兩台都仍不匯入，也不提供索引**，直到另一台也復原 | 同上 |
 | 兩台遺忘同一筆，其中一台先改過適用範圍 | 同上。改過的一台先遺忘對方復原的版本，再復原，就能恢復 | 同上 |
 | 兩台各遺忘同一對話的不同條目，或各自匯入、各自遺忘 | 任一台都可先復原自己的一筆，不互相等待。全部復原後恢復匯入與索引 | 同上 |
-| 同一台遺忘同一對話的兩筆，只復原一筆 | 兩台仍不匯入，直到兩筆都復原 | 同上 |
+| 同一台遺忘同一對話的兩筆，只復原一筆 | 兩台仍不匯入，直到兩筆都復原 | `TestTheLastRestoreReleasesTheMark` |
 | 一台遺忘又復原，另一台離線遺忘同一筆，兩次遺忘在同一秒提交 | 以遺忘為準，兩台都不供應也不匯入，直到另一台復原 | 同上 |
-| 徹底刪除 | 與遺忘相同，不能復原 | 同上 |
+| 徹底刪除或期滿 | 永久排除。另一台復原使同一筆回來後，再遺忘、再復原也不解除，三台結果相同。同一對話另有較早遺忘的一筆時，復原它也不解除 | `TestPermanentExclusionOutlivesLaterRestores`、`TestPurgeEndsEveryClaimOnTheChat` |
+| 三台都遺忘，依序復原 | 直到最後一台復原，三台才恢復匯入 | `TestThreeDevicesAgree` |
+| 還沒同步就復原，或復原後又遺忘 | 復原後這台立刻可再匯入，已取得其他設備的提交時也一樣。又遺忘則照樣排除 | `TestRestoreBeforeTheNextSync`、`TestFetchedCommitsDoNotUndoARestore` |
+| 一台復原並同步後，另一台才遺忘 | 以另一台的遺忘為準，先復原的一台不再移除記號 | `TestTheMarkIsReleasedOnlyOnce` |
+| 遺忘在移出內容以前中斷，重做後復原 | 記號照常移除 | `TestRedoneForgetStillReleasesTheMark` |
+| 以 `--clean-history` 整理未送出的歷史，之後復原 | 記號照常移除 | `TestCleanedHistoryStillReleasesTheMark` |
 | 一次復原多筆 | 移除的記號不算大量刪除，不另外詢問 | `TestRestoringManyIsNotAMassDeletion` |
 | 匯入、保存或調整範圍等待寫入時，同步取得記號 | 以記號為準，不保存也不建索引 | `memory` 套件的 `TestMarksSyncedWhileWaitingAreRespected` |
 | 兩台都只同步正式記憶（`memory-only`） | 記號仍同步，歷史索引不進 Git。另一台已有自己的索引時也收得到 | `TestExclusionFollowsMemoryOnly` |
-| `archive/excluded` 是連結（庫內或庫外）或不能寫入 | 移除不提交也不推送，並說明原因。目標不讀也不寫。修好後一起送出 | `TestRemovalWaitsWhenTheMarkCannotBeWritten` |
-| 接收的一台的 `archive/excluded` 是連結 | 以 Git 中已取得的記號為準，不匯入 | `TestLinkedFolderStillRespectsReceivedMarks` |
+| 兩台的資料夾中，`archive`、`archive/excluded` 或記號本身是連結（庫內、庫外、失效）、目錄或使用者的檔案，共 12 種 | 遺忘與復原的結果都不受影響，使用者的檔案與連結不變 | `TestWorkingTreeDoesNotAffectMarks`、`TestReceiverIgnoresLinksAtTheMark`、`TestRestoreKeepsAUserFile` |
+| 復原期間資料夾換成連結，之後放回 | 記號正常移除，兩台恢復提供 | `TestRestoreWhileTheFolderIsMovedAway` |
+| 使用者自己提交的檔案或連結占用記號的位置，共 6 種 | 移除不提交也不推送，並說明原因，檔案不變。移走後一起送出 | `TestRemovalWaitsWhenGitHoldsAUserFile` |
+| 接收的一台因上述占用而不能合併 | 說明原因。已取得的記號仍有效，不匯入 | `TestFetchedMarksCountBeforeTheyAreMerged` |
+| 使用者以 `git commit -a` 或 `git add -A` 自行提交 | `git status` 沒有多餘的修改，記號不會被刪除 | `TestMarksSurviveManualCommits` |
+| 接收的一台不能執行 Git | 匯入與原文停止並說明，日常讀取照常 | `TestUnreadableGitStopsImport` |
 | 遺忘後、同步前中斷 | Keeper 的核對仍判定需要同步，記號與移除一起送出 | `TestInterruptedForgetIsSyncedByKeeper` |
-| 匯入紀錄損壞 | 無關的內容照常同步。需要由它判定的移除停止同步 | `TestDamagedImportRecordStopsOnlyWhatNeedsIt` |
+| 匯入紀錄讀不出來（格式錯誤、null、空檔、失效的連結、目錄） | 無關的內容照常同步，並說明沒有核對記號。移除對話條目的同步、匯入與復原都停止 | `TestDamagedImportRecordStopsOnlyWhatNeedsIt` |
 | 遺忘的內容是本機限定、所屬專案曾隔離而沒有同步，或所在檔案不能同步 | 識別不進 Git，執行遺忘的電腦不再匯入，**另一台照常列為待分類** | `TestForgettingLeavesNothingNewInGit` |
-| 已同步的條目先移到 `private/` 再遺忘 | 不留記號，不論移動有沒有同步過。另一台照常匯入 | `TestForgettingWhatWasMovedToPrivateLeavesNoMark` |
+| 已同步的條目先移到 `private/`，再遺忘或徹底刪除 | 不留記號，另一台照常匯入。有內容因此從 Git 移除時說明 | `TestForgettingWhatWasMovedToPrivateLeavesNoMark` |
+| 索引有一行不能同步的備註（例如含本機路徑） | 已同步的條目照樣留下記號，備註不進 Git | `TestUnsyncableTextInTheIndexDoesNotCancelTheMark` |
+| 由另一個執行環境負責 Git | 遺忘與復原都說明記號的狀態。改由這個環境負責後補上或移除 | `TestForgetSaysWhenAnotherEnvironmentRunsGit` |
+| 遺忘時另一個程序持有同步鎖 | 只讀取，不改寫同步的紀錄 | `TestForgettingDoesNotWriteSyncRecords` |
 | 遺忘時無法判定同步的範圍 | 照常遺忘，說明沒有留下記號 | `TestForgetSaysWhenItCannotLeaveAMark` |
-| 條目有自訂欄位 `"excluded":true`，或記號的檔案內容不完整、不在該位置 | 不是記號。條目照常查找、遺忘與同步 | `TestOnlyTheExactMarkExcludes` |
-| 平台或專案受隔離，讀不到原文的對話 | 有沒有記號時，讀取、查找、匯入、原文與復原清單的輸出完全相同 | `TestMarksSayNothingAboutOtherProjects` |
-| 改接到另一個記憶庫 | 先前的記號不帶過去 | `TestMarksStayInTheirOwnLibrary` |
+| 條目有自訂欄位 `"excluded":true`，或記號的內容不完整、不在該位置 | 不是記號。條目照常查找、遺忘與同步 | `TestOnlyTheExactMarkExcludes` |
+| 只有平台受隔離，或只有對話所屬的專案受隔離 | 讀不到原文的對話，有沒有記號時讀取、查找、匯入、原文與復原清單的輸出完全相同 | `TestMarksSayNothingAboutOtherProjects` |
+| 改接到另一個記憶庫 | 先前的記號不帶過去，等待移除的也不影響新記憶庫中其他設備留下的記號 | `TestMarksStayInTheirOwnLibrary`、`TestPendingReleaseStaysInItsOwnLibrary` |
 | 使用者以 `--exclude` 排除 | 只在那台有效，不留記號 | `TestOwnExclusionStaysOnThisDevice` |
 | 來源是指定文件或原生記憶 | 識別含檔案位置，**另一台視為另一個項目，仍列為待分類**，沒有人決定就不保存 | `TestForgottenNoteIsOnlyOfferedOnTheOtherDevice`（指定文件） |
 
@@ -79,7 +91,7 @@ go test -count=1 ./tests/offline-lifecycle
 - 另一台的 `import-record.json` 可能仍留有它自己匯入時的對話主題。這份紀錄只在那台電腦，有排除記號時查找不會顯示。
 - 條目還沒提交到 Git 就遺忘，或在較早的版本已遺忘時，沒有記號，另一台仍會列為待分類。
 - 期滿或徹底刪除後記號仍在，而且不能解除，見[排除記號](memory-lifecycle.md#排除記號)。
-- 一台復原到另一台下次同步之間，記號暫時不在。期間復原的一台可能匯入新訊息，記號補回後停止提供索引，但已保存的內容不變。
+- 一台復原到另一台下次同步之間，記號暫時不在，見[排除記號](memory-lifecycle.md#排除記號)。
 
 ## 尚未驗證
 

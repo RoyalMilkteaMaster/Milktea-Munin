@@ -150,6 +150,7 @@ type syncRun struct {
 	versionsOf []string
 	disk       map[string]*diskFile
 	gone       bool // 尚未送出的歷史有內容引用已經找不到的來源
+	preview    bool // 只判定，不保存任何紀錄，見 trace
 }
 
 const remoteMeaning = "接入同一遠端的設備會取得全部已同步內容與歷史，已送出的內容無法收回。"
@@ -795,6 +796,7 @@ type localPlan struct {
 	drop     []string           // 不應被追蹤的檔案
 	held     []Held
 	notes    []string
+	unmarked []string // 這次移除記號的對話，提交後記下
 }
 
 func heldFile(name, prefix string, reason *heldReason) Held {
@@ -870,8 +872,7 @@ func (s *syncRun) plan() (*localPlan, error) {
 		}
 		old := s.repo.content(p.tree, name)
 		current, exists := work[name]
-		counted := classify(name) != classExcluded // 復原會移除記號，它們也不該稀釋其他檔案的比例
-		if tracked && counted {
+		if tracked {
 			eligible++
 		}
 		if current.held != nil {
@@ -901,12 +902,12 @@ func (s *syncRun) plan() (*localPlan, error) {
 			}
 			continue
 		}
-		if !exists && counted {
+		if !exists {
 			deleted++
 		}
 		p.put[name] = current.data
 	}
-	if err := s.unmarked(p); err != nil {
+	if err := s.planMarks(p); err != nil {
 		return nil, err
 	}
 	next := maps.Clone(kept)
@@ -988,7 +989,6 @@ func (s *syncRun) commitLocal() error {
 	if err := s.catchUp(); err != nil {
 		return err
 	}
-	s.placeMarks()
 	p, err := s.plan()
 	if err != nil {
 		return err
@@ -998,7 +998,7 @@ func (s *syncRun) commitLocal() error {
 		s.note(text)
 	}
 	if len(p.put)+len(p.drop) == 0 {
-		return nil
+		return s.clearUnmark(p.unmarked)
 	}
 	next := maps.Clone(p.tree)
 	for _, name := range p.drop {
@@ -1015,7 +1015,7 @@ func (s *syncRun) commitLocal() error {
 		return err
 	}
 	s.result.Committed = true
-	return nil
+	return s.clearUnmark(p.unmarked)
 }
 
 // move 是唯一移動分支的地方。不應同步的檔案與憑證離開追蹤後就沒有比對依據，因此不論由提交、接收或整理歷史造成，都在這裡記下。
@@ -1233,14 +1233,14 @@ func (s *syncRun) merge(theirs string) error {
 			return &NeedsConfirmation{"兩台設備都改了 " + s.shown(name) + "，其中一方是連結或子模組，無法合併。請使用者以 Git 自行合併後再同步"}
 		}
 	}
-	m, err := s.mergeLibrary(files[0], files[1], files[2])
+	m, err := mergeLibrary(files[0], files[1], files[2], s.shown, s.policy.privateIDs)
 	if err == nil && len(m.stuck) > 0 {
 		err = &NeedsConfirmation{"兩台設備已提交的內容有同一筆條目，其中一方的註解或正文無法解析，無法合併。請使用者以 Git 查看兩方的版本並修正後再同步"}
 	}
 	if err != nil {
 		return err
 	}
-	if err := s.storeAll(next, m.files); err != nil {
+	if err := errors.Join(s.storeAll(next, m.files), s.keepMarks(next, trees[1])); err != nil {
 		return err
 	}
 	waiting, err := s.repo.waiting(head)
@@ -1362,7 +1362,7 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 	base, ours, theirs := map[string][]byte{}, map[string][]byte{}, map[string][]byte{}
 	for name := range all {
 		b, t := from[name], to[name]
-		if classify(name) == classNever || b.id != "" && !b.regular() || t.id != "" && !t.regular() {
+		if classify(name) == classNever || classify(name) == classExcluded || b.id != "" && !b.regular() || t.id != "" && !t.regular() {
 			delete(work, name) // 任一方是連結或子模組時沒有可寫入的正文，工作檔維持原狀
 			continue
 		}
@@ -1401,7 +1401,7 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 			}
 		}
 	}
-	m, err := s.mergeLibrary(base, ours, theirs)
+	m, err := mergeLibrary(base, ours, theirs, s.shown, s.policy.privateIDs)
 	if err != nil {
 		return nil, err
 	}

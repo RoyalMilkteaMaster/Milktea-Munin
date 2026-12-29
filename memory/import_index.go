@@ -398,7 +398,7 @@ func (s *importScan) commit() error {
 	if err != nil {
 		return err
 	}
-	marks, err := loadExclusions(w.dataRoot)
+	marks, err := loadExclusions(w.access.runtimeRoot, w.dataRoot)
 	if err != nil {
 		return err
 	}
