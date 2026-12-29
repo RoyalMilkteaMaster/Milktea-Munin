@@ -64,8 +64,8 @@ const judgedAtOnce = 20
 // tidyPlan 依先前的決定分開目前的項目。
 type tidyPlan struct {
 	waiting []memory.TidyItem // 待使用者決定
-	judge   []memory.TidyItem // 這次交給 AI 判斷
-	later   int               // 之後才判斷的數量
+	judge   []memory.TidyItem // 已交給 AI 的這一批
+	later   []memory.TidyItem // 還沒有交給 AI，包含喚醒之後才出現的
 }
 
 func planTidy(items []memory.TidyItem, last keeper.TaskState) (p tidyPlan) {
@@ -74,10 +74,10 @@ func planTidy(items []memory.TidyItem, last keeper.TaskState) (p tidyPlan) {
 		case slices.Contains(last.Ignored, item.ID):
 		case !item.Judge || slices.Contains(last.Items, item.ID):
 			p.waiting = append(p.waiting, item)
-		case len(p.judge) < judgedAtOnce:
+		case slices.Contains(last.Judging, item.ID):
 			p.judge = append(p.judge, item)
 		default:
-			p.later++
+			p.later = append(p.later, item)
 		}
 	}
 	return p
@@ -107,9 +107,28 @@ func tidyJob(name string) keeper.Job {
 		if err == nil {
 			last, err = lastTask(name)
 		}
-		return planTidy(items, last), last, err
+		// 上一批還沒有回報完成時沿用，之後回報的才是同一批。
+		if p = planTidy(items, last); len(p.judge) == 0 {
+			n := min(judgedAtOnce, len(p.later))
+			p.judge, p.later = p.later[:n], p.later[n:]
+		}
+		return p, last, err
 	}
 	return keeper.Job{
+		Blocked: func() string {
+			_, runtimeRoot, err := localRoots()
+			if err == nil {
+				var access *memory.Access
+				if access, err = memory.OpenAccess(runtimeRoot, wakeContext()); err == nil {
+					err = access.Check(memory.Read, memory.Resource{})
+				}
+			}
+			var restricted *memory.Restricted
+			if errors.As(err, &restricted) {
+				return "授權不允許這個環境讀取記憶"
+			}
+			return "" // 其他錯誤由執行時回報
+		},
 		Check: func(context.Context) (bool, error) {
 			p, last, err := read()
 			ids := tidyIDs(p.waiting)
@@ -120,29 +139,32 @@ func tidyJob(name string) keeper.Job {
 		},
 		Run: func(context.Context) (keeper.Outcome, error) {
 			p, _, err := read()
-			return keeper.Outcome{NeedsAI: len(p.judge) > 0, Decisions: len(p.waiting), Items: tidyIDs(p.waiting)}, err
+			return keeper.Outcome{NeedsAI: len(p.judge) > 0, Decisions: len(p.waiting), Items: tidyIDs(p.waiting), Judging: tidyIDs(p.judge)}, err
 		},
 	}
 }
 
-// scanKey 讓同一次喚醒的工具與 ORCA 檢查共用一次盤點。
+// scanKey 讓一項盤點工作在同一次喚醒中只盤點一次。
 type scanKey struct{}
 
 func withScan(ctx context.Context) context.Context {
-	return context.WithValue(ctx, scanKey{}, sync.OnceValue(scanEnvironment))
+	part := func(orca bool) func() environment.Inventory {
+		return sync.OnceValue(func() environment.Inventory { return scanPart(orca) })
+	}
+	return context.WithValue(ctx, scanKey{}, map[string]func() environment.Inventory{toolJob: part(false), orcaJob: part(true)})
 }
 
 // inventoryJob 比對這台電腦的盤點結果、已確認的需求與上次基準，不安裝、不移除，也不改寫需求。
-// 沒有待決而只是版本改變時更新本機基準。分類與取捨由使用者以環境備份決定，永久忽略的項目不再列出。
+// 只盤點屬於這項工作的來源。沒有待決而只是版本改變時更新本機基準。分類與取捨由使用者以環境備份決定，永久忽略的項目不再列出。
 func inventoryJob(name string) keeper.Job {
 	compare := func(ctx context.Context, save bool) (*environment.Report, error) {
 		home, runtimeRoot, err := localRoots()
 		if err != nil {
 			return nil, err
 		}
-		scan, ok := ctx.Value(scanKey{}).(func() environment.Inventory)
-		if !ok {
-			scan = scanEnvironment
+		scan := func() environment.Inventory { return scanPart(name == orcaJob) }
+		if shared, ok := ctx.Value(scanKey{}).(map[string]func() environment.Inventory); ok {
+			scan = shared[name]
 		}
 		var found environment.Inventory
 		report, err := environment.Backup(environment.Options{
@@ -150,7 +172,7 @@ func inventoryJob(name string) keeper.Job {
 			Scan: func() environment.Inventory { found = scan(); return found },
 		})
 		if errors.Is(err, environment.ErrNoSource) && !slices.ContainsFunc(found.Sources, func(s environment.SourceStatus) bool { return s.Status != environment.Absent }) {
-			return new(environment.Report), nil // 這台電腦沒有任何來源
+			return &environment.Report{Sources: found.Sources}, nil // 這台電腦沒有任何來源
 		}
 		return report, err
 	}
@@ -174,7 +196,7 @@ func inventoryJob(name string) keeper.Job {
 				return false, err
 			}
 			last, err := lastTask(name)
-			ids := inventoryItems(report, name)
+			ids := inventoryItems(report, name, last.Items, false)
 			if err != nil || hasNew(ids, last.Items) || report.Stale {
 				return err == nil, err
 			}
@@ -188,27 +210,52 @@ func inventoryJob(name string) keeper.Job {
 			if err != nil {
 				return keeper.Outcome{}, err
 			}
-			ids := inventoryItems(report, name)
-			return keeper.Outcome{Decisions: len(ids), Items: ids}, nil
+			last, err := lastTask(name)
+			ids := inventoryItems(report, name, last.Items, false)
+			return keeper.Outcome{Decisions: len(ids), Items: ids}, err
 		},
 	}
 }
 
-// inventoryItems 是屬於這項工作的待決事項。版本不計入，尚未決定的工具更新時不會再次提出。
-func inventoryItems(report *environment.Report, name string) (ids []string) {
+// inventoryItems 是屬於這項工作的待決事項，寫成「雜湊 環境/來源/雜湊…」，不含名稱與內容。
+// 版本不計入，尚未決定的工具更新時不會再次提出。
+// 這次沒有盤點到的來源無法確認先前的事項是否仍在，沿用 last 中屬於它的部分。settled 表示使用者剛完成備份，不存在的來源不再沿用。
+func inventoryItems(report *environment.Report, name string, last []string, settled bool) []string {
+	hash := func(parts ...string) string {
+		data, _ := json.Marshal(parts) // 只有字串
+		return fmt.Sprintf("%x", sha256.Sum256(data))[:16]
+	}
+	found := map[string][]string{}
 	for _, p := range report.Pending {
 		if strings.HasPrefix(p.Item.ID, "orca-") != (name == orcaJob) {
 			continue
 		}
-		parts := []any{p.Reason, p.Item.ID}
+		head := hash(p.Reason, p.Item.ID)
+		found[head] = append(found[head], []string{}...)
 		for _, item := range p.Items {
-			parts = append(parts, item.Environment, item.Value, item.Source)
-		}
-		data, _ := json.Marshal(parts) // 只有字串
-		if id := fmt.Sprintf("%x", sha256.Sum256(data))[:16]; !slices.Contains(ids, id) {
-			ids = append(ids, id)
+			source, _, _ := strings.Cut(item.ID, ":")
+			found[head] = append(found[head], item.Environment+"/"+source+"/"+hash(item.Value, item.Source))
 		}
 	}
+	confirmed := func(part string) bool {
+		return slices.ContainsFunc(report.Sources, func(s environment.SourceStatus) bool {
+			return strings.HasPrefix(part, s.Environment+"/"+s.Source+"/") && (s.Status == environment.Scanned || settled && s.Status == environment.Absent)
+		})
+	}
+	for _, id := range last {
+		head, rest, _ := strings.Cut(id, " ")
+		for _, part := range strings.Fields(rest) {
+			if !confirmed(part) && !slices.Contains(found[head], part) {
+				found[head] = append(found[head], part)
+			}
+		}
+	}
+	ids := []string{}
+	for head, parts := range found {
+		slices.Sort(parts)
+		ids = append(ids, strings.Join(append([]string{head}, slices.Compact(parts)...), " "))
+	}
+	slices.Sort(ids)
 	return ids
 }
 
@@ -216,8 +263,12 @@ func inventoryItems(report *environment.Report, name string) (ids []string) {
 func settleInventory(k *keeper.Keeper, report *environment.Report) error {
 	var failed error
 	for _, name := range []string{toolJob, orcaJob} {
-		ids := inventoryItems(report, name)
-		failed = errors.Join(failed, k.Settle(name, len(ids), 0, ids...))
+		last, err := k.Task(name)
+		if err == nil {
+			ids := inventoryItems(report, name, last.Items, true)
+			err = k.Settle(name, len(ids), 0, ids...)
+		}
+		failed = errors.Join(failed, err)
 	}
 	return failed
 }
@@ -274,13 +325,9 @@ func updateAsSet() (decisions int, items []string, err error) {
 	return 0, nil, err
 }
 
-// printTidy 列出一項整理工作待 AI 判斷與待使用者決定的內容。
-func printTidy(w io.Writer, name string, p tidyPlan) {
-	list := func(title string, items []memory.TidyItem) {
-		if len(items) == 0 {
-			return
-		}
-		fmt.Fprintf(w, "\n%s：%s %d 項\n", title, name, len(items))
+// printTidy 列出一項整理工作交給 AI 判斷的這一批。待使用者決定的只列數量，detail 為真時才列出內容，AI 因此不會重複收到。
+func printTidy(w io.Writer, name string, p tidyPlan, detail bool) {
+	list := func(items []memory.TidyItem) {
 		for _, item := range items {
 			fmt.Fprintf(w, "\n代號 %s：%s\n", item.ID, item.Reason)
 			for _, e := range item.Entries {
@@ -291,14 +338,24 @@ func printTidy(w io.Writer, name string, p tidyPlan) {
 			}
 		}
 	}
-	list(keeper.ResultText(keeper.NeedsAI), p.judge)
-	if p.later > 0 {
-		fmt.Fprintf(w, "另有 %d 項之後再判斷\n", p.later)
+	if len(p.judge) > 0 {
+		fmt.Fprintf(w, "\n%s：%s %d 項\n", keeper.ResultText(keeper.NeedsAI), name, len(p.judge))
+		list(p.judge)
 	}
-	list(keeper.ResultText(keeper.Pending), p.waiting)
-	if len(p.waiting) > 0 {
-		fmt.Fprintf(w, "由使用者決定：%s。處理後執行 munin keeper-done %s，不需處理的加上 --ignore <代號>，之後不再詢問\n", tidyAdvice[name], name)
+	if len(p.later) > 0 {
+		fmt.Fprintf(w, "\n%s 另有 %d 項由之後的喚醒處理，這次不需判斷\n", name, len(p.later))
 	}
+	if len(p.waiting) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "\n%s：%s %d 項", keeper.ResultText(keeper.Pending), name, len(p.waiting))
+	if !detail {
+		fmt.Fprintln(w, "，由使用者執行 munin keeper-status --pending 查看並決定")
+		return
+	}
+	fmt.Fprintln(w)
+	list(p.waiting)
+	fmt.Fprintf(w, "由使用者決定：%s。處理後執行 munin keeper-done %s，不需處理的加上 --ignore <代號>，之後不再詢問\n", tidyAdvice[name], name)
 }
 
 var tidyAdvice = map[string]string{

@@ -206,7 +206,7 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 			}
 			write(t, filepath.Join(f.library, "keeper.json"), `{"manager":"`+device.ID+`"}`)
 			taskState(t, home, `"memory-dedupe":{"result":"pending","decisions":1}`)
-			check(result, exitOK, "Keeper：未啟用|正文相同|內容：整理乙（", "keeper-status")
+			check(result, exitOK, "Keeper：未啟用|正文相同|內容：整理乙（", "keeper-status", "--pending")
 			taskState(t, home, "壞")
 			check(failure, exitFailed, "無法讀取 Keeper 狀態|"+hidden, "keeper-status")
 			taskState(t, home, "")

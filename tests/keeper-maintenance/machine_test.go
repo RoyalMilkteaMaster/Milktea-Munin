@@ -48,15 +48,17 @@ func TestMain(m *testing.M) {
 	os.Exit(trap.Check(code))
 }
 
-// PATH 只有 git 與這些替代程式，盤點因此固定多出 claude 與 git 兩項。$S 是這台電腦的合成狀態，$S/changed 記錄會改變電腦的操作。
+// PATH 只有 git 與這些替代程式，盤點因此固定多出 claude 與 git 兩項。$S 是這台電腦的合成狀態，$S/changed 記錄會改變電腦的操作，$S/calls 記錄盤點的呼叫。
 var stubs = map[string]string{
 	"npm": `
+echo "npm $*" >> "$S/calls"
 case "$*" in
 "ls -g"*) printf '{"dependencies":{'; sep=
   while read -r n v; do printf '%s"%s":{"version":"%s"}' "$sep" "$n" "$v"; sep=,; done < "$S/npm"; echo '}}';;
 *) echo "npm $*" >> "$S/changed"; exit 9;;
 esac`,
 	"orca-ide": `
+echo "orca $*" >> "$S/calls"
 case "$1 $2" in
 "automations list") printf '{"ok":true,"result":{"automations":['; sep=
   while IFS='|' read -r i n; do printf '%s{"id":"%s","name":"%s","agentId":"codex","rrule":"FREQ=DAILY","prompt":"synthetic","once":null}' "$sep" "$i" "$n"; sep=,; done < "$S/automations"; echo ']}}';;
@@ -94,7 +96,7 @@ type computer struct {
 func newComputer(t *testing.T) *computer {
 	t.Helper()
 	c := &computer{t: t, home: t.TempDir(), state: t.TempDir(), path: t.TempDir()}
-	for _, name := range []string{"npm", "automations", "changed", "ai", "ai-saw"} {
+	for _, name := range []string{"npm", "automations", "changed", "calls", "ai", "ai-saw"} {
 		c.write(filepath.Join(c.state, name), "")
 	}
 	for name, script := range stubs {
@@ -211,13 +213,19 @@ func (c *computer) tasks() map[string]task {
 
 var times = regexp.MustCompile(`("(?:last_run|ai_requested)": )"[^"]+"`)
 
-// wake 模擬所有工作都到期時的一次排程喚醒，回傳這次的 AI 呼叫次數與下一個對話得到的通知。
-func (c *computer) wake() (calls int, notices string) {
+// due 讓所有工作都到期。
+func (c *computer) due() {
 	c.t.Helper()
 	state := filepath.Join(c.home, ".munin", "keeper", "state.json")
 	if data, err := os.ReadFile(state); err == nil {
 		c.write(state, times.ReplaceAllString(string(data), `$1"2020-01-05T09:00:00Z"`))
 	}
+}
+
+// wake 模擬所有工作都到期時的一次排程喚醒，回傳這次的 AI 呼叫次數與下一個對話得到的通知。
+func (c *computer) wake() (calls int, notices string) {
+	c.t.Helper()
+	c.due()
 	c.write(filepath.Join(c.state, "ai"), "")
 	c.write(filepath.Join(c.state, "ai-saw"), "")
 	if out := c.munin(0, "keeper-run", "--scheduler", "crontab"); out != "" {

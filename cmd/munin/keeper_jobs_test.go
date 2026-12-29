@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,6 +23,7 @@ import (
 type keeperFixture struct {
 	t             *testing.T
 	home, library string
+	failing       bool // 預期有工作失敗
 }
 
 func newKeeperFixture(t *testing.T, tasks ...string) *keeperFixture {
@@ -38,7 +40,7 @@ func newKeeperFixture(t *testing.T, tasks ...string) *keeperFixture {
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	settings(t, exitOK, set("keeper=on", "keeper.agent=codex", "keeper.tidy=1h", "keeper.import=1h", "keeper.tasks="+strings.Join(tasks, ","))...)
-	return &keeperFixture{t, home, filepath.Join(home, "agents-memory")}
+	return &keeperFixture{t: t, home: home, library: filepath.Join(home, "agents-memory")}
 }
 
 // wake 模擬下次到期的喚醒，回傳是否需要 AI。
@@ -49,7 +51,7 @@ func (f *keeperFixture) wake() bool {
 		write(f.t, path, regexp.MustCompile(`("(?:last_run|ai_requested)": )"[^"]+"`).ReplaceAllString(string(data), `$1"2026-01-05T09:00:00Z"`))
 	}
 	code, out := call("keeper-run", "--scheduler", "orca") // ORCA 的預檢只回報需不需要 AI，不在這裡啟動
-	if out != "" {
+	if out != "" && !f.failing {
 		f.t.Errorf("排程不應有輸出：%s", out)
 	}
 	return code == exitOK
@@ -103,9 +105,12 @@ func TestTidyAsksOnceAboutEachItem(t *testing.T) {
 	munin(t, exitFailed, "keeper-done", "--ignore", "0000000000000000", name)
 	munin(t, exitUsage, "keeper-done", "--ignore", found[0], "history-index")
 	munin(t, exitOK, "keeper-done", "--ignore", found[0], name)
-	status = munin(t, exitOK, "keeper-status")
+	status = munin(t, exitOK, "keeper-status", "--pending")
 	wantContains(t, status, "待決：memory-conflicts 1 項", "由使用者決定", "編輯器甲")
 	wantMissing(t, status, "瀏覽器甲", "待 AI 判斷：")
+	status = munin(t, exitOK, "keeper-status")
+	wantContains(t, status, "待決：memory-conflicts 1 項", "keeper-status --pending")
+	wantMissing(t, status, "編輯器甲")
 	wantContains(t, munin(t, exitOK, "notices"), "待決：memory-conflicts 1 項")
 	if f.wake() || munin(t, exitOK, "notices") != "" {
 		t.Error("沒有新的候選時不叫 AI 也不重複通知")
@@ -115,6 +120,11 @@ func TestTidyAsksOnceAboutEachItem(t *testing.T) {
 	munin(t, exitOK, "keeper-done", "--ignore", found[1], name)
 	if state := f.task(name); state.Result != keeper.Done || state.Decisions != 0 {
 		t.Errorf("全部忽略後應已完成：%+v", state)
+	}
+	preferences := filepath.Join(f.library, "PREFERENCES.md")
+	write(t, preferences, strings.ReplaceAll(readFile(t, preferences), `"sources":["user:2026-01-05"]`, `"sources":["user:2026-01-05","document:synthetic"]`))
+	if f.wake() || munin(t, exitOK, "notices") != "" || f.task(name).Decisions != 0 {
+		t.Errorf("只補上來源時，已忽略的事項不應再詢問：%+v", f.task(name))
 	}
 	pair(5, "終端機")
 	if !f.wake() {
@@ -136,7 +146,7 @@ func TestTidyAsksOnceAboutEachItem(t *testing.T) {
 	wantLacks(t, readFile(t, filepath.Join(f.home, ".munin", "logs", "keeper.jsonl")), "瀏覽器", "甲", found[0], f.home)
 }
 
-// 候選太多時分批判斷。AI 只回報這一批，其餘不會當成已判斷，也不會消失。
+// 候選太多時分批判斷。AI 只取得並回報這一批，其餘不會當成已判斷，也不會消失。已判斷過的不論有多少都不重送。
 func TestTidyJudgesInBatches(t *testing.T) {
 	const name = memory.TidyConflicts
 	f := newKeeperFixture(t, name)
@@ -149,9 +159,9 @@ func TestTidyJudgesInBatches(t *testing.T) {
 		if !f.wake() {
 			t.Fatal("還有候選時應請 AI 判斷")
 		}
-		first, _, _ := strings.Cut(munin(t, exitOK, "keeper-status"), "待決：memory-conflicts")
-		if got := codes(first); len(got) != want {
-			t.Fatalf("這次交給 AI %d 項，預期 %d", len(got), want)
+		out := munin(t, exitOK, "keeper-status") // 完整的輸出，不只是待判斷的部分
+		if got, bodies := codes(out), strings.Count(out, "甲主題")+strings.Count(out, "乙主題"); len(got) != want || bodies != 2*want {
+			t.Fatalf("這次交給 AI %d 項、%d 筆正文，預期 %d 項：\n%s", len(got), bodies, want, out)
 		}
 		munin(t, exitOK, "keeper-done", name)
 	}
@@ -160,7 +170,38 @@ func TestTidyJudgesInBatches(t *testing.T) {
 	}
 }
 
-// 隔離的對話看不到狀態也不能回報，唯讀的對話只能查看。Keeper 啟動、偵測不到平台的 AI 照常使用。
+// 查詢以後才出現的候選沒有交付給 AI，回報完成時不算已判斷，之後仍交給 AI。
+func TestTidySettlesOnlyWhatWasHandedOver(t *testing.T) {
+	const name = memory.TidyConflicts
+	f := newKeeperFixture(t, name)
+	pair := func(id int, title string) {
+		f.add("PREFERENCES.md", item(id, title, "preference", `"global"`, "active", "", title+"甲"))
+		f.add("PREFERENCES.md", item(id+1, title, "preference", `"global"`, "active", "", title+"乙"))
+	}
+	pair(1, "瀏覽器")
+	f.wake()
+	first := codes(munin(t, exitOK, "keeper-status"))
+	pair(3, "編輯器")
+	out := munin(t, exitOK, "keeper-status")
+	wantContains(t, out, "瀏覽器甲", "另有 1 項由之後的喚醒處理")
+	wantMissing(t, out, "編輯器")
+	munin(t, exitOK, "keeper-done", name)
+	if state := f.task(name); state.Result != keeper.NeedsAI || !slices.Equal(state.Items, first) || state.Decisions != 1 {
+		t.Fatalf("只應結算交付的一項 %v：%+v", first, state)
+	}
+	if !f.wake() {
+		t.Fatal("沒有交付過的候選應請 AI 判斷")
+	}
+	out = munin(t, exitOK, "keeper-status")
+	wantContains(t, out, "待 AI 判斷：memory-conflicts 1 項", "編輯器甲")
+	wantMissing(t, out, "瀏覽器")
+	munin(t, exitOK, "keeper-done", name)
+	if state := f.task(name); state.Result != keeper.Pending || state.Decisions != 2 {
+		t.Errorf("全部判斷後應待決：%+v", state)
+	}
+}
+
+// 隔離的對話看不到狀態也不能回報，唯讀的對話只能查看。Keeper 啟動、偵測不到平台的 AI 以設定中的 AI 核對，宣告的識別照常採用。
 func TestKeeperCommandsFollowAccess(t *testing.T) {
 	const name = memory.TidyConflicts
 	f := newKeeperFixture(t, name)
@@ -192,9 +233,125 @@ func TestKeeperCommandsFollowAccess(t *testing.T) {
 	}
 	setLimits(t, f.home, limitTo("ai:claude", memory.Isolated))
 	munin(t, exitFailed, "keeper-status") // 平台不明時套用最嚴的限制
+
 	t.Setenv(keeper.UnattendedEnv, "1")
+	refused := func(args ...string) {
+		t.Helper()
+		out := munin(t, exitFailed, append([]string{"keeper-status"}, args...)...)
+		wantContains(t, out, "受限")
+		wantLacks(t, out, device.Name, device.ID, "正文", name)
+		wantContains(t, munin(t, exitFailed, slices.Concat([]string{"keeper-done"}, args, []string{name})...), "受限")
+		if after := f.task(name); after.Result != before.Result {
+			t.Errorf("受限的 AI 改變了狀態：%+v", after)
+		}
+	}
+	wantMissing(t, munin(t, exitOK, "keeper-status"), "正文") // 設定中的 AI 帳號還沒有接入，只能查看本機狀態
+	connectPlatforms(t, f.home)
+	refused("--ai", "claude")
+	setLimits(t, f.home, limitTo("account:claude/work", memory.Isolated))
+	refused("--account", "claude/work")
+	setLimits(t, f.home, limitTo("account:codex/work", memory.Isolated))
+	refused()
+	setLimits(t, f.home, limitTo("ai:codex", memory.Isolated))
+	refused()
+	refused("--ai", "none", "--account", "none")
+	setLimits(t, f.home, limitTo("ai:claude", memory.Isolated))
 	wantContains(t, munin(t, exitOK, "keeper-status"), "甲的正文")
 	munin(t, exitOK, "keeper-done", name)
+}
+
+// 指定的 AI 沒有權限時不啟動，列為缺口。恢復權限後才啟動。
+func TestKeeperStartsOnlyAnAllowedAgent(t *testing.T) {
+	const name = memory.TidyConflicts
+	f := newKeeperFixture(t, name)
+	f.add("PREFERENCES.md", item(1, "瀏覽器", "preference", `"global"`, "active", "", "甲的正文"))
+	f.add("PREFERENCES.md", item(2, "瀏覽器", "preference", `"global"`, "active", "", "乙的正文"))
+	for _, limit := range []struct {
+		target string
+		level  memory.Level
+	}{{"ai:codex", memory.Isolated}, {"ai:codex", memory.ReadOnly}, {"account:codex/work", memory.Isolated}} {
+		setLimits(t, f.home, limitTo(limit.target, limit.level))
+		for range 2 {
+			if f.wake() {
+				t.Errorf("%s=%s 時不應啟動 AI", limit.target, limit.level)
+			}
+		}
+		if state := f.task(name); state.Result != keeper.NeedsAI {
+			t.Errorf("工作應維持待判斷：%+v", state)
+		}
+		out := munin(t, exitOK, "keeper-status", "--ai", "claude", "--account", "claude/x")
+		wantContains(t, out, "缺口：codex 無權處理維護工作，不會啟動")
+		wantMissing(t, out, "已請求 AI")
+	}
+	setLimits(t, f.home, func(s *memory.AccessSettings) {
+		s.SetLimit("ai:claude", memory.Isolated)
+		s.EphemeralDirs = []string{filepath.Join(f.home, "隨拋")} // ORCA 的工作目錄在這裡無從得知，不當成隨拋對話
+	})
+	if !f.wake() {
+		t.Error("有權限時應啟動 AI")
+	}
+}
+
+// 環境不能讀取記憶時，整理工作不排入，不會每次喚醒都失敗並留下紀錄。
+func TestTidyIsNotScheduledWithoutAccess(t *testing.T) {
+	f := newKeeperFixture(t, tidyJobs...)
+	setLimits(t, f.home, limitTo("environment:"+environment.Current(), memory.Isolated))
+	for range 3 {
+		f.wake()
+	}
+	for _, name := range tidyJobs {
+		if state := f.task(name); state.Result != "" {
+			t.Errorf("%s 不應執行：%+v", name, state)
+		}
+	}
+	if log, err := os.ReadFile(filepath.Join(f.home, ".munin", "logs", "keeper.jsonl")); err == nil && strings.Contains(string(log), "auth") {
+		t.Errorf("留下失敗紀錄：%s", log)
+	}
+	setLimits(t, f.home, func(*memory.AccessSettings) {})
+	f.wake()
+	if state := f.task(tidyJobs[0]); state.Result != keeper.Idle {
+		t.Errorf("恢復權限後應照常執行：%+v", state)
+	}
+}
+
+// 只能讀取的對話查詢狀態時不改變任何檔案，也不移除停用後留下的啟用紀錄。可以變更的對話照常整理。
+func TestReadOnlyQueriesChangeNothing(t *testing.T) {
+	home, _ := settingsUser(t)
+	memoryInit(t, exitOK)
+	runtimeRoot := filepath.Join(home, ".munin")
+	queries := [][]string{{"keeper-status"}, {"settings"}, {"notices"}}
+	files := func() map[string]string {
+		found := snapshot(t, home)
+		maps.DeleteFunc(found, func(path, _ string) bool { // 隨拋對話的紀錄與已告知的內容有各自的用途
+			return strings.HasPrefix(path, ".munin/notices.json") || strings.HasPrefix(path, ".munin/ephemeral-chats")
+		})
+		return found
+	}
+	quiet := func(query []string) {
+		t.Helper()
+		t.Setenv("MUNIN_EPHEMERAL", "1")
+		before := files()
+		munin(t, exitOK, query...)
+		wantSame(t, before, files())
+		t.Setenv("MUNIN_EPHEMERAL", "0")
+	}
+	for _, query := range queries {
+		quiet(query)
+	}
+	wantContains(t, settings(t, exitOK), "管理電腦")
+	device, err := keeper.LocalDevice(runtimeRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record := filepath.Join(home, "agents-memory", "keeper-devices", device.ID+".json")
+	for _, query := range queries {
+		write(t, record, `{"enabled":true,"frequency":"low"}`)
+		quiet(query)
+		munin(t, exitOK, query...)
+		if _, err := os.Stat(record); !os.IsNotExist(err) {
+			t.Errorf("%v 可以變更時應移除啟用紀錄：%v", query, err)
+		}
+	}
 }
 
 // 盤點只比對，不改寫需求。待決事項沒有改變時不再告知，永久忽略與已決定的不再列出，只有版本改變時更新本機基準。
@@ -203,13 +360,33 @@ func TestInventoryReportsOnlyNewChanges(t *testing.T) {
 	tool := func(id, version string) environment.Item {
 		return environment.Item{ID: id, Name: id, Kind: "software", Environment: "wsl", Version: version, Source: id}
 	}
-	items, status, scans := []environment.Item{tool("npm:a", "1.0"), tool("orca-setting:theme", "")}, environment.Scanned, 0
-	scan := scanEnvironment
-	t.Cleanup(func() { scanEnvironment = scan })
-	scanEnvironment = func() environment.Inventory {
+	items, scans := []environment.Item{tool("npm:a", "1.0"), tool("orca-setting:theme", "")}, 0
+	npm, orca := environment.Scanned, environment.Scanned
+	part := scanPart
+	t.Cleanup(func() { scanPart = part })
+	scan := func(source, status string) (found environment.Inventory) {
+		if status == environment.Scanned {
+			for _, i := range items {
+				if strings.HasPrefix(i.ID, source+":") {
+					found.Items = append(found.Items, i)
+				}
+			}
+		}
+		found.Sources = []environment.SourceStatus{{Environment: "wsl", Source: source, Status: status}}
+		return found
+	}
+	scanPart = func(ofOrca bool) environment.Inventory {
 		scans++
-		return environment.Inventory{Items: slices.Clone(items), Sources: []environment.SourceStatus{
-			{Environment: "wsl", Source: "npm", Status: status}, {Environment: "wsl", Source: "orca-setting", Status: status}}}
+		if ofOrca {
+			return scan("orca-setting", orca)
+		}
+		return scan("npm", npm)
+	}
+	full := scanEnvironment // 環境備份盤點所有來源
+	t.Cleanup(func() { scanEnvironment = full })
+	scanEnvironment = func() environment.Inventory {
+		a, b := scan("npm", npm), scan("orca-setting", orca)
+		return environment.Inventory{Items: append(a.Items, b.Items...), Sources: append(a.Sources, b.Sources...)}
 	}
 	want := func(tools, orca int, told string) {
 		t.Helper()
@@ -219,8 +396,8 @@ func TestInventoryReportsOnlyNewChanges(t *testing.T) {
 			t.Error("盤點不需要 AI")
 		}
 		wantSame(t, before, snapshot(t, f.library))
-		if scans != 1 {
-			t.Errorf("同一次喚醒盤點 %d 次", scans)
+		if scans != 2 {
+			t.Errorf("兩項工作共盤點 %d 次，預期各一次", scans)
 		}
 		if a, b := f.task(toolJob).Decisions, f.task(orcaJob).Decisions; a != tools || b != orca {
 			t.Errorf("待決 %d、%d，預期 %d、%d", a, b, tools, orca)
@@ -240,6 +417,17 @@ func TestInventoryReportsOnlyNewChanges(t *testing.T) {
 	want(1, 1, "")
 	items[0].Version = "1.1"
 	want(1, 1, "") // 尚未決定的工具更新版本不是新的事項
+
+	// 來源暫時無法盤點時沿用先前的待決，恢復後也不重複告知。
+	for _, status := range []string{environment.Failed, environment.Absent} {
+		f.failing = status == environment.Failed
+		npm, orca = environment.Scanned, status
+		want(1, 1, map[string]string{environment.Failed: "orca-config-check"}[status])
+		npm, orca = status, environment.Scanned
+		want(1, 1, map[string]string{environment.Failed: "tool-inventory"}[status])
+		npm, f.failing = environment.Scanned, false
+		want(1, 1, "")
+	}
 	decide("ignore: [npm:a, orca-setting:theme]\n")
 	if a, b := f.task(toolJob), f.task(orcaJob); a.Decisions+b.Decisions != 0 {
 		t.Errorf("備份處理後仍待決：%+v %+v", a, b)
@@ -255,9 +443,8 @@ func TestInventoryReportsOnlyNewChanges(t *testing.T) {
 	wantContains(t, readFile(t, baseline), `"version": "2.0"`)
 	items = items[:2]
 	want(1, 0, "待決：tool-inventory 1 項") // 曾確認的工具不見了，需求不變
-	status = environment.Absent
-	items = nil
-	want(0, 0, "")
+	npm, orca, items = environment.Absent, environment.Absent, nil
+	want(1, 0, "") // 來源不見了，無法確認先前的事項
 }
 
 // 沒有使用環境備份，也沒有指定盤點時不執行。

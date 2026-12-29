@@ -72,12 +72,17 @@ func Current() string {
 
 // ScanMachine 唯讀盤點這台電腦。在 WSL 中一併查詢 Windows 端。
 // 不讀取登入狀態，MCP 與 ORCA 只取名稱與可攜欄位，不取環境變數或完整參數。
-func ScanMachine() Inventory {
+func ScanMachine() Inventory { return scan(true, true) }
+
+// ScanPart 只盤點 ORCA，或只盤點 ORCA 以外的來源。另一部分不執行任何查詢，也不列入結果。
+func ScanPart(orca bool) Inventory { return scan(!orca, orca) }
+
+func scan(tools, orca bool) Inventory {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return Inventory{}
 	}
-	s := &scanner{}
+	s := &scanner{wantTools: tools, wantOrca: orca}
 	switch env := Current(); env {
 	case "windows":
 		s.windows(home)
@@ -101,7 +106,10 @@ var (
 	mountedWindows = regexp.MustCompile(`^/mnt/[a-z]/`)
 )
 
-type scanner struct{ inventory Inventory }
+type scanner struct {
+	inventory           Inventory
+	wantTools, wantOrca bool
+}
 
 // record 記下一個來源的結果，items 的 ID 此時只含名稱。
 func (s *scanner) record(environment, source string, items []Item, err error) {
@@ -132,6 +140,20 @@ func (s *scanner) record(environment, source string, items []Item, err error) {
 var portableSettings = []string{"wsl", "git-config", "orca-setting", "orca-automation", "orca-bot"}
 
 func (s *scanner) unix(env, home string) {
+	config := cmp.Or(os.Getenv("XDG_CONFIG_HOME"), filepath.Join(home, ".config"))
+	if env == "macos" {
+		config = filepath.Join(home, "Library", "Application Support")
+	}
+	if s.wantTools {
+		s.unixTools(env)
+		s.files(env, home, config, os.Getenv("CLAUDE_CONFIG_DIR"), os.Getenv("CODEX_HOME"))
+	}
+	if s.wantOrca {
+		s.orca(env, filepath.Join(config, "orca"), func(args ...string) ([]byte, error) { return execute(OrcaCLI(), args...) })
+	}
+}
+
+func (s *scanner) unixTools(env string) {
 	table := func(source, kind, name string, args ...string) {
 		out, err := execute(name, args...)
 		s.record(env, source, packages(out, kind), err)
@@ -158,21 +180,33 @@ func (s *scanner) unix(env, home string) {
 	out, err = execute("git", gitConfigArgs...)
 	items, err = gitSettings(out, err)
 	s.record(env, "git-config", items, err)
+}
 
-	config := cmp.Or(os.Getenv("XDG_CONFIG_HOME"), filepath.Join(home, ".config"))
-	if env == "macos" {
-		config = filepath.Join(home, "Library", "Application Support")
-	}
-	s.files(env, home, config, os.Getenv("CLAUDE_CONFIG_DIR"), os.Getenv("CODEX_HOME"))
-	s.orca(env, filepath.Join(config, "orca"), func(args ...string) ([]byte, error) { return execute(OrcaCLI(), args...) })
+// windowsTool 執行 Windows 的工具，不存在時以 127 結束，與執行失敗分開。
+func windowsTool(name, script string) ([]byte, error) {
+	return powershell(fmt.Sprintf(`if (-not (Get-Command '%s' -ErrorAction SilentlyContinue)) { exit 127 }; %s`, name, script))
 }
 
 func (s *scanner) windows(home string) {
 	const env = "windows"
-	// 工具不存在時以 127 結束，與執行失敗分開。
-	tool := func(name, script string) ([]byte, error) {
-		return powershell(fmt.Sprintf(`if (-not (Get-Command '%s' -ErrorAction SilentlyContinue)) { exit 127 }; %s`, name, script))
+	roaming := filepath.Join(home, "AppData", "Roaming")
+	if s.wantTools {
+		s.windowsTools(env)
+		claude, codex := "", ""
+		if runtime.GOOS == "windows" {
+			claude, codex = os.Getenv("CLAUDE_CONFIG_DIR"), os.Getenv("CODEX_HOME")
+		}
+		s.files(env, home, roaming, claude, codex)
 	}
+	if s.wantOrca {
+		s.orca(env, filepath.Join(roaming, "orca"), func(args ...string) ([]byte, error) {
+			return windowsTool("orca", `& orca '`+strings.Join(args, "' '")+`'; exit $LASTEXITCODE`)
+		})
+	}
+}
+
+func (s *scanner) windowsTools(env string) {
+	tool := windowsTool
 	out, err := powershell(`ConvertTo-Json -Compress -InputObject @(Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and -not $_.SystemComponent -and -not $_.ParentKeyName } | Select-Object @{n='name';e={$_.DisplayName}},@{n='version';e={[string]$_.DisplayVersion}},@{n='location';e={[string]$_.InstallLocation}})`)
 	items, err := windowsItems(out, err, "app")
 	s.record(env, "windows-app", items, err)
@@ -200,16 +234,6 @@ func (s *scanner) windows(home string) {
 	out, err = tool("git.exe", `& git.exe `+strings.Join(gitConfigArgs[:len(gitConfigArgs)-1], " ")+` '`+gitConfigArgs[len(gitConfigArgs)-1]+`'; exit $LASTEXITCODE`)
 	items, err = gitSettings(out, err)
 	s.record(env, "git-config", items, err)
-
-	roaming := filepath.Join(home, "AppData", "Roaming")
-	claude, codex := "", ""
-	if runtime.GOOS == "windows" {
-		claude, codex = os.Getenv("CLAUDE_CONFIG_DIR"), os.Getenv("CODEX_HOME")
-	}
-	s.files(env, home, roaming, claude, codex)
-	s.orca(env, filepath.Join(roaming, "orca"), func(args ...string) ([]byte, error) {
-		return tool("orca", `& orca '`+strings.Join(args, "' '")+`'; exit $LASTEXITCODE`)
-	})
 }
 
 // execute 執行唯讀查詢。WSL 的 PATH 可能含 Windows 工具，由 Windows 端另行盤點。

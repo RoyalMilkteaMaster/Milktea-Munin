@@ -18,6 +18,9 @@ import (
 // scanEnvironment 供測試替換盤點來源。
 var scanEnvironment = environment.ScanMachine
 
+// scanPart 供測試替換 Keeper 的盤點來源，參數表示只盤點 ORCA，否則只盤點其他來源。
+var scanPart = environment.ScanPart
+
 func init() {
 	commands["requirement-backup"] = command{"盤點工作環境，保存確認過的可攜需求", runRequirementBackup}
 }

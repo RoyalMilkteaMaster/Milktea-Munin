@@ -120,6 +120,7 @@ func inspect(home, runtimeRoot string, access *memory.Access) (h health) {
 	}
 	k, err := newKeeper(runtimeRoot)
 	if err == nil {
+		k.ReadOnly = !mayWriteState(access)
 		h.keeper, err = k.Inspect() // 確認可以提供結果後才由 tidyKeeper 整理
 	}
 	h.keeperErr = err
@@ -128,12 +129,13 @@ func inspect(home, runtimeRoot string, access *memory.Access) (h health) {
 	return h
 }
 
-// tidyKeeper 在結果確定可以提供以後，整理 Keeper 停用後留在記憶庫的啟用紀錄。中途停止的命令因此沒有變更。
-func tidyKeeper(runtimeRoot string, w io.Writer) {
+// tidyKeeper 在結果確定可以提供以後，整理 Keeper 停用後留在記憶庫的啟用紀錄。中途停止的命令與只能讀取的查詢因此沒有變更。
+func tidyKeeper(runtimeRoot string, access *memory.Access, w io.Writer) {
 	k, err := newKeeper(runtimeRoot)
 	if err != nil {
 		return // 讀取狀態時已回報
 	}
+	k.ReadOnly = !mayWriteState(access)
 	status := new(keeper.Status)
 	if status.Settings, err = k.Settings(); err != nil {
 		return
@@ -199,7 +201,7 @@ func (h health) notices() (list []notice) {
 			case t.Decisions == 0 || t.Name == updateJob: // 有新版本由版本狀態告知
 			case len(t.Items) == t.Decisions:
 				for _, id := range t.Items { // 與待確認的記憶相同，每項各有一個鍵，顯示時合併為一行
-					add("decisions:"+t.Name+":"+id, ordinary, "%s，執行 munin keeper-status 查看", text)
+					add("decisions:"+t.Name+":"+id, ordinary, "%s，執行 munin keeper-status --pending 查看", text)
 				}
 			default:
 				// shortcut: 沒有事項識別的工作只比較數量，舊事項換成等量新事項時不會再次告知，該工作提供識別後就會分辨。
@@ -325,7 +327,7 @@ func runNotices(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "%s，下次會再列出： %v\n", problem, err)
 		return exitFailed
 	}
-	tidyKeeper(runtimeRoot, io.Discard) // 未能整理時由 settings 與 keeper-status 說明
+	tidyKeeper(runtimeRoot, access, io.Discard) // 未能整理時由 settings 與 keeper-status 說明
 	return exitOK
 }
 

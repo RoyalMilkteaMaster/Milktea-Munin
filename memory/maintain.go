@@ -19,7 +19,7 @@ const nearby = 0.6
 
 // TidyItem 是一項可能需要整理的內容，不變更任何資料。
 type TidyItem struct {
-	ID      string        // 代號，由條目的識別與版本算出。內容改變後視為新的一項
+	ID      string        // 代號，由條目的識別與判斷所用的欄位算出。這些內容改變後視為新的一項，只改來源等欄位時不變
 	Reason  string        // 固定的說明
 	Judge   bool          // 只有文字相近，須先由 AI 判斷是否成立
 	Entries []StoredEntry // 供顯示的條目
@@ -64,7 +64,7 @@ func Tidy(runtimeRoot, kind string, c Context) (items []TidyItem, err error) {
 	case TidyDuplicates, TidyConflicts, TidyLessons:
 		w.compare(kind, active, add)
 	case TidyExpired:
-		finished(active, add)
+		finished(all, active, add)
 	case TidyProgress:
 		record, err := loadImportRecord(runtimeRoot)
 		if err != nil {
@@ -88,9 +88,12 @@ func (w *writer) compare(kind string, active []StoredEntry, add addTidy) {
 			entries = append(entries, e)
 		}
 	}
-	pairs := make([]map[string]bool, len(entries))
+	pairs, private := make([]map[string]bool, len(entries)), map[string]bool{}
 	for i, e := range entries {
 		pairs[i] = pairsOf(e.Title + " " + e.Body)
+		if _, known := private[e.Path]; !known { // 會解析路徑，每個檔案只做一次
+			private[e.Path] = w.isPrivate(e.Path)
+		}
 	}
 	for i, e := range entries {
 		if kind == TidyLessons && (e.Reason == "" || e.unclear != "") {
@@ -98,7 +101,7 @@ func (w *writer) compare(kind string, active []StoredEntry, add addTidy) {
 		}
 		repeated := false
 		for j, other := range entries[:i] {
-			if w.isPrivate(e.Path) != w.isPrivate(other.Path) {
+			if private[e.Path] != private[other.Path] {
 				continue
 			}
 			same := strings.Trim(e.Body, blank) == strings.Trim(other.Body, blank)
@@ -120,11 +123,13 @@ func (w *writer) compare(kind string, active []StoredEntry, add addTidy) {
 	}
 }
 
-// pairID 不受檔案順序影響。
+// pairID 不受檔案順序影響，只含判斷所用的欄位。版本涵蓋來源等其他欄位，補上來源不應讓已忽略的事項再次提出。
 func pairID(entries ...StoredEntry) string {
 	var ids []string
 	for _, e := range entries {
-		ids = append(ids, e.ID+"@"+e.Version())
+		scope := slices.Clone(e.Scope)
+		slices.Sort(scope)
+		ids = append(ids, shortHash(e.ID, e.Title, strings.Trim(e.Body, blank), strings.Join(scope, "\n"), e.Level, e.Reason, strings.Join(e.Exceptions, "\n")))
 	}
 	slices.Sort(ids)
 	return strings.Join(ids, " ")
@@ -136,16 +141,17 @@ func isFinished(overview StoredEntry) bool {
 	return strings.HasPrefix(state, "已完成") || strings.HasPrefix(state, "已封存")
 }
 
-// finished 列出已結束的專案仍在日常讀取的內容，每個專案一項。閒置、日期久遠都不是依據。
-func finished(active []StoredEntry, add addTidy) {
-	for _, overview := range active {
+// finished 列出已結束的專案仍在日常讀取的內容，每個專案一項。閒置、日期久遠都不是依據，每日摘要不列入。
+// 專案設為已封存時，概覽本身也是已封存，因此由 all 找出概覽，只有相關內容須仍有效。
+func finished(all, active []StoredEntry, add addTidy) {
+	for _, overview := range all {
 		project := projectOf(overview.Entry)
-		if overview.Kind != "overview" || project == "" || !isFinished(overview) {
+		if overview.Kind != "overview" || overview.Status == "pending" || project == "" || !isFinished(overview) {
 			continue
 		}
 		entries, ids := []StoredEntry{overview}, []string{project}
 		for _, e := range active {
-			if e.Kind != "overview" && slices.Contains(e.Scope, scopeProject+project) {
+			if e.Kind != "overview" && e.Kind != "daily" && slices.Contains(e.Scope, scopeProject+project) {
 				entries, ids = append(entries, e), append(ids, e.ID)
 			}
 		}
