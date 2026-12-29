@@ -76,6 +76,7 @@ func runRequirementBackup(args []string, stdout, stderr io.Writer) int {
 	// 換機會依記憶庫的紀錄判斷是否接回 Keeper，備份時一併核對。
 	k, err := newKeeper("")
 	if err == nil {
+		_ = settleInventory(k, report) // 未能更新時由下次喚醒重新計算
 		err = k.SyncRecord()
 	}
 	if err != nil {

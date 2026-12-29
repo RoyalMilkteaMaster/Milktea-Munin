@@ -101,7 +101,10 @@ func entryPoints(f readFixture, version, other, clone string, chat importedChat)
 		"memory-restore": {read: [][]string{nil}, write: [][]string{{"--id", "m-0000000000000001"}}},
 		"memory-purge":   {write: [][]string{{"--id", "m-0000000000000001"}, {"--id", "m-0000000000000001", "--confirm", "0000000000000000"}, {"--record", "1-0000000000000000"}}},
 		// Ticket 08：同步會送出內容，也會寫入其他設備的變更，唯讀時同樣拒絕。
-		"memory-sync":   {write: [][]string{nil, {"--event", "start"}, {"--event", "end"}, {"--event", "schedule"}, {"--remote", clone, "--confirm"}, {"--take-over"}, {"--clean-history", "--confirm"}}},
+		"memory-sync": {write: [][]string{nil, {"--event", "start"}, {"--event", "end"}, {"--event", "schedule"}, {"--remote", clone, "--confirm"}, {"--take-over"}, {"--clean-history", "--confirm"}}},
+		// Ticket 19：狀態與數量屬於本機狀態，帳號未接入時仍可使用。整理的內容另以 memory.Tidy 逐筆核對。
+		"keeper-status": {read: [][]string{nil}, local: true},
+		"keeper-done":   {write: [][]string{{"tool-inventory"}, {"--decisions", "0", "history-index"}, {"--ignore", "0000000000000000", "memory-dedupe"}}, local: true},
 		"notices":       {exempt: "經過存取情境，並列出待確認記憶的筆數，但受限時以結束碼 0 不輸出，留給其他對話告知。沒有輸出另外檢查", probe: [][]string{nil, {"--project", "none"}}},
 		"memory-access": {exempt: "經過存取情境，只顯示等級。--list 與變更是使用者調整授權的入口，見 docs/access-scope.md", probe: [][]string{nil, {"--project", "none"}}},
 
@@ -109,8 +112,6 @@ func entryPoints(f readFixture, version, other, clone string, chat importedChat)
 		"claude-install":        {exempt: "只安裝平台入口與登記帳號", probe: [][]string{{"--connect", "a b"}}},
 		"codex-install":         {exempt: "只安裝平台入口與登記帳號", probe: [][]string{{"--connect", "a b"}}},
 		"keeper-run":            {exempt: "由排程喚醒，不屬於任何對話。各工作自行以 OpenAccess 核對", probe: [][]string{{"--scheduler", "cron"}}},
-		"keeper-status":         {exempt: "只有維護工作的狀態與數量", probe: [][]string{nil}},
-		"keeper-done":           {exempt: "只記錄維護工作的狀態", probe: [][]string{{"tool-inventory"}}},
 		"memory-init":           {exempt: "建立或接入記憶庫，授權在這之後才存在。只輸出位置與接入狀態", probe: [][]string{nil}},
 		"requirement-backup":    {exempt: "只處理可攜需求 environment/，讀取記憶時不含這個目錄", probe: [][]string{{"--unknown"}}},
 		"requirement-setup":     {exempt: "只處理可攜需求 environment/，讀取記憶時不含這個目錄", probe: [][]string{{"--unknown"}}},

@@ -255,7 +255,7 @@ func newPointFixture(t *testing.T) pointFixture {
 	munin(t, exitOK, "memory-access", "--limit", "project:"+f.idB+"=isolated", "--limit", "ai:codex=isolated", "--limit", "ai:claude=isolated")
 	f.configB = extra()
 	// Keeper 已停用，但兩個記憶庫都還留有這台設備啟用時的紀錄，查詢狀態會移除接入的那一份。
-	munin(t, exitOK, "keeper-status")
+	munin(t, exitOK, "keeper-status", "--ai", "none", "--account", "none")
 	var device struct{ ID string }
 	if err := json.Unmarshal([]byte(readFile(t, filepath.Join(home, ".munin", "device.json"))), &device); err != nil {
 		t.Fatal(err)
@@ -336,8 +336,8 @@ func pointCommands(f pointFixture) map[string][][]string {
 		"claude-install":        {nil, {"--connect", "synthetic"}},
 		"codex-install":         {nil, {"--connect", "synthetic"}},
 		"keeper-run":            {{"--scheduler", "cron"}},
-		"keeper-status":         {nil},
-		"keeper-done":           {{"tool-inventory"}},
+		"keeper-status":         {nil, chat},
+		"keeper-done":           {{"tool-inventory"}, with("memory-dedupe")},
 		"memory-init":           {nil},
 		"requirement-backup":    {nil, {"--apply", filepath.Join(f.home, "決定.yaml")}, {"--apply", filepath.Join(f.home, "決定.yaml"), "--profile", "synthetic"}},
 		"requirement-setup":     {nil, {"--apply", filepath.Join(f.home, "確認.yaml")}, {"--apply", filepath.Join(f.home, "確認.yaml"), "--profile", "other"}},
@@ -611,7 +611,7 @@ var stopReasons = []string{
 //   - memory-import-apply 新增或以 --into 保存時，先保存條目，再另外取得記憶庫的鎖更新這台電腦的匯入紀錄。
 //     兩者之間改接時，條目已完整保存，匯入紀錄不變，輸出必須說明紀錄未能更新。其他呼叫只有一次寫入，沒有部分完成。
 //   - keeper-run 先更新這台設備的啟用紀錄，再逐項執行維護工作，每一項各自取得授權。匯入中途改變時整項不寫入，
-//     以 1 結束並記為失敗，下次喚醒重做。
+//     以 1 結束並記為失敗，下次喚醒重做。工作摘要只比對、不寫入，在匯入完成以後才改變時，已匯入的內容保留。
 func (h *pointHome) stages(t *testing.T, args []string, before, whole pointResult) (states []pointResult) {
 	switch args[0] {
 	case "claude-session-start":
@@ -639,7 +639,14 @@ func (h *pointHome) stages(t *testing.T, args []string, before, whole pointResul
 				recorded[name] = text
 			}
 		}
-		return []pointResult{{code: exitFailed, out: "部分維護工作未完成（history-index：auth），請執行 munin keeper-status 查看\n", a: recorded, left: whole.config, told: before.told}}
+		stopped := func(failed string, a map[string]string, told string) pointResult {
+			return pointResult{code: exitFailed, out: "部分維護工作未完成（" + failed + "），請執行 munin keeper-status 查看\n", a: a, left: whole.config, told: told}
+		}
+		return []pointResult{
+			stopped("history-index：auth", recorded, before.told),
+			stopped("history-index：auth、progress-summary：auth", recorded, before.told),
+			stopped("progress-summary：auth", whole.a, whole.told),
+		}
 	case "settings":
 		first := slices.Index(args, "--set")
 		if first < 0 {

@@ -1,12 +1,16 @@
 package main
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"time"
 
 	"milktea-munin/keeper"
@@ -75,7 +79,7 @@ func runKeeperRun(args []string, stdout, stderr io.Writer) int {
 		return exitFailed
 	}
 	removeExpired(k.RuntimeRoot, stderr)
-	report, err := k.Run(context.Background(), *scheduler)
+	report, err := k.Run(withScan(context.Background()), *scheduler)
 	if err != nil {
 		fmt.Fprintf(stderr, "部分維護工作未完成（%v），請執行 munin keeper-status 查看\n", err)
 	}
@@ -91,45 +95,140 @@ func runKeeperRun(args []string, stdout, stderr io.Writer) int {
 	return exitOK
 }
 
+// openKeeper 核對目前對話能否查看或變更維護工作的狀態。規則與 settings 相同，不屬於專案的對話不套用專案限制。
+// Keeper 啟動的 AI 偵測不到平台時，與排程相同，不屬於任何帳號。工作目錄、環境與偵測到的平台仍照常核對。
+func openKeeper(runtimeRoot string, c *memory.Context, op memory.Operation) (*keeper.Keeper, *memory.Access, error) {
+	c.Project = cmp.Or(c.Project, memory.None)
+	if c.AI == "" && os.Getenv(keeper.UnattendedEnv) != "" {
+		c.AI, c.Account = memory.None, memory.None
+	}
+	k, err := newKeeper(runtimeRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+	access, err := openLocalState(k.RuntimeRoot, *c, op)
+	return k, access, err
+}
+
 func runKeeperDone(args []string, stdout, stderr io.Writer) int {
 	flags, runtimeRoot := keeperFlags("keeper-done", stderr)
-	decisions := flags.Int("decisions", keeper.KeepDecisions, "目前仍未決的總數，省略時沿用先前的數量")
+	c := contextFlags(flags)
+	decisions := flags.Int("decisions", keeper.KeepDecisions, "目前仍未決的總數，省略時沿用先前的數量。附有代號的工作由程式計算，不採用這個值")
+	var ignored []string
+	flags.Func("ignore", "不需處理、之後不再詢問的`代號`，可重複", appendTo(&ignored))
 	if err := flags.Parse(args); err != nil {
 		return exitUsage
 	}
-	if flags.NArg() != 1 || *decisions < keeper.KeepDecisions {
-		fmt.Fprintln(stderr, "用法：munin keeper-done [--decisions <數量>] <工作名稱>")
+	name := flags.Arg(0)
+	coded := slices.Contains(tidyJobs, name)
+	if flags.NArg() != 1 || *decisions < keeper.KeepDecisions || len(ignored) > 0 && !coded {
+		fmt.Fprintln(stderr, "用法：munin keeper-done [--decisions <數量> | --ignore <代號>...] <工作名稱>，--ignore 只用於附有代號的工作")
 		return exitUsage
 	}
-	k, err := newKeeper(*runtimeRoot)
-	if err == nil {
-		err = k.Finish(flags.Arg(0), *decisions)
-	}
+	k, access, err := openKeeper(*runtimeRoot, c, memory.Write)
 	if err != nil {
+		fmt.Fprintln(stderr, "未變更：", err)
+		return exitFailed
+	}
+	finish := func() error { return k.Finish(name, *decisions) }
+	if coded {
+		items, err := memory.Tidy(k.RuntimeRoot, name, *c)
+		if err == nil {
+			err = hasItems(items, ignored)
+		}
+		if err != nil {
+			fmt.Fprintln(stderr, "未變更：", err)
+			return exitFailed
+		}
+		finish = func() error { return finishTidy(k, name, items, ignored) }
+	}
+	// 等待鎖的期間可能已改接記憶庫或收緊授權。
+	if err := memory.HoldConfig(k.RuntimeRoot, func() error {
+		if err := access.CheckUnchanged(); err != nil {
+			return err
+		}
+		return finish()
+	}); err != nil {
 		fmt.Fprintln(stderr, "失敗：", err)
 		return exitFailed
 	}
-	fmt.Fprintf(stdout, "已記錄：%s\n", flags.Arg(0))
+	fmt.Fprintf(stdout, "已記錄：%s\n", name)
 	return exitOK
+}
+
+func hasItems(items []memory.TidyItem, ids []string) error {
+	for _, id := range ids {
+		if !slices.ContainsFunc(items, func(i memory.TidyItem) bool { return i.ID == id }) {
+			return errors.New("有代號不在目前的清單，內容可能已改變，請重新執行 munin keeper-status")
+		}
+	}
+	return nil
+}
+
+// finishTidy 將列出過而沒有標明不需處理的項目記為待決，數量由程式計算。AI 漏掉的項目因此交給使用者，不會消失。
+func finishTidy(k *keeper.Keeper, name string, items []memory.TidyItem, ignored []string) error {
+	last, err := k.Task(name)
+	if err != nil {
+		return err
+	}
+	p := planTidy(items, last)
+	left := p.waiting
+	if last.Result == keeper.NeedsAI {
+		left = slices.Concat(p.waiting, p.judge)
+	}
+	left = slices.DeleteFunc(left, func(i memory.TidyItem) bool { return slices.Contains(ignored, i.ID) })
+	return k.FinishItems(name, tidyIDs(left), ignored, p.later > 0)
 }
 
 func runKeeperStatus(args []string, stdout, stderr io.Writer) int {
 	flags, runtimeRoot := keeperFlags("keeper-status", stderr)
+	c := contextFlags(flags)
 	if err := flags.Parse(args); err != nil || flags.NArg() > 0 {
 		return exitUsage
 	}
-	k, err := newKeeper(*runtimeRoot)
+	k, access, err := openKeeper(*runtimeRoot, c, memory.Read)
 	if err != nil {
-		fmt.Fprintln(stderr, "失敗：", err)
+		fmt.Fprintln(stderr, "未提供 Keeper 狀態：", err)
 		return exitFailed
 	}
-	status, err := k.Status()
+	status, err := k.Inspect()
 	if err != nil {
 		fmt.Fprintln(stderr, "無法讀取 Keeper 狀態：", err)
 		return exitFailed
 	}
+	var details strings.Builder
+	for _, t := range status.Tasks {
+		if t.Blocked != "" || t.Result != keeper.NeedsAI && t.Decisions == 0 {
+			continue
+		}
+		switch t.Name {
+		case toolJob, orcaJob:
+			fmt.Fprintf(&details, "\n待決：%s %d 項，由使用者以環境備份入口（munin requirement-backup）查看並決定，不安裝也不移除\n", t.Name, t.Decisions)
+		case updateJob:
+			fmt.Fprintf(&details, "\n待決：%s，由使用者以 munin update 查看並決定\n", t.Name)
+		}
+		if !slices.Contains(tidyJobs, t.Name) {
+			continue
+		}
+		items, err := memory.Tidy(k.RuntimeRoot, t.Name, *c)
+		if err != nil {
+			fmt.Fprintf(&details, "\n%s 的內容未列出：%v\n", t.Name, err)
+			continue
+		}
+		p := planTidy(items, t.TaskState)
+		if t.Result != keeper.NeedsAI { // 新出現的內容由下次喚醒處理
+			p.judge, p.later = nil, 0
+		}
+		printTidy(&details, t.Name, p)
+	}
+	if err := access.CheckUnchanged(); err != nil {
+		fmt.Fprintln(stderr, "未提供 Keeper 狀態：", err)
+		return exitFailed
+	}
+	k.Tidy(status)
 	printKeeperStatus(stdout, status)
-	if noticeMode(k.RuntimeRoot, memory.Context{Project: memory.None}) == noticeQuiet {
+	io.WriteString(stdout, details.String())
+	if noticeModeOf(access) == noticeQuiet {
 		fmt.Fprintln(stdout, "通知模式：安靜，待決事項留在設定入口，不需另外向使用者說明")
 	}
 	return exitOK

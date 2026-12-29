@@ -544,10 +544,12 @@ func TestNoInputIsDerivedOrSavedUnchecked(t *testing.T) {
 		"memory-init": {"--confirm"}, "memory-access": {"--confirm"}, "memory-read": nil, "memory-check": nil, "memory-search": {"例"},
 		"memory-write": preference("例", "正文"), "memory-pending": nil, "memory-policy": {"--strategy", "auto", "--layer", "project"},
 		"project-show": nil, "project-update": nil, "settings": nil, "claude-session-start": nil, "memory-sync": {"--confirm"},
+		"keeper-status": nil, "keeper-done": nil,
 		"memory-archive": nil, "memory-forget": nil, "memory-restore": nil, "memory-purge": nil, // 只接受識別、版本與代碼，不保存任何輸入
 		"memory-import": nil, "memory-import-source": nil, "memory-import-apply": nil, "memory-history": nil, // 前三者的來源與代號在下面準備
 	}
-	option := regexp.MustCompile(`(?m)^  -([a-z-]+) \S`) // 沒有值的開關不列入
+	last := map[string][]string{"keeper-done": {"memory-dedupe"}} // 必須放在參數之後的內容
+	option := regexp.MustCompile(`(?m)^  -([a-z-]+) \S`)          // 沒有值的開關不列入
 	for kind, secret := range map[string]string{
 		"私鑰": "-----BEGIN " + "PRIVATE KEY-----\nU1lOVEh/VElDVEVTVA==", "標示詞": "password=U1lOVEh/VElDVEVTVA",
 		"整理後消失": "-----BEGIN " + "PRIVATE KEY-----\nU1lOVEh/../VElDVEVTVA==", "整理後改變": "https://u:VElDVEVTVA@example.invalid/x",
@@ -586,7 +588,7 @@ func TestNoInputIsDerivedOrSavedUnchecked(t *testing.T) {
 				var tries [][]string
 				for _, m := range options {
 					for _, form := range []string{"%s", "project:%s", "account:%s=read-only"} {
-						tries = append(tries, append(slices.Clone(args), "--"+m[1], fmt.Sprintf(form, secret)))
+						tries = append(tries, append(append(slices.Clone(args), "--"+m[1], fmt.Sprintf(form, secret)), last[name]...))
 					}
 				}
 				work := t.TempDir()
@@ -1053,7 +1055,7 @@ func TestMaskedContentIsNeverReused(t *testing.T) {
 
 	covered := map[string]bool{ // 不寫入條目的命令。memory-sync 的接收見 TestReceivingLeavesMaskedFilesAlone
 		"memory-init": true, "memory-access": true, "memory-read": true, "memory-check": true, "memory-search": true, "memory-policy": true, "project-show": true, "memory-sync": true,
-		"settings": true, "claude-session-start": true,
+		"settings": true, "claude-session-start": true, "keeper-status": true, "keeper-done": true,
 		"memory-import-source": true, "memory-history": true,
 		"memory-import": true, "memory-import-apply": true, // 會寫入，見 TestImportNeverReusesMaskedContent
 	}

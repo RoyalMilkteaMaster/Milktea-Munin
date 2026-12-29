@@ -196,6 +196,27 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 			check(failure, exitUsage, "未顯示", "settings", "--set", secret)
 			check(flags, exitUsage, badWants, "settings", bad)
 
+			// 整理的候選不含有憑證的內容。
+			f.add(t, "decisions/tidy.md", item(40, "整理甲", "decision", `"global"`, "active", "", "整理的正文"))
+			f.add(t, "decisions/tidy.md", item(41, "整理乙", "decision", `"global"`, "active", "", "整理的正文"))
+			var device struct{ ID string }
+			munin(t, exitOK, "keeper-status")
+			if err := json.Unmarshal([]byte(readFile(t, filepath.Join(home, ".munin", "device.json"))), &device); err != nil {
+				t.Fatal(err)
+			}
+			write(t, filepath.Join(f.library, "keeper.json"), `{"manager":"`+device.ID+`"}`)
+			taskState(t, home, `"memory-dedupe":{"result":"pending","decisions":1}`)
+			check(result, exitOK, "Keeper：未啟用|正文相同|內容：整理乙（", "keeper-status")
+			taskState(t, home, "壞")
+			check(failure, exitFailed, "無法讀取 Keeper 狀態|"+hidden, "keeper-status")
+			taskState(t, home, "")
+			check(flags, exitUsage, badWants, "keeper-status", bad)
+			taskState(t, home, `"memory-dedupe":{"result":"pending","decisions":1}`)
+			check(result, exitOK, "已記錄：memory-dedupe", "keeper-done", "memory-dedupe")
+			check(failure, exitFailed, "失敗|"+hidden, "keeper-done", secret)
+			check(flags, exitUsage, badWants, "keeper-done", bad)
+			os.Remove(filepath.Join(f.library, "keeper.json"))
+
 			guidance := filepath.Join(home, ".claude", "CLAUDE.md")
 			write(t, guidance, memory.GuidanceMarker+" -->\n")
 			if err := memory.ConnectAccount(filepath.Join(home, ".munin"), guidance, "claude/default"); err != nil {

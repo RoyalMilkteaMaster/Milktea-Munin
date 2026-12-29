@@ -55,6 +55,9 @@ func runUpdate(args []string, stdout, stderr io.Writer) int {
 			code = exitNeedsConfirm
 		}
 	case release.ResultUpdated:
+		if k, err := newKeeper(""); err == nil {
+			_ = k.Settle(updateJob, 0, 0) // 未能更新時由下次喚醒重新計算
+		}
 		fmt.Fprintf(stdout, "已更新：%s → %s，記憶、權限與設定未變更。\n上一版已保留，可執行 munin update --rollback 回復。\n", version, state.Current)
 	case release.ResultRolledBack:
 		fmt.Fprintf(stdout, "已回復為 %s，%s 不會再自動套用。\n", state.Current, state.Skipped)

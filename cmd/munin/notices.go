@@ -195,9 +195,15 @@ func (h health) notices() (list []notice) {
 			if h.synced(t) {
 				continue
 			}
-			if t.Decisions > 0 {
-				// shortcut: 只比較數量，同一工作的舊事項換成等量新事項時不會再次告知，Keeper 提供事項識別後改用識別。
-				list = append(list, notice{"decisions:" + t.Name, ordinary, t.Decisions, fmt.Sprintf("待決：%s %d 項", t.Name, t.Decisions)})
+			switch text := fmt.Sprintf("待決：%s %d 項", t.Name, t.Decisions); {
+			case t.Decisions == 0 || t.Name == updateJob: // 有新版本由版本狀態告知
+			case len(t.Items) == t.Decisions:
+				for _, id := range t.Items { // 與待確認的記憶相同，每項各有一個鍵，顯示時合併為一行
+					add("decisions:"+t.Name+":"+id, ordinary, "%s，執行 munin keeper-status 查看", text)
+				}
+			default:
+				// shortcut: 沒有事項識別的工作只比較數量，舊事項換成等量新事項時不會再次告知，該工作提供識別後就會分辨。
+				list = append(list, notice{"decisions:" + t.Name, ordinary, t.Decisions, text})
 			}
 			if t.Unfinished > 0 {
 				list = append(list, notice{"unfinished:" + t.Name, ordinary, t.Unfinished, fmt.Sprintf("未完成安全核對：%s %d 項", t.Name, t.Unfinished)})
@@ -210,6 +216,7 @@ func (h health) notices() (list []notice) {
 				add("failed:"+t.Name+":"+t.Error, urgent, "本機：%s 無法儲存，尚未完成", t.Name)
 			case t.Result == keeper.Failed && t.Name == "git-sync":
 				add("failed:"+t.Name+":"+t.Error, ordinary, "遠端：尚未同步（%s），本機內容仍保留", t.Error)
+			case t.Result == keeper.Failed && t.Name == updateJob && h.update.Result == release.ResultCheckFailed && !h.updateStale(): // 由版本狀態告知
 			case t.Result == keeper.Failed:
 				add("failed:"+t.Name+":"+t.Error, ordinary, "維護：%s 未完成（%s）", t.Name, t.Error)
 			case t.Result == keeper.Done:

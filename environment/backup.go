@@ -32,7 +32,11 @@ type Options struct {
 	Mode, Profile string // 空字串表示沿用
 	UserList      []byte // 本人清單，nil 表示未提供
 	Decisions     []byte // 使用者已確認的決定，nil 表示只盤點比對
+	CompareOnly   bool   // 只比對，沒有待決時也不更新基準與設定
 }
+
+// ErrNoSource 表示沒有任何來源可以盤點。
+var ErrNoSource = errors.New("沒有任何來源可以盤點")
 
 // 待決原因。
 const (
@@ -58,6 +62,7 @@ type Pending struct {
 // Report 只記錄實際偵測與完成的狀態。
 type Report struct {
 	Saved        bool
+	Stale        bool // 沒有待決，但已使用中的基準與這次的盤點不同，可以直接更新
 	DataRoot     string
 	Written      []string // 本次改寫的可攜需求檔案
 	Settings     Settings
@@ -133,7 +138,7 @@ func Backup(o Options) (*Report, error) {
 	}
 	inventory := o.Scan()
 	if !slices.ContainsFunc(inventory.Sources, func(s SourceStatus) bool { return s.Status == Scanned }) {
-		return nil, errors.New("沒有任何來源可以盤點")
+		return nil, ErrNoSource
 	}
 
 	report := &Report{DataRoot: dataRoot, Settings: settings, Previous: previous.RecordedAt, Sources: inventory.Sources}
@@ -150,7 +155,8 @@ func Backup(o Options) (*Report, error) {
 	report.Pending, report.Updated, report.Missing, report.Unjudged = c.pending, c.updated, c.missing, c.unjudged
 	report.Requirements = l.effective(settings.Mode)
 	report.hideCredentials()
-	if len(c.pending) > 0 && o.Decisions == nil {
+	report.Stale = len(c.pending) == 0 && saved.Mode != "" && !sameItems(c.newBaseline(), previous.Items)
+	if o.CompareOnly || len(c.pending) > 0 && o.Decisions == nil {
 		return report, nil
 	}
 
@@ -687,6 +693,11 @@ func (c *comparison) newBaseline() []Item {
 		}
 	}
 	return items
+}
+
+// sameItems 不計順序。
+func sameItems(a, b []Item) bool {
+	return len(a) == len(b) && !slices.ContainsFunc(a, func(i Item) bool { return !slices.Contains(b, i) })
 }
 
 // lookup 找出涵蓋這個項目的需求，識別完全相同者優先。elsewhere 是同一項目但未列入此環境的需求。

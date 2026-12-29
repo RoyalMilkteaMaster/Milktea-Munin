@@ -125,6 +125,7 @@ Munin 只管理經由 Munin 的存取，無法阻止有檔案權限的程式直�
 - `IdentifyProject` 與 `FindProject` 不判斷授權，結果不可直接輸出。供對話查詢用 `ShowProject`，更新用 `UpdateProject`，其他用途先以結果的識別呼叫 `Check`。
 - 匯入來源的情境放在 `Resource.Origins`，不經過專案辨識，由匯入端依來源紀錄填寫。無法確認的欄位留空，不填 `none`。
 - 沒有對話的排程工作 `Dir` 留空，`Project` 填 `none`，並逐筆以內容的 `scope` 核對。
+- `keeper-status` 須可讀，`keeper-done` 須可寫，未指明專案時視為 `none`。Keeper 啟動的 AI 偵測不到平台時不套用平台與帳號的限制，工作目錄、環境與每筆內容的 `scope` 照常核對。
 - 訊息提到其他檔案的位置以前，先確認這次對話可以讀取。
 - `cmd/munin/access_context_test.go` 走訪命令登記表。新命令須列入 `entryPoints`，說明在受限時被拒絕的呼叫，或不經過存取情境的原因，否則測試失敗。
 

@@ -23,7 +23,7 @@ type maskedOutput struct {
 func maskSecrets(name string) bool {
 	_, known := commands[name]
 	return !known || strings.HasPrefix(name, "memory-") || strings.HasPrefix(name, "project-") ||
-		name == "settings" || name == claude.SessionCommand // 後者轉送 memory-read 的輸出
+		name == "settings" || name == "keeper-status" || name == "keeper-done" || name == claude.SessionCommand // 後者轉送 memory-read 的輸出
 }
 
 func (m *maskedOutput) stream(to io.Writer) io.Writer { return maskedStream{m, to} }

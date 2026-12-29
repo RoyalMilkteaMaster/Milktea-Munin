@@ -705,7 +705,7 @@ func isGuarded(name string) bool {
 
 // showsContent 是輸出記憶庫內容的檔案。封存、遺忘與徹底刪除本來就以寫入的方式取得條目，因此不套用 onlyThrough。
 func showsContent(name string) bool {
-	return isGuarded(name) || slices.Contains([]string{"lifecycle.go", "forget.go", "purge.go", "related.go"}, filepath.Base(name))
+	return isGuarded(name) || slices.Contains([]string{"lifecycle.go", "forget.go", "purge.go", "related.go", "maintain.go"}, filepath.Base(name))
 }
 
 func TestMemoryContentIsJudgedBeforeItIsShown(t *testing.T) {

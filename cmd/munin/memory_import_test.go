@@ -1549,7 +1549,7 @@ func TestIndexesAreRebuiltWhenContentBecomesHidden(t *testing.T) {
 					}
 					// 沒有變動時另外回報目前的數量，都是 0。
 					var same *keeper.Unchanged
-					if changed, err := job.Check(t.Context()); !errors.As(err, &same) || changed || *same != (keeper.Unchanged{}) {
+					if changed, err := job.Check(t.Context()); !errors.As(err, &same) || changed || same.Decisions+same.Unfinished != 0 {
 						t.Errorf("重建後不應仍有變動：%v %v", changed, err)
 					}
 				} else {

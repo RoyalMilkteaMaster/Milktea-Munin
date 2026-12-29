@@ -46,6 +46,11 @@ type TaskState struct {
 	Decisions   int       `json:"decisions,omitempty"`  // 待使用者決定的數量
 	Unfinished  int       `json:"unfinished,omitempty"` // 沒有完成的安全核對
 	AIRequested time.Time `json:"ai_requested,omitzero"`
+	// Items 是待決事項的識別，用來分辨新舊。只有雜湊，不含內容。只回報數量的工作沒有。
+	Items []string `json:"items,omitempty"`
+	// Ignored 是使用者或 AI 決定不再詢問的事項。
+	// shortcut: 只增不減，每項 16 個字元，造成負擔時再移除已不存在的事項。
+	Ignored []string `json:"ignored,omitempty"`
 }
 
 type state struct {
@@ -68,6 +73,12 @@ func (k *Keeper) readState() (state, error) {
 		return s, fmt.Errorf("Keeper 狀態 %s 無法解析，未變更", k.statePath(stateFile))
 	}
 	return s, nil
+}
+
+// Task 回傳一項工作上次的結果，供執行模組分辨哪些事項是新的。
+func (k *Keeper) Task(name string) (TaskState, error) {
+	s, err := k.readState()
+	return s.Tasks[name], err
 }
 
 // updateState 重新讀取後改寫，AI 可在喚醒程序等待期間回報結果。

@@ -50,11 +50,11 @@ func TestKeeperCommands(t *testing.T) {
 	wantContains(t, keeperCommand(t, exitOK, append([]string{"keeper-status"}, root...)...), "未啟用")
 
 	changed := false
+	provideJob(t, "tool-inventory") // 結束後還原
 	keeperJobs["tool-inventory"] = keeper.Job{
 		Check: func(context.Context) (bool, error) { return changed, nil },
 		Run:   func(context.Context) (keeper.Outcome, error) { return keeper.Outcome{NeedsAI: true}, nil },
 	}
-	t.Cleanup(func() { delete(keeperJobs, "tool-inventory") })
 	k, err := newKeeper(runtimeRoot)
 	if err != nil {
 		t.Fatal(err)
@@ -70,7 +70,7 @@ func TestKeeperCommands(t *testing.T) {
 	if out := keeperCommand(t, exitFailed, wake...); out != "" {
 		t.Errorf("無待辦應保持安靜：%s", out)
 	}
-	wantContains(t, keeperCommand(t, exitOK, append([]string{"keeper-status"}, root...)...), "tool-inventory", "無待辦", "未啟用 Memory", "執行模組尚未提供")
+	wantContains(t, keeperCommand(t, exitOK, append([]string{"keeper-status"}, root...)...), "tool-inventory", "無待辦", "未啟用 Memory", "尚未使用環境備份", "不檢查更新")
 
 	if err := os.Remove(filepath.Join(runtimeRoot, "keeper", "state.json")); err != nil {
 		t.Fatal(err)
@@ -92,10 +92,10 @@ func TestKeeperCommands(t *testing.T) {
 func TestKeeperRunOutputHidesDetails(t *testing.T) {
 	runtimeRoot := filepath.Join(newUser(t), "synthetic-runtime")
 	failure := errors.New("/home/synthetic/token-123")
+	provideJob(t, "tool-inventory") // 結束後還原
 	keeperJobs["tool-inventory"] = keeper.Job{Check: func(context.Context) (bool, error) {
 		return false, &keeper.Failure{Kind: "auth", Err: failure}
 	}}
-	t.Cleanup(func() { delete(keeperJobs, "tool-inventory") })
 	write(t, filepath.Join(runtimeRoot, "config.json"), `{"keeper":{"enabled":true,"scheduler":"crontab","frequency":"balanced"}}`)
 	wake := []string{"keeper-run", "--scheduler", "crontab", "--runtime-root", runtimeRoot}
 	out := keeperCommand(t, exitFailed, wake...)

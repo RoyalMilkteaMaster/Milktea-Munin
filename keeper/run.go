@@ -25,6 +25,8 @@ type Job struct {
 	Check func(context.Context) (changed bool, err error)
 	// Run 處理程式能判斷的增量，其餘以 Outcome 交回。
 	Run func(context.Context) (Outcome, error)
+	// Blocked 回報這台設備沒有啟用對應功能的原因，空字串表示可以排入。可為 nil，只讀取本機設定。
+	Blocked func() string
 }
 
 // Outcome 是處理增量後的結果，零值表示已完成。
@@ -35,10 +37,14 @@ type Outcome struct {
 	Decisions int
 	// Unfinished 是目前沒有完成的安全核對，須由使用者處理來源，與待決事項分開計算。
 	Unfinished int
+	Items      []string // 待決事項的識別，見 TaskState.Items
 }
 
 // Unchanged 表示沒有增量，並回報目前的數量。沒有回報時沿用上次的數量。
-type Unchanged struct{ Decisions, Unfinished int }
+type Unchanged struct {
+	Decisions, Unfinished int
+	Items                 []string // 見 TaskState.Items
+}
 
 func (*Unchanged) Error() string { return "沒有增量" }
 
@@ -166,6 +172,8 @@ func (k *Keeper) plan(settings Settings) (*Status, error) {
 			ts.Blocked = "由指定的管理電腦處理"
 		case k.Jobs[t.name].Check == nil:
 			ts.Blocked = "執行模組尚未提供"
+		case k.Jobs[t.name].Blocked != nil:
+			ts.Blocked = k.Jobs[t.name].Blocked()
 		}
 		if ts.Due, err = ts.next(); err != nil {
 			return nil, err
@@ -288,7 +296,7 @@ func (k *Keeper) run(ctx context.Context, scheduler string) (report Report, prob
 
 func process(ctx context.Context, job Job, t TaskState, now time.Time) (next TaskState, changed bool) {
 	changed, err := job.Check(ctx)
-	same := &Unchanged{t.Decisions, t.Unfinished}
+	same := &Unchanged{t.Decisions, t.Unfinished, t.Items}
 	if errors.As(err, &same) {
 		changed, err = false, nil
 	}
@@ -298,17 +306,21 @@ func process(ctx context.Context, job Job, t TaskState, now time.Time) (next Tas
 	}
 	switch {
 	case err != nil:
-		return TaskState{LastRun: t.LastRun, Result: Failed, Error: errorKind(err), Decisions: t.Decisions, Unfinished: t.Unfinished}, true
+		return TaskState{LastRun: t.LastRun, Result: Failed, Error: errorKind(err), Decisions: t.Decisions, Unfinished: t.Unfinished, Items: t.Items}, true
 	case !changed:
-		next = TaskState{LastRun: now, Result: Idle, Decisions: same.Decisions, Unfinished: same.Unfinished}
+		next = TaskState{LastRun: now, Result: Idle, Decisions: same.Decisions, Unfinished: same.Unfinished, Items: same.Items}
 		if next.waiting() {
 			next.Result = Pending
 		}
 		return next, next.Decisions != t.Decisions || next.Unfinished != t.Unfinished
-	case outcome.NeedsAI: // 數量由 AI 回報，在此之前不減少
-		return TaskState{LastRun: t.LastRun, Result: NeedsAI, Decisions: max(t.Decisions, outcome.Decisions), Unfinished: outcome.Unfinished, AIRequested: now}, true
+	case outcome.NeedsAI:
+		decisions := outcome.Decisions
+		if outcome.Items == nil { // 沒有識別時數量由 AI 回報，在此之前不減少
+			decisions = max(t.Decisions, decisions)
+		}
+		return TaskState{LastRun: t.LastRun, Result: NeedsAI, Decisions: decisions, Unfinished: outcome.Unfinished, Items: outcome.Items, AIRequested: now}, true
 	}
-	next = TaskState{LastRun: now, Decisions: outcome.Decisions, Unfinished: outcome.Unfinished}
+	next = TaskState{LastRun: now, Decisions: outcome.Decisions, Unfinished: outcome.Unfinished, Items: outcome.Items}
 	next.settle()
 	return next, true
 }
@@ -328,7 +340,11 @@ func (t *TaskState) settle() {
 
 // record 保存結果。沒有增量時只更新狀態，不留執行紀錄。
 func (k *Keeper) record(name string, t TaskState, changed bool) error {
-	if err := k.updateState(func(s *state) error { s.Tasks[name] = t; return nil }); err != nil {
+	if err := k.updateState(func(s *state) error {
+		t.Ignored = s.Tasks[name].Ignored // 執行期間可能又有事項決定不再詢問
+		s.Tasks[name] = t
+		return nil
+	}); err != nil {
 		return err
 	}
 	if !changed {
@@ -342,8 +358,45 @@ const KeepDecisions = -1
 
 // Finish 回報 AI 已處理完待判斷的工作，或使用者已決定待決事項。decisions 是目前仍未決的總數。
 func (k *Keeper) Finish(name string, decisions int) error {
-	if !knownTask(name) || decisions < KeepDecisions {
-		return fmt.Errorf("工作名稱或待決數量無效：%s %d", name, decisions)
+	if decisions < KeepDecisions {
+		return fmt.Errorf("待決數量無效：%s %d", name, decisions)
+	}
+	return k.finish(name, func(t *TaskState) error {
+		if t.Result != NeedsAI && (t.Decisions == 0 || decisions == KeepDecisions) {
+			return fmt.Errorf("%s 目前沒有%s的內容，或未說明剩餘的待決數量，未變更", name, resultText[NeedsAI])
+		}
+		if decisions != KeepDecisions && decisions != t.Decisions {
+			t.Decisions, t.Items = decisions, nil // 只知道數量，不知道剩下哪些
+		}
+		return nil
+	})
+}
+
+// FinishItems 與 Finish 相同，用於有識別的事項。items 是目前仍未決的事項，ignored 是這次決定不再詢問的事項。
+// more 表示還有事項等待 AI 判斷，工作因此維持待判斷，隔天再請求。
+func (k *Keeper) FinishItems(name string, items, ignored []string, more bool) error {
+	return k.finish(name, func(t *TaskState) error {
+		if t.Result != NeedsAI && t.Decisions == 0 {
+			return fmt.Errorf("%s 目前沒有%s或待決的內容，未變更", name, resultText[NeedsAI])
+		}
+		t.Decisions, t.Items = len(items), items
+		for _, id := range ignored {
+			if !slices.Contains(t.Ignored, id) {
+				t.Ignored = append(t.Ignored, id)
+			}
+		}
+		if more && t.Result == NeedsAI {
+			return errUnfinished
+		}
+		return nil
+	})
+}
+
+var errUnfinished = errors.New("還有事項等待判斷")
+
+func (k *Keeper) finish(name string, change func(*TaskState) error) error {
+	if !knownTask(name) {
+		return fmt.Errorf("沒有名為 %q 的維護工作", name)
 	}
 	if err := os.MkdirAll(filepath.Join(k.RuntimeRoot, stateDir), 0o700); err != nil {
 		return err
@@ -351,16 +404,16 @@ func (k *Keeper) Finish(name string, decisions int) error {
 	var t TaskState
 	if err := k.updateState(func(s *state) error {
 		t = s.Tasks[name]
-		if t.Result != NeedsAI && (t.Decisions == 0 || decisions == KeepDecisions) {
-			return fmt.Errorf("%s 目前沒有%s的內容，或未說明剩餘的待決數量，未變更", name, resultText[NeedsAI])
+		err := change(&t)
+		if err != nil && err != errUnfinished {
+			return err
 		}
-		if decisions != KeepDecisions {
-			t.Decisions = decisions
+		if err == nil {
+			if t.Result == NeedsAI {
+				t.LastRun, t.AIRequested = k.Now().UTC().Truncate(time.Minute), time.Time{}
+			}
+			t.settle()
 		}
-		if t.Result == NeedsAI {
-			t.LastRun, t.AIRequested = k.Now().UTC().Truncate(time.Minute), time.Time{}
-		}
-		t.settle()
 		s.Tasks[name] = t
 		return nil
 	}); err != nil {
@@ -369,8 +422,8 @@ func (k *Keeper) Finish(name string, decisions int) error {
 	return k.log(name, t.Result, t.Error)
 }
 
-// Settle 在使用者自行處理後更新兩種數量。先前沒有任何事項時不變更，留給下次喚醒計算。
-func (k *Keeper) Settle(name string, decisions, unfinished int) error {
+// Settle 在使用者自行處理後更新兩種數量。先前沒有任何事項時不變更，留給下次喚醒計算。items 是剩餘事項的識別，沒有識別的工作省略。
+func (k *Keeper) Settle(name string, decisions, unfinished int, items ...string) error {
 	if !knownTask(name) || decisions < 0 || unfinished < 0 {
 		return fmt.Errorf("工作名稱或數量無效：%s %d %d", name, decisions, unfinished)
 	}
@@ -378,10 +431,10 @@ func (k *Keeper) Settle(name string, decisions, unfinished int) error {
 	unchanged := errors.New("沒有需要更新的數量")
 	err := k.updateState(func(s *state) error {
 		t = s.Tasks[name]
-		if !t.waiting() || t.Result == NeedsAI || t.Decisions == decisions && t.Unfinished == unfinished {
+		if !t.waiting() || t.Result == NeedsAI || t.Decisions == decisions && t.Unfinished == unfinished && slices.Equal(t.Items, items) {
 			return unchanged
 		}
-		t.Decisions, t.Unfinished = decisions, unfinished
+		t.Decisions, t.Unfinished, t.Items = decisions, unfinished, items
 		t.settle()
 		s.Tasks[name] = t
 		return nil
