@@ -143,6 +143,7 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 			pool, batches = append(pool, e), append(batches, f)
 		}
 	}
+	w.kept = pool[len(w.entries):]
 	if len(seeds) == 0 { // 只剩損壞的紀錄，不能確認範圍
 		return nil, errDamaged
 	}
@@ -217,7 +218,7 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 	if err := w.unique(p.current); err != nil {
 		return nil, err
 	}
-	if p.edits, err = prepareEdits(w.dataRoot, changes...); err != nil { // 不能清除時，預覽就要說明
+	if p.edits, err = w.prepare(changes...); err != nil { // 不能清除時，預覽就要說明
 		return nil, err
 	}
 	for _, f := range list {

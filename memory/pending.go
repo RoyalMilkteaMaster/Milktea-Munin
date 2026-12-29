@@ -164,6 +164,11 @@ func Decide(d Decision) (result *WriteResult, err error) {
 		return nil, InvalidInput("這筆不是待確認的內容，未變更")
 	}
 	current := w.currentOf(*proposal)
+	if d.Accept && current == nil && proposal.Replaces != "" && w.has(proposal.Replaces) && !slices.ContainsFunc(w.entries, func(e StoredEntry) bool {
+		return e.ID == proposal.Replaces && w.access.sees(e)
+	}) { // 要更新的條目現在受限時，currentOf 視為沒有它，不能因此說成版本不同
+		return nil, errSource
+	}
 	currentVersion := ""
 	if current != nil {
 		currentVersion = current.Version()

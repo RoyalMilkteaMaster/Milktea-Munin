@@ -1,25 +1,24 @@
 package memory
 
 import (
-	"cmp"
 	"errors"
 	"regexp"
 	"slices"
-	"strings"
 )
 
-// 條目的來源可以是一個對話或一份原生記憶。寫入時以 memory-history 對同一個識別的判定決定能不能引用，含受限的期間。
-// 讀取與同步只看條目之間的來源，見 origins。
+// 條目的來源可以是一個對話或一份原生記憶。匯入紀錄記下的歸屬由讀取、保存與同步共用，見 owners，不開啟來源。
+// 保存時另外以 memory-history 對同一個識別的判定決定能不能引用，含受限的期間，因此沒有匯入過的對話也核對。
 
 // chatRef 是來源中寫到的一個對話或一份原生記憶。
 type chatRef struct {
 	id    string // 匯入的項目識別
-	exact bool   // 寫的就是項目識別。否則是由平台與對話識別換算的，也可能只是一般的文字
+	exact bool   // 看得出就是它：寫的是項目識別，或平台加上平台的對話識別。否則 Munin 知道這個項目時才算，不知道時只是一般的文字
 }
 
 var (
 	taggedID = regexp.MustCompile(`([a-z]+(?:-[a-z]+)*)\s*:\s*([0-9a-z][0-9a-z_-]*)`)
 	itemHash = regexp.MustCompile(`^[0-9a-f]{16}$`)
+	typeTag  = regexp.MustCompile(`([a-z]+(?:-[a-z]+)*)\s*:`)
 )
 
 // chatRefs 列出來源中的對話與原生記憶，接受與其他來源相同的寫法差異，見 plainSource。
@@ -32,7 +31,16 @@ func chatRefs(sources []string) (refs []chatRef) {
 		}
 	}
 	for _, source := range sources {
-		for text := plainSource(source); ; {
+		text := plainSource(source)
+		tags := typeTag.FindAllStringSubmatch(text, -1)
+		for _, id := range anyUUID.FindAllString(text, -1) { // 平台的對話識別，不論寫在哪裡，例如對話檔的路徑
+			for format, f := range importFormats {
+				if f.chats {
+					add(f.ai+chatTag+":"+shortHash(id), slices.ContainsFunc(tags, func(m []string) bool { return m[1] == format || m[1] == f.ai || m[1] == f.ai+chatTag }))
+				}
+			}
+		}
+		for {
 			m := taggedID.FindStringSubmatchIndex(text)
 			if m == nil {
 				break
@@ -61,101 +69,97 @@ func chatRefs(sources []string) (refs []chatRef) {
 // holdSources 是 hold，另在取得設定的鎖以前核對 sources 中的對話。來源與其他存取限制在核對之後改變時停止。
 // shortcut: 讀取對話時持有記憶庫的鎖，其他寫入會等待。只有設了限制而且來源指向對話時才讀取，對話多到接近鎖的 10 秒期限時，改為先釋放再重試。
 func (w *writer) holdSources(sources []string) (release func(), err error) {
-	refs := chatRefs(sources)
-	if len(refs) == 0 || !w.access.limitsChats() {
-		w.chats = map[string]error{}
-		return w.hold()
-	}
-	s, err := newImportScan(ImportRequest{RuntimeRoot: w.access.runtimeRoot, Context: w.access.context, Here: w.access.context.Environment})
+	s, err := w.readSources(sources)
 	if err != nil {
 		return nil, err
 	}
+	if s == nil {
+		return w.hold()
+	}
 	defer s.finish(&err)
-	w.checkSources(s, refs)
 	if release, err = s.hold(); err != nil {
 		return nil, err
 	}
-	if err = cmp.Or(w.confirmSources(s), w.renew()); err != nil {
+	if err = w.renew(); err != nil {
 		release()
 		return nil, err
 	}
 	return release, nil
 }
 
-// limitsChats 表示設有任何可能讓對話受限的限制，沒有時不必讀取對話。隨拋對話的紀錄另由 checkChats 核對。
+// readSources 讀取並核對 sources 中的對話，結果留給 checkChats，須在取得設定的鎖以前呼叫。沒有需要讀取的時為 nil，
+// 否則寫入以前以 s.hold 取得設定的鎖，它會確認核對用到的依據都沒有改變。呼叫端須以 defer 執行 s.finish。
+func (w *writer) readSources(sources []string) (s *importScan, err error) {
+	w.chats = map[string]error{}
+	refs := chatRefs(sources)
+	if len(refs) == 0 || !w.access.limitsChats() {
+		return nil, nil
+	}
+	if s, err = newImportScan(ImportRequest{RuntimeRoot: w.access.runtimeRoot, Context: w.access.context, Here: w.access.context.Environment}); err != nil {
+		return nil, err
+	}
+	w.checkSources(s, refs)
+	return s, nil
+}
+
+// limitsChats 表示設有任何可能讓對話受限的限制，沒有時不必讀取對話。隨拋對話的紀錄另由 owners 核對。
 func (a *Access) limitsChats() bool {
 	return len(a.settings.Limits)+len(a.settings.Periods)+len(a.settings.EphemeralDirs) > 0
 }
 
 // checkSources 以 s 讀取並核對 refs，結果留給 checkChats。須在 s.hold 以前呼叫。
 func (w *writer) checkSources(s *importScan, refs []chatRef) {
-	if w.chats == nil {
-		w.chats = map[string]error{}
-	}
 	for _, ref := range refs {
 		if _, done := w.chats[ref.id]; !done {
-			w.chats[ref.id] = w.checkSource(s, ref)
+			w.chats[ref.id] = checkSource(s, ref)
 		}
 	}
 }
 
-// checkSource 判定不出來時（來源檔案已清除、沒有授權、沒有完整讀取，或原生記憶分不出是不是受限期間寫的）再看匯入紀錄。
-// 紀錄也沒有顯示受限時，已由看得到的條目引用的仍可以引用，否則更正由已清除的對話保存的條目都會失敗；其他的沿用 memory-history 的結果。
-func (w *writer) checkSource(s *importScan, ref chatRef) error {
+// unsettledSource 表示判定不出這個來源能不能引用：來源已撤回授權、檔案已清除、沒有完整讀取，或原生記憶分不出是不是受限期間寫的。
+type unsettledSource struct{ error }
+
+func (e unsettledSource) Unwrap() error { return e.error }
+
+// checkSource 是 memory-history 對同一個項目的判定，保存時含受限的期間，與來源怎麼寫無關。Munin 不知道的項目只是一般的文字。
+func checkSource(s *importScan, ref chatRef) error {
 	err := s.find([]string{ref.id}, Write, func([]chatCopy, *chatCopy) error { return nil })
 	var restricted *Restricted
-	if err == nil || errors.As(err, &restricted) && (isChat(ref.id) || err != error(errPast) && err != error(errUnsourced)) {
+	switch {
+	case err == nil, errors.As(err, &restricted) && (isChat(ref.id) || err != error(errPast) && err != error(errUnsourced)):
 		return err
-	}
-	if _, recorded := s.record[ref.id]; recorded && isChat(ref.id) {
-		if _, denied := s.checkRecorded(ref.id); denied != nil {
-			return denied
-		}
-	}
-	if !ref.exact || slices.ContainsFunc(w.entries, func(e StoredEntry) bool {
-		return slices.ContainsFunc(chatRefs(e.Sources), func(r chatRef) bool { return r.id == ref.id }) && w.access.sees(e)
-	}) {
+	case !ref.exact && s.relied[ref.id] == nil: // 匯入紀錄與來源中都沒有它
 		return nil
 	}
-	return err
+	return unsettledSource{err}
 }
 
-// confirmSources 在 s.hold 之後確認核對用到的依據都沒有改變。
-func (w *writer) confirmSources(s *importScan) error {
-	for id, err := range w.chats {
-		if err == nil && s.relied[id] != nil {
-			if err := s.confirm(id); err != nil {
-				return err
+// checkChats 核對一筆內容引用的對話，須已由 readSources 讀取。判定不出來的只能由原本就引用它的那一筆沿用，
+// 否則更正由已清除的對話保存的條目都會失敗。沒有讀取對話的操作不能加上新的對話。
+func (w *writer) checkChats(next Entry) error {
+	if !w.access.limitsChats() {
+		return nil
+	}
+	var kept []chatRef
+	refs := chatRefs(next.Sources)
+	if len(refs) > 0 {
+		for _, e := range slices.Concat(w.entries, w.kept) {
+			if e.ID == next.ID || next.Replaces != "" && e.ID == next.Replaces {
+				kept = append(kept, chatRefs(e.Sources)...)
 			}
 		}
-	}
-	return nil
-}
-
-// checkChats 核對一筆內容引用的對話，須已由 checkSources 讀取。取得鎖之後才出現的不能確認，因此停止。
-func (w *writer) checkChats(e Entry) error {
-	if w.chats == nil {
-		return nil
-	}
-	refs := chatRefs(e.Sources)
-	if len(refs) == 0 {
-		return nil
-	}
-	ephemeral, err := ephemeralChats(w.access.runtimeRoot)
-	if err != nil {
-		return err
 	}
 	for _, ref := range refs {
-		_, hash, _ := strings.Cut(ref.id, ":")
-		for chat := range ephemeral { // 項目識別是紀錄檔名的開頭，見 chatHash
-			if isChat(ref.id) && strings.HasPrefix(chat, hash) && w.access.chatLevel(chat) < ReadWrite {
-				return errSource
-			}
+		own := slices.ContainsFunc(kept, func(r chatRef) bool { return r.id == ref.id })
+		err, checked := w.chats[ref.id]
+		if unsettled := (unsettledSource{}); own && (!checked || errors.As(err, &unsettled)) {
+			continue
 		}
-		if err, checked := w.chats[ref.id]; err != nil {
+		if !checked && ref.exact {
+			err = errUnchecked
+		}
+		if err != nil {
 			return err
-		} else if !checked && w.access.limitsChats() {
-			return errUnchecked
 		}
 	}
 	return nil

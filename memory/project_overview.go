@@ -142,13 +142,7 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 		return p, false, err
 	}
 	changes := []fileChange{overview}
-	if err := access.checkFile(target.Path, target.Scope); err != nil {
-		return p, false, err
-	}
 	if progressed {
-		if err := access.checkFile(daily, target.Scope); err != nil {
-			return p, false, err
-		}
 		record, err := dailyChange(dataRoot, daily, p.ID, target.Title, u.Progress)
 		if err != nil {
 			return p, false, err
@@ -157,7 +151,15 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 			changes = []fileChange{record, overview}
 		}
 	}
-	edits, err := prepareEdits(dataRoot, changes...)
+	w := &writer{dataRoot: dataRoot, access: access, entries: []StoredEntry{{before, target.Path}}}
+	s, err := w.readSources(target.Sources)
+	if err != nil {
+		return p, false, err
+	}
+	if s != nil {
+		defer s.finish(&err)
+	}
+	edits, err := w.prepare(changes...)
 	if err != nil {
 		return p, false, err
 	}
@@ -167,7 +169,11 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 		edits = nil
 	}
 	// 核對、對照與概覽在同一個鎖內完成，期間不能改接記憶庫或收緊授權。
-	release, err := lockConfig(u.RuntimeRoot)
+	hold := func() (func(), error) { return lockConfig(u.RuntimeRoot) }
+	if s != nil {
+		hold = s.hold
+	}
+	release, err := hold()
 	if err != nil {
 		return p, false, err
 	}
@@ -203,15 +209,6 @@ func (u *ProjectUpdate) open() (*Access, *Project, error) {
 		return nil, nil, access.withoutPlace(err)
 	}
 	return access, p, nil
-}
-
-// checkFile 核對要寫入的檔案，path 是完整路徑。
-func (a *Access) checkFile(path string, scope []string) error {
-	name, err := filepath.Rel(a.dataRoot, path)
-	if err != nil {
-		return err
-	}
-	return a.Check(Write, Resource{Path: name, Scope: scope})
 }
 
 // otherOverview 以讀取的列舉與判定，找出這個專案在 target 以外的概覽，沒有時為空字串。

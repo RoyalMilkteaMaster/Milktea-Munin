@@ -199,25 +199,92 @@ func (t *indexTopics) title(e Entry, a *Access) string {
 func (t *indexTopics) allowed(id string, item importedItem, a *Access) bool {
 	var o itemOrigin
 	for _, b := range item.Basis {
-		src, ok := t.sources[b.Auth]
-		if !ok {
+		if _, ok := t.sources[b.Auth]; !ok {
 			return false
 		}
+		o.add(t.contexts(b, itemAI(id), a))
+	}
+	return a.chatLevel(item.Chat) >= ReadOnly && len(o.contexts) > 0 && o.allowed(a, Read) == nil
+}
+
+// contexts 是 b 的情境。來源已撤回時不知道帳號。
+func (t *indexTopics) contexts(b topicBasis, ai string, a *Access) []Context {
+	if src, ok := t.sources[b.Auth]; ok {
 		if _, ok := t.accounts[b.Auth]; !ok {
 			t.accounts[b.Auth] = sourceAccount(t.runtimeRoot, src)
 		}
-		var at func(dir string) place
-		if a.limitsProjects() {
-			at = func(dir string) place {
-				if _, ok := t.projects[dir]; !ok {
-					t.projects[dir] = a.placeOf(dir)
+	}
+	var at func(dir string) place
+	if a.limitsProjects() {
+		at = func(dir string) place {
+			if _, ok := t.projects[dir]; !ok {
+				t.projects[dir] = a.placeOf(dir)
+			}
+			return t.projects[dir]
+		}
+	}
+	return b.contexts(ai, t.accounts[b.Auth], at)
+}
+
+// itemAI 是來源項目的平台。
+func itemAI(id string) string {
+	tag, _, _ := strings.Cut(id, ":")
+	if ai, chat := strings.CutSuffix(tag, chatTag); chat {
+		return ai
+	}
+	return importFormats[tag].ai
+}
+
+// owners 是匯入紀錄記下的一個來源項目的歸屬，寫成範圍標籤，引用它的內容都受它們的限制。只看紀錄與工作目錄現在屬於哪個專案，不開啟來源。
+// 沒有紀錄，或紀錄中不明的部分沒有歸屬可用。使用者確認移除的限制不再採用。
+func (t *indexTopics) owners(id string, a *Access) (tags []string) {
+	item := t.record[id]
+	tags = slices.Clone(item.Scope)
+	for _, b := range item.Basis {
+		for i, c := range t.contexts(b, itemAI(id), a) {
+			for _, tag := range c.tags() {
+				if i > 0 || !slices.Contains(item.Lifted, canonicalTag(tag)) {
+					tags = append(tags, tag)
 				}
-				return t.projects[dir]
 			}
 		}
-		o.add(b.contexts(importFormats[src.Format].ai, t.accounts[b.Auth], at))
 	}
-	return a.chatLevel(item.Chat) >= ReadOnly && len(o.contexts) > 0 && o.allowed(a, Read) == nil
+	return tags
+}
+
+// tags 是情境中已知的對象，寫成範圍標籤。
+func (c Context) tags() (tags []string) {
+	owners := slices.Clone(c.owners)
+	for _, d := range c.dimensions() {
+		owners = append(owners, []string{d.kind + ":" + d.id})
+	}
+	for _, owner := range owners {
+		for _, tag := range owner {
+			if _, id := splitTag(tag); id != "" && id != None {
+				tags = append(tags, tag)
+			}
+		}
+	}
+	return tags
+}
+
+// ephemeral 是一個對話因隨拋紀錄，或工作目錄現在是隨拋工作目錄而允許的等級。
+func (t *indexTopics) ephemeral(id string, a *Access) Level {
+	level, item := ReadWrite, t.record[id]
+	_, hash, _ := strings.Cut(id, ":")
+	chats := a.ephemeralChats()
+	if _, unreadable := chats[""]; unreadable {
+		return Isolated
+	}
+	for chat := range chats { // 項目識別是紀錄檔名的開頭，見 chatHash
+		if strings.HasPrefix(chat, hash) || chat == item.Chat {
+			level = min(level, a.chatLevel(chat))
+		}
+	}
+	if slices.ContainsFunc(item.Basis, func(b topicBasis) bool { return a.isEphemeral(b.context("", "")) }) {
+		level = min(level, ReadOnly, a.settings.Ephemeral)
+	}
+	return level
 }
 
 // limitsProjects 表示有任何專案受限。沒有時歸屬不影響結果，不必逐一辨識工作目錄。

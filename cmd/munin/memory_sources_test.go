@@ -67,6 +67,11 @@ func TestRestrictedSourcesAreNotSaved(t *testing.T) {
 			f.add(t, "decisions/cited.md", cites(item(0xf3, "候選", "decision", `"global"`, "pending", "", "候選正文"), source))
 			f.add(t, "decisions/cited.md", cites(item(0xf4, "既有決策", "decision", `"global"`, "pending", `,"replaces":"m-00000000000000f1"`, "更正候選"), source))
 			t.Chdir(f.b)
+			if name == "平台的對話" { // 寫出完整的對話識別時一律核對那個對話，解除之後要讀得到才能引用
+				root := filepath.Join(f.home, "codex-chats")
+				codexChat(t, root, 7, f.b, said{"user", "2026-01-02", "合成的對話"})
+				allow(t, "codex-sessions", root, "--source-account", "codex/work")
+			}
 			versions := map[string]string{}
 			for _, status := range []string{"active", "pending"} {
 				for _, e := range stored(t, f.library, status) {
@@ -318,7 +323,7 @@ func TestRestrictedChatInExistingEntry(t *testing.T) {
 	munin(t, exitOK, append([]string{"memory-pending", "--accept"}, at(4)...)...)
 }
 
-// 判定不出來的對話：設有限制時不能新加為來源，與 memory-history 相同；已由看得到的條目引用時，不妨礙更正。
+// 判定不出來的對話：設有限制時不能新加為來源，與 memory-history 相同。只有原本就引用它的那一筆可以更正。
 func TestUnreadableChatAsSource(t *testing.T) {
 	f, save := sourceChats(t)
 	gone := chatItem("claude", conversation(9))
@@ -327,15 +332,18 @@ func TestUnreadableChatAsSource(t *testing.T) {
 	}
 	first := stored(t, f.library, "active")[0] // daily 檔案排在最前面
 	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
-	if code, out := save(gone); code != exitOK {
-		t.Errorf("已有看得到的條目引用，結束碼 %d：%s", code, out)
+	refused := func(source string, more ...string) {
+		t.Helper()
+		before := snapshot(t, f.library)
+		if code, out := save(source, more...); code == exitOK || code == exitNeedsConfirm {
+			t.Errorf("無法核對的對話 %s 不應成為來源：%s", source, out)
+		}
+		wantSame(t, before, snapshot(t, f.library))
+	}
+	for _, source := range []string{gone, "claude:" + conversation(9), "claude-sessions:" + conversation(9), "claude:/合成/" + conversation(9) + ".jsonl", chatItem("claude", conversation(8))} {
+		refused(source) // 另一筆已引用它，也不能替新的條目加上
 	}
 	remember(t, exitOK, "--project", "none", "--basis", "requested", "--id", first.ID, "--seen", first.Version(), "--body", "更正")
-	before := snapshot(t, f.library)
-	if code, out := save(chatItem("claude", conversation(8))); code == exitOK {
-		t.Errorf("無法核對的對話不應成為來源：%s", out)
-	}
-	wantSame(t, before, snapshot(t, f.library))
 	for _, source := range []string{"claude:2026-review", "chat:synthetic-1"} { // 不是 Munin 認得的對話
 		if code, out := save(source); code != exitOK {
 			t.Errorf("%s 結束碼 %d：%s", source, code, out)

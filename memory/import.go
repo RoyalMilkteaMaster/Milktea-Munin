@@ -1857,6 +1857,7 @@ type imported struct {
 	codes              map[string]string // 對話代號中的內容短碼
 	exclude            bool
 	origins            []itemOrigin
+	owners             map[string][]string // 原生記憶與指定文件的歸屬，記入匯入紀錄，見 indexTopics.owners
 	correction, unsure bool
 	mode, date         string
 	taken              map[string]string // 由條目來源推回的進度
@@ -1865,7 +1866,7 @@ type imported struct {
 // DecideImport 依決定保存、合併或略過，並記錄已處理的版本。沒有保存內容時結果為 nil。
 func DecideImport(d ImportDecision) (_ *WriteResult, err error) {
 	defer conceal(d.RuntimeRoot, &err)
-	i := &imported{items: map[string]string{}, codes: map[string]string{}, exclude: d.Exclude, correction: d.Correction, unsure: d.Unsure}
+	i := &imported{items: map[string]string{}, codes: map[string]string{}, owners: map[string][]string{}, exclude: d.Exclude, correction: d.Correction, unsure: d.Unsure}
 	var ids, sources []string
 	for _, ref := range d.Refs {
 		m := itemRef.FindStringSubmatch(ref)
@@ -1907,6 +1908,9 @@ func DecideImport(d ImportDecision) (_ *WriteResult, err error) {
 				item, recorded := record[id]
 				if !recorded && isChat(id) {
 					item.Seen = i.taken[id]
+				}
+				if !isChat(id) { // 對話的歸屬由 memory-import 記下
+					item.Scope = scopeTags(append(item.Scope, i.owners[id]...))
 				}
 				change(&item, mergedVersions(id, item.Seen, version))
 				record[id] = item
@@ -1998,6 +2002,24 @@ func (i *imported) accept(copies []chatCopy, latest *chatCopy) error {
 			mode = ConflictsAsk // 來源所屬專案的設定不同時從嚴
 		}
 		i.mode, i.origins = mode, append(i.origins, c.origin)
+		if isChat(id) {
+			continue
+		}
+		contexts := c.origin.contexts
+		if c.item.conversation != "" { // 平台把它存在對話最初的專案，內容可能來自那個對話之後的任何專案
+			from, err := i.scan.sourceChat(itemAI(id), c.item.conversation)
+			if err != nil {
+				return err
+			}
+			contexts = slices.Concat(contexts, from.contexts)
+		}
+		for _, from := range contexts {
+			for _, tag := range from.tags() { // 平台由項目識別得知，環境就是這台
+				if kind, _ := splitTag(tag); kind == "project" || kind == "account" {
+					i.owners[id] = append(i.owners[id], tag)
+				}
+			}
+		}
 	}
 	i.date = max(i.date, day(at))
 	return nil
@@ -2118,14 +2140,7 @@ func (i *imported) prepare(w *writer, r WriteRequest, policy WritePolicy, source
 	if w.access.limitsChats() {
 		w.checkSources(i.scan, chatRefs(sources))
 	}
-	if release, err = i.recheck(w); err != nil {
-		return nil, err
-	}
-	if err = w.confirmSources(i.scan); err != nil {
-		release()
-		return nil, err
-	}
-	return release, nil
+	return i.recheck(w)
 }
 
 // question 是匯入內容須由使用者決定的原因。紅燈與手動策略已由 WritePolicy 處理。

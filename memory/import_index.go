@@ -168,7 +168,7 @@ func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
 			if path != e.Path {
 				edits = p.moved
 			}
-			if a.Check(Write, Resource{Path: e.Path, Scope: next.Scope}) != nil || a.Check(Write, Resource{Path: path, Scope: next.Scope}) != nil {
+			if a.Check(Write, Resource{Path: e.Path, Scope: next.Scope}) != nil || a.Check(Write, Resource{Path: path, Scope: next.Scope}) != nil || a.checkCited(Write, next) != nil {
 				written = e.Scope
 				p.bar(chats)
 			} else {
@@ -233,7 +233,7 @@ func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
 				}
 				e, _ := s.revise(Entry{ID: NewID("m-"), Kind: "history", Sources: []string{id}, Status: "active"}, p.items)
 				path := s.indexPath(filepath.Join("history", month+".md"), e.Scope)
-				if a.Check(Write, Resource{Path: path, Scope: e.Scope}) == nil {
+				if a.Check(Write, Resource{Path: path, Scope: e.Scope}) == nil && a.checkCited(Write, e) == nil {
 					p.created[path] = append(p.created[path], e)
 					p.indexed[id] = true
 					item.Indexed, item.Title = withIndexed(item.Indexed, end), ""
@@ -566,6 +566,14 @@ func (s *importScan) writeIndexes(w *writer, p *indexPlan, unwritten map[string]
 	missed := func(path string, err error, edits map[string][]string) {
 		for _, entry := range slices.Sorted(maps.Keys(edits)) {
 			lost(path, err, "條目 "+w.access.settings.id(entry)+" ", edits[entry])
+		}
+	}
+	w.chats = map[string]error{}
+	for _, entries := range p.created {
+		for _, e := range entries {
+			for _, id := range e.Sources { // 已由這次匯入讀取並核對
+				w.chats[id] = nil
+			}
 		}
 	}
 	paths := slices.Collect(maps.Keys(p.edits))

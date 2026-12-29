@@ -193,13 +193,13 @@ type Document struct {
 
 type section struct {
 	raw    string
-	entry  *Entry     // nil 表示使用者手寫內容
-	own    *Entry     // broken 而自己的註解正確時的條目，不提供內容，只供同步得知它的識別、範圍與來源，見 known
-	broken fault      // 不提供內容的原因，視同手寫內容保留
-	dated  bool       // broken 時，內容有看似日期或編號的識別，只供提示
-	scope  []string   // 條目的範圍，broken 時仍保留，只供填入 owners
-	hidden bool       // 第一個 PEM 起始標記之後的全部原文，只為了保留檔案而留著，不解析也不輸出
-	owners [][]string // hidden 用，標記所在與之後各筆的範圍，nil 表示由位置決定。只供核對能否告知檔案位置
+	entry  *Entry   // nil 表示使用者手寫內容
+	own    *Entry   // broken 而自己的註解正確時的條目，不提供內容，只供同步得知它的識別、範圍與來源，見 known
+	broken fault    // 不提供內容的原因，視同手寫內容保留
+	dated  bool     // broken 時，內容有看似日期或編號的識別，只供提示
+	scope  []string // 條目的範圍，broken 時仍保留，只供填入 owners
+	hidden bool     // 第一個 PEM 起始標記之後的全部原文，只為了保留檔案而留著，不解析也不輸出
+	owners []Entry  // hidden 用，標記所在與之後各筆的識別、範圍與來源，範圍為 nil 表示由位置決定。只供核對授權
 }
 
 // fault 是條目註解造成內容不能提供的原因。
@@ -233,7 +233,11 @@ func ParseDocument(data []byte) *Document {
 		if at += len(s.raw); at < end {
 			continue
 		}
-		hidden.owners = append(hidden.owners, s.scope)
+		owner := Entry{Scope: s.scope}
+		if who := s.known(); who != nil {
+			owner.ID, owner.Sources = who.ID, who.Sources
+		}
+		hidden.owners = append(hidden.owners, owner)
 	}
 	doc := parseSections(text[:end])
 	last := len(doc.sections) - 1

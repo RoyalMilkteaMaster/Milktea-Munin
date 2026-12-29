@@ -91,6 +91,7 @@ type writer struct {
 	origins   []Context        // 匯入內容原本的存取情境
 	automatic string           // 這次自動加入的日期來源，使用者明確指定時為空字串
 	chats     map[string]error // 對話與原生記憶作為來源時的核對結果，nil 表示這項操作不核對，見 holdSources
+	kept      []StoredEntry    // 隔離中的原有條目，要放回或清除，它們引用的對話不算新加，見 checkChats
 	local     bool             // 封存與遺忘：匯入的索引帶上這台電腦已知的限制再核對授權，見 mark
 }
 
@@ -193,9 +194,6 @@ func (w *writer) add(r WriteRequest, policy WritePolicy) (*WriteResult, error) {
 	question := policy.question(r, nil, next)
 	if topic != nil {
 		// 呼叫端沒有看過既有內容，不自行判定為更正。
-		if err := w.checkWrite(topic.Path, next, topic); err != nil {
-			return nil, err
-		}
 		return w.undecided(joinReasons("同主題已有內容，未覆蓋", question), next, topic, topic.Path, keepConflict(r, policy))
 	}
 	if question != "" {
@@ -349,13 +347,13 @@ func openWriter(runtimeRoot string, c Context) (w *writer, unlock func(), err er
 // load 載入所有條目，並標示使用相同識別的各筆位置，這次對話無權得知的不列出。
 func (w *writer) load() (err error) {
 	var pieces *[]StoredEntry
-	if w.access.cited = (&cited{}); len(w.access.settings.Limits) > 0 { // 沒有限制時不必為來源留下每一段
+	if w.access.cited = (&cited{}); w.access.restricts(Write) || w.access.restricts(Read) { // 沒有限制時不必為來源留下每一段
 		pieces = &w.access.cited.pieces
 	}
 	if w.entries, w.broken, w.masked, err = loadEntries(w.dataRoot, pieces); err != nil {
 		var file *unreadableFile
 		if errors.As(err, &file) {
-			place, _ := w.access.tell(file.name, locate(file.name).Scope, nil)
+			place, _ := w.access.tell(file.name, locate(file.name), nil)
 			return errors.New("無法讀取，不能確認既有內容：" + cmp.Or(place, w.dataRoot))
 		}
 		return err
@@ -421,18 +419,18 @@ func (e *unreadableFile) Unwrap() error { return e.err }
 // shortcut: 每次寫入都讀取整個記憶庫，條目多到寫入變慢時再加上可重建的索引。
 func loadEntries(dataRoot string, cited *[]StoredEntry) (entries []StoredEntry, broken, masked []StoredEntry, err error) {
 	files, unreadable, blocked := markdownFiles(dataRoot)
-	damaged := func(name string, scope []string) {
-		broken = append(broken, StoredEntry{Entry{Scope: scope}, filepath.FromSlash(name)})
+	damaged := func(name string, known Entry) {
+		broken = append(broken, StoredEntry{known, filepath.FromSlash(name)})
 	}
 	for _, name := range blocked {
-		damaged(name, locate(name).Scope)
+		damaged(name, locate(name))
 	}
 	for _, name := range unreadable {
 		// 失效的連結沒有內容。其他情況可能藏有同主題的現值，不能繼續。
 		if info, err := os.Lstat(filepath.Join(dataRoot, filepath.FromSlash(name))); err != nil || name == "" || info.Mode()&fs.ModeSymlink == 0 {
 			return nil, nil, nil, &unreadableFile{name, err}
 		}
-		damaged(name, locate(name).Scope)
+		damaged(name, locate(name))
 	}
 	library := seenLibraryAt(dataRoot) // 第一次讀到的條目是之後準備改寫時的基準
 	names := map[string][]markdown{}   // 同一個檔案可由連結以多個名稱讀到
@@ -463,13 +461,13 @@ func loadEntries(dataRoot string, cited *[]StoredEntry) (entries []StoredEntry, 
 			}
 		}
 		if err != nil {
-			damaged(path, placeOf(names[real][0]).Scope)
+			damaged(path, placeOf(names[real][0]))
 			continue
 		}
 		library.sawEntries(real, doc.Entries())
 		for _, s := range doc.sections {
 			if s.broken != intact {
-				damaged(path, s.ownScope(names[real][0]))
+				damaged(path, s.owner(names[real][0]))
 			}
 		}
 		for _, entry := range doc.Entries() {
@@ -499,7 +497,7 @@ func (w *writer) maskedFiles(match func(StoredEntry) bool) []string {
 func (w *writer) maskedAnywhere(match func(StoredEntry) bool) []string {
 	var files []string
 	for _, e := range w.masked {
-		if !slices.Contains(files, e.Path) && match(e) && w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
+		if !slices.Contains(files, e.Path) && match(e) && w.access.sees(e) {
 			files = append(files, e.Path)
 		}
 	}
@@ -553,7 +551,7 @@ func (w *writer) byID(id string) (*StoredEntry, error) {
 	case len(w.broken) > 0:
 		var places []string
 		for _, e := range w.broken {
-			if place, _ := w.access.tell(e.Path, e.Scope, nil); !slices.Contains(places, place) {
+			if place, _ := w.access.tell(e.Path, e.Entry, nil); !slices.Contains(places, place) {
 				places = append(places, place)
 			}
 		}
@@ -658,6 +656,8 @@ func (w *writer) handwritten(path, title string) bool {
 
 func (w *writer) isPrivate(path string) bool { return w.access.isLocal(Resource{Path: path}) }
 
+// checkWrite 核對一筆內容能不能以這個樣子保存：位置與範圍、引用的對象，以及引用的對話。
+// 命令以它提早拒絕，實際寫入的每一筆另由 prepare 以最後的內容核對。target 是它所依據的既有條目。
 func (w *writer) checkWrite(path string, next Entry, target *StoredEntry) error {
 	r := Resource{Path: path, Scope: next.Scope, Origins: w.origins}
 	if target != nil {
@@ -685,6 +685,9 @@ func (w *writer) undecided(reason string, next Entry, target *StoredEntry, path 
 	next.ID, next.Status, next.Replaces, next.raw = "", "pending", "", ""
 	if target != nil {
 		next.Replaces = target.ID
+	}
+	if err := w.checkWrite(path, next, target); err != nil { // 不另存而只回報時也不接受
+		return nil, err
 	}
 	result := &WriteResult{State: Undecided, Reason: reason, Current: target, Proposal: &StoredEntry{next, path}, Remote: w.remote(path, false)}
 	if !keep {
@@ -754,8 +757,7 @@ func (w *writer) save(next Entry, target *StoredEntry, path string, also ...file
 	}
 	settled := func(e StoredEntry) bool {
 		return e.Status == "pending" && !next.automatic() && len(e.twice) == 0 && e.ID != next.ID && sameContent(e.Entry, next) && sameTopic(e, StoredEntry{next, e.Path}) &&
-			(e.Replaces == "" || e.Replaces == next.ID) && len(missingSources(next.Sources, e.Sources)) == 0 && sameExtra(e.Entry, next) &&
-			w.checkWrite(e.Path, e.Entry, nil) == nil // 來源會併入這一筆
+			(e.Replaces == "" || e.Replaces == next.ID) && len(missingSources(next.Sources, e.Sources)) == 0 && sameExtra(e.Entry, next)
 	}
 	for _, e := range w.entries { // 候選的日期可能由使用者指定，移除候選前先併入
 		if (e.Path == path || target != nil && e.Path == target.Path) && settled(e) {
@@ -827,9 +829,46 @@ func (w *writer) change(path string, edit func(*Document) error) fileChange {
 	return fileChange{filepath.Join(w.dataRoot, path), edit}
 }
 
+// prepare 是把條目寫進記憶檔的唯一關卡：prepareEdits 之後，逐一核對這次新增或改變的每一筆最後的樣子，不論由哪個步驟加上。
+// 任何一筆不允許時整個操作都不寫入。同步搬移已核准的內容，由自己的授權判定，不經過這裡。
+func (w *writer) prepare(changes ...fileChange) ([]*fileEdit, error) {
+	for _, c := range changes { // 位置不允許時不讀取檔案，也不說明它的狀況
+		name, err := filepath.Rel(w.dataRoot, c.path)
+		if err == nil {
+			err = w.access.checkPath(Write, name)
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	edits, err := prepareEdits(w.dataRoot, changes...)
+	if err != nil {
+		return nil, err
+	}
+	for _, edit := range edits {
+		old := ParseDocument(edit.before).Entries()
+		written := slices.DeleteFunc(edit.after.Entries(), func(e Entry) bool {
+			return slices.ContainsFunc(old, func(o Entry) bool { return o.ID == e.ID && o.Version() == e.Version() })
+		})
+		if len(written) == 0 {
+			continue
+		}
+		file, err := fileAt(w.dataRoot, edit.path)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range written {
+			if err := w.checkWrite(filepath.FromSlash(file.name), judge(file, e), nil); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return edits, nil
+}
+
 // apply 一起執行一項操作的全部改寫，回傳寫入後識別為 id 的條目，它在第一個改寫的檔案。
 func (w *writer) apply(id string, changes ...fileChange) (*StoredEntry, error) {
-	edits, err := prepareEdits(w.dataRoot, changes...)
+	edits, err := w.prepare(changes...)
 	if err != nil {
 		return nil, err
 	}

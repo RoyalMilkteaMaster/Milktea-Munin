@@ -114,11 +114,13 @@ func sectionPieces(file markdown, sections []section) (list []judgedPiece) {
 	return list
 }
 
-// maskedOwners 是標記所在與之後各筆的範圍，以及由位置決定的種類與狀態。內容沒有讀取，只供核對授權。
+// maskedOwners 是標記所在與之後各筆的識別、範圍與來源，以及由位置決定的種類與狀態。內容沒有讀取，只供核對授權。
 func maskedOwners(file markdown, hidden section) []Entry {
 	var owners []Entry
-	for _, scope := range hidden.owners {
-		owners = append(owners, judgeAt(file, Entry{Scope: scope, Status: "active"}))
+	for _, owner := range hidden.owners {
+		e := judgeAt(file, Entry{Scope: owner.Scope, Status: "active"})
+		e.ID, e.Sources = owner.ID, owner.Sources
+		owners = append(owners, e)
 	}
 	return owners
 }
@@ -129,6 +131,15 @@ func (s section) ownScope(file markdown) []string {
 		return placeOf(file).Scope
 	}
 	return judgeAt(file, Entry{Scope: s.scope}).Scope
+}
+
+// owner 是 broken 的段落已知的範圍與來源，供核對能不能說出它的位置。
+func (s section) owner(file markdown) Entry {
+	e := Entry{Scope: s.ownScope(file)}
+	if own := s.known(); own != nil {
+		e.Sources = own.Sources
+	}
+	return e
 }
 
 // overview 表示檔案的任何一個名稱或實際位置在概覽目錄。

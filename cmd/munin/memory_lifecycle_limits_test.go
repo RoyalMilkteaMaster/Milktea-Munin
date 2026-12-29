@@ -380,22 +380,13 @@ func TestLifecycleRefusesWhenLocalLimitsAreUnknown(t *testing.T) {
 // Reviewer A 第 24 輪補測的情境：本機限制也作用在一併處理的相關內容，以及取得代碼或記憶庫的鎖之後才收緊的授權。
 func TestLocalLimitsReachRelatedItemsAndLateChanges(t *testing.T) {
 	for _, level := range []string{"isolated", "read-only"} {
-		t.Run(level+"／遺忘同一對話的全域決定時不連帶停用受限的索引", func(t *testing.T) {
-			h := newHereOnly(t, level, false, true)
-			history := snapshot(t, h.path("agents-memory", "history"))
-			out := h.ok(exitNeedsConfirm, "memory-purge", "--id", h.decision[1])
-			if level == "isolated" {
-				wantLacks(t, out, h.index.ID, h.idA)
+		t.Run(level+"／同一對話的全域決定也受限，不能遺忘或徹底刪除", func(t *testing.T) {
+			h := newHereOnly(t, level, false, true) // 決定引用的對話在匯入紀錄中屬於甲
+			library := snapshot(t, h.path("agents-memory"))
+			for _, args := range [][]string{append([]string{"memory-forget"}, h.decision...), {"memory-purge", "--id", h.decision[1]}} {
+				h.refused("受限", args...)
 			}
-			out = h.ok(exitOK, append([]string{"memory-forget"}, h.decision...)...)
-			wantContains(t, out, "授權")
-			if level == "isolated" {
-				wantLacks(t, out, h.index.ID, h.idA)
-			}
-			wantSame(t, history, snapshot(t, h.path("agents-memory", "history")))
-			if entries := stored(t, h.path("agents-memory"), "active"); slices.ContainsFunc(entries, func(e memory.Entry) bool { return e.ID == h.decision[1] }) {
-				t.Error("決定應已遺忘")
-			}
+			wantSame(t, library, snapshot(t, h.path("agents-memory")))
 		})
 		t.Run(level+"／兩者一起遺忘後甲才受限，決定不能復原或徹底刪除", func(t *testing.T) {
 			h := newHereOnly(t, level, false, true)
@@ -442,7 +433,7 @@ func TestLocalLimitsReachRelatedItemsAndLateChanges(t *testing.T) {
 // 匯入紀錄無法解析時，可以正常解析的復原紀錄即使只含來自匯入對話的一般條目，也不列出、不復原、不預覽（Reviewer B 第 25 輪的 B31-3b）。
 func TestRecoveryRecordsStopWhenTheImportRecordIsUnreadable(t *testing.T) {
 	for _, level := range []string{"isolated", "read-only"} {
-		for _, scene := range []string{"決定與索引一起遺忘", "先遺忘索引，再另行遺忘決定", "甲受限期間只遺忘決定"} {
+		for _, scene := range []string{"決定與索引一起遺忘", "先遺忘索引，再另行遺忘決定"} {
 			for _, operation := range []string{"清單", "指定復原", "預覽徹底刪除", "確認徹底刪除"} {
 				t.Run(level+"／"+scene+"／"+operation, func(t *testing.T) {
 					h := newHereOnly(t, level, false, true)
@@ -457,8 +448,6 @@ func TestRecoveryRecordsStopWhenTheImportRecordIsUnreadable(t *testing.T) {
 						h.relax()
 						h.ok(exitOK, forget...)
 						h.limit(h.idA, level)
-					default:
-						h.ok(exitOK, forget...)
 					}
 					if !strings.Contains(readFile(t, h.path(".munin", "forgotten.json")), "claude-chat:") {
 						t.Fatal("前提不成立：復原紀錄沒有對話識別")

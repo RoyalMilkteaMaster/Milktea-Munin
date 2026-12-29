@@ -474,7 +474,7 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 			return err
 		}))
 	}
-	edits, err := prepareEdits(w.dataRoot, changes...)
+	edits, err := w.prepare(changes...)
 	if err != nil {
 		return nil, err
 	}
@@ -991,7 +991,8 @@ func Restore(r LifecycleRequest) (_ *WriteResult, err error) {
 	}
 	rest := slices.Delete(slices.Clone(list), i, i+1)
 	e := f.Items[0].entry()
-	for _, item := range f.entries() { // 先確認有權處理，之後的檢查才能說明細節
+	w.kept = f.entries()
+	for _, item := range w.kept { // 先確認有權處理，之後的檢查才能說明細節
 		if err := w.checkWrite(item.Path, item.Entry, nil); err != nil {
 			return nil, err
 		}
@@ -1060,7 +1061,7 @@ func Restore(r LifecycleRequest) (_ *WriteResult, err error) {
 		}
 	}
 	slices.Reverse(changes) // 與移出的順序相反，同一個檔案的位置才相符
-	edits, err := prepareEdits(w.dataRoot, changes...)
+	edits, err := w.prepare(changes...)
 	if err != nil {
 		return nil, err
 	}

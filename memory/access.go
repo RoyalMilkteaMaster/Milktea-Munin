@@ -599,11 +599,12 @@ func narrower(derived, source []string) bool {
 const elsewhere = "另一個檔案（這次對話無權得知）"
 
 // tell 決定缺口與錯誤訊息能不能提到一個內容有問題的檔案，以及說到哪一層，讀取與寫入都以此為準。
-// scope 是內容已知的範圍，不知道時由位置決定。不能確認適用這次對話時 ok 為 false。
-func (a *Access) tell(name string, scope, domains []string) (place string, ok bool) {
+// known 是內容已知的範圍與來源，範圍不知道時由位置決定。不能確認適用這次對話時 ok 為 false。
+func (a *Access) tell(name string, known Entry, domains []string) (place string, ok bool) {
+	scope := known.Scope
 	fits := match(scope, a.context, domains)
 	// 專案不明時，專案限定的內容可能屬於任何專案，與不適用相同。範圍的種類不認得時仍說出可以說的位置。
-	if a.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: scope}) != nil || fits == matchNo ||
+	if !a.sees(StoredEntry{known, filepath.FromSlash(name)}) || fits == matchNo ||
 		fits == matchHidden && !unrecognized(scope) {
 		return elsewhere, false
 	}

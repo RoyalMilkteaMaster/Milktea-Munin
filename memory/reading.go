@@ -156,7 +156,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) ([]F
 		scope := locate(name).Scope
 		if readable(name, scope) && hidden(scope, match(scope, viewer, q.Domains)) {
 			hide() // 不說出位置，仍計入筆數並警告
-		} else if place, ok := access.tell(name, scope, q.Domains); ok {
+		} else if place, ok := access.tell(name, Entry{Scope: scope}, q.Domains); ok {
 			problem(place, reason)
 		}
 	}
@@ -183,7 +183,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) ([]F
 			if section.hidden { // 沒有種類與等級可以判斷，因此視為可能是必讀的紅燈。不論後面有什麼，每個檔案只列一次
 				fits := matchNo
 				for _, e := range maskedOwners(file, section.section) {
-					if access.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: e.Scope}) == nil {
+					if access.sees(StoredEntry{e, filepath.FromSlash(name)}) {
 						fits = max(fits, match(ownerScope(e.Scope), viewer, nil))
 					}
 				}
@@ -202,9 +202,10 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) ([]F
 			masked := hasPEM(section.raw) // 由標記之後的那一項一起說明
 			if section.broken != intact {
 				// 條目的範圍可知時不說出位置，但另一個註解可能屬於這個專案，因此仍列為缺口。專案不明時只計入筆數。
-				scope := section.ownScope(file)
-				if at, ok := access.tell(name, scope, q.Domains); masked {
-				} else if readable(name, scope) && hidden(scope, match(scope, viewer, q.Domains)) {
+				known := section.owner(file)
+				scope := known.Scope
+				if at, ok := access.tell(name, known, q.Domains); masked {
+				} else if access.sees(StoredEntry{known, filepath.FromSlash(name)}) && hidden(scope, match(scope, viewer, q.Domains)) {
 					hide()
 				} else if ok || section.scope != nil {
 					if faults[at] == nil {
@@ -308,6 +309,9 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) ([]F
 	}
 	if topics.damaged && q.Deep {
 		r.addGap(importRecordFile, "匯入紀錄無法讀取，歷史索引只顯示來源與日期，也無法用主題查找")
+	}
+	if access.cache().unknown {
+		r.addGap(importRecordFile, "匯入紀錄無法讀取，不能確認引用對話的內容屬於誰，沒有提供。請使用者檢查或由備份放回這個檔案")
 	}
 	if r.Project == "" {
 		r.Gaps = append(r.Gaps, "無法辨識目前專案，未載入專案限定的記憶。可執行 munin project-show 確認歸屬")

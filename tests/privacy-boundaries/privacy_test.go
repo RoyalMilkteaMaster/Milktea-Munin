@@ -807,3 +807,51 @@ func TestCodexContentKeepsItsAccess(t *testing.T) {
 	c.write(memories, "# 合成\n\n- CODEXNOTE\n- CODEXEDITED\n")
 	lacks(t, "放寬後匯入", a.munin(0, "memory-import"), "CODEXNOTE", "CODEXEDITED")
 }
+
+// 另一個對話以 --source 引用隔離專案的對話時不能保存。隔離以前已保存的不再提供，也不送到遠端與第二台，第二台引用同一個對話的也不接收。
+func TestEntriesFromAnIsolatedChatStayPut(t *testing.T) {
+	c, second, private := newComputer(t), newComputer(t), newRemote(t)
+	hidden := c.room(chatID(1), filepath.Join(c.home, "projects", "hidden"))
+	project := hidden.project("合成專案")
+	hidden.talk("2026-02-03", "合成的對話")
+	other := c.room(chatID(2), filepath.Join(c.home, "projects", "other"))
+	other.project("一般專案")
+	other.allow(".claude")
+	other.munin(0, "memory-import")
+	chat := historyID.FindString(c.read(filepath.Join(c.library(), "history", "2026-02.md")))
+	first := other.save("decision", "由對話整理", "CITEDCHAT", "--source", chat)
+	other.save("profile", "再引用一次", "CITEDTWICE", "--source", "memory:"+first)
+	has(t, "隔離以前", other.munin(0, "memory-search", "CITED"), "CITEDCHAT", "CITEDTWICE")
+
+	other.munin(0, "memory-access", "--limit", "project:"+project+"=isolated")
+	before := files(t, c.library())
+	for _, source := range []string{chat, chat + "@1-9", "claude:" + chatID(1), "claude-sessions:" + chatID(1), "memory:" + first} {
+		for _, kind := range []string{"daily", "decision"} {
+			basis := map[string]string{"daily": "handoff", "decision": "requested"}[kind]
+			has(t, source, other.munin(1, "memory-write", "--basis", basis, "--kind", kind, "--scope", "global", "--title", "衍生", "--body", "CITEDNEW", "--source", source), "受限")
+		}
+	}
+	if !maps.Equal(before, files(t, c.library())) {
+		t.Error("拒絕之後記憶庫不應改變")
+	}
+	other.save("rule", "無關的項目", "UNRELATED")
+	said := other.asks([]string{chat}, "CITED")
+	lacksAll(t, "其他聊天室", said, "CITEDCHAT", "CITEDTWICE", "由對話整理", "再引用一次")
+	c.connect(private)
+	second.connect(private)
+	b := second.room(chatID(3), filepath.Join(second.home, "projects", "other"))
+	has(t, "第二台", b.munin(0, "memory-read"), "UNRELATED")
+	lacks(t, "遠端", objects(t, private), "CITED")
+	lacksAll(t, "第二台", second.everywhere(), "CITED")
+
+	b.save("lesson", "另一台整理的", "FROMSECOND", "--level", "red", "--reason", "合成", "--confirm", "--source", "claude:"+chatID(1))
+	second.sync()
+	has(t, "遠端", objects(t, private), "FROMSECOND")
+	c.sync()
+	lacksAll(t, "這台的檔案", files(t, c.library(), ".git"), "FROMSECOND")
+	other.munin(0, "memory-access", "--limit", "project:"+project+"=read-write", "--confirm")
+	c.sync()
+	has(t, "解除之後", other.munin(0, "memory-search", "--deep", "--budget", "100000", "CITED"), "CITEDCHAT", "CITEDTWICE")
+	has(t, "解除之後的遠端", objects(t, private), "CITEDTWICE")
+	has(t, "解除之後接收", other.munin(0, "memory-read"), "FROMSECOND")
+}

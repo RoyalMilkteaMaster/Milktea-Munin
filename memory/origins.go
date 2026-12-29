@@ -2,6 +2,7 @@ package memory
 
 import (
 	"cmp"
+	"errors"
 	"fmt"
 	"maps"
 	"path"
@@ -87,26 +88,116 @@ func (o origins) seenBy(one origin) map[string]limit {
 	return o.limits
 }
 
-// owners 是條目自己的範圍，以及來源直接寫出的專案、帳號、AI 與環境中，授權不允許的。
+// owners 是條目的範圍與它引用的對象中，授權不允許的。保存、讀取與同步的判定都由這裡取得，沒有不允許的時為空。
+// 引用的對象是來源直接寫出的專案、帳號、AI 與環境，對話與其他匯入項目在匯入紀錄中的歸屬，以及記憶庫中受限的內容。
+// 同步另外以 Git 的全部內容追蹤條目之間的引用，這裡只補上它看不出來的，見 implied。
 func (a *Access) owners(op Operation, e Entry) []string {
-	if len(a.settings.Limits) == 0 {
+	if !a.restricts(op) {
 		return nil
 	}
-	scope := slices.Clone(e.Scope)
-	for _, source := range e.Sources {
-		scope = append(scope, sourceOwners(source)...)
-	}
-	return a.limited(op, scope)
+	return append(a.limited(op, e.Scope), a.cites(op, e)...)
 }
 
-// limited 留下授權不允許的範圍。Sync 與 Read 只需要可讀，Write 需要可寫。
-func (a *Access) limited(op Operation, scope []string) (list []string) {
-	need := ReadOnly
-	if op == Write {
-		need = ReadWrite
+// cites 是 owners 中由引用而來的部分。
+func (a *Access) cites(op Operation, e Entry) (list []string) {
+	limits, err := a.sourceLimits(op)
+	list = a.namedBy(op, e)
+	for _, source := range e.Sources {
+		if op != Sync && (err != nil || limits.of([]string{source}) == forbidden) {
+			list = append(list, foldTag(source))
+		}
 	}
+	for _, name := range a.implied(e) {
+		if err == nil && limits.limits[name] == forbidden {
+			list = append(append(list, a.cache().reasons[op][name]...), name)
+		}
+	}
+	return list
+}
+
+// namedBy 是一筆內容的每個來源直接寫出的對象中授權不允許的。匯入的歷史索引只有來源與日期，它自己的對話另依
+// indexTopics.scope 與 indexTopics.title 決定能不能提供與顯示主題，不在這裡重複計算。
+func (a *Access) namedBy(op Operation, e Entry) (list []string) {
+	for _, source := range e.Sources {
+		if !isImportedIndex(e) || !isChat(source) {
+			list = append(list, a.named(op, source)...)
+		}
+	}
+	return list
+}
+
+// named 是一個來源直接寫出的對象中授權不允許的，包含它引用的對話與匯入項目的歸屬。同一個來源只算一次。
+func (a *Access) named(op Operation, source string) []string {
+	list, done := a.cache().owned[op][source]
+	if done {
+		return list
+	}
+	scope := sourceOwners(source)
+	for _, ref := range chatRefs([]string{source}) {
+		scope = append(append(scope, ref.id), a.topics().owners(ref.id, a)...)
+		if ref.exact {
+			scope = append(scope, "ai:"+itemAI(ref.id))
+			if a.topics().damaged && a.topics().record == nil { // 無法得知它屬於誰
+				a.cache().unknown, list = true, append(list, ref.id)
+			}
+		}
+	}
+	list = append(list, a.limited(op, scope)...)
+	if a.cache().owned == nil {
+		a.cache().owned = map[Operation]map[string][]string{}
+	}
+	if a.cache().owned[op] == nil {
+		a.cache().owned[op] = map[string][]string{}
+	}
+	a.cache().owned[op][source] = list
+	return list
+}
+
+// implied 是一筆內容依據、但從它的來源看不出來的對象：Munin 寫入的每日摘要依據那個專案的概覽；
+// 引用的識別只出現在不是 Markdown 的檔案時，同步只知道那個檔案，不知道其中的識別。
+func (a *Access) implied(e Entry) (names []string) {
+	if e.Kind == "daily" && e.Sum != "" {
+		names = append(names, a.cache().overviews[projectOf(e)]...)
+	}
+	if len(a.cache().unlisted) > 0 {
+		for _, source := range e.Sources {
+			for name := range phrases(source, a.cache().longest) {
+				if a.cache().unlisted[name] {
+					names = append(names, name)
+				}
+			}
+		}
+	}
+	return names
+}
+
+func (a *Access) cache() *cited {
+	if a.cited == nil {
+		a.cited = &cited{}
+	}
+	return a.cited
+}
+
+func (a *Access) topics() *indexTopics {
+	if a.cache().topics == nil {
+		a.cache().topics = &indexTopics{runtimeRoot: a.runtimeRoot, strict: true}
+		a.cache().topics.load()
+	}
+	return a.cache().topics
+}
+
+// needs 是內容的範圍與來源在 op 時須有的等級。Sync 與 Read 只需要可讀，Write 需要可寫。
+func needs(op Operation) Level {
+	if op == Write {
+		return ReadWrite
+	}
+	return ReadOnly
+}
+
+// limited 留下授權不允許的範圍。對話的項目識別也可以是範圍，依隨拋聊天的紀錄與設定判斷。
+func (a *Access) limited(op Operation, scope []string) (list []string) {
 	for _, tag := range scope {
-		if a.scopeLevel([]string{tag}) < need {
+		if a.scopeLevel([]string{tag}) < needs(op) || isChat(tag) && a.topics().ephemeral(foldTag(tag), a) < needs(op) {
 			list = append(list, foldTag(tag))
 		}
 	}
@@ -115,9 +206,19 @@ func (a *Access) limited(op Operation, scope []string) (list []string) {
 
 // cited 是一次載入的記憶庫中可以被引用的每一段，以及由它們算出的來源限制。同一次操作的各份 Access 共用。
 type cited struct {
-	pieces []StoredEntry // 由 citable 列出，nil 表示還沒有讀取
-	traced map[Operation]origins
-	owned  map[Operation]map[string]bool // 來源的文字是否直接寫出受限的對象，同一個來源只算一次
+	pieces    []StoredEntry       // 由 citable 列出，nil 表示還沒有讀取
+	links     []origin            // 連結與經它到達的位置，見 linkOrigins
+	unlisted  map[string]bool     // 只出現在不是 Markdown 的檔案中的識別，見 implied
+	overviews map[string][]string // 每個專案的概覽的識別與檔案
+	longest   int                 // unlisted 中最長的
+	whole     bool                // 已由 rest 列出其餘的檔案
+
+	traced  map[Operation]origins
+	reasons map[Operation]map[string][]string // unlisted 與 overviews 的每個名稱受限的對象
+	owned   map[Operation]map[string][]string // 見 named
+	topics  *indexTopics                      // 匯入紀錄記下的歸屬
+	chats   map[string]string                 // 記為隨拋的對話，見 ephemeralChats。nil 表示還沒有讀取
+	unknown bool                              // 有內容因為匯入紀錄無法讀取而不能確認
 }
 
 // citable 列出一個檔案可以被引用的每一段與已知的範圍，不論內容能不能提供。檔案本身也算一段，讀不到內容時只有它。
@@ -145,6 +246,7 @@ func citable(file markdown, list []judgedPiece) []StoredEntry {
 // cut 讀取並切開每一個檔案，讀不到的列在 unreadable。有對象受限時留下可以被引用的每一段，供 sourceLimits 使用。
 func (a *Access) cut(files []markdown) (lists [][]judgedPiece, unreadable []string) {
 	lists = make([][]judgedPiece, len(files))
+	restricted := a.restricts(Read) || a.restricts(Write)
 	for i, file := range files {
 		data, err := readRegular(filepath.Join(a.dataRoot, filepath.FromSlash(file.name)))
 		if err != nil || !utf8.Valid(data) {
@@ -152,28 +254,85 @@ func (a *Access) cut(files []markdown) (lists [][]judgedPiece, unreadable []stri
 		} else {
 			lists[i] = pieces(file, data)
 		}
-		if len(a.settings.Limits) > 0 {
-			a.cited.pieces = append(a.cited.pieces, citable(file, lists[i])...)
+		if restricted {
+			a.cache().pieces = append(a.cache().pieces, citable(file, lists[i])...)
 		}
 	}
 	return lists, unreadable
 }
 
-// ownedBy 表示任一個來源直接寫出了授權不允許 op 的對象，見 owners。
-func (a *Access) ownedBy(op Operation, sources []string) bool {
-	return slices.ContainsFunc(sources, func(source string) bool {
-		owned, done := a.cited.owned[op][source]
-		if !done {
-			owned = len(a.owners(op, Entry{Sources: []string{source}})) > 0
-			a.cited.owned[op][source] = owned
+// rest 列出讀取不提供、但同步也當成來源的其餘檔案：不是 Markdown 的、不供讀取的位置中的，以及每一個連結。
+// 列舉（workLinks）、段落（piecesOf）與連結（linkOrigins）都用同步的，兩者看的檔案才會相同。不看 Git。
+func (a *Access) rest() error {
+	if a.cache().whole || a.dataRoot == "" { // 沒有接入記憶庫
+		return nil
+	}
+	root := realPath(a.dataRoot)
+	tree, links, err := workLinks(root)
+	if err != nil {
+		return errors.New("無法列舉記憶庫的檔案，不能確認哪些內容的來源受限，未提供也未變更任何資料。請使用者檢查記憶庫目錄的讀取權限")
+	}
+	seen := map[string]bool{}
+	for _, e := range a.cache().pieces {
+		seen[e.Path] = true
+	}
+	a.cache().whole, a.cache().unlisted, a.cache().overviews = true, map[string]bool{}, map[string][]string{}
+	for name, f := range tree.files {
+		file := markdown{name: name, real: name}
+		switch data, err := []byte(nil), error(nil); {
+		case f.link():
+			a.cache().links = append(a.cache().links, linkOrigins("", name, tree, links)...)
+		case seen[name]:
+		default:
+			if data, err = readRegular(filepath.Join(root, filepath.FromSlash(name))); err != nil {
+				a.cache().pieces = append(a.cache().pieces, citable(file, nil)...)
+				continue
+			}
+			for _, p := range piecesOf(name, data) {
+				a.cache().pieces = append(a.cache().pieces, StoredEntry{p.Entry, name})
+			}
+			if strings.EqualFold(path.Ext(name), ".md") || namedPrivate(name) || !utf8.Valid(data) {
+				continue
+			}
+			for _, e := range citable(file, pieces(file, data)) {
+				if id := plainSource(e.ID); id != "" {
+					a.cache().pieces, a.cache().unlisted[id], a.cache().longest = append(a.cache().pieces, e), true, max(a.cache().longest, len(id))
+				}
+			}
 		}
-		return owned
-	})
+	}
+	for _, e := range a.cache().pieces {
+		if id := projectOf(e.Entry); e.Kind == "overview" && id != "" {
+			a.cache().overviews[id] = append(a.cache().overviews[id], origin{path: e.Path, id: e.ID}.names()...)
+		}
+	}
+	return nil
 }
 
-// restricts 表示有任何對象的授權不允許 op。
+// restricts 表示有任何對象的授權不允許 op，包含記為隨拋的對話。
 func (a *Access) restricts(op Operation) bool {
-	return len(a.limited(op, slices.Collect(maps.Keys(a.settings.Limits)))) > 0
+	if len(a.limited(op, slices.Collect(maps.Keys(a.settings.Limits)))) > 0 || len(a.settings.EphemeralDirs) > 0 && a.settings.Ephemeral < needs(op) {
+		return true
+	}
+	for _, levels := range a.ephemeralChats() {
+		for level := Isolated; level < needs(op); level++ {
+			if strings.Contains(levels, level.String()) || a.settings.Ephemeral <= level {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ephemeralChats 是記為隨拋的對話。讀不出來時當成有一個受限的，之後逐一核對時從嚴。
+func (a *Access) ephemeralChats() map[string]string {
+	if a.cache().chats == nil {
+		var err error
+		if a.cache().chats, err = ephemeralChats(a.runtimeRoot); err != nil {
+			a.cache().chats = map[string]string{"": Isolated.String()}
+		}
+	}
+	return a.cache().chats
 }
 
 // sourceLimits 是 op 時記憶庫中每個識別與檔案受到的限制，與同步用同一個 traceOrigins 計算，每次載入只算一次。
@@ -182,35 +341,32 @@ func (a *Access) sourceLimits(op Operation) (origins, error) {
 	if !a.restricts(op) {
 		return origins{}, nil
 	}
-	if found, done := a.cited.traced[op]; done {
+	if found, done := a.cache().traced[op]; done {
 		return found, nil
 	}
-	if a.cited.owned == nil {
-		a.cited.traced, a.cited.owned = map[Operation]origins{}, map[Operation]map[string]bool{}
-	}
-	a.cited.owned[op] = map[string]bool{}
-	if a.cited.pieces == nil { // 沒有載入條目的命令，例如 project-show。有檔案讀不到時仍可使用，與讀取相同
+	if a.cache().pieces == nil && a.dataRoot != "" { // 沒有載入條目的命令，例如 project-show。有檔案讀不到時仍可使用，與讀取相同
 		files, _, _ := markdownFiles(a.dataRoot)
 		a.cut(files)
 	}
-	records, err := readLimits(a.runtimeRoot)
-	if err != nil {
-		return origins{}, fmt.Errorf("本機狀態目錄的 %s 無法讀取，不能確認哪些內容的來源受限，未提供也未變更任何資料。請使用者檢查或由備份放回這個檔案", limitsFile)
+	if err := a.rest(); err != nil {
+		return origins{}, err
 	}
-	topics := &indexTopics{runtimeRoot: a.runtimeRoot, strict: true}
-	var seen []origin
-	here := map[string]bool{}
-	for _, e := range a.cited.pieces {
-		e.Scope = topics.scope(e.Entry)
-		one := origin{path: e.Path, id: e.ID, sources: e.Sources, owners: a.limited(op, e.Scope)}
-		if a.ownedBy(op, e.Sources) {
-			one.owners = append(one.owners, e.Sources...)
+	var records []limitRecord
+	if op != Sync { // 同步自己讀取並更新這份紀錄
+		var err error
+		if records, err = readLimits(a.runtimeRoot); err != nil {
+			return origins{}, fmt.Errorf("本機狀態目錄的 %s 無法讀取，不能確認哪些內容的來源受限，未提供也未變更任何資料。請使用者檢查或由備份放回這個檔案", limitsFile)
 		}
+	}
+	seen := slices.Clone(a.cache().links)
+	here, reasons := map[string]bool{}, map[string][]string{}
+	for _, e := range a.cache().pieces {
+		one := origin{path: e.Path, id: e.ID, sources: slices.Concat(e.Sources, a.implied(e.Entry)), owners: a.limited(op, a.topics().scope(e.Entry))}
+		one.owners = append(one.owners, a.namedBy(op, e.Entry)...)
 		seen = append(seen, one)
-		if len(records) > 0 {
-			for _, name := range one.names() {
-				here[name] = true
-			}
+		for _, name := range one.names() {
+			here[name] = true
+			reasons[name] = append(reasons[name], one.owners...)
 		}
 	}
 	for _, r := range records {
@@ -226,17 +382,22 @@ func (a *Access) sourceLimits(op Operation) (origins, error) {
 	if slices.ContainsFunc(seen, func(one origin) bool { return one.own() == forbidden }) {
 		found = traceOrigins(seen)
 	}
-	a.cited.traced[op] = found
+	if a.cache().traced == nil {
+		a.cache().traced, a.cache().reasons = map[Operation]origins{}, map[Operation]map[string][]string{}
+	}
+	a.cache().traced[op], a.cache().reasons[op] = found, reasons
 	return found, nil
 }
 
-// checkCited 核對一筆內容的來源，與同步不送出的判定相同：來源直接寫出受限的對象，或引用的內容受限，不論轉了幾手。
+// checkCited 核對一筆內容引用的對象，不含它自己的範圍，那由 Check 核對。
 func (a *Access) checkCited(op Operation, e Entry) error {
-	limits, err := a.sourceLimits(op)
-	if err != nil {
+	if len(e.Sources) == 0 && (e.Kind != "daily" || e.Sum == "") {
+		return nil
+	}
+	if _, err := a.sourceLimits(op); err != nil {
 		return err
 	}
-	if limits.of(e.Sources) == forbidden || a.restricts(op) && a.ownedBy(op, e.Sources) {
+	if a.restricts(op) && len(a.cites(op, e)) > 0 {
 		return errSource
 	}
 	return nil

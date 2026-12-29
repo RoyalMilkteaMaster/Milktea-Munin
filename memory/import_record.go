@@ -19,7 +19,7 @@ import (
 // 對話的主題、工作目錄與專案以原文保存，因此這個檔案外洩時它們也會外洩。其他只含雜湊、版本與數量。
 const importRecordFile = "import-record.json"
 
-// importedItem 是一個來源項目的處理進度。Seen 與 Excluded 以外的欄位只用於對話。
+// importedItem 是一個來源項目的處理進度。Seen、Excluded 與 Scope 以外的欄位只用於對話。
 type importedItem struct {
 	Seen     string `json:"seen,omitempty"`     // 已分類的版本，沒有保存的項目也算。對話是已分類的位置範圍，見 spans
 	Indexed  string `json:"indexed,omitempty"`  // 已建索引的位置，對話檔與匯出檔各一個，見 indexedAt
@@ -35,7 +35,7 @@ type importedItem struct {
 	Basis []topicBasis `json:"basis,omitempty"` // 提供主題前須重新核對的情境
 	Chat  string       `json:"chat,omitempty"`  // 平台對話識別的雜湊，用來核對它是否為隨拋對話
 
-	Scope  []string `json:"scope,omitempty"`  // 已知的範圍限制，只增加。使用者確認後才移除
+	Scope  []string `json:"scope,omitempty"`  // 已知的範圍限制，原生記憶與指定文件則是決定時的歸屬。只增加，使用者確認後才移除
 	Lifted []string `json:"lifted,omitempty"` // 使用者在這台電腦確認移除的限制，其他設備加回時不再採用
 	Notice bool     `json:"notice,omitempty"` // 既有索引加上了限制，尚未告知使用者
 

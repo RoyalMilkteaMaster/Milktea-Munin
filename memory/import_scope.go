@@ -135,7 +135,7 @@ func SetChatScope(d ImportDecision) (err error) {
 			return ErrVersionChanged
 		}))
 	}
-	edits, err := prepareEdits(w.dataRoot, changes...)
+	edits, err := w.prepare(changes...)
 	if err != nil {
 		return err
 	}

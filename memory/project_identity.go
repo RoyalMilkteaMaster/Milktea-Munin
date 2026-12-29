@@ -209,7 +209,7 @@ func (a *Access) place(path string) string {
 	data, err := readRegular(path)
 	file, invalid := fileAt(a.dataRoot, path)
 	doc := ParseDocument(data)
-	var scopes [][]string
+	var inside []Entry
 	if err != nil || invalid != nil || !utf8.Valid(data) || doc.Broken() {
 		owner := ownerOf(a.dataRoot, path)
 		if owner[0] == scopeProject {
@@ -217,20 +217,18 @@ func (a *Access) place(path string) string {
 				owner = append(owner, kind+":")
 			}
 		}
-		scopes = append(scopes, owner)
+		inside = append(inside, Entry{Scope: owner})
 	}
 	for _, f := range file.names() {
-		scopes = append(scopes, placeOf(f).Scope)
+		inside = append(inside, placeOf(f))
 		for _, e := range doc.Entries() {
-			scopes = append(scopes, judgeAt(f, e).Scope)
+			inside = append(inside, judgeAt(f, e))
 		}
 		if hidden := doc.masked(); hidden != nil {
-			for _, e := range maskedOwners(f, *hidden) {
-				scopes = append(scopes, e.Scope)
-			}
+			inside = append(inside, maskedOwners(f, *hidden)...)
 		}
 	}
-	if slices.ContainsFunc(scopes, func(scope []string) bool { return a.checkScope(Read, scope) != nil }) {
+	if slices.ContainsFunc(inside, func(e Entry) bool { return cmp.Or(a.checkScope(Read, e.Scope), a.checkCited(Read, e)) != nil }) {
 		return unlisted
 	}
 	return a.settings.file(a.dataRoot, path) // 可以得知的位置，仍依授權設定決定說到哪一層
