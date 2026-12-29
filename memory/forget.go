@@ -119,7 +119,7 @@ func (s setAside) entry() StoredEntry {
 	name := filepath.ToSlash(s.Path)
 	e = judge(markdown{name: name, real: name}, e)
 	if s.local != nil { // 與讀取、現存條目用同一個判斷，放回的仍是原文
-		e.Scope, e.unsure = s.local.scope(e), s.local.unsure(e)
+		e.Scope = s.local.scope(e)
 	}
 	return StoredEntry{e, s.Path}
 }
@@ -777,8 +777,6 @@ type Unreadable struct {
 	Size   int    // 位元組
 	Reason string
 	Level  Level // 目前對話對這一筆的權限，依仍看得出的範圍，見 scopesIn
-
-	unsure bool // 提到匯入的對話，而這台電腦已知的限制讀不到
 }
 
 // unreadable 供列出、預覽與確認共用。
@@ -786,12 +784,12 @@ func unreadable(list []forgotten, access *Access) (found []Unreadable) {
 	topics := &indexTopics{runtimeRoot: access.runtimeRoot, strict: true}
 	for i, f := range list {
 		if f.damaged != nil {
-			tags, unsure := topics.named(append(textsIn(f.damaged), string(f.damaged))) // 結構不完整時，原文也比對一次
+			tags := topics.named(append(textsIn(f.damaged), string(f.damaged))) // 結構不完整時，原文也比對一次
 			level := min(access.Level, access.scopeLevel(append(scopesIn(f.damaged), tags...)))
-			if unsure || access.settings.names(string(f.damaged)) { // 只剩識別的 16 位也算，與讀取相同
+			if access.settings.names(string(f.damaged)) { // 只剩識別的 16 位也算，與讀取相同
 				level = Isolated
 			}
-			found = append(found, Unreadable{fmt.Sprintf("%d-%s", i+1, shortHash(string(f.damaged))), len(f.damaged), f.why, level, unsure})
+			found = append(found, Unreadable{fmt.Sprintf("%d-%s", i+1, shortHash(string(f.damaged))), len(f.damaged), f.why, level})
 		}
 	}
 	return found
@@ -920,9 +918,6 @@ func RemoveRecord(r LifecycleRequest, record, confirm string) (_ *RecordRemoval,
 	}
 	at, _ := strconv.Atoi(record[:strings.Index(record, "-")])
 	raw := list[at-1].damaged
-	if found[i].unsure {
-		return nil, errLimitsUnknown
-	}
 	if found[i].Level < ReadWrite {
 		return nil, &Restricted{"內容所屬範圍的授權不允許這項操作"}
 	}
@@ -955,6 +950,9 @@ func Recoverables(runtimeRoot string, c Context, now time.Time) (found []Recover
 		return nil, nil, err
 	}
 	if err := access.Check(Read, Resource{}); err != nil {
+		return nil, nil, err
+	}
+	if err := checkLocalLimits(runtimeRoot); err != nil {
 		return nil, nil, err
 	}
 	list, _, err := loadForgotten(runtimeRoot, now)
@@ -994,9 +992,6 @@ func Restore(r LifecycleRequest) (_ *WriteResult, err error) {
 	rest := slices.Delete(slices.Clone(list), i, i+1)
 	e := f.Items[0].entry()
 	for _, item := range f.entries() { // 先確認有權處理，之後的檢查才能說明細節
-		if item.unsure {
-			return nil, errLimitsUnknown
-		}
 		if err := w.checkWrite(item.Path, item.Entry, nil); err != nil {
 			return nil, err
 		}

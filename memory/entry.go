@@ -173,7 +173,6 @@ type Entry struct {
 	fresh    bool    // 專案識別剛產生的概覽，記憶庫不可能已有另一份，見 guardOverviews
 	verdict  *string // 顯示用的條目不能輸出的原因，見 AccessSettings.shown。原始條目為 nil
 	shared   string  // 有多筆條目使用這個識別時，各筆的位置，由 load 填入
-	unsure   bool    // 匯入的索引，而這台電腦已知的限制讀不到。封存與遺忘不處理也不顯示，見 indexTopics.unsure
 }
 
 // Version 回傳讀取當時的版本，之後修改欄位不影響結果。不是由檔案讀出的條目為空字串。

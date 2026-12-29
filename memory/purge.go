@@ -153,12 +153,11 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 		return &batches[i-len(w.entries)]
 	}
 	scope := purgeScope{ID: r.ID, Library: history.root, Runtime: realPath(r.RuntimeRoot), Access: w.access.settings, Level: w.access.Level}
-	denied, unsure := false, slices.ContainsFunc(seeds, func(e StoredEntry) bool { return e.unsure })
+	denied := false
 	allow := func(i int) bool {
 		if w.checkWrite(pool[i].Path, pool[i].Entry, nil) == nil && w.canHandle(pool[i]) {
 			return true
 		}
-		unsure = unsure || batch(i) != nil && pool[i].unsure
 		if denied = denied || batch(i) != nil; batch(i) == nil {
 			scope.Unlisted = append(scope.Unlisted, pool[i].ID+" "+pool[i].Version())
 		}
@@ -178,9 +177,6 @@ func (w *writer) planPurge(r LifecycleRequest, history *gitHistory) (*purgePlan,
 				stale[i] = true
 			}
 		}
-	}
-	if unsure { // 這一筆或須一併清除的復原內容是匯入的索引，而本機限制讀不到
-		return nil, errLimitsUnknown
 	}
 	report := &PurgeReport{Target: w.access.listed(seeds[0]), Library: scope.Library}
 	if err := w.checkWrite(seeds[0].Path, seeds[0].Entry, nil); err != nil {

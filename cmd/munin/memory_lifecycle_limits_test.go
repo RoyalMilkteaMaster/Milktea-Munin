@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -115,13 +117,27 @@ func (h *hereOnly) recordCode() string {
 	return "1-" + shortSum(batches[0])
 }
 
-// kept 是不能改變的資料：記憶庫、復原紀錄與匯入紀錄。
+// kept 是不能改變的資料：記憶庫、復原紀錄與它的金鑰、匯入紀錄。匯入紀錄可能讀不到或是失效的連結，因此只記下它的狀態。
 func (h *hereOnly) kept() map[string]string {
 	h.Helper()
-	files := snapshot(h.T, h.home)
-	maps.DeleteFunc(files, func(name, _ string) bool {
-		return !strings.HasPrefix(name, "agents-memory/") && !strings.HasPrefix(name, ".munin/forgotten.") && !strings.HasPrefix(name, ".munin/import-record.json")
-	})
+	files := snapshot(h.T, h.path("agents-memory"))
+	for _, name := range []string{"forgotten.json", "forgotten.key"} {
+		if data, err := os.ReadFile(h.path(".munin", name)); err == nil {
+			files[name] = string(data)
+		}
+	}
+	info, err := os.Lstat(h.record)
+	switch data, failed := os.ReadFile(h.record); {
+	case err != nil:
+		files["import-record.json"] = "不存在"
+	case info.Mode()&fs.ModeSymlink != 0:
+		target, _ := os.Readlink(h.record)
+		files["import-record.json"] = "連結：" + target + "\n" + string(data)
+	case failed != nil:
+		files["import-record.json"] = fmt.Sprint(info.Mode(), info.Size())
+	default:
+		files["import-record.json"] = string(data)
+	}
 	return files
 }
 
@@ -134,6 +150,21 @@ func (h *hereOnly) refused(why string, args ...string) {
 		h.Errorf("munin %q 結束碼 %d，預期 %d 並說明「%s」：\n%s", args, code, exitFailed, why, out)
 	}
 	wantLacks(h.T, out, hereOnlyTopic, h.index.ID, h.chats, h.idA)
+	wantSame(h.T, before, h.kept())
+}
+
+// limitsUnknown 是匯入紀錄讀不到時固定說明的一部分。
+const limitsUnknown = "import-record.json 無法讀取"
+
+// stopped 核對命令因匯入紀錄讀不到而停止：結束碼 1 與固定說明，沒有說出 secrets、索引、對話、來源位置與甲，也沒有變更資料。
+func (h *hereOnly) stopped(secrets []string, args ...string) {
+	h.Helper()
+	before := h.kept()
+	code, out := h.run(args...)
+	if code != exitFailed || !strings.Contains(out, limitsUnknown) || !strings.Contains(out, "請先修復") {
+		h.Errorf("munin %q 結束碼 %d，預期 %d 並說明要先修復匯入紀錄：\n%s", args, code, exitFailed, out)
+	}
+	wantLacks(h.T, out, append(secrets, hereOnlyTopic, h.index.ID, h.chats, h.idA)...)
 	wantSame(h.T, before, h.kept())
 }
 
@@ -227,11 +258,9 @@ func TestUnreadableRecordsKeepLocalLimitsWhenChatsAreEscaped(t *testing.T) {
 	}
 }
 
-// limitsUnknown 是無法確認本機限制時固定說明的一部分。
-const limitsUnknown = "import-record.json 無法讀取"
-
-// 匯入紀錄讀不到時（Reviewer B 第 24 輪的 B31-3 與 Coordinator 的裁定），這台電腦已知的限制無法確認：
-// 對匯入的索引與提到匯入對話的復原紀錄一律拒絕，不顯示細節、不變更、不移除，並說明要先修復哪一個檔案。
+// 匯入紀錄存在卻無法完整讀出時（Reviewer B 的 B31-3、B31-3a 與 Coordinator 第 26 輪的裁定），這台電腦記下的限制無法確認。
+// 封存、恢復封存、遺忘、復原與它的清單、徹底刪除、移除讀不懂的紀錄整個停止，不論對象是不是匯入的索引：
+// 不顯示任何細節、不變更任何資料，並說明要先修復哪一個檔案。甲不受限時也一樣。
 func TestLifecycleRefusesWhenLocalLimitsAreUnknown(t *testing.T) {
 	damages := map[string]func(t *testing.T, h *hereOnly){
 		"JSON 無法解析": func(t *testing.T, h *hereOnly) { write(t, h.record, "{") },
@@ -257,9 +286,18 @@ func TestLifecycleRefusesWhenLocalLimitsAreUnknown(t *testing.T) {
 			h.must(os.Chmod(h.record, 0))
 			t.Cleanup(func() { _ = os.Chmod(h.record, 0o600) })
 		},
+		"連結失效": func(t *testing.T, h *hereOnly) { // 紀錄完整，名稱也還在，只是連結的目標被搬走（B31-3a）
+			h.must(os.Mkdir(h.path("elsewhere"), 0o700))
+			h.must(os.Rename(h.record, h.path("elsewhere", "import-record.json")))
+			h.must(os.Symlink(h.path("elsewhere", "import-record.json"), h.record))
+			h.must(os.Rename(h.path("elsewhere"), h.path("moved")))
+		},
 	}
-	operations := []string{"封存", "恢復封存", "遺忘", "預覽徹底刪除", "確認徹底刪除", "復原", "預覽徹底刪除已遺忘的索引", "移除讀不懂的復原紀錄"}
-	for _, level := range []string{"isolated", "read-only", "read-write"} { // 甲不受限時也無從確認，一律拒絕
+	operations := []string{
+		"封存", "恢復封存", "遺忘", "預覽徹底刪除", "確認徹底刪除", "復原", "預覽徹底刪除已遺忘的索引", "移除讀不懂的復原紀錄",
+		"清單", "封存一般條目", "遺忘一般條目", "預覽徹底刪除一般條目", "復原一般條目",
+	}
+	for _, level := range []string{"isolated", "read-only", "read-write"} {
 		for _, damage := range slices.Sorted(maps.Keys(damages)) {
 			for _, operation := range operations {
 				t.Run(level+"／"+damage+"／"+operation, func(t *testing.T) {
@@ -268,7 +306,10 @@ func TestLifecycleRefusesWhenLocalLimitsAreUnknown(t *testing.T) {
 						first = "isolated"
 					}
 					h := newHereOnly(t, first, false, false)
-					args, list := append([]string{"memory-forget"}, h.id...), false
+					h.Chdir(h.caller)
+					plain := saved(t, "合成標題", "合成正文")
+					h.Chdir(h.home)
+					args := append([]string{"memory-forget"}, h.id...)
 					switch operation {
 					case "封存":
 						args[0] = "memory-archive"
@@ -278,70 +319,50 @@ func TestLifecycleRefusesWhenLocalLimitsAreUnknown(t *testing.T) {
 						args = []string{"memory-purge", "--id", h.index.ID}
 					case "確認徹底刪除":
 						args = []string{"memory-purge", "--id", h.index.ID, "--confirm", h.code()}
-					case "復原", "預覽徹底刪除已遺忘的索引", "移除讀不懂的復原紀錄":
+					case "復原", "預覽徹底刪除已遺忘的索引", "移除讀不懂的復原紀錄", "清單":
 						h.forgotten()
-						args, list = []string{"memory-restore", "--id", h.index.ID}, true
-						if operation == "預覽徹底刪除已遺忘的索引" {
+						switch args = []string{"memory-restore", "--id", h.index.ID}; operation {
+						case "預覽徹底刪除已遺忘的索引":
 							args = []string{"memory-purge", "--id", h.index.ID}
-						} else if operation != "復原" {
+						case "移除讀不懂的復原紀錄":
 							args = []string{"memory-purge", "--record", h.lost()}
+						case "清單":
+							args = []string{"memory-restore"}
 						}
+					case "封存一般條目":
+						args = append([]string{"memory-archive"}, plain...)
+					case "遺忘一般條目":
+						args = append([]string{"memory-forget"}, plain...)
+					case "預覽徹底刪除一般條目":
+						args = []string{"memory-purge", "--id", plain[1]}
+					case "復原一般條目":
+						h.ok(exitOK, append([]string{"memory-forget"}, plain...)...)
+						args = []string{"memory-restore", "--id", plain[1]}
 					}
 					if level == "read-write" {
 						h.relax()
 					}
 					damages[damage](t, h)
-					if damage == "讀不到" { // 比對時要能讀取，內容沒有因此改變
-						h.must(os.Chmod(h.record, 0o600))
-					}
-					before := h.kept()
-					if damage == "讀不到" {
-						h.must(os.Chmod(h.record, 0))
-					}
-					code, out := h.run(args...)
-					if code != exitFailed || !strings.Contains(out, limitsUnknown) || !strings.Contains(out, "請先修復") {
-						t.Errorf("munin %q 結束碼 %d，預期 %d 並說明要先修復匯入紀錄：\n%s", args, code, exitFailed, out)
-					}
-					wantLacks(t, out, hereOnlyTopic, h.index.ID, h.chats, h.idA)
-					if list { // 清單也不列出
-						wantLacks(t, h.ok(exitOK, "memory-restore"), hereOnlyTopic, h.index.ID, h.chats, h.idA, strings.TrimPrefix(args[len(args)-1], "1-"))
-					}
-					if damage == "讀不到" {
-						h.must(os.Chmod(h.record, 0o600))
-					}
-					wantSame(t, before, h.kept())
+					h.stopped([]string{plain[1], "合成標題", strings.TrimPrefix(args[len(args)-1], "1-")}, args...)
 				})
 			}
 		}
 	}
 
-	// 對照：一般條目不受影響，檔案不存在也不算無法確認。
-	t.Run("對照：匯入紀錄無法解析時，一般條目照常遺忘與復原", func(t *testing.T) {
+	t.Run("對照：匯入紀錄完整時一般條目不受影響", func(t *testing.T) {
 		h := newHereOnly(t, "isolated", false, false)
 		h.Chdir(h.caller)
-		target := saved(t, "合成標題", "合成正文")
+		plain := saved(t, "合成標題", "合成正文")
 		h.Chdir(h.home)
-		write(t, h.record, "{")
-		before := snapshot(t, h.path("agents-memory", "history"))
-		h.ok(exitOK, append([]string{"memory-forget"}, target...)...)
-		wantContains(t, h.ok(exitOK, "memory-restore"), target[1])
-		h.ok(exitOK, "memory-restore", "--id", target[1])
-		wantSame(t, before, snapshot(t, h.path("agents-memory", "history")))
+		history := snapshot(t, h.path("agents-memory", "history"))
+		h.ok(exitNeedsConfirm, "memory-purge", "--id", plain[1])
+		h.ok(exitOK, append([]string{"memory-forget"}, plain...)...)
+		wantContains(t, h.ok(exitOK, "memory-restore"), plain[1])
+		h.ok(exitOK, "memory-restore", "--id", plain[1])
+		h.ok(exitOK, append([]string{"memory-archive"}, plain...)...)
+		wantSame(t, history, snapshot(t, h.path("agents-memory", "history")))
 	})
-	t.Run("同一對話的全域決定仍可預覽，連帶的索引不顯示也不處理", func(t *testing.T) {
-		h := newHereOnly(t, "isolated", false, true)
-		h.relax()
-		write(t, h.record, "{")
-		before := h.kept()
-		wantLacks(t, h.ok(exitNeedsConfirm, "memory-purge", "--id", h.decision[1]), h.index.ID)
-		code, out := h.run(append([]string{"memory-forget"}, h.decision...)...) // 決定來自對話，遺忘要更新匯入紀錄，因此也不能完成
-		if code != exitFailed {
-			t.Errorf("結束碼 %d，預期 %d：\n%s", code, exitFailed, out)
-		}
-		wantLacks(t, out, h.index.ID)
-		wantSame(t, before, h.kept())
-	})
-	t.Run("對照：沒有匯入紀錄檔時不拒絕", func(t *testing.T) {
+	t.Run("對照：沒有匯入紀錄檔時照常執行", func(t *testing.T) {
 		h := newHereOnly(t, "isolated", false, false)
 		h.relax()
 		h.must(os.Remove(h.record))
@@ -407,6 +428,48 @@ func TestLocalLimitsReachRelatedItemsAndLateChanges(t *testing.T) {
 					t.Fatal("沒有經過預期的時點")
 				}
 			})
+		}
+	}
+}
+
+// 匯入紀錄無法解析時，可以正常解析的復原紀錄即使只含來自匯入對話的一般條目，也不列出、不復原、不預覽（Reviewer B 第 25 輪的 B31-3b）。
+func TestRecoveryRecordsStopWhenTheImportRecordIsUnreadable(t *testing.T) {
+	for _, level := range []string{"isolated", "read-only"} {
+		for _, scene := range []string{"決定與索引一起遺忘", "先遺忘索引，再另行遺忘決定", "甲受限期間只遺忘決定"} {
+			for _, operation := range []string{"清單", "指定復原", "預覽徹底刪除", "確認徹底刪除"} {
+				t.Run(level+"／"+scene+"／"+operation, func(t *testing.T) {
+					h := newHereOnly(t, level, false, true)
+					forget := append([]string{"memory-forget"}, h.decision...)
+					switch scene {
+					case "決定與索引一起遺忘":
+						h.relax()
+						h.ok(exitOK, forget...)
+						h.limit(h.idA, level)
+					case "先遺忘索引，再另行遺忘決定":
+						h.forgotten()
+						h.relax()
+						h.ok(exitOK, forget...)
+						h.limit(h.idA, level)
+					default:
+						h.ok(exitOK, forget...)
+					}
+					if !strings.Contains(readFile(t, h.path(".munin", "forgotten.json")), "claude-chat:") {
+						t.Fatal("前提不成立：復原紀錄沒有對話識別")
+					}
+					confirm := "0000000000000000"
+					if code, out := h.run("memory-purge", "--id", h.decision[1]); code == exitNeedsConfirm { // 紀錄損壞以前取得的有效代碼
+						confirm = field(t, out, "範圍代碼：")
+					}
+					write(t, h.record, "{")
+					args := map[string][]string{
+						"清單":     {"memory-restore"},
+						"指定復原":   {"memory-restore", "--id", h.decision[1]},
+						"預覽徹底刪除": {"memory-purge", "--id", h.decision[1]},
+						"確認徹底刪除": {"memory-purge", "--id", h.decision[1], "--confirm", confirm},
+					}[operation]
+					h.stopped([]string{h.decision[1], "合成決定"}, args...)
+				})
+			}
 		}
 	}
 }

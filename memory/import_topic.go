@@ -107,8 +107,7 @@ func genericTitle(e Entry) string {
 type indexTopics struct {
 	runtimeRoot string
 	loaded      bool
-	strict      bool // 封存與遺忘使用：紀錄讀得到就套用其中的限制，不受來源設定影響；讀不到時由 unsure 拒絕
-	unknown     bool // 匯入紀錄讀不到，這台電腦已知的限制無從得知
+	strict      bool // 封存與遺忘使用：紀錄中的限制不受來源設定影響。紀錄讀不到時命令已由 checkLocalLimits 停止
 	damaged     bool // 紀錄無法讀取，只提供固定的標題
 	record      importRecord
 	sources     map[string]ImportSource // 依 authOf
@@ -122,7 +121,7 @@ func (t *indexTopics) load() {
 	}
 	t.loaded, t.sources, t.accounts, t.projects = true, map[string]ImportSource{}, map[string]string{}, map[string]place{}
 	record, err := loadImportRecord(t.runtimeRoot)
-	if t.unknown = err != nil; t.strict && !t.unknown {
+	if t.strict && err == nil {
 		t.record = record
 	}
 	config, configErr := readConfig(t.runtimeRoot)
@@ -150,28 +149,17 @@ func (t *indexTopics) scope(e Entry) []string {
 	return withTags(e.Scope, tags)
 }
 
-// unsure 表示 e 是匯入的索引，而這台電腦已知的限制讀不到。讀取照常提供，破壞性的操作須拒絕。
-func (t *indexTopics) unsure(e Entry) bool {
-	if !isImportedIndex(e) {
-		return false
-	}
-	t.load()
-	return t.unknown
-}
-
-// named 是 texts 提到的對話在這台電腦已知的限制，供讀不懂的復原紀錄使用，寧可多不可少。
-// texts 是 textsIn 的結果。unsure 表示其中提到對話，而限制讀不到。
-func (t *indexTopics) named(texts []string) (tags []string, unsure bool) {
+// named 是 texts 提到的對話在這台電腦已知的限制，供讀不懂的復原紀錄使用，寧可多不可少。texts 是 textsIn 的結果。
+func (t *indexTopics) named(texts []string) (tags []string) {
 	t.load()
 	for _, text := range texts {
-		unsure = unsure || t.unknown && strings.Contains(text, chatTag+":")
 		for id, item := range t.record {
 			if strings.Contains(text, id) {
 				tags = append(tags, item.Scope...)
 			}
 		}
 	}
-	return tags, unsure
+	return tags
 }
 
 // title 是匯入的索引可以顯示與比對的標題，只由 serve 呼叫。使用者的標題可能引用對話，因此對話有未提供的內容時不顯示。
