@@ -57,7 +57,9 @@ func runMemoryArchive(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return writeFailure(err, stdout, stderr)
 	}
-	return printArchived(stdout, result, done)
+	code := printArchived(stdout, result, done)
+	syncChange(stdout, r.RuntimeRoot, r.Context)
+	return code
 }
 
 func printArchived(w io.Writer, r *memory.WriteResult, done string) int {
@@ -98,9 +100,11 @@ func runMemoryForget(args []string, stdout, stderr io.Writer) int {
 		if *action == "" {
 			fmt.Fprintln(stdout, "目前設定為以封存代替遺忘。使用者要停止使用並移除內容時，以輸出的版本加上 --action forget 執行")
 		}
+		syncChange(stdout, r.RuntimeRoot, r.Context)
 		return code
 	}
 	printForgotten(stdout, result)
+	syncChange(stdout, r.RuntimeRoot, r.Context)
 	return exitOK
 }
 
@@ -200,7 +204,9 @@ func runMemoryRestore(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			return writeFailure(err, stdout, stderr)
 		}
-		return printArchived(stdout, result, "已復原（%s）")
+		code := printArchived(stdout, result, "已復原（%s）")
+		syncChange(stdout, r.RuntimeRoot, r.Context)
+		return code
 	}
 	// 先確認可以列出才清理期滿的內容：被拒絕時不變更任何資料。期限內的內容與清理的先後無關。
 	found, damaged, err := memory.Recoverables(r.RuntimeRoot, r.Context, r.Now)
@@ -325,6 +331,7 @@ func runMemoryPurge(args []string, stdout, stderr io.Writer) int {
 	list("無法由 Munin 清除或確認，須由使用者自行處理：", report.Keep)
 	printRemaining(stdout, report.Remaining)
 	if report.Done {
+		syncChange(stdout, r.RuntimeRoot, r.Context)
 		return exitOK
 	}
 	fmt.Fprintf(stdout, "範圍代碼：%s\n請使用者逐項確認以上範圍，包含無法清除的部分。本人同意後執行：munin memory-purge --id %s --confirm %s\n", report.Code, visible(r.ID, false), report.Code)

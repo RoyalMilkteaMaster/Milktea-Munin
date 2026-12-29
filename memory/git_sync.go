@@ -1294,7 +1294,7 @@ func (s *syncRun) merge(theirs string) error {
 			return &NeedsConfirmation{"兩台設備都改了 " + s.shown(name) + "，其中一方是連結或子模組，無法合併。請使用者以 Git 自行合併後再同步"}
 		}
 	}
-	m, err := mergeLibrary(files[0], files[1], files[2], s.shown)
+	m, err := mergeLibrary(files[0], files[1], files[2], s.shown, s.policy.privateIDs)
 	if err == nil && len(m.stuck) > 0 {
 		err = &NeedsConfirmation{"兩台設備已提交的內容有同一筆條目，其中一方的註解或正文無法解析，無法合併。請使用者以 Git 查看兩方的版本並修正後再同步"}
 	}
@@ -1462,7 +1462,7 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 			}
 		}
 	}
-	m, err := mergeLibrary(base, ours, theirs, s.shown)
+	m, err := mergeLibrary(base, ours, theirs, s.shown, s.policy.privateIDs)
 	if err != nil {
 		return nil, err
 	}
