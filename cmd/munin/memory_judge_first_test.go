@@ -151,6 +151,10 @@ func TestIsolationOnlyWithholdsMore(t *testing.T) {
 		return found
 	}
 	for _, args := range [][]string{{"memory-read"}, {"memory-search", "測項"}, {"memory-search", "--deep", "測項"}, {"memory-check", "測項"}, {"memory-search", "--project", f.idB, "測項"}} {
+		t.Chdir(f.a)
+		if slices.Contains(args, f.idB) { // 已登記的目錄以辨識的專案為準，不採用宣告，因此到乙的目錄執行
+			t.Chdir(f.b)
+		}
 		limit(t, f.idB, false)
 		before := provided(args...)
 		limit(t, f.idB, true)

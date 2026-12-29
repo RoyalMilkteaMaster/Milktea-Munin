@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -46,4 +47,27 @@ func TestTryLockReportsHolder(t *testing.T) {
 		t.Fatal(err)
 	}
 	unlock()
+}
+
+// 每一次改寫 config.json 都經過 editConfig，沒有持有鎖時拒絕，不論是不是在命令內。
+func TestEditConfigNeedsLock(t *testing.T) {
+	root := t.TempDir()
+	edit := func() error { return connect(root, filepath.Join(root, "記憶庫")) }
+	if err := edit(); err == nil || !strings.Contains(err.Error(), "沒有持有本機設定的鎖") {
+		t.Errorf("應拒絕：%v", err)
+	}
+	if _, raw, err := loadConfig(root); raw != nil || err != nil {
+		t.Errorf("拒絕時不應寫入：%q %v", raw, err)
+	}
+	unlock, err := lockConfig(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := edit(); err != nil {
+		t.Error(err)
+	}
+	unlock()
+	if err := edit(); err == nil {
+		t.Error("放開鎖以後應拒絕")
+	}
 }

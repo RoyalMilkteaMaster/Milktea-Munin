@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -573,6 +574,148 @@ func TestListingRechecksAfterWaiting(t *testing.T) {
 	if <-done == nil {
 		t.Error("授權改變後不應提供原文")
 	}
+}
+
+// 命令開始後改接其他記憶庫時，寫入前的核對須拒絕。命令沿用的是原本的一份設定，只比較它就無法發現。
+func TestHoldRejectsAnotherLibrary(t *testing.T) {
+	c := newCommitCase(t)
+	defer BeginCommand()()
+	s, err := newImportScan(c.request())
+	c.must(err)
+	release, err := s.hold()
+	c.must(err)
+	release()
+	config := filepath.Join(c.runtimeRoot, configFile)
+	c.write(config, strings.Replace(c.read(config), filepath.ToSlash(c.library), filepath.ToSlash(c.library)+"-other", 1))
+	var restricted *Restricted
+	if release, err = s.hold(); !errors.As(err, &restricted) {
+		t.Errorf("應拒絕：%v", err)
+	}
+	if err == nil {
+		release()
+	}
+}
+
+// 沒有登記判斷依據的項目不能寫入或輸出。這裡直接移除登記，重現某條路徑漏了登記的情況。
+func TestUncheckedItemsAreNeverWritten(t *testing.T) {
+	c := newCommitCase(t)
+	config := filepath.Join(c.runtimeRoot, configFile)
+	c.write(config, strings.Replace(c.read(config), "{", `{"preferences":{"history_import":"full"},`, 1))
+	dir := t.TempDir()
+	c.put(strings.Replace(c.line("user", "2026-02-01", commitWord), `"cwd":""`, `"cwd":`+strconv.Quote(filepath.ToSlash(dir)), 1))
+	// 原生筆記的紀錄不記載來源，它的依據只在讀取時得知。
+	notes := ImportSource{Format: "claude-memory", Path: filepath.Join(filepath.Dir(c.runtimeRoot), "notes")}
+	c.write(filepath.Join(notes.Path, "m", "memory", "合成.md"), "- 合成的筆記\n")
+	c.must(AllowImportSource(c.runtimeRoot, notes, true))
+	scan := func() *importScan {
+		s, err := newImportScan(c.request())
+		c.must(err)
+		_, err = s.survey()
+		c.must(err)
+		for _, src := range s.sources {
+			c.must(s.read(src, func(*sourceItem, func() string) bool { return false }, s.gap, func(item sourceItem) error { return s.consider(src, item, true) }))
+		}
+		for _, id := range s.order {
+			c.must(s.considerChat(id))
+		}
+		s.planned = s.plan(s.access, s.entries)
+		return s
+	}
+	before := c.files()
+	rejects := func(what string, err error) {
+		t.Helper()
+		if !errors.Is(err, errUnchecked) {
+			t.Errorf("%s 應因沒有核對而停止：%v", what, err)
+		}
+		if !maps.Equal(before, c.files()) {
+			t.Errorf("%s 停止時不應改變檔案", what)
+		}
+	}
+	s := scan()
+	if len(s.report.Candidates) != 2 || len(s.planned.created) != 1 {
+		t.Fatalf("應有對話與筆記兩項待分類，以及一筆新索引：%+v", s.report)
+	}
+	note, version, _ := strings.Cut(s.report.Candidates[slices.IndexFunc(s.report.Candidates, func(c Candidate) bool { return !c.Chat })].Refs[0], "@")
+	rejects("沒有取得鎖就寫入紀錄", s.update(func(record importRecord) { record[c.item] = importedItem{Seen: "1-1"} }))
+	rejects("沒有核對就輸出", s.confirmReport())
+	for what, forget := range map[string]func(s *importScan){
+		"項目":   func(s *importScan) { delete(s.relied, c.item) },
+		"對話":   func(s *importScan) { delete(s.chats, chatHash(commitChat)) },
+		"帳號":   func(s *importScan) { delete(s.accounts, c.source.ID()) },
+		"工作目錄": func(s *importScan) { delete(s.projects, filepath.ToSlash(dir)) },
+	} {
+		s := scan()
+		forget(s)
+		rejects("漏了"+what+"時匯入", s.commit())
+		rejects("漏了"+what+"時輸出", s.confirmReport())
+	}
+
+	s = scan()
+	release, err := s.hold()
+	c.must(err)
+	rejects("寫入其他項目的紀錄", s.update(func(record importRecord) { record["claude-chat:0000000000000000"] = importedItem{Seen: "1-1"} }))
+	release()
+
+	i := &imported{scan: s, items: map[string]string{c.item: "1-1"}}
+	delete(s.relied, c.item)
+	w, unlock, err := openWriter(c.runtimeRoot, c.request().Context)
+	c.must(err)
+	_, err = i.recheck(w)
+	unlock()
+	rejects("保存、略過與排除", err)
+
+	// 筆記的每一項依據各漏掉一次。保存、略過、寫入紀錄與輸出都要停止，沒有漏掉時則全部通過。
+	forgets := map[string]func(s *importScan){"": func(*importScan) {}, "項目": func(s *importScan) { delete(s.relied, note) }}
+	for _, id := range s.relied[note].sources {
+		forgets["來源帳號"] = func(s *importScan) { delete(s.accounts, id) }
+	}
+	for _, dir := range s.relied[note].dirs {
+		forgets["工作目錄"] = func(s *importScan) { delete(s.projects, dir) }
+	}
+	for _, chat := range s.relied[note].chats {
+		forgets["對話"] = func(s *importScan) { delete(s.chats, chat) }
+	}
+	if forgets["來源帳號"] == nil || !slices.Contains(s.relied[note].sources, notes.ID()) {
+		t.Fatalf("筆記應帶著它的來源：%+v", s.relied[note])
+	}
+	for what, forget := range forgets {
+		s := scan()
+		forget(s)
+		release, err := s.hold()
+		c.must(err)
+		w, unlock, err := openWriter(c.runtimeRoot, c.request().Context)
+		c.must(err)
+		recheck := func() error {
+			hold, err := (&imported{scan: s, items: map[string]string{note: version}}).recheck(w)
+			if err == nil {
+				hold()
+			}
+			return err
+		}
+		results := map[string]error{"輸出": s.confirmReport()}
+		if what != "" { // 沒有漏掉時會真的寫入，由其他測試確認
+			results["寫入紀錄"] = s.update(func(record importRecord) { record[note] = importedItem{Seen: version} })
+		}
+		release()
+		results["保存與略過"] = recheck()
+		unlock()
+		for step, err := range results {
+			if what == "" {
+				c.must(err)
+			} else {
+				rejects("筆記漏了"+what+"時"+step, err)
+			}
+		}
+	}
+
+	// 索引描述多個對話時，每一個都要核對。
+	s = scan()
+	release, err = s.hold()
+	c.must(err)
+	defer release()
+	record := importRecord{"claude-chat:0000000000000000": {Seen: "1-1"}}
+	rejects("合併的索引", s.confirmIndexes(record, c.item, "claude-chat:0000000000000000"))
+	c.must(s.confirmIndexes(record, c.item, "claude-chat:1111111111111111")) // 其他設備的對話，這台電腦沒有依據
 }
 
 // 第一次匯入由多個程序同時執行時，只留下一組金鑰，沒有寫入的一方要求重新執行。

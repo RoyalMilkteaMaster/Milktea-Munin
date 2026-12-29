@@ -994,7 +994,12 @@ func TestUnreadableFilesDoNotNameIsolatedProjects(t *testing.T) {
 			run(args, &out, &out)
 			all += out.String()
 		}
-		wantContains(t, all, "無法讀取")
+		if strings.HasPrefix(name, "project-overviews/") {
+			// 概覽讀不到時無法辨識這次對話的專案，設有隔離對象就整個拒絕（存取範圍的規則），訊息只有固定文字。
+			wantContains(t, all, "無法辨識這次對話的專案")
+		} else {
+			wantContains(t, all, "無法讀取")
+		}
 		wantLacks(t, all, f.idB)
 		memoryAccess(t, exitOK, "--limit", "project:"+f.idB+"=read-write", "--confirm")
 		os.Chmod(path, 0o600)

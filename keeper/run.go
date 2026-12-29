@@ -69,8 +69,27 @@ type Status struct {
 	Gaps      []string
 }
 
-// Status 讀取設定、排程與各項工作的狀態。
+// Status 讀取設定、排程與各項工作的狀態。停用後不再喚醒，因此查詢時一併整理記憶庫中的啟用紀錄。
 func (k *Keeper) Status() (*Status, error) {
+	status, err := k.Inspect()
+	if err == nil {
+		k.Tidy(status)
+	}
+	return status, err
+}
+
+// Tidy 在停用時移除記憶庫中的啟用紀錄，未能移除時記為缺口。
+func (k *Keeper) Tidy(status *Status) {
+	if status.Settings.Enabled {
+		return
+	}
+	if err := k.SyncRecord(); err != nil {
+		status.Gaps = append(status.Gaps, fmt.Sprintf("Keeper 已停用，但記憶庫中的啟用紀錄尚未移除，換機時可能誤判為啟用：%v", err))
+	}
+}
+
+// Inspect 與 Status 相同，但不整理啟用紀錄。提供結果以前還要核對授權的命令在核對後才以 Tidy 整理。
+func (k *Keeper) Inspect() (*Status, error) {
 	settings, err := k.Settings()
 	if err != nil {
 		return nil, err
@@ -81,12 +100,6 @@ func (k *Keeper) Status() (*Status, error) {
 	status, err := k.plan(settings)
 	if err != nil {
 		return nil, err
-	}
-	// 停用後不再喚醒，由查詢狀態時補做。
-	if !settings.Enabled {
-		if err := k.SyncRecord(); err != nil {
-			status.Gaps = append(status.Gaps, fmt.Sprintf("Keeper 已停用，但記憶庫中的啟用紀錄尚未移除，換機時可能誤判為啟用：%v", err))
-		}
 	}
 	for _, s := range k.Schedulers {
 		if !settings.Enabled || s.Name() != settings.Scheduler {

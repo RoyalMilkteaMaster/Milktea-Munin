@@ -25,6 +25,10 @@ var outputRules = map[string]string{
 	"writer.known": "逐一經 AccessSettings.known", "writer.otherPlace": "固定文字與經過 AccessSettings.known 的位置",
 	"Access.listed": "同 AccessSettings.shown，範圍無法辨識時不顯示", "writer.named": "不能說出時是固定文字，否則經過 id 與 known", "writer.remote": "固定的狀態",
 	"writer.remaining": "逐項經過 listed 與 known，函式內的輸出點照常檢查", "StoredEntry.label": "固定的種類名稱", "Entry.unresolved": "固定的原因", "sourceItems": "只回傳符合固定格式的項目識別", "itemsOf": "同 sourceItems", "gitHistory.copies": "只有提交的數量",
+	// Ticket 03 的專案辨識改在 memory 套件內執行，會讀取概覽的檔名。匯入與讀取只取用下列兩個函式的結果。
+	"Access.projectOf": "這次對話所屬的專案識別，對話的專案受限時命令已先被拒絕。可能的專案只供計算限制，不輸出",
+	"Access.placeOf":   "來源工作目錄所屬的專案識別，專案受限時該來源的項目不會列出。另外適用的專案只供計算限制，不輸出",
+	"limitsOf":         "限制的摘要，只供清除通知時比對，不輸出",
 }
 
 // contentSources 是記憶庫內容的來源，欄位與函式的回傳值都算。經過變數、欄位、參數與其他函式之後仍視為內容。

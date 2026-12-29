@@ -27,6 +27,7 @@ func (e InvalidInput) Error() string { return string(e) }
 // ProjectUpdate 指定要更新的概覽內容，空字串表示不變更。
 type ProjectUpdate struct {
 	RuntimeRoot string
+	Context     Context // 執行命令的對話，與目標專案無關
 	Dir         string
 	ProjectID   string // 使用者指明這是哪個既有專案
 	New         bool   // 使用者指明這是另一個新專案
@@ -40,17 +41,12 @@ type ProjectUpdate struct {
 
 // UpdateProject 登記專案並更新概覽，進度有變化時另記入每日摘要。
 // 沒有任何變化時 changed 為 false，且不寫入檔案。
+// 順序為對話的授權、目標專案的授權，之後才是輸入、PEM 標記與版本，未授權時不會從後面的訊息得知專案或檔案。
 func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	defer conceal(u.RuntimeRoot, &err)
-	config, dataRoot, err := openLibrary(u.RuntimeRoot)
+	access, p, err := u.open()
 	if err != nil {
-		return nil, false, err
-	}
-	settings := strictSettings(config)
-	defer func() { err = settings.unreadableOverview(dataRoot, err) }()
-	// 被擋下時連寫入鎖的檔案也不建立。
-	if p, err = IdentifyProject(u.RuntimeRoot, u.Dir); err != nil {
-		return nil, false, err
+		return nil, false, err // 被擋下時連寫入鎖的檔案也不建立
 	}
 	for _, document := range u.Documents {
 		if _, err := EnteredPath(p.Root, filepath.FromSlash(document), "它在文件的路徑中，請使用者更改檔案或目錄名稱後再執行"); err != nil {
@@ -62,9 +58,12 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 		return nil, false, err
 	}
 	defer unlock()
-	if p, err = IdentifyProject(u.RuntimeRoot, u.Dir); err != nil {
+	// 等待鎖的期間授權、記憶庫或專案的歸屬可能已改變。
+	if access, p, err = u.open(); err != nil {
 		return nil, false, err
 	}
+	defer func() { err = access.withoutPlace(err) }()
+	dataRoot := access.dataRoot
 	if err := u.validate(p); err != nil {
 		return p, false, err
 	}
@@ -72,16 +71,21 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	if err != nil {
 		return p, false, err
 	}
-	if err := u.checkMasks(settings, dataRoot, p, overviews); err != nil {
+	if err := u.checkMasks(access, p, overviews); err != nil {
 		return p, false, err
 	}
-	if err := u.resolveProject(p); err != nil {
+	if err := u.resolveProject(access, p); err != nil {
 		return p, false, err
 	}
 	overviews = slices.DeleteFunc(overviews, func(o Overview) bool { return projectOf(o.Entry) != p.ID })
+	for _, o := range overviews { // 同一專案的概覽可能另外限定帳號或平台
+		if err := access.checkScope(Write, o.Scope); err != nil {
+			return nil, false, err
+		}
+	}
 	if len(overviews) > 1 {
 		return p, false, &NeedsConfirmation{fmt.Sprintf("專案 %s 有 %d 份概覽，請先決定保留哪一份：%s、%s",
-			p.ID, len(overviews), settings.file(dataRoot, overviews[0].Path), settings.file(dataRoot, overviews[1].Path))}
+			p.ID, len(overviews), access.place(overviews[0].Path), access.place(overviews[1].Path))}
 	}
 	for _, path := range broken {
 		// 整個目錄無法讀取時，已知專案的概覽可能就在裡面。
@@ -90,7 +94,7 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 			if _, err := fileAt(dataRoot, path); err != nil {
 				return p, false, err
 			}
-			return p, false, &NeedsConfirmation{"既有概覽無法讀取或註解無法解析，請先修正，不另建一份：" + settings.file(dataRoot, path)}
+			return p, false, &NeedsConfirmation{"既有概覽無法讀取或註解無法解析，請先修正，不另建一份：" + access.place(path)}
 		}
 	}
 
@@ -112,9 +116,9 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 			return p, false, err
 		case path != "" && p.Overview != nil:
 			return p, false, &NeedsConfirmation{fmt.Sprintf("專案 %s 同時有可同步與本機限定的概覽，不能確定進度該留在哪裡。請先決定保留哪一份，並移除另一份：%s、%s",
-				p.ID, settings.file(dataRoot, target.Path), settings.file(dataRoot, path))}
+				p.ID, access.place(target.Path), access.place(path))}
 		case path != "":
-			return p, false, &NeedsConfirmation{"這個專案已有概覽，但不是 project-overviews/ 或 private/project-overviews/ 內 <專案識別>.md 的有效條目，請先修正，不另建一份：" + settings.file(dataRoot, path)}
+			return p, false, &NeedsConfirmation{"這個專案已有概覽，但不是 project-overviews/ 或 private/project-overviews/ 內 <專案識別>.md 的有效條目，請先修正，不另建一份：" + access.place(path)}
 		}
 	}
 	// 沒有變更或重複的進度也要檢查，否則結果會透露標記之後的內容。沒有給進度時不會寫入當日摘要。
@@ -137,7 +141,13 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 		return p, false, err
 	}
 	changes := []fileChange{overview}
+	if err := access.checkFile(target.Path, target.Scope); err != nil {
+		return p, false, err
+	}
 	if progressed {
+		if err := access.checkFile(daily, target.Scope); err != nil {
+			return p, false, err
+		}
 		record, err := dailyChange(dataRoot, daily, p.ID, target.Title, u.Progress)
 		if err != nil {
 			return p, false, err
@@ -155,11 +165,52 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	if unchanged {
 		edits = nil
 	}
-	if err := writeFiles(edits, func() error { return p.rememberLocation(u.RuntimeRoot) }); err != nil || unchanged {
+	// 核對、對照與概覽在同一個鎖內完成，期間不能改接記憶庫或收緊授權。
+	release, err := lockConfig(u.RuntimeRoot)
+	if err != nil {
 		return p, false, err
 	}
-	p, err = IdentifyProject(u.RuntimeRoot, u.Dir)
+	defer release()
+	if err := writeFiles(edits, func() error { return p.rememberLocation(access) }); err != nil || unchanged {
+		return p, false, err
+	}
+	// 重新讀取剛才記錄的專案對照，記憶庫仍是取得授權時的那一個。
+	config, err := readConfig(u.RuntimeRoot)
+	if err != nil {
+		return nil, true, err
+	}
+	p, err = identifyEntered(config, dataRoot, u.Dir)
 	return p, true, err
+}
+
+// open 核對授權並辨識目標專案。改指定或拆開時，目前的歸屬與指定的專案都須可寫。
+func (u *ProjectUpdate) open() (*Access, *Project, error) {
+	access, err := openProjects(u.RuntimeRoot, u.Context, Write)
+	if err != nil {
+		return nil, nil, err
+	}
+	if u.ProjectID != "" {
+		if err := access.checkScope(Write, []string{scopeProject + u.ProjectID}); err != nil {
+			return nil, nil, err
+		}
+	}
+	p, err := access.identify(u.Dir)
+	if err == nil {
+		err = access.checkProject(Write, p)
+	}
+	if err != nil {
+		return nil, nil, access.withoutPlace(err)
+	}
+	return access, p, nil
+}
+
+// checkFile 核對要寫入的檔案，path 是完整路徑。
+func (a *Access) checkFile(path string, scope []string) error {
+	name, err := filepath.Rel(a.dataRoot, path)
+	if err != nil {
+		return err
+	}
+	return a.Check(Write, Resource{Path: name, Scope: scope})
 }
 
 // otherOverview 以讀取的列舉與判定，找出這個專案在 target 以外的概覽，沒有時為空字串。
@@ -204,18 +255,19 @@ func otherOverview(dataRoot, id, target string, exists bool) (string, error) {
 
 // checkMasks 在決定歸屬、更換識別、比對版本與任何提前返回之前，檢查專案的概覽是否可能在起始標記之後。
 // 寫入時由 guardOverviews 再檢查一次，但它看不到歸屬是怎麼決定的，也不處理沒有寫入的情況。
-func (u *ProjectUpdate) checkMasks(settings AccessSettings, dataRoot string, p *Project, overviews []Overview) error {
+// 這時已確認可以寫入目標專案。找到的檔案可能屬於其他專案，因此只說出這次對話可以得知的位置。
+func (u *ProjectUpdate) checkMasks(access *Access, p *Project, overviews []Overview) error {
 	id := cmp.Or(u.ProjectID, p.ID)
 	guessed := !p.mapped && u.ProjectID == "" // 只憑 Git 紀錄推定歸屬，看不到的概覽也可能相符
 	if id == "" || guessed && u.New {         // 沒有登記的位置由使用者決定是不是新專案，看不到的概覽已列入 p.Candidates
 		return nil
 	}
 	if i := slices.IndexFunc(overviews, func(o Overview) bool { return o.afterPEM }); i >= 0 && guessed {
-		return maskedError(settings.file(dataRoot, overviews[i].Path))
+		return maskedError(access.place(overviews[i].Path))
 	}
-	path, err := maskedOverview(dataRoot, id, overviews)
+	path, err := maskedOverview(access.dataRoot, id, overviews)
 	if path != "" {
-		return maskedError(settings.file(dataRoot, path))
+		return maskedError(access.place(path))
 	}
 	return err
 }
@@ -343,10 +395,10 @@ func isProjectDocument(root, document string) bool {
 }
 
 // resolveProject 依辨識結果與使用者的決定確定 p.ID，歸屬不明時不自行決定。
-func (u *ProjectUpdate) resolveProject(p *Project) error {
+func (u *ProjectUpdate) resolveProject(access *Access, p *Project) error {
 	switch {
 	case u.ProjectID != "":
-		if _, err := FindProject(u.RuntimeRoot, u.ProjectID); err != nil {
+		if _, err := findIn(access.config, access.dataRoot, u.ProjectID); err != nil {
 			return err
 		}
 		p.ID = u.ProjectID
@@ -373,10 +425,11 @@ func (u *ProjectUpdate) resolveProject(p *Project) error {
 
 // Question 說明歸屬不明的原因與可能的專案。
 func (p *Project) Question() string {
-	return fmt.Sprintf("無法確定屬於哪個專案，不按資料夾名稱自行合併：%s\n可能是：\n  - %s\n"+
-		"使用者決定後執行 munin project-update，加上 --project <專案識別>（同一專案）或 --new（另一個專案）。",
-		p.Root, strings.Join(p.Candidates, "\n  - "))
+	return fmt.Sprintf("無法確定屬於哪個專案，不按資料夾名稱自行合併：%s\n可能是：\n  - %s\n%s。",
+		p.Root, strings.Join(p.Candidates, "\n  - "), cmp.Or(p.next, "使用者決定後"+updateOwner))
 }
+
+const updateOwner = "執行 munin project-update，加上 --project <專案識別>（同一專案）或 --new（另一個專案）"
 
 // apply 將更新套用到條目，保留使用者手寫的其他行。progressed 表示進度與先前不同。
 func (u *ProjectUpdate) apply(p *Project, e *Entry) (progressed bool) {

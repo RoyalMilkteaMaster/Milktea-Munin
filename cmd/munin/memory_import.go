@@ -122,8 +122,9 @@ func runMemoryImport(args []string, stdout, stderr io.Writer) int {
 		settleImportJobs(runtimeRoot, report)
 	}
 	printImportReport(stdout, report, found)
-	// 已完整顯示才清除。失敗時下次再告知一次，不影響這次的結果。
-	_ = memory.ClearScopeNotices(runtimeRoot, report.Notices)
+	// 使用者看得到才清除，沒有送出或被遮蔽時下次再告知。清除失敗也會再告知一次，不影響這次的結果。
+	sent, _ := deliver(stdout, "")
+	_ = memory.ClearScopeNotices(runtimeRoot, r.Context, toldScopes(sent, report.Notices))
 	return exitOK
 }
 
@@ -310,12 +311,27 @@ func printUnfinished(w io.Writer, r *memory.ImportReport) {
 	}
 }
 
+func scopeNotice(n memory.ScopeNotice) string {
+	return fmt.Sprintf("  %s：%s\n    限制已失效時由使用者移除：munin memory-import-apply --item %s --scope <範圍>。直接修改檔案會被加回\n",
+		n.Entry, strings.Join(n.Scope, "、"), n.Item)
+}
+
+// toldScopes 是使用者已看到全部通知的對話。同一個對話可能有多筆索引，紀錄以對話為單位。
+func toldScopes(sent string, notices []memory.ScopeNotice) []memory.ScopeNotice {
+	hidden := map[string]bool{}
+	for _, n := range notices {
+		if !strings.Contains(sent, scopeNotice(n)) {
+			hidden[n.Item] = true
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(notices), func(n memory.ScopeNotice) bool { return hidden[n.Item] })
+}
+
 func printIndexNotes(w io.Writer, r *memory.ImportReport) {
 	if len(r.Notices) > 0 {
 		fmt.Fprintln(w, "範圍：下列既有索引加上了限制，須同時符合全部標籤才讀得到")
 		for _, n := range r.Notices {
-			fmt.Fprintf(w, "  %s：%s\n", n.Entry, strings.Join(n.Scope, "、"))
-			fmt.Fprintf(w, "    限制已失效時由使用者移除：munin memory-import-apply --item %s --scope <範圍>。直接修改檔案會被加回\n", n.Item)
+			io.WriteString(w, scopeNotice(n))
 		}
 	}
 	if len(r.Unshown) > 0 {
@@ -519,14 +535,22 @@ func runMemoryImportSource(args []string, stdout, stderr io.Writer) int {
 	if s.Format != "" || *remove != "" {
 		op = memory.Write
 	}
-	if err := checkLocalState(runtimeRoot, *context, op); err != nil {
+	if _, err := openLocalState(runtimeRoot, *context, op); err != nil {
 		return importFailure(err, stdout, stderr)
 	}
 	allowed, found, err := memory.ImportSources(home, runtimeRoot)
+	change := func(do func() error) error { // 在設定的鎖內重新核對授權再寫入，等待期間收緊時不變更
+		return memory.HoldConfig(runtimeRoot, func() error {
+			if _, err := openLocalState(runtimeRoot, *context, op); err != nil {
+				return err
+			}
+			return do()
+		})
+	}
 	switch {
 	case err != nil:
 	case *remove != "":
-		if err = memory.RemoveImportSource(runtimeRoot, *remove); err == nil {
+		if err = change(func() error { return memory.RemoveImportSource(runtimeRoot, *remove) }); err == nil {
 			fmt.Fprintln(stdout, "已撤回授權，之後不再讀取。已匯入的記憶與索引未變更。下次匯入會依其餘來源重新判斷，搜尋時的主題可能改變。")
 		}
 	case s.Format != "":
@@ -535,7 +559,7 @@ func runMemoryImportSource(args []string, stdout, stderr io.Writer) int {
 				break
 			}
 		}
-		if err = memory.AllowImportSource(runtimeRoot, s, *confirm); err == nil {
+		if err = change(func() error { return memory.AllowImportSource(runtimeRoot, s, *confirm) }); err == nil {
 			fmt.Fprintln(stdout, "已授權，尚未匯入。執行 munin memory-import 開始讀取。")
 		}
 	}

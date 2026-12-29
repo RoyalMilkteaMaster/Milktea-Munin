@@ -17,7 +17,7 @@ import (
 	"milktea-munin/memory"
 )
 
-// 記憶與專案命令的所有輸出種類都不含明確的憑證。家目錄、檔名、識別與各欄位都放入憑證，
+// 記憶、專案與設定命令，以及啟動 Hook 的所有輸出種類都不含明確的憑證。家目錄、檔名、識別與各欄位都放入憑證，
 // 因此任何直接印出的路徑、識別或內容都會被發現。新增命令沒有列入時測試失敗。
 // 專案放在家目錄以外，因為路徑含憑證的專案會被擋下。
 func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
@@ -135,7 +135,18 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 				check(result, exitOK, "未提供", append([]string{name}, more...)...)
 				check(where, exitOK, "檔名疑似含憑證，未顯示", append([]string{name}, more...)...)
 				check(id, exitOK, "有內容含明確的憑證", append([]string{name}, more...)...)
+				check(result, exitOK, "本專案："+f.idA, append([]string{name, "--project", secret}, more...)...)
+				// 不在任何專案目錄時才採用宣告的識別，因此在沒有概覽的另一個家目錄檢查。
+				useHome(t, t.TempDir())
+				memoryInit(t, exitOK)
+				t.Chdir(t.TempDir())
 				check(result, exitOK, "本專案："+hidden, append([]string{name, "--project", secret}, more...)...)
+				check(result, exitOK, "專案："+hidden, "settings", "--project", secret)
+				check(id, exitFailed, "專案："+hidden+"|未完成：notify_mode", "settings", "--layer", "project", "--set", "notify_mode=quiet", "--project", secret)
+				check(result, exitOK, "專案："+hidden, "memory-access", "--project", secret)
+				check(result, exitOK, "專案："+hidden, "memory-policy", "--project", secret)
+				useHome(t, home)
+				t.Chdir(f.a)
 				check(flags, exitUsage, badWants, name, bad)
 				check(flags, exitUsage, "未顯示", name, "--budget", secret)
 			}
@@ -177,6 +188,18 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 			check(failure, exitUsage, "任何參數都不能放行", "project-update", "--dir", f.a, "--seen", seen(t, f.a), "--summary", secret)
 			check(failure, exitUsage, "輸入不符", "project-update", "--dir", f.a, "--doc", filepath.Join(home, "x.md"))
 			check(flags, exitUsage, badWants, "project-update", bad)
+
+			check(where, exitOK, "專案："+f.idA+"|位置："+hidden, "settings")
+			check(failure, exitUsage, "未顯示", "settings", "--set", secret)
+			check(flags, exitUsage, badWants, "settings", bad)
+
+			guidance := filepath.Join(home, ".claude", "CLAUDE.md")
+			write(t, guidance, memory.GuidanceMarker+" -->\n")
+			if err := memory.ConnectAccount(filepath.Join(home, ".munin"), guidance, "claude/default"); err != nil {
+				t.Fatal(err)
+			}
+			check(result, exitOK, "Munin 啟動訊息|未提供", "claude-session-start")
+			check(flags, exitUsage, badWants, "claude-session-start", bad)
 
 			note, chats := filepath.Join(sources, fmt.Sprint(len(secret)), "匯入.md"), filepath.Join(sources, fmt.Sprint(len(secret)), "對話")
 			write(t, note, "- 樣本筆記\n- 樣本 "+secret+"\n")
@@ -262,6 +285,7 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 			} {
 				check(failure, exitFailed, hidden, args...)
 			}
+			check(failure, exitOK, hidden, "claude-session-start")
 			check(failure, exitFailed, hidden, "memory-init", "--data-root", os.TempDir(), "--confirm") // 包含本機狀態目錄，訊息引用它的路徑
 
 			for name := range commands {

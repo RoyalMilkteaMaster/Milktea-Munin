@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -156,8 +157,12 @@ type importScan struct {
 	settings string            // 影響處理方式的設定，改變時重新核對所有對話
 	guard    string            // 來源授權、存取限制與偏好，寫入前須與讀取時相同
 	special  []string          // 另有設定的專案
-	projects map[string]string // 目錄所屬的專案
+	projects map[string]place  // 工作目錄的狀態，見 place
 	accounts map[string]string // 來源所屬的帳號
+	chats    map[string]bool   // 判斷過的對話，識別的雜湊
+	relied   map[string]*basis // 各項目已登記的判斷依據，見 rely
+	checked  *checkedBasis     // 最近一次 hold 核對過的依據
+	held     bool              // 正在 hold 內
 	key      []byte
 	keyFresh bool // 金鑰尚未保存
 	keyUsed  bool
@@ -193,6 +198,7 @@ type origin struct {
 	contexts []Context
 	projects []string // 已登記的專案
 	project  string   // 供取用設定與顯示，涉及多個時為第一個
+	pending  bool     // 有工作目錄的歸屬尚未確定，見 errPending
 }
 
 func (o origin) scope() []string {
@@ -202,6 +208,18 @@ func (o origin) scope() []string {
 	return o.tags()
 }
 
+// possible 是工作目錄另外可能屬於的專案（見 Project.also），與核對授權時用的是同一份。
+func (o origin) possible() (tags []string) {
+	for _, c := range o.contexts {
+		for _, owner := range c.owners {
+			if len(owner) == 1 && owner[0] != scopeProject+c.Project && !slices.Contains(tags, owner[0]) {
+				tags = append(tags, owner[0])
+			}
+		}
+	}
+	return tags
+}
+
 func (o origin) tags() (tags []string) {
 	for _, id := range o.projects {
 		tags = append(tags, scopeProject+id)
@@ -209,8 +227,15 @@ func (o origin) tags() (tags []string) {
 	return tags
 }
 
+// errPending 表示來源的工作目錄可能屬於不只一個專案，或歸屬還沒有確定。這時不建立索引也不提供內容，
+// 否則索引會沒有任何專案的限制。使用者在該目錄以 project-update 決定歸屬之後，下一次匯入照常處理。
+var errPending = &Restricted{"來源的工作目錄歸屬尚未確定，暫不處理。請使用者在該目錄執行 munin project-show 查看，並以 munin project-update --project <專案識別> 決定"}
+
 // allowed 核對內容能否保存在這台電腦。唯讀、隔離與隨拋對話在這裡排除，之後的步驟都看不到它們。
 func (o origin) allowed(a *Access, op Operation) error {
+	if o.pending {
+		return errPending
+	}
 	return a.Check(op, Resource{Path: LocalState, Scope: o.scope(), Origins: o.contexts})
 }
 
@@ -222,13 +247,11 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 	if err != nil {
 		return nil, err
 	}
-	if r.Context.Project = foldTag(r.Context.Project); r.Context.Project == "" {
-		r.Context.Project = identify(r.RuntimeRoot, r.Context.Dir)
-	}
-	s := &importScan{ImportRequest: r, dataRoot: dataRoot, report: &ImportReport{}, projects: map[string]string{}, accounts: map[string]string{},
+	r.Context = r.Context.outside()
+	s := &importScan{ImportRequest: r, dataRoot: dataRoot, report: &ImportReport{}, projects: map[string]place{}, accounts: map[string]string{}, chats: map[string]bool{}, relied: map[string]*basis{},
 		seen: map[string]bool{}, files: map[string]*hiddenFile{}, changes: map[string]importedItem{}, groups: map[string]int{},
 		due: map[string]bool{}, copies: map[string][]chatCopy{}, views: map[string]*chatView{}, failed: map[string]*readFailure{}, zone: zoneData()}
-	if s.access, err = OpenAccess(r.RuntimeRoot, r.Context); err != nil {
+	if s.access, err = openAccess(r.RuntimeRoot, config, r.Context); err != nil { // 與來源、記憶庫位置取自同一份設定
 		return nil, err
 	}
 	if err := s.access.Check(Read, Resource{}); err != nil {
@@ -275,20 +298,23 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 // importGuard 是決定能讀取與寫入什麼的設定，處理期間改變時須停止。
 func importGuard(config, shared map[string]json.RawMessage) string {
 	var parts []string
-	for _, key := range []string{keyImportSources, keyAccessLimits, keyEphemeralAccess, keyEphemeralDirs, keyPreferences, keyProjectLocations} {
+	for _, key := range []string{keyDataRoot, keyMemoryEnabled, keyImportSources, keyAccessLimits, keyEphemeralAccess, keyEphemeralDirs, keyPreferences, keyProjectLocations} {
 		parts = append(parts, string(config[key]))
 	}
 	return shortHash(append(parts, string(shared[keyPreferences]), string(shared[keyProjectPreferences]))...)
 }
 
-// hold 取得本機設定的鎖，確認來源授權、存取限制與偏好自讀取後沒有改變。
+// hold 取得本機設定的鎖，確認接入的記憶庫、來源授權、存取限制、偏好與來源的辨識結果自讀取後都沒有改變。
+// 它是匯入唯一的核對入口，每次寫入、提供原文或列出位置以前都須呼叫，不能只做其中一部分。
+// 通過時記下核對過的項目，之後由 confirm 逐項確認，不在其中的不能寫入或輸出。
 // 持有到寫入完成，撤回授權的命令結束後就不會再有依舊授權的寫入。須在記憶庫鎖之後取得。
 func (s *importScan) hold() (release func(), err error) {
-	release, err = Lock(filepath.Join(s.RuntimeRoot, configFile) + ".lock")
+	s.checked = nil
+	release, err = lockConfig(s.RuntimeRoot)
 	if err != nil {
 		return nil, err
 	}
-	config, err := readConfig(s.RuntimeRoot)
+	config, _, err := loadConfig(s.RuntimeRoot) // 已改接時 readConfig 仍回傳命令開始時的一份，無法發現
 	if err != nil {
 		release()
 		return nil, err
@@ -297,11 +323,180 @@ func (s *importScan) hold() (release func(), err error) {
 	if err == nil && importGuard(config, shared) != s.guard {
 		err = &Restricted{"來源授權、存取限制或設定在處理期間已改變，請重新執行"}
 	}
+	if err == nil {
+		err = s.recheck()
+	}
 	if err != nil {
 		release()
 		return nil, err
 	}
-	return release, nil
+	unlock := release // release 是具名的回傳值，不能在新的函式中直接使用
+	s.checked, s.held = &checkedBasis{maps.Clone(s.relied), maps.Clone(s.chats), maps.Clone(s.accounts), maps.Clone(s.projects)}, true
+	return func() {
+		s.held = false
+		unlock()
+	}, nil
+}
+
+// errUnchecked 表示程式漏了登記某個項目的判斷依據，或它在處理期間才出現。
+var errUnchecked = &Restricted{"有項目的帳號、專案或隨拋對話沒有在這次處理中核對，未寫入也未提供，請重新執行"}
+
+// basis 是一個項目的判斷依據：對話（識別的摘要）、來源（帳號由它判讀）與工作目錄（專案由它辨識）。
+type basis struct{ chats, sources, dirs []string }
+
+// recorded 是匯入紀錄記載的依據。登記與提交前的確認都由這裡取得，兩者的清單才不會不同。
+// 來源已撤回時沒有對應的帳號可以核對，也不會為此讀取它。
+func (s *importScan) recorded(item importedItem) (b basis) {
+	if item.Chat != "" {
+		b.chats = []string{item.Chat}
+	}
+	for _, t := range item.Basis {
+		if t.Dir != "" {
+			b.dirs = append(b.dirs, t.Dir)
+		}
+		for _, src := range s.sources {
+			if authOf(src) == t.Auth {
+				b.sources = append(b.sources, src.ID())
+			}
+		}
+	}
+	return b
+}
+
+// rely 是唯一的登記入口：記下項目 id 的依據，並在取得鎖以前取得每一項的基準，hold 才有比較的對象。
+// 讀到的項目由 read 登記，沒有重新讀取的由 recall 登記。
+func (s *importScan) rely(id string, b basis) {
+	known := s.relied[id]
+	if known == nil {
+		known = &basis{}
+		s.relied[id] = known
+	}
+	for _, chat := range b.chats {
+		s.chats[chat] = true
+	}
+	for _, src := range s.sources {
+		if slices.Contains(b.sources, src.ID()) {
+			s.account(src)
+		}
+	}
+	for _, dir := range b.dirs {
+		s.place(dir)
+	}
+	known.chats, known.sources, known.dirs = append(known.chats, b.chats...), append(known.sources, b.sources...), append(known.dirs, b.dirs...)
+}
+
+// recall 登記匯入紀錄中的依據，供沒有重新讀取的項目使用。工作目錄在此重新辨識，等待鎖之後才有比較的對象。
+func (s *importScan) recall(id string) {
+	if known, recorded := s.record[id]; recorded {
+		s.rely(id, s.recorded(known))
+	}
+}
+
+// recallIndexed 登記這次可能寫入的既有對話：所選平台的每一筆紀錄（沿用的、讀不到來源的），
+// 以及與它們合併在同一筆索引的對話。後者可能屬於沒有選取的平台，來源也可能已撤回，改寫索引時同樣要核對。
+func (s *importScan) recallIndexed() {
+	chosen := func(id string) bool {
+		tag, _, _ := strings.Cut(id, ":")
+		return s.platforms[tag]
+	}
+	for id := range s.record {
+		if chosen(id) {
+			s.recall(id)
+		}
+	}
+	for _, e := range s.entries {
+		if chats := chatsOf(e.Entry); e.Kind == "history" && slices.ContainsFunc(chats, chosen) {
+			for _, id := range chats {
+				s.recall(id)
+			}
+		}
+	}
+}
+
+// checkedBasis 是一次 hold 核對過的項目，以及核對過的對話、帳號（依來源識別）與工作目錄。
+type checkedBasis struct {
+	items    map[string]*basis
+	chats    map[string]bool
+	accounts map[string]string
+	projects map[string]place
+}
+
+// covers 表示 b 的每一項依據都在這一次核對過。
+func (c *checkedBasis) covers(b basis) bool {
+	return !slices.ContainsFunc(b.chats, func(chat string) bool { return !c.chats[chat] }) &&
+		!slices.ContainsFunc(b.sources, func(id string) bool { _, ok := c.accounts[id]; return !ok }) &&
+		!slices.ContainsFunc(b.dirs, func(dir string) bool { _, ok := c.projects[dir]; return !ok })
+}
+
+// confirm 確認要寫入或輸出的項目都已在最近一次 hold 內核對，清單由呼叫者即將寫入或輸出的內容取得。
+// 依據取自項目本身：讀取時所在的來源、工作目錄與對話，以及匯入紀錄與這次判斷記載的。只登記識別而漏了其中一項時也會停止。
+// 原生筆記的紀錄不記載來源，它的依據只在讀取時得知。
+func (s *importScan) confirm(ids ...string) error {
+	for _, id := range ids {
+		items := []importedItem{s.record[id]}
+		if v := s.views[id]; v != nil {
+			items = append(items, v.item)
+		}
+		if !s.covered(id, items...) {
+			return errUnchecked
+		}
+	}
+	return nil
+}
+
+func (s *importScan) covered(id string, items ...importedItem) bool {
+	if s.checked == nil || s.checked.items[id] == nil || !s.checked.covers(*s.checked.items[id]) {
+		return false
+	}
+	return !slices.ContainsFunc(items, func(item importedItem) bool { return !s.checked.covers(s.recorded(item)) })
+}
+
+// confirmIndexes 核對索引描述的對話。這台電腦沒有紀錄也沒有來源的對話來自其他設備，沒有依據可以核對，也不會提供它的內容。
+func (s *importScan) confirmIndexes(record importRecord, chats ...string) error {
+	return s.confirm(slices.DeleteFunc(slices.Clone(chats), func(id string) bool {
+		_, recorded := record[id]
+		return !recorded && s.views[id] == nil
+	})...)
+}
+
+// confirmReport 核對即將輸出的每一個項目。
+func (s *importScan) confirmReport() error {
+	var ids []string
+	for _, c := range s.report.Candidates {
+		for _, ref := range c.Refs {
+			id, _, _ := strings.Cut(ref, "@")
+			ids = append(ids, id)
+		}
+	}
+	for _, h := range s.report.HiddenParts {
+		ids = append(ids, h.item)
+	}
+	for _, u := range s.report.Unfinished {
+		ids = append(ids, u.Chats...)
+	}
+	for _, n := range s.planned.notices {
+		ids = append(ids, n.Item)
+	}
+	return s.confirm(ids...)
+}
+
+// update 是匯入紀錄在匯入期間的寫入。改變的項目由寫入前後的內容比較得知，有任何一項沒有核對過就不寫入。
+func (s *importScan) update(change func(importRecord)) error {
+	if !s.held {
+		return errUnchecked
+	}
+	before, err := loadImportRecord(s.RuntimeRoot)
+	if err != nil {
+		return err
+	}
+	after := maps.Clone(before)
+	change(after)
+	for id, item := range after {
+		if old, recorded := before[id]; (!recorded || !item.same(old)) && (s.confirm(id) != nil || !s.covered(id, item)) {
+			return errUnchecked
+		}
+	}
+	return updateImportRecord(s.RuntimeRoot, func(record importRecord) { maps.Copy(record, after) })
 }
 
 // Import 讀取已授權來源的增量：建立歷史索引，略過重複與 Munin 自己的輸出，並列出需要語意判斷的項目。
@@ -376,12 +571,17 @@ func Import(r ImportRequest) (_ *ImportReport, err error) {
 	case r.DryRun:
 	case r.Locate:
 		release, err := s.hold()
+		if err == nil {
+			release()
+			err = s.confirmReport()
+		}
 		if err != nil {
 			return s.report, err
 		}
-		release()
 	default:
-		err = s.commit()
+		if err = s.commit(); err == nil {
+			err = s.confirmReport()
+		}
 	}
 	found.Indexed, found.Restricted = len(s.planned.indexed), found.Restricted+len(s.planned.barred)
 	found.Notices, found.Unsure, found.Retitled, found.Unshown = s.planned.notices, s.planned.unsure, s.planned.retitled, s.planned.withheld
@@ -475,6 +675,7 @@ func (s *importScan) survey() (gaps map[string]*surveyed, err error) {
 			s.platforms[f.ai+chatTag] = true
 		}
 	}
+	s.recallIndexed()
 	stamps, here, asked := map[string][]string{}, map[string]map[string]bool{}, map[string]bool{}
 	for _, src := range s.sources {
 		f := importFormats[src.Format]
@@ -493,6 +694,7 @@ func (s *importScan) survey() (gaps map[string]*surveyed, err error) {
 			if known.Excluded || s.current(item.conversation) {
 				return true
 			}
+			s.rely(item.id, basis{chats: []string{chatHash(item.conversation)}, sources: []string{src.ID()}}) // 舊的紀錄可能沒有對話識別
 			content := ""
 			if known.Done && known.Source != "" && !s.Locate {
 				content = s.copyStamp(src, item, stamp())
@@ -557,7 +759,7 @@ func (i importedItem) dirs() (dirs []string) {
 
 // current 表示這是目前的對話，或啟動它的對話。它仍在進行中，不匯入。
 func (s *importScan) current(conversation string) bool {
-	return slices.ContainsFunc(s.Context.chain(), func(c Context) bool { return c.Conversation != "" && c.Conversation == conversation })
+	return slices.ContainsFunc(s.access.viewer().chain(), func(c Context) bool { return c.Conversation != "" && c.Conversation == conversation })
 }
 
 // copyStamp 含檔案的位置，因此互換兩份副本的內容時也會重新核對。
@@ -576,7 +778,10 @@ func (s *importScan) version(copies, dirs, dates []string) string {
 	parts := slices.Concat([]string{ruleVersion, s.settings, s.zone}, slices.Sorted(slices.Values(copies)), slices.Sorted(slices.Values(dates)))
 	for _, dir := range slices.Compact(slices.Sorted(slices.Values(dirs))) {
 		if dir != "" {
-			parts = append(parts, dir, s.projectAt(dir))
+			at := s.place(dir)
+			if parts = append(parts, dir, at.project); at.also != "" || at.missing || at.pending { // 其他情況的摘要與先前的版本相同
+				parts = append(parts, at.also, strconv.FormatBool(at.missing), strconv.FormatBool(at.pending))
+			}
 		}
 	}
 	return s.digest(strings.Join(parts, "\n"))
@@ -596,7 +801,7 @@ func ephemeralChats(runtimeRoot string) (map[string]string, error) {
 	return chats, err
 }
 
-// recheck 核對不在設定檔中的依據：帳號、專案的辨識結果、隨拋對話與金鑰。須持有鎖。
+// recheck 核對來源的辨識依據：帳號、專案、隨拋對話與金鑰。只由 hold 呼叫，須持有鎖。
 func (s *importScan) recheck() error {
 	changed := &Restricted{"來源所屬的帳號、專案或隨拋對話在處理期間已改變，請重新執行"}
 	for _, src := range s.sources {
@@ -604,8 +809,8 @@ func (s *importScan) recheck() error {
 			return changed
 		}
 	}
-	for dir, id := range s.projects {
-		if filepath.IsAbs(dir) && foldTag(identify(s.RuntimeRoot, dir)) != id {
+	for dir, at := range s.projects {
+		if s.access.placeOf(dir) != at {
 			return changed
 		}
 	}
@@ -613,8 +818,8 @@ func (s *importScan) recheck() error {
 	if err != nil {
 		return err
 	}
-	for _, copies := range s.copies {
-		if hash := chatHash(copies[0].item.conversation); ephemeral[hash] != s.ephemeral[hash] {
+	for hash := range s.chats {
+		if ephemeral[hash] != s.ephemeral[hash] {
 			return changed
 		}
 	}
@@ -638,7 +843,18 @@ func (s *importScan) read(src ImportSource, skip func(item *sourceItem, stamp fu
 	asked := s.selected(src, f)
 	objects, ids := 0, map[string]bool{}
 	r := &sourceReader{source: src, tag: src.Format, roots: s.roots, own: own, skip: skip, mark: s.digest}
+	// 讀到的每一個項目都經過這裡，因此在這裡登記它所在的來源、工作目錄與對話，不靠之後的各條路徑記得登記。
+	seen := func(item sourceItem) {
+		b := basis{sources: []string{src.ID()}, dirs: item.dirs}
+		if item.conversation != "" {
+			b.chats = []string{chatHash(item.conversation)}
+		}
+		if item.id != "" {
+			s.rely(item.id, b)
+		}
+	}
 	r.lost = func(item sourceItem, reason string) {
+		seen(item)
 		s.fail(&readFailure{src: src, item: item, reason: reason, asked: asked})
 	}
 	r.missing = func(reason string) {
@@ -653,7 +869,7 @@ func (s *importScan) read(src ImportSource, skip func(item *sourceItem, stamp fu
 		r.tag = f.ai + chatTag
 	}
 	r.yield = func(item sourceItem) {
-		if failed == nil {
+		if seen(item); failed == nil {
 			failed = use(item)
 		}
 	}
@@ -700,8 +916,10 @@ func (s *importScan) originOf(src ImportSource, item sourceItem) origin {
 	case len(item.dirs) > 0:
 		for _, dir := range item.dirs {
 			c := base
-			c.Dir, c.Project = dir, s.projectAt(dir)
-			o.contexts = append(o.contexts, c)
+			c.Dir = dir
+			at := s.place(dir)
+			o.pending = o.pending || at.pending && f.chats // 筆記不會自動建立索引，範圍由保存時決定，維持原本的處理
+			o.contexts = append(o.contexts, at.in(c))
 		}
 	case item.order > 0:
 		// 匯出檔來自平台的網頁或應用程式，沒有工作目錄，也不屬於這台電腦的專案與環境。
@@ -729,21 +947,59 @@ func (s *importScan) account(src ImportSource) string {
 	return s.accounts[id]
 }
 
-func (s *importScan) projectAt(dir string) string {
-	id, ok := s.projects[dir]
-	if !ok {
-		if filepath.IsAbs(dir) {
-			id = foldTag(identify(s.RuntimeRoot, dir))
-		}
-		s.projects[dir] = id
-	}
-	return id
+// place 是來源的工作目錄影響授權的狀態，只由 Access.placeOf 決定。取得鎖前後各取一次，任何一項不同都是改變。
+type place struct {
+	project string // 所屬的專案。歸屬不明或無法辨識時為空字串，確定不屬於任何已登記的專案時為 None
+	also    string // 另外適用限制的專案，以換行分隔，見 Project.also
+	missing bool   // 目錄不存在，無法重新辨識。與存在但歸屬不明不同：這時沿用先前紀錄的專案
+	pending bool   // 見 Project.pending
 }
+
+// placeOf 使用取得授權時的那一份設定。
+func (a *Access) placeOf(dir string) place {
+	if !filepath.IsAbs(dir) {
+		return place{}
+	}
+	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
+		return place{missing: true}
+	}
+	p, err := identifyIn(a.config, a.dataRoot, dir)
+	if err != nil {
+		return place{}
+	}
+	if p.ID == "" && len(p.Candidates) > 0 {
+		return place{pending: p.pending}
+	}
+	return place{project: foldTag(cmp.Or(p.ID, None)), also: foldTag(strings.Join(p.also, "\n")), pending: p.pending}
+}
+
+// in 讓情境 c 套用這個位置的專案，以及另外適用的限制。
+func (p place) in(c Context) Context {
+	if c.Project, c.owners = p.project, nil; p.also != "" {
+		c.owners = [][]string{{scopeProject + p.project}}
+		for id := range strings.SplitSeq(p.also, "\n") {
+			c.owners = append(c.owners, []string{scopeProject + id})
+		}
+	}
+	return c
+}
+
+func (s *importScan) place(dir string) place {
+	at, ok := s.projects[dir]
+	if !ok {
+		at = s.access.placeOf(dir)
+		s.projects[dir] = at
+	}
+	return at
+}
+
+func (s *importScan) projectAt(dir string) string { return s.place(dir).project }
 
 // consider 依序檢查範圍、授權、設定、回流、敏感資料與重複，剩下的才成為待分類項目。
 // asked 表示來源符合這次的條件。
 func (s *importScan) consider(src ImportSource, item sourceItem, asked bool) error {
 	if s.record[item.id].Excluded && !importFormats[src.Format].chats {
+		s.originOf(src, item) // 檔案中第一個項目代表這個檔案，輸出其他項目的位置時也要核對它
 		s.file(src, item).add(item.lines, false)
 	}
 	if s.seen[item.id] || s.record[item.id].Excluded || s.current(item.conversation) {
@@ -757,11 +1013,19 @@ func (s *importScan) consider(src ImportSource, item sourceItem, asked bool) err
 	if chat && item.broken != "" && !s.surelyBarred(src, item, o, Write) {
 		s.fail(&readFailure{src: src, item: item, reason: item.broken, asked: asked || !covered && s.selected(src, importFormats[src.Format])})
 	}
-	if !allowed {
+	// 暫不匯入以對話為單位：這一份仍然留在 copies，considerChat 看到它就不處理整個對話，
+	// 它的遮蔽與範圍依據也照樣計入。只略過這一份的話，同一個對話的其他副本會以較寬的範圍建立索引。
+	held := chat && covered && o.pending
+	if !allowed || held {
 		if asked {
 			s.report.Restricted++
 		}
-		return nil
+		if asked && o.pending { // 不說出是哪個目錄，使用者由對話的工作目錄得知
+			s.gap("有來源的工作目錄歸屬尚未確定，暫不處理。在該目錄執行 munin project-show 查看，並以 munin project-update --project <專案識別> 決定後再匯入")
+		}
+		if !held {
+			return nil
+		}
 	}
 	if chat {
 		s.copies[item.id] = append(s.copies[item.id], chatCopy{src, item, o, asked})
@@ -1012,7 +1276,7 @@ func (s *importScan) considerChat(id string) error {
 		return nil
 	}
 	whole, masked := settle(copies) // 索引描述最新的一份，列出的內容只取自符合條件的來源
-	c := &copies[slices.IndexFunc(copies, func(c chatCopy) bool { return c.asked })]
+	c := &copies[max(0, slices.IndexFunc(copies, func(c chatCopy) bool { return c.asked }))]
 	src, item, o := c.source, c.item, c.origin
 	known, recorded := s.record[id]
 	if !recorded {
@@ -1035,6 +1299,13 @@ func (s *importScan) considerChat(id string) error {
 	finish := func(all bool) {
 		known.Done = all
 		v.item, s.views[id] = known, v
+	}
+	if slices.ContainsFunc(copies, func(c chatCopy) bool { return c.origin.pending }) {
+		// 有一份副本的工作目錄歸屬尚未確定，整個對話暫不匯入：不提供原文，不建立索引。紀錄只留下各副本的遮蔽與範圍依據，
+		// 既有的索引因此只會變窄；歸屬確定後工作目錄的狀態改變，下一次匯入照常處理。
+		known.Topic, v.latest = "", nil
+		finish(false)
+		return nil
 	}
 	if item.keeper {
 		s.report.Own++
@@ -1209,6 +1480,7 @@ func (s *importScan) find(ids []string, op Operation, use func(copies []chatCopy
 		if wanted[id] = true; s.record[id].Excluded {
 			return InvalidInput("這個項目已排除，不再讀取")
 		}
+		s.recall(id)
 	}
 	skip := func(item *sourceItem, _ func() string) bool { return !wanted[item.id] }
 	found := map[string][]chatCopy{}
@@ -1323,8 +1595,8 @@ func DecideImport(d ImportDecision) (_ *WriteResult, err error) {
 	if err := i.scan.find(ids, Write, i.accept); err != nil {
 		return nil, err
 	}
-	done := func(change func(*importedItem, string)) error {
-		return updateImportRecord(d.RuntimeRoot, func(record importRecord) {
+	done := func(change func(*importedItem, string)) func(importRecord) {
+		return func(record importRecord) {
 			for id, version := range i.items {
 				item, recorded := record[id]
 				if !recorded && isChat(id) {
@@ -1333,7 +1605,7 @@ func DecideImport(d ImportDecision) (_ *WriteResult, err error) {
 				change(&item, merged(id, item.Seen, version))
 				record[id] = item
 			}
-		})
+		}
 	}
 	seen := func(item *importedItem, version string) { item.Seen = version }
 	if d.Skip || d.Exclude {
@@ -1347,14 +1619,14 @@ func DecideImport(d ImportDecision) (_ *WriteResult, err error) {
 			return nil, err
 		}
 		defer release()
-		return nil, done(func(item *importedItem, version string) {
+		return nil, i.scan.update(done(func(item *importedItem, version string) {
 			seen(item, version)
 			item.Excluded = item.Excluded || d.Exclude
-		})
+		}))
 	}
 
 	r := d.WriteRequest
-	r.Context = i.scan.Context // 已辨識專案
+	r.Context = i.scan.Context // 與讀取來源時相同
 	r.Basis, r.Entry.Sources, r.imported = Inferred, sources, i
 	// 沒有本人確認時，條目記錄來源的日期，而不是匯入的日期，之後才能判斷新舊。
 	if at, err := time.ParseInLocation(time.DateOnly, i.date, time.Local); err == nil && !r.Confirmed {
@@ -1370,7 +1642,7 @@ func DecideImport(d ImportDecision) (_ *WriteResult, err error) {
 		if d.More {
 			seen = func(*importedItem, string) {} // 留下紀錄，才不會因條目已有這個來源而視為處理完畢
 		}
-		err = done(seen)
+		err = updateImportRecord(d.RuntimeRoot, done(seen)) // 條目已在 prepare 的 hold 內核對並保存，這裡只記下進度，授權改變也須記下
 	}
 	if err != nil {
 		result.Notes = append(result.Notes, "內容已處理，但匯入紀錄未能更新，下次可能再列出這一項")
@@ -1450,6 +1722,9 @@ func (i *imported) acceptUnread(id string) error {
 		return InvalidInput("沒有這個對話的匯入紀錄，識別須照 munin memory-import 列出的內容填寫")
 	}
 	o := i.scan.basisOrigin(id, known)
+	if i.scan.access.chatLevel(known.Chat) < ReadWrite {
+		return &Restricted{"這個對話記為唯讀或隔離的隨拋聊天，未變更"}
+	}
 	if err := i.scan.access.Check(Write, Resource{Path: LocalState, Scope: known.Scope, Origins: o.contexts}); err != nil {
 		return err
 	}
@@ -1459,6 +1734,7 @@ func (i *imported) acceptUnread(id string) error {
 
 // basisOrigin 由紀錄還原對話的情境，沒有紀錄時只知道平台。
 func (s *importScan) basisOrigin(id string, known importedItem) origin {
+	s.recall(id)
 	ai, _, _ := strings.Cut(id, chatTag+":")
 	accounts := map[string]string{}
 	for _, src := range s.sources {
@@ -1466,10 +1742,7 @@ func (s *importScan) basisOrigin(id string, known importedItem) origin {
 	}
 	var o origin
 	for _, b := range known.Basis {
-		o.contexts = append(o.contexts, b.context(ai, accounts[b.Auth]))
-		if b.Project != "" && b.Project != None {
-			o.projects = append(o.projects, b.Project)
-		}
+		o.add(b.contexts(ai, accounts[b.Auth], s.place))
 	}
 	if len(o.contexts) == 0 {
 		o.contexts = []Context{{AI: ai, Environment: s.Here}}
@@ -1485,7 +1758,10 @@ func (i *imported) recheck(w *writer) (release func(), err error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := i.unprocessed(w); err != nil {
+	if err = i.scan.confirm(slices.Collect(maps.Keys(i.items))...); err == nil {
+		err = i.unprocessed(w)
+	}
+	if err != nil {
 		release()
 		return nil, err
 	}
@@ -1629,6 +1905,9 @@ func ReadHistory(r HistoryRequest) (_ *HistoryText, err error) {
 		return nil, err
 	}
 	release()
+	if err := s.confirm(r.Item); err != nil {
+		return nil, err
+	}
 	return result, nil
 }
 

@@ -110,8 +110,8 @@ func allowed(limit, record string) Level {
 }
 
 const (
-	oneProject   = "p-0123456789abcdef"
-	otherProject = "p-fedcba9876543210"
+	oneProject    = "p-0123456789abcdef"
+	secondProject = "p-fedcba9876543210"
 )
 
 // splitTag 認得的範圍，scopesIn 一定認得。看得出類型而看不出完整的識別時，同一類的任何限制都適用。
@@ -253,15 +253,15 @@ func TestScopesInCoversTheSharedRules(t *testing.T) {
 		"上層路徑": {quote("private/../" + path), "full"}, "大寫路徑": {quote(strings.ToUpper(path)), "full"},
 		"大小寫混用": {quote("PrOjEcT:" + strings.ToUpper(oneProject)), "full"}, "空白": {quote("Project : " + oneProject), "full"},
 		"引號": {quote(quote(tag)), "full"}, "重複的欄位": {`{"scope":[],"scope":["` + tag + `"]}`, "full"},
-		"兩個專案": {`["project:` + otherProject + `","` + tag + `"]`, "full"}, "多層引號": {quote(quote(quote(tag))), "full"},
-		"路徑與範圍": {`["` + path + `","project:` + otherProject + `"]`, "full"}, "冒號後換行": {quote("project:\n" + oneProject), "full"},
+		"兩個專案": {`["project:` + secondProject + `","` + tag + `"]`, "full"}, "多層引號": {quote(quote(quote(tag))), "full"},
+		"路徑與範圍": {`["` + path + `","project:` + secondProject + `"]`, "full"}, "冒號後換行": {quote("project:\n" + oneProject), "full"},
 		"識別中間換行": {quote(`"` + tag[:15] + "\n" + tag[15:] + `"`), "kind"}, "識別中間空白": {quote(`"` + tag[:15] + " " + tag[15:] + `"`), "kind"},
 		"全形的類型": {quote("ｐｒｏｊｅｃｔ：別的對象"), "none"}, "全形空白": {quote("project　:　" + oneProject), "full"},
 		"Base64": {quote("cHJvamVjdDpwLTAxMjM0NTY3ODlhYmNkZWY="), "none"}, "空字串": {quote("  "), "none"},
 		"百分比編碼": {quote("project%3Ap-012345"), "none"}, "二進位": {string([]byte{0, 255, 23}), "none"},
 		"截斷的路徑": {quote("project-overviews/p-0123"), "kind"}, "只剩目錄": {quote("project-overviews/"), "kind"},
 		"引號內截斷": {quote(`"project:p-0123`), "kind"}, "字串截斷": {quote("project:p-0123"), "kind"},
-		"跳脫的冒號": {quote(`project\u003a` + oneProject), "full"}, "同一段的兩個專案": {quote("project:" + otherProject + ", " + tag), "full"},
+		"跳脫的冒號": {quote(`project\u003a` + oneProject), "full"}, "同一段的兩個專案": {quote("project:" + secondProject + ", " + tag), "full"},
 		"正文提到": {quote("mention " + tag + " in prose"), "full"}, "後接檔案位置": {quote(tag + "/docs/README.md"), "full"},
 	} {
 		t.Run("複驗的寫法／"+name, func(t *testing.T) {

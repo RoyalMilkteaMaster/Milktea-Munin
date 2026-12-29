@@ -47,6 +47,17 @@ type indexPlan struct {
 type ScopeNotice struct {
 	Entry, Item string
 	Scope       []string
+
+	version string // 告知時這個對話全部的限制，見 limitsOf
+}
+
+// limitsOf 是一個對話待告知的內容：紀錄與每一筆索引的限制。產生通知與清除通知使用同一個計算，不同時表示告知之後又有改變。
+func limitsOf(item importedItem, indexes map[string][]string) string {
+	parts := []string{strings.Join(scopeTags(item.Scope), "\n")}
+	for _, id := range slices.Sorted(maps.Keys(indexes)) {
+		parts = append(parts, id+"\n"+strings.Join(indexes[id], "\n"))
+	}
+	return shortHash(parts...)
 }
 
 // indexesOf 依對話列出既有的索引。同步可能讓同一個對話有多筆，須一併更新。
@@ -79,7 +90,7 @@ func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
 		}
 		p.items[id] = item
 	}
-	unsure := map[string]bool{}
+	unsure, limits := map[string]bool{}, map[string]map[string][]string{}
 	for _, e := range entries {
 		chats := chatsOf(e.Entry)
 		if e.Kind != "history" || !slices.ContainsFunc(chats, func(id string) bool { return s.platforms[strings.Split(id, ":")[0]] }) {
@@ -98,8 +109,10 @@ func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
 		if !slices.ContainsFunc(chats, func(id string) bool { return s.views[id] != nil }) {
 			continue // 這台電腦沒有紀錄也沒有來源，內容不變
 		}
+		written := next.Scope // 寫入之後檔案中的限制
 		if !sameIndex(next, e.Entry) {
 			if a.Check(Write, Resource{Path: e.Path, Scope: next.Scope}) != nil {
+				written = e.Scope
 				p.bar(chats)
 			} else {
 				if p.edits[e.Path] == nil {
@@ -128,6 +141,10 @@ func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
 			p.withheld = append(p.withheld, a.settings.id(e.ID))
 		}
 		for _, id := range chats {
+			if limits[id] == nil {
+				limits[id] = map[string][]string{}
+			}
+			limits[id][e.ID] = written
 			if item, ok := p.items[id]; ok {
 				title := next.Title
 				if title == e.Title && title != item.Titles[e.ID] {
@@ -177,6 +194,10 @@ func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
 		if item, ok := p.items[id]; ok {
 			p.items[id] = incomplete(s.record[id], item)
 		}
+	}
+	for i := range p.notices {
+		n := &p.notices[i]
+		n.version = limitsOf(p.items[n.Item], limits[n.Item])
 	}
 	return p
 }
@@ -275,7 +296,7 @@ func (s *importScan) unreadIndexes() (places []string) {
 			e := p.judged
 			e.Scope = topics.scope(e)
 			if s.access.Check(Read, Resource{Path: filepath.FromSlash(f.name), Scope: e.Scope}) == nil &&
-				serve(e, f.name, s.fits(e.Scope, s.Context), topics, s.access).barred != "" {
+				serve(e, f.name, s.fits(e.Scope, s.access.viewer()), topics, s.access).barred != "" {
 				add(f.name)
 			}
 		}
@@ -373,9 +394,6 @@ func (s *importScan) commit() error {
 		return err
 	}
 	defer release()
-	if err := s.recheck(); err != nil {
-		return err
-	}
 	before, err := loadImportRecord(s.RuntimeRoot)
 	if err != nil {
 		return err
@@ -383,9 +401,6 @@ func (s *importScan) commit() error {
 	s.dropForgotten(w.entries, before)
 	if !s.changed(s.planned) { // 沒有要寫入的內容，但即將提供讀到的內容
 		return nil
-	}
-	if err := s.saveKey(); err != nil {
-		return err
 	}
 	// 其他程序已處理的項目以較新的紀錄為準，索引也不能改回較舊的內容。
 	var failed []error
@@ -405,6 +420,20 @@ func (s *importScan) commit() error {
 	s.record = before
 	p := s.plan(w.access, w.entries)
 	s.planned = p
+	ids := slices.Concat(slices.Collect(maps.Keys(p.items)), slices.Collect(maps.Keys(s.changes)))
+	if err := s.confirm(ids...); err != nil { // 索引由 writeIndexes 逐筆確認，這裡先確認才不會只寫入一部分
+		return err
+	}
+	for _, edits := range p.edits {
+		for _, chats := range edits {
+			if err := s.confirmIndexes(before, chats...); err != nil {
+				return err
+			}
+		}
+	}
+	if err := s.saveKey(); err != nil {
+		return err
+	}
 	save := func(item func(id string) importedItem) error {
 		changes := maps.Clone(s.changes)
 		for id := range p.items {
@@ -416,7 +445,7 @@ func (s *importScan) commit() error {
 		}
 		s.record = maps.Clone(s.record)
 		maps.Copy(s.record, changes)
-		return updateImportRecord(s.RuntimeRoot, func(record importRecord) { maps.Copy(record, changes) })
+		return s.update(func(record importRecord) { maps.Copy(record, changes) })
 	}
 	prior := maps.Clone(before)
 	if err := save(func(id string) importedItem {
@@ -466,12 +495,19 @@ func (s *importScan) writeIndexes(w *writer, p *indexPlan, unwritten map[string]
 					continue
 				}
 				next, _ := s.revise(e, p.items)
-				if err := doc.Put(next); err != nil {
+				err := s.confirmIndexes(s.record, chatsOf(e)...)
+				if err == nil {
+					err = doc.Put(next)
+				}
+				if err != nil {
 					lost(err, "條目 "+w.access.settings.id(e.ID)+" ", chats)
 				}
 			}
 			for _, e := range p.created[path] {
-				err := w.checkContent(e, path)
+				err := s.confirm(e.Sources...)
+				if err == nil {
+					err = w.checkContent(e, path)
+				}
 				if err == nil {
 					err = doc.Put(e)
 				}
@@ -493,20 +529,27 @@ func (s *importScan) writeIndexes(w *writer, p *indexPlan, unwritten map[string]
 	return failed
 }
 
-// ClearScopeNotices 在使用者看到之後，不再重複告知。
-func ClearScopeNotices(runtimeRoot string, notices []ScopeNotice) (err error) {
+// ClearScopeNotices 在使用者看到之後，不再重複告知。輸出期間其他命令可能又加上限制或索引，
+// 因此在記憶庫鎖內確認目前的內容仍與告知時相同，不同時保留，下次告知。
+// 條目與匯入時相同，由 openWriter 在鎖內載入，c 是執行匯入的對話。
+func ClearScopeNotices(runtimeRoot string, c Context, notices []ScopeNotice) (err error) {
 	defer conceal(runtimeRoot, &err)
 	if len(notices) == 0 {
 		return nil
 	}
-	unlock, err := lockLibrary(runtimeRoot)
+	w, unlock, err := openWriter(runtimeRoot, c)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	indexes := indexesOf(w.entries)
 	return updateImportRecord(runtimeRoot, func(record importRecord) {
 		for _, n := range notices {
-			if item, ok := record[n.Item]; ok {
+			limits := map[string][]string{}
+			for _, e := range indexes[n.Item] {
+				limits[e.ID] = e.Scope
+			}
+			if item, ok := record[n.Item]; ok && limitsOf(item, limits) == n.version {
 				item.Notice = false
 				record[n.Item] = item
 			}

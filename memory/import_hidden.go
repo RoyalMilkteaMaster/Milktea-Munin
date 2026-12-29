@@ -22,6 +22,7 @@ type HiddenPart struct {
 	Find                      string // 印出檔案完整路徑的命令，Place 已足夠時為空字串
 
 	code, file string // 供 FindHidden 比對
+	item       string // 所屬的項目，輸出前確認已核對
 }
 
 // hideReason 是一行或一則訊息被遮蔽的原因，零值表示沒有遮蔽。
@@ -181,7 +182,7 @@ func (s *importScan) hiddenIn(src ImportSource, item sourceItem) func(at, reason
 	place, code := s.hiddenPlace(src, item)
 	source := fmt.Sprintf("%s（識別 %s）", src.Name(), src.ID())
 	return func(at, reason string) {
-		s.report.HiddenParts = append(s.report.HiddenParts, HiddenPart{source, place, at, reason, s.findCommand(code), code, item.path})
+		s.report.HiddenParts = append(s.report.HiddenParts, HiddenPart{source, place, at, reason, s.findCommand(code), code, item.path, item.id})
 	}
 }
 

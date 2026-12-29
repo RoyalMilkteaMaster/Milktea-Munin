@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -30,6 +31,22 @@ func (f readFixture) fixedOverview(t *testing.T, project, summary, progress stri
 	}
 	text := strings.NewReplacer(f.idA, project, "甲簡介", summary, "甲進度", progress).Replace(string(data))
 	write(t, filepath.Join(dir, project+".md"), anyEntryID.ReplaceAllString(text, "m-000000000000002a"))
+	f.locate(t, project)
+}
+
+// locate 把執行測試的家目錄登記為 project 的位置。沒有本機位置的概覽會讓未登記的目錄歸屬不明，這時不採用宣告的專案。
+func (f readFixture) locate(t *testing.T, project string) {
+	t.Helper()
+	path := filepath.Join(f.home, ".munin", "config.json")
+	config := map[string]json.RawMessage{}
+	if err := json.Unmarshal([]byte(readFile(t, path)), &config); err != nil {
+		t.Fatal(err)
+	}
+	var locations []map[string]string
+	json.Unmarshal(config["project_locations"], &locations)
+	locations = slices.DeleteFunc(locations, func(l map[string]string) bool { return l["root"] == f.home })
+	config["project_locations"] = json.RawMessage(jsonLine(append(locations, map[string]string{"project": project, "root": f.home})))
+	write(t, path, jsonLine(config))
 }
 
 // 情境不明的偏好只列標題。額度剩下多少都要列出，或由續讀取得，不能只留下筆數。它不擠掉規則與概覽的正文。

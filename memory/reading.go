@@ -29,7 +29,7 @@ const (
 	Lookup                        // 資訊不足時依關鍵詞補讀
 )
 
-// ReadRequest 描述一次讀取。Context.Project 留空時由 Context.Dir 辨識。
+// ReadRequest 描述一次讀取。專案由 Context.Dir 辨識，辨識不出時才採用 Context.Project。
 type ReadRequest struct {
 	RuntimeRoot string
 	Context     Context
@@ -91,17 +91,15 @@ type ReadResult struct {
 // ReadMemory 依目前授權與本機最新內容取得記憶，不寫入記憶庫。
 func ReadMemory(r ReadRequest) (_ *ReadResult, err error) {
 	defer conceal(r.RuntimeRoot, &err)
-	_, dataRoot, err := openLibrary(r.RuntimeRoot)
+	config, dataRoot, err := openLibrary(r.RuntimeRoot)
 	if err != nil {
 		return nil, err
 	}
-	if r.Context.Project = foldTag(r.Context.Project); r.Context.Project == "" {
-		r.Context.Project = identify(r.RuntimeRoot, r.Context.Dir)
-	}
-	access, err := OpenAccess(r.RuntimeRoot, r.Context)
+	access, err := openAccess(r.RuntimeRoot, config, r.Context.outside())
 	if err != nil {
 		return nil, err
 	}
+	viewer := access.viewer()
 	if err := access.Check(Read, Resource{}); err != nil {
 		return nil, err
 	}
@@ -113,12 +111,12 @@ func ReadMemory(r ReadRequest) (_ *ReadResult, err error) {
 		}
 	}
 	terms := strings.Fields(strings.ToLower(strings.Join(r.Terms, " ")))
-	result := &ReadResult{Project: r.Context.Project, stage: r.Stage, dataRoot: dataRoot, continued: r.Continue != ""}
+	result := &ReadResult{Project: viewer.Project, stage: r.Stage, dataRoot: dataRoot, continued: r.Continue != ""}
 	if access.settings.Ephemeral == Isolated { // 其他等級不影響讀取，不占用額度
 		result.Gaps = append(result.Gaps, access.Gaps...)
 	}
 	if r.Stage == Lookup && isTitleList(r.Continue) { // 以初載的條件重新收集，授權、適用範圍與排序因此都相同
-		found := result.collect(ReadRequest{RuntimeRoot: r.RuntimeRoot, Context: r.Context, Domains: r.Domains}, access, nil)
+		found := result.collect(ReadRequest{RuntimeRoot: r.RuntimeRoot, Domains: r.Domains}, access, nil)
 		sortFound(found, Background)
 		result.listTitles(found, r, budget)
 		return result, nil
@@ -126,18 +124,6 @@ func ReadMemory(r ReadRequest) (_ *ReadResult, err error) {
 	found := result.collect(r, access, terms)
 	result.choose(found, r, terms, budget)
 	return result, nil
-}
-
-// identify 回傳目錄所屬的專案，歸屬不明時為空字串，確定不屬於任何已登記專案時為 None。
-func identify(runtimeRoot, dir string) string {
-	if dir == "" {
-		return ""
-	}
-	p, err := identifyProject(runtimeRoot, dir)
-	if err != nil || p.ID == "" && len(p.Candidates) > 0 {
-		return ""
-	}
-	return cmp.Or(p.ID, None)
 }
 
 // collect 讀取全部 Markdown，只留下已授權、適用且符合這次讀取時機的內容。
@@ -148,9 +134,23 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 		r.addGap(name, reason)
 		r.RulesMissing = true
 	}
+	// 專案不明的內容可能屬於任何專案，有問題時也只計入筆數，不提檔案、標題與識別。
+	// 範圍的種類不認得時，不論專案是否已知，都列出可以說的位置，使用者才找得到要修正的檔案。
+	hidden := func(scope []string, fits int) bool { return fits == matchHidden && !unrecognized(scope) }
+	readable := func(name string, scope []string) bool {
+		return access.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: scope}) == nil
+	}
+	viewer := access.viewer()
+	hide := func() {
+		withheld++
+		r.RulesMissing = true
+	}
 	// 位置屬於隔離或其他專案的檔案，連損壞也不提。
 	damaged := func(name, reason string) {
-		if place, ok := access.tell(name, locate(name).Scope, q.Domains); ok {
+		scope := locate(name).Scope
+		if readable(name, scope) && hidden(scope, match(scope, viewer, q.Domains)) {
+			hide() // 不說出位置，仍計入筆數並警告
+		} else if place, ok := access.tell(name, scope, q.Domains); ok {
 			problem(place, reason)
 		}
 	}
@@ -177,7 +177,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				fits := matchNo
 				for _, e := range maskedOwners(file, section.section) {
 					if access.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: e.Scope}) == nil {
-						fits = max(fits, match(ownerScope(e.Scope), q.Context, nil))
+						fits = max(fits, match(ownerScope(e.Scope), viewer, nil))
 					}
 				}
 				deep := place.deep()
@@ -194,8 +194,12 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 			}
 			masked := hasPEM(section.raw) // 由標記之後的那一項一起說明
 			if section.broken != intact {
-				// 條目的範圍可知時不說出位置，但另一個註解可能屬於這個專案，因此仍列為缺口。
-				if at, ok := access.tell(name, section.ownScope(file), q.Domains); !masked && (ok || section.scope != nil) {
+				// 條目的範圍可知時不說出位置，但另一個註解可能屬於這個專案，因此仍列為缺口。專案不明時只計入筆數。
+				scope := section.ownScope(file)
+				if at, ok := access.tell(name, scope, q.Domains); masked {
+				} else if readable(name, scope) && hidden(scope, match(scope, viewer, q.Domains)) {
+					hide()
+				} else if ok || section.scope != nil {
 					if faults[at] == nil {
 						faults[at] = &faultCount{}
 					}
@@ -211,10 +215,16 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 			if access.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: e.Scope}) != nil {
 				continue
 			}
-			fits := match(e.Scope, q.Context, q.Domains)
+			fits := match(e.Scope, viewer, q.Domains)
 			if fits == matchNo {
-				if !masked && e.Level == "red" && !e.deep() && q.Stage != Lookup && match(e.Scope, q.Context, nil) != matchNo {
-					otherDomain++
+				if !masked && e.Level == "red" && !e.deep() && q.Stage != Lookup {
+					switch match(e.Scope, viewer, nil) {
+					case matchNo:
+					case matchHidden:
+						withheld++
+					default:
+						otherDomain++
+					}
 				}
 				continue
 			}
@@ -229,6 +239,9 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 				if f.id != "" && (!f.deep() || q.Deep) {
 					marked = "標記在條目 " + f.id + " 內，"
 				}
+			case hidden(e.Scope, fits) && own.unclear != "" && (own.unclear == unclearStatus || !own.deep()):
+				hide()
+				continue
 			case own.unclear == unclearStatus:
 				problem(access.settings.place(name), strings.TrimSuffix("條目的狀態無法辨識，未當成有效內容："+f.label(access), "："))
 			case own.deep(): // 不是有效內容，種類與等級不影響現在的規則

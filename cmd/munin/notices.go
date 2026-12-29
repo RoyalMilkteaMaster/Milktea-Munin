@@ -60,6 +60,10 @@ func noticeMode(runtimeRoot string, c memory.Context) string {
 	if err != nil {
 		return noticeImportant
 	}
+	return noticeModeOf(access)
+}
+
+func noticeModeOf(access *memory.Access) string {
 	mode, _, err := access.Preference(keyNotifyMode, noticeImportant)
 	if err != nil || mode != noticeQuiet && mode != noticeInstant {
 		return noticeImportant
@@ -83,13 +87,14 @@ func printSavedNotice(w io.Writer, runtimeRoot string, c memory.Context, request
 
 var errAccessUnknown = errors.New("無法確認記憶授權，已停止存取。執行 munin memory-access 可查看原因")
 
-// checkLocalState 核對目前對話能否讀寫本機的設定與狀態。錯誤不含受限對象、路徑或設定內容。
-func checkLocalState(runtimeRoot string, c memory.Context, op memory.Operation) error {
+// openLocalState 取得授權，並核對目前對話能否讀寫本機的設定與狀態。錯誤不含受限對象、路徑或設定內容。
+// 同一次操作接著要讀取偏好時沿用這份授權。每次取得都會辨識專案，在未登記的大型 Git 儲存庫較慢。
+func openLocalState(runtimeRoot string, c memory.Context, op memory.Operation) (*memory.Access, error) {
 	access, err := memory.OpenAccess(runtimeRoot, c)
 	if err != nil {
-		return errAccessUnknown
+		return nil, errAccessUnknown
 	}
-	return access.Check(op, memory.Resource{Path: memory.LocalState})
+	return access, access.Check(op, memory.Resource{Path: memory.LocalState})
 }
 
 // health 是各模組目前的實際狀態，設定入口與通知共用。
@@ -104,19 +109,36 @@ type health struct {
 	updateErr  error
 }
 
-func inspect(home, runtimeRoot string, c memory.Context) (h health) {
+// inspect 沿用這次操作的授權列出待確認的記憶，不再次辨識專案。
+func inspect(home, runtimeRoot string, access *memory.Access) (h health) {
 	h.library, h.libraryErr = memory.Inspect(home, runtimeRoot)
 	var enabled bool
 	if h.pendingErr = memory.ReadConfigKey(runtimeRoot, "memory_enabled", &enabled); h.pendingErr == nil && enabled {
-		h.pending, h.pendingErr = memory.Pending(runtimeRoot, c)
+		h.pending, h.pendingErr = access.Pending()
 	}
 	k, err := newKeeper(runtimeRoot)
 	if err == nil {
-		h.keeper, err = k.Status()
+		h.keeper, err = k.Inspect() // 確認可以提供結果後才由 tidyKeeper 整理
 	}
 	h.keeperErr = err
 	h.update, h.updateErr = release.LoadState(runtimeRoot)
 	return h
+}
+
+// tidyKeeper 在結果確定可以提供以後，整理 Keeper 停用後留在記憶庫的啟用紀錄。中途停止的命令因此沒有變更。
+func tidyKeeper(runtimeRoot string, w io.Writer) {
+	k, err := newKeeper(runtimeRoot)
+	if err != nil {
+		return // 讀取狀態時已回報
+	}
+	status := new(keeper.Status)
+	if status.Settings, err = k.Settings(); err != nil {
+		return
+	}
+	k.Tidy(status)
+	for _, gap := range status.Gaps {
+		fmt.Fprintf(w, "缺口：%s\n", gap)
+	}
 }
 
 // pendingKey 是待確認記憶的通知鍵開頭。無法列出時，已告知的紀錄須保留，否則其他對話會重複告知。
@@ -245,71 +267,96 @@ func runNotices(args []string, stdout, stderr io.Writer) int {
 	if _, err := os.Stat(runtimeRoot); errors.Is(err, fs.ErrNotExist) {
 		return exitOK // 尚未使用任何功能，不建立檔案
 	}
-	if err := checkLocalState(runtimeRoot, *context, memory.Read); errors.Is(err, errAccessUnknown) {
+	access, err := openLocalState(runtimeRoot, *context, memory.Read)
+	if errors.Is(err, errAccessUnknown) {
 		fmt.Fprintf(stdout, "需要告知使用者：\n  - 本機：%v\n", err)
 		return exitFailed
 	} else if err != nil {
 		return exitOK // 隔離的對話不取得任何 Munin 狀態，留給其他對話告知
 	}
-	mode, h := noticeMode(runtimeRoot, *context), inspect(home, runtimeRoot, *context)
-	if err := tellOnce(filepath.Join(runtimeRoot, "notices.json"), mode, h, stdout); err != nil {
-		fmt.Fprintln(stderr, "未能記錄已告知的事項，下次會再列出：", err)
+	h := inspect(home, runtimeRoot, access)
+	if err := tellOnce(runtimeRoot, access, h, stdout); err != nil {
+		problem := "未能記錄已告知的事項"
+		if restricted := (*memory.Restricted)(nil); errors.As(err, &restricted) {
+			problem = "未列出需要告知的事項"
+		}
+		fmt.Fprintf(stderr, "%s，下次會再列出： %v\n", problem, err)
 		return exitFailed
 	}
+	tidyKeeper(runtimeRoot, io.Discard) // 未能整理時由 settings 與 keeper-status 說明
 	return exitOK
 }
 
-// tellOnce 輸出尚未告知的事項。已解決的事項從紀錄移除，再次發生時重新告知。
-func tellOnce(path, mode string, h health, w io.Writer) error {
-	notices := h.notices()
+// tellOnce 輸出尚未告知的事項，確實送出後才記為已告知。已解決的事項從紀錄移除，再次發生時重新告知。
+// 等待鎖的期間可能已改接記憶庫或收緊授權，因此在設定的鎖內核對後才輸出與記錄。
+func tellOnce(runtimeRoot string, access *memory.Access, h health, w io.Writer) error {
+	path, mode, notices := filepath.Join(runtimeRoot, "notices.json"), noticeModeOf(access), h.notices()
 	unlock, err := memory.Lock(path + ".lock")
 	if err != nil {
+		if changed := access.CheckUnchanged(); changed != nil {
+			return changed
+		}
 		return errors.Join(err, printNotices(w, mode, notices, nil, nil))
 	}
 	defer unlock()
-	told, next := map[string]int{}, map[string]int{}
-	data, err := os.ReadFile(path)
-	if err == nil {
-		err = json.Unmarshal(data, &told)
-	}
-	if err != nil {
-		told = nil // 紀錄可重建，損壞時重新告知一次
-	}
-	if err := printNotices(w, mode, notices, told, next); err != nil {
-		return err
-	}
-	for key, count := range told {
-		if h.pendingErr != nil && strings.HasPrefix(key, pendingKey) {
-			next[key] = count
+	return memory.HoldConfig(runtimeRoot, func() error {
+		if err := access.CheckUnchanged(); err != nil {
+			return err
 		}
-	}
-	if maps.Equal(told, next) {
-		return nil
-	}
-	if data, err = json.Marshal(next); err != nil {
-		return err
-	}
-	return memory.WriteFileAtomic(path, append(data, '\n'))
+		told, next := map[string]int{}, map[string]int{}
+		data, err := os.ReadFile(path)
+		if err == nil {
+			err = json.Unmarshal(data, &told)
+		}
+		if err != nil {
+			told = nil // 紀錄可重建，損壞時重新告知一次
+		}
+		if err := printNotices(w, mode, notices, told, next); err != nil {
+			return err
+		}
+		for key, count := range told {
+			if h.pendingErr != nil && strings.HasPrefix(key, pendingKey) {
+				next[key] = count
+			}
+		}
+		if maps.Equal(told, next) {
+			return nil
+		}
+		if data, err = json.Marshal(next); err != nil {
+			return err
+		}
+		return memory.WriteFileAtomic(path, append(data, '\n'))
+	})
 }
 
-// printNotices 合併輸出比 told 新的事項，next 不是 nil 時記下目前已告知的數量。
+// printNotices 合併輸出比 told 新的事項，next 不是 nil 時記下目前已告知的數量，使用者看不到完整內容的不算。回傳 nil 表示內容已送出。
 func printNotices(w io.Writer, mode string, notices []notice, told, next map[string]int) error {
+	line := func(text string) string { return "  - " + text + "\n" }
+	fresh := func(n notice) bool { return n.count > told[n.key] && tells(mode, n.weight) }
 	var lines []string
 	for _, n := range notices {
+		if text := line(memory.MaskSecrets(n.text)); fresh(n) && !slices.Contains(lines, text) {
+			lines = append(lines, text)
+		}
+	}
+	sent := ""
+	if len(lines) > 0 {
+		deliver(w, "") // 與前面的背景分開遮蔽，背景中的起始標記才不會連通知一起遮住。背景的錯誤由出口回報
+		var err error
+		if sent, err = deliver(w, "需要告知使用者：\n"+strings.Join(lines, "")+"詳情可執行 munin settings 查看。\n"); err != nil {
+			return err
+		}
+	}
+	for _, n := range notices {
 		count := min(n.count, told[n.key])
-		if n.count > told[n.key] && tells(mode, n.weight) {
-			count = n.count
-			if line := "  - " + n.text + "\n"; !slices.Contains(lines, line) {
-				lines = append(lines, line)
+		if fresh(n) {
+			if count = 0; strings.Contains(sent, line(n.text)) {
+				count = n.count
 			}
 		}
 		if count > 0 && next != nil {
 			next[n.key] = count
 		}
 	}
-	if len(lines) == 0 {
-		return nil
-	}
-	_, err := fmt.Fprintf(w, "需要告知使用者：\n%s詳情可執行 munin settings 查看。\n", strings.Join(lines, ""))
-	return err
+	return nil
 }

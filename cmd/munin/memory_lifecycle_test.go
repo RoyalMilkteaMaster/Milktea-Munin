@@ -1231,6 +1231,9 @@ func TestLifecycleErrorsNameNothingRestricted(t *testing.T) {
 	write(t, filepath.Join(f.library, "project-overviews", "p-00000000000000dd.md"), "## 壞\n<!-- munin {\"id\": -->\n")
 	munin(t, exitOK, "memory-access", "--limit", "project:"+f.idA+"=isolated", "--limit", "project:p-00000000000000dd=isolated")
 
+	// 記憶庫有讀不懂的概覽時，未登記的工作目錄歸屬不明，整個對話都受限，宣告 none 也不能避開。
+	// 因此從另一個已登記、沒有限制的專案執行，這次對話才是「可以讀寫，但碰不到受限的內容」。
+	t.Chdir(f.b)
 	before := snapshot(t, f.home)
 	for _, c := range []struct {
 		code int

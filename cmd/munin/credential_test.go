@@ -543,7 +543,7 @@ func TestNoInputIsDerivedOrSavedUnchecked(t *testing.T) {
 	base := map[string][]string{ // 讓命令走到保存的最少參數，受檢的參數加在後面
 		"memory-init": {"--confirm"}, "memory-access": {"--confirm"}, "memory-read": nil, "memory-check": nil, "memory-search": {"例"},
 		"memory-write": preference("例", "正文"), "memory-pending": nil, "memory-policy": {"--strategy", "auto", "--layer", "project"},
-		"project-show": nil, "project-update": nil,
+		"project-show": nil, "project-update": nil, "settings": nil, "claude-session-start": nil,
 		"memory-archive": nil, "memory-forget": nil, "memory-restore": nil, "memory-purge": nil, // 只接受識別、版本與代碼，不保存任何輸入
 		"memory-import": nil, "memory-import-source": nil, "memory-import-apply": nil, "memory-history": nil, // 前三者的來源與代號在下面準備
 	}
@@ -563,7 +563,7 @@ func TestNoInputIsDerivedOrSavedUnchecked(t *testing.T) {
 					t.Errorf("%s 沒有列入檢查", name)
 				}
 				options := option.FindAllStringSubmatch(munin(t, exitUsage, name, "-h"), -1)
-				if len(options) == 0 && name != "memory-read" {
+				if len(options) == 0 && name != "memory-read" && name != "claude-session-start" { // 啟動 Hook 沒有帶值的參數
 					t.Errorf("%s 沒有列出參數", name)
 				}
 				home := newUser(t)
@@ -779,7 +779,9 @@ func TestEveryPathInputIsFullyChecked(t *testing.T) {
 			munin(t, exitOK, "memory-access", "--ephemeral-dir", "benign", "--ephemeral-dir", "my-token/new", "--ephemeral-dir", "my-token/..", "--ephemeral-dir", "later/new")
 			wantContains(t, munin(t, exitOK, "memory-access", "--list"), filepath.Join(work, "benign"), filepath.Join(work, "my-token", "new"))
 			write(t, filepath.Join(work, "plain", "a.md"), "文件\n")
-			wantContains(t, munin(t, exitOK, "project-update", "--doc", "benign/a.md"), filepath.Join("benign", "a.md"))
+			munin(t, exitFailed, "project-update", "--doc", "benign/a.md") // 目前的目錄已是隨拋工作目錄，只能讀取
+			t.Chdir(t.TempDir())
+			wantContains(t, munin(t, exitOK, "project-update", "--dir", work, "--doc", "benign/a.md"), filepath.Join("benign", "a.md"))
 		})
 	}
 
@@ -1051,6 +1053,7 @@ func TestMaskedContentIsNeverReused(t *testing.T) {
 
 	covered := map[string]bool{ // 不寫入條目的命令
 		"memory-init": true, "memory-access": true, "memory-read": true, "memory-check": true, "memory-search": true, "memory-policy": true, "project-show": true,
+		"settings": true, "claude-session-start": true,
 		"memory-import-source": true, "memory-history": true,
 		"memory-import": true, "memory-import-apply": true, // 會寫入，見 TestImportNeverReusesMaskedContent
 	}

@@ -24,6 +24,8 @@ var notEntries = map[string]string{
 	"Init": "memory-init 只處理記憶庫本身與固定名稱的檔案", "Inspect": "同上", "LocateDataRoot": "同上",
 	"InspectAt": "同上", "ImportSources": "只核對平台的標準資料夾與指引，位置由平台決定",
 	"ConnectAccount": "平台指引",
+	// Ticket 03 的一份設定快照與設定的鎖：只讀寫 Runtime Root 的 config.json 與鎖檔。
+	"loadConfig": "本機設定", "editConfig": "本機設定，在設定的鎖內改寫", "libraryIn": "只看記憶庫本身是否存在",
 }
 
 // uncovered 列出會碰到檔案、第一行卻不是 defer conceal(…, &err) 的公開函式，err 是它回傳的錯誤。

@@ -926,7 +926,7 @@ func Recoverables(runtimeRoot string, c Context, now time.Time) (found []Recover
 	if _, _, err := openLibrary(runtimeRoot); err != nil {
 		return nil, nil, err
 	}
-	access, err := OpenAccess(runtimeRoot, inProject(runtimeRoot, c))
+	access, err := OpenAccess(runtimeRoot, c.outside())
 	if err != nil {
 		return nil, nil, err
 	}

@@ -22,7 +22,14 @@ func (r LifecycleRequest) openLibrary() (w *writer, unlock func(), err error) {
 	if err := CheckSecret(r.ID, false); err != nil { // 之後的錯誤會引用識別
 		return nil, nil, err
 	}
-	return openWriter(r.RuntimeRoot, inProject(r.RuntimeRoot, r.Context))
+	w, unlock, err = openWriter(r.RuntimeRoot, r.Context.outside()) // 沒有指明專案時由工作目錄辨識，與讀取相同
+	if err == nil {
+		// 帳號尚未接入時仍可寫入本機狀態，但不能查詢任何條目或復原紀錄，否則查無此筆與受限的結果不同，可以用來探測。
+		if err = w.access.Check(Read, Resource{}); err != nil {
+			unlock()
+		}
+	}
+	return w, unlock, err
 }
 
 // open 取得記憶庫與授權設定的鎖，直到變更完成。
@@ -42,7 +49,7 @@ func (r LifecycleRequest) open() (w *writer, unlock func(), err error) {
 // hold 取得本機設定的鎖，再重新讀取授權與條目。持有期間授權與接入的記憶庫不會改變，
 // 撤回授權的命令結束後，就不會再有依舊授權進行的變更。須在記憶庫的鎖之後取得。
 func (w *writer) hold() (release func(), err error) {
-	if release, err = Lock(filepath.Join(w.access.runtimeRoot, configFile) + ".lock"); err != nil {
+	if release, err = lockConfig(w.access.runtimeRoot); err != nil {
 		return nil, err
 	}
 	w.access, err = OpenAccess(w.access.runtimeRoot, w.access.context)
@@ -95,14 +102,6 @@ func (w *writer) named(e StoredEntry) string {
 		return "因授權限制不能顯示的一筆"
 	}
 	return w.access.settings.id(e.ID) + "（" + w.access.settings.known(e.Path) + "）"
-}
-
-// inProject 在沒有指明專案時由工作目錄辨識，與讀取相同。
-func inProject(runtimeRoot string, c Context) Context {
-	if c.Project = foldTag(c.Project); c.Project == "" {
-		c.Project = identify(runtimeRoot, c.Dir)
-	}
-	return c
 }
 
 // target 找出條目，並確認有權變更且與所見的版本相同。

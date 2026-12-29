@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -58,8 +59,15 @@ type Project struct {
 	Overview   *Overview // 尚無概覽時為 nil
 	Candidates []string  // ID 為空時可能相符的既有專案與原因，須由使用者決定
 
-	at     location // 目前位置，尚未寫入設定
-	mapped bool     // ID 來自本機對照
+	next    string     // 不能就地決定歸屬時的下一步，見 Question
+	owners  [][]string // 與 Candidates 對應的適用範圍，供核對授權
+	pending bool       // 這裡沒有實際的登記，而以 Git 的證據相連的專案有兩個以上。匯入其中的對話須等使用者決定歸屬
+	git     int        // 以 Git 的證據（根提交相同或遠端相符）與這個位置相連的專案數
+	// also 的來源，供 memory-access 說明原因：連結的登記、Git 紀錄相連、資料夾同名。
+	alsoLinked, alsoGit, alsoNamed bool
+	also                           []string // 另外適用限制的專案：它們登記的路徑現在是連結，指到這個目錄或它在本專案內的上層
+	at                             location // 目前位置，尚未寫入設定
+	mapped                         bool     // ID 來自本機對照
 
 	settings AccessSettings // 只供決定怎麼說出位置
 	dataRoot string
@@ -73,16 +81,183 @@ func (p *Project) OverviewPlace() string {
 	return p.Overview.Path
 }
 
-// IdentifyProject 判斷 dir 屬於哪個專案，不變更任何資料，不判斷存取授權。
+// Note 是已辨識的位置另外要讓使用者知道的事：對話暫不匯入的原因與確認的指令。沒有時為空字串。
+func (p *Project) Note() string {
+	if p.ID == "" || !p.pending {
+		return ""
+	}
+	return "這個位置另有可能的專案，工作目錄在這裡的對話暫不匯入。確定是這個專案時，在這個目錄執行 munin project-update --project <專案識別> 確認一次"
+}
+
+// ShowProject 供對話查詢目錄 dir 或識別 id 的專案，id 為空字串時以 dir 為準。
+// 先核對對話，再核對目標專案，之後才說明概覽、候選或檔案，見 checkProject。
+func ShowProject(runtimeRoot string, c Context, dir, id string) (p *Project, err error) {
+	defer conceal(runtimeRoot, &err)
+	access, err := openProjects(runtimeRoot, c, Read)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = access.withoutPlace(err) }()
+	if id != "" {
+		if err := access.checkScope(Read, []string{scopeProject + id}); err != nil {
+			return nil, err // 不論專案是否存在，結果都相同
+		}
+		p, err = findIn(access.config, access.dataRoot, id)
+	} else {
+		p, err = access.identify(dir)
+	}
+	if err == nil {
+		err = access.checkProject(Read, p)
+	}
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case len(p.owners) == 0: // 已確定歸屬，或沒有可能的專案
+	case access.strictest(p.owners) < ReadWrite:
+		p.next = "這個位置可能屬於唯讀的專案，不能直接決定" + decideOwner
+	case access.checkScope(Write, nil) != nil:
+		p.next = "這次對話只能讀取。使用者決定後，在可以寫入的對話" + updateOwner
+	}
+	return p, nil
+}
+
+// openProjects 核對這次對話能否讀取或更新專案資料。被拒時還沒有辨識目標專案，也沒有建立鎖檔。
+func openProjects(runtimeRoot string, c Context, op Operation) (*Access, error) {
+	access, err := OpenAccess(runtimeRoot, c.outside())
+	if err != nil {
+		return nil, err
+	}
+	if err := access.Check(Read, Resource{}); err != nil {
+		return nil, err
+	}
+	if err := access.checkScope(op, nil); err != nil {
+		return nil, err
+	}
+	_, err = access.library()
+	return access, err
+}
+
+// checkScope 在決定檔案以前核對適用範圍，實際的位置在讀寫時另外核對。
+func (a *Access) checkScope(op Operation, scope []string) error {
+	return a.Check(op, Resource{Path: LocalState, Scope: scope})
+}
+
+// checkProject 核對目標專案與它的概覽。歸屬不明的位置可能屬於任何一個候選，因此每一個都須允許，
+// 否則另立新專案或改指定其他專案，就能讓受限的專案脫離限制。
+func (a *Access) checkProject(op Operation, p *Project) error {
+	if p.ID != "" {
+		if err := a.checkScope(op, []string{scopeProject + p.ID}); err != nil {
+			return err
+		}
+	}
+	if p.Overview != nil {
+		if err := a.checkScope(op, p.Overview.Scope); err != nil {
+			return err
+		}
+	}
+	for _, owner := range p.owners {
+		if a.checkScope(op, owner) != nil {
+			return &Restricted{"這個位置歸屬不明，" + maybeRestricted + decideOwner}
+		}
+	}
+	for _, id := range p.also {
+		if err := a.checkScope(op, []string{scopeProject + id}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ownerOf 是看不到內容的概覽檔案所屬的專案。檔名不是標準位置時可能是任何專案，識別為空表示套用最嚴的限制。
+func ownerOf(dataRoot, path string) []string {
+	name, _ := filepath.Rel(dataRoot, path)
+	if m := overviewFile.FindStringSubmatch(filepath.ToSlash(name)); m != nil {
+		return []string{scopeProject + m[1]}
+	}
+	return []string{scopeProject}
+}
+
+// place 回傳可以對這次對話說出的檔案位置。檔案中有任何一筆不可讀，或看不出屬於誰而可能受限時，以 unlisted 代替。
+func (a *Access) place(path string) string {
+	data, err := readRegular(path)
+	file, invalid := fileAt(a.dataRoot, path)
+	doc := ParseDocument(data)
+	var scopes [][]string
+	if err != nil || invalid != nil || !utf8.Valid(data) || doc.Broken() {
+		owner := ownerOf(a.dataRoot, path)
+		if owner[0] == scopeProject {
+			for _, kind := range limitKinds {
+				owner = append(owner, kind+":")
+			}
+		}
+		scopes = append(scopes, owner)
+	}
+	for _, f := range file.names() {
+		scopes = append(scopes, placeOf(f).Scope)
+		for _, e := range doc.Entries() {
+			scopes = append(scopes, judgeAt(f, e).Scope)
+		}
+		if hidden := doc.masked(); hidden != nil {
+			for _, e := range maskedOwners(f, *hidden) {
+				scopes = append(scopes, e.Scope)
+			}
+		}
+	}
+	if slices.ContainsFunc(scopes, func(scope []string) bool { return a.checkScope(Read, scope) != nil }) {
+		return unlisted
+	}
+	return a.settings.file(a.dataRoot, path) // 可以得知的位置，仍依授權設定決定說到哪一層
+}
+
+// withoutPlace 讓讀取失敗的說明不含這次對話無權得知的檔案。
+func (a *Access) withoutPlace(err error) error {
+	var file *unreadableFile
+	if errors.As(err, &file) {
+		return file.overview(a.place(filepath.Join(a.dataRoot, filepath.FromSlash(file.name))))
+	}
+	var failed *fs.PathError
+	if errors.As(err, &failed) && contains(a.dataRoot, failed.Path) && a.place(failed.Path) == unlisted {
+		return (&unreadableFile{err: failed}).overview(unlisted)
+	}
+	return err
+}
+
+// IdentifyProject 判斷 dir 屬於哪個專案，不變更任何資料，不判斷存取授權，因此結果不可直接提供給對話，見 ShowProject。
 // 其他模組一律由此取得專案識別。名稱與位置都由路徑衍生，拆開後就認不出憑證，因此路徑含明確的憑證時為 *SecretError。
 func IdentifyProject(runtimeRoot, dir string) (_ *Project, err error) {
 	defer conceal(runtimeRoot, &err)
+	config, dataRoot, err := openLibrary(runtimeRoot)
+	if err != nil {
+		return nil, err
+	}
+	return identifyEntered(config, dataRoot, dir)
+}
+
+// identifyEntered 沒有對話的授權可以核對，讀取失敗時依授權設定決定位置能說到哪一層。
+func identifyEntered(config map[string]json.RawMessage, dataRoot, dir string) (*Project, error) {
+	p, err := enterProject(dir, func(dir string) (*Project, error) { return identifyIn(config, dataRoot, dir) })
+	return p, strictSettings(config).unreadableOverview(dataRoot, err)
+}
+
+// identify 與 identifyEntered 相同。dir 就是對話的工作目錄時沿用取得授權時的結果，不再走訪一次 Git 歷史。
+// 讀取失敗的說明由呼叫端以 withoutPlace 決定。
+func (a *Access) identify(dir string) (*Project, error) {
+	return enterProject(dir, func(dir string) (*Project, error) {
+		if a.here != nil && dir == a.context.Dir {
+			return a.here, nil
+		}
+		return identifyIn(a.config, a.dataRoot, dir)
+	})
+}
+
+func enterProject(dir string, identify func(dir string) (*Project, error)) (*Project, error) {
 	const next = "它在專案目錄的路徑中，請使用者更改目錄名稱後再執行"
 	entered, err := EnteredPath("", dir, next)
 	if err != nil {
 		return nil, err
 	}
-	p, err := identifyProject(runtimeRoot, entered)
+	p, err := identify(entered)
 	if err != nil {
 		return nil, err
 	}
@@ -93,12 +268,8 @@ func IdentifyProject(runtimeRoot, dir string) (_ *Project, err error) {
 	return p, nil
 }
 
-// identifyProject 不檢查路徑，只供不使用名稱與位置的讀取，必讀的規則才不會因目錄名稱而缺少。
-func identifyProject(runtimeRoot, dir string) (*Project, error) {
-	config, dataRoot, err := openLibrary(runtimeRoot)
-	if err != nil {
-		return nil, err
-	}
+// identifyIn 不檢查路徑，直接使用時只取專案識別，不使用名稱與位置，必讀的規則才不會因目錄名稱而缺少。
+func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Project, error) {
 	locations, err := projectLocations(config)
 	if err != nil {
 		return nil, err
@@ -106,7 +277,7 @@ func identifyProject(runtimeRoot, dir string) (*Project, error) {
 	settings := strictSettings(config)
 	overviews, broken, err := loadOverviews(dataRoot)
 	if err != nil {
-		return nil, settings.unreadableOverview(dataRoot, err)
+		return nil, err // 位置能不能說出來由呼叫端決定，見 identifyEntered 與 Access.withoutPlace
 	}
 	if dir, err = filepath.Abs(dir); err != nil {
 		return nil, err
@@ -120,31 +291,115 @@ func identifyProject(runtimeRoot, dir string) (*Project, error) {
 		return nil, fmt.Errorf("%s 不是目錄", dir)
 	}
 
-	p := &Project{settings: settings, dataRoot: dataRoot}
-	if p.Root, p.at, err = findRoot(dir, locations); err != nil {
+	s, err := findRoot(dir, locations)
+	if err != nil {
 		return nil, err
 	}
+	unclear := func(root string, owners []string) *Project {
+		p := &Project{Root: root, at: location{Root: root}, Name: filepath.Base(root), settings: settings, dataRoot: dataRoot}
+		for _, id := range owners {
+			p.Candidates = append(p.Candidates, "這個目錄同時登記給多個專案，或有多個專案登記的路徑連到這裡："+settings.id(id))
+			p.owners = append(p.owners, []string{scopeProject + id})
+		}
+		return p
+	}
+	// 一、依證據，這個位置是誰的：實際的登記、Git 紀錄、名稱與遺失專案的候選。連結的登記在這一步不是邊界，
+	// 也不是這個位置先前的登記；它只表示那個專案位在連結的目標，因此有位置（見 hasLocalRoot）。
+	// 得到的專案與每一個可能的專案都原樣保留，之後只會再加上限制。
+	var p *Project
+	switch {
+	case s.root == "":
+		p = identifyAt(settings, locations, overviews, broken, dataRoot, dir, location{Root: dir}, "")
+	case len(s.direct) > 1:
+		p = unclear(s.root, s.direct)
+	case len(s.direct) == 1:
+		p = identifyAt(settings, locations, overviews, broken, dataRoot, s.root, s.at, s.direct[0])
+	default: // 沒有直接登記的 Git 工作樹，依 Git 紀錄辨識
+		p = identifyAt(settings, locations, overviews, broken, dataRoot, s.root, s.at, "")
+	}
+	// 二、這是哪個專案。第一步有專案或可能的專案時以它為準。完全沒有時才以最近一層的連結登記為準，
+	// 例如專案搬移後在原處留下連結；同一層有多個是歸屬不明。第一步只指出一個可能的專案、而它正是最近一層
+	// 唯一的連結登記時，認定為它（搬移後資料夾名稱沒有改變）。匯入與索引的範圍跟著這一步的結果。
+	git := p.git // 第二步可能改認為連結登記的專案，Git 的證據以第一步看到的為準
+	sole := func(id string) bool {
+		return !slices.ContainsFunc(p.owners, func(owner []string) bool { return !slices.Equal(owner, []string{scopeProject + id}) })
+	}
+	if p.ID == "" && len(s.nearest) == 1 && sole(s.nearest[0]) {
+		at := location{Root: s.near}
+		if s.near == s.root {
+			at = s.at
+		}
+		if q := identifyAt(settings, locations, overviews, broken, dataRoot, s.near, at, s.nearest[0]); q.ID != "" {
+			p = q
+		}
+	} else if p.ID == "" && len(p.owners) == 0 && len(s.nearest) > 1 {
+		p = unclear(s.near, s.nearest)
+	}
+	// 三、連結的登記帶來的限制一律加上，不論它的路徑指到哪一層，也不論登記的先後。
+	// 可能的專案在兩處列舉：概覽的證據（Git 紀錄、名稱、位置遺失）在 identifyAt 的 possible，連結的登記在這裡（findRoot 的結果）。
+	// 兩者在這裡合併到 also 或 owners，之後只由 Access.strictest 取最嚴，不再經過提升或排除。新增證據的種類時兩處都要看。
+	applies := slices.Compact(slices.Sorted(slices.Values(slices.Concat(s.direct, s.linked))))
+	for _, id := range applies {
+		switch {
+		case id == p.ID:
+		case p.ID != "" && !slices.Contains(p.also, id):
+			p.also, p.alsoLinked = append(p.also, id), true
+		case p.ID != "":
+			p.alsoLinked = true
+		case !slices.ContainsFunc(p.owners, func(owner []string) bool { return slices.Equal(owner, []string{scopeProject + id}) }):
+			p.Candidates = append(p.Candidates, "另一個專案登記的路徑現在是連到這裡的連結："+settings.id(id))
+			p.owners = append(p.owners, []string{scopeProject + id})
+		}
+	}
+	// 四、沒有實際登記的位置，以 Git 的證據相連的專案有兩個以上時（例如同一個範本的兩個專案），無法確定是哪一個：
+	// 匯入其中的對話要等使用者決定歸屬。名稱、位置遺失與讀不出來的概覽是較弱的證據，只影響限制，匯入照原本的規則；
+	// 例外是有專案登記的路徑連到這裡而歸屬不明（專案搬到這裡並留下連結，另有較弱的候選）：它原本的對話屬於那個專案，
+	// 照原本的規則會改以全域建立索引，並允許移除既有的專案限制，因此同樣等使用者決定。
+	// 兩種強證據指向不同的專案（Git 的證據認定為一個專案，而另一個專案登記的路徑連到這裡）時相同。
+	conflict := p.ID != "" && !p.mapped && slices.ContainsFunc(s.linked, func(id string) bool { return id != p.ID })
+	p.pending = len(s.direct) == 0 && (git >= 2 || conflict || p.ID == "" && len(p.owners) > 0 && len(s.linked) > 0)
+	return p, nil
+}
+
+// identifyAt 判斷根目錄為 root、位置為 at 的專案。previous 是這個位置登記的專案，由 findRoot 的結果決定，沒有時為空字串。
+func identifyAt(settings AccessSettings, locations []location, overviews []Overview, broken []string, dataRoot, root string, at location, previous string) *Project {
+	p := &Project{Root: root, at: at, settings: settings, dataRoot: dataRoot}
 	p.Name = filepath.Base(p.at.Root)
 
-	previous := ""
-	if i := slices.IndexFunc(locations, p.at.matches); i >= 0 {
-		previous = locations[i].Project
+	if previous != "" {
 		if o := overviewOf(overviews, previous); o == nil || p.agreesWith(o.Sources) {
 			p.ID, p.Overview, p.mapped = previous, o, true
-			return p, nil
+			return p
 		}
 	}
 
 	current := p.evidence()
-	var matches []string
+	// possible 是概覽中有任何一種證據與這個位置相連的每一個專案，不經過提升或排除。連結的登記由 identifyIn 的第三步加入。
+	var matches, possible, git []string
+	// Git 的證據分兩級。R 級：這個位置的遠端與專案紀錄的遠端相符（evidenceSame）。C 級：根提交相同而遠端沒有相符
+	// （任一邊沒有遠端，或兩邊的遠端不同）。恰好一個專案是 R 級時就是它，只有 C 級的專案在這裡不是可能的專案：
+	// 由同一個範本或 fork 建立的專案各有自己的遠端，不能互相擋住。沒有 R 級或有兩個以上時，C 級照原本的規則。
+	// 遠端相符而根提交不同（互相矛盾）不屬於這兩級，一律照原本列為可能的專案。
+	remotes := withPrefix(current, sourceGitRemote)
+	var exact []string
+	for _, o := range overviews {
+		if id := projectOf(o.Entry); !o.afterPEM && compareEvidence(o.Sources, current) == evidenceSame && !slices.Contains(exact, id) {
+			exact = append(exact, id)
+		}
+	}
 	for _, o := range overviews {
 		if o.afterPEM {
 			p.Candidates = append(p.Candidates, "檔案內有 PEM 的起始標記，不能排除標記之後是同一專案。"+maskedAdvice+"："+settings.file(dataRoot, o.Path))
+			p.owners = append(p.owners, ownerOf(dataRoot, o.Path))
 			continue
 		}
 		id := projectOf(o.Entry)
 		reason := ""
 		evidence := compareEvidence(o.Sources, current)
+		rootOnly := evidence == evidenceSameRoot || evidence == evidencePartial && !overlaps(withPrefix(o.Sources, sourceGitRemote), remotes)
+		if len(exact) == 1 && rootOnly && id != previous {
+			continue
+		}
 		if evidence == evidenceSameRoot && hasMovedAway(locations, id) {
 			evidence = evidenceSame
 		}
@@ -165,30 +420,50 @@ func identifyProject(runtimeRoot, dir string) (*Project, error) {
 				reason = "沒有可比對的 Git 紀錄，且此電腦找不到它的位置"
 			}
 		}
+		if evidence != evidenceMissing && evidence != evidenceDifferent && !slices.Contains(git, id) {
+			git = append(git, id)
+		}
 		if id == previous {
 			reason = "此位置先前屬於它，但 Git 紀錄已不同"
 		}
 		if reason != "" {
+			if !slices.Contains(matches, id) {
+				p.alsoGit, p.alsoNamed = p.alsoGit || evidence != evidenceMissing, p.alsoNamed || evidence == evidenceMissing
+			}
 			p.Candidates = append(p.Candidates, reason+"："+o.label())
+			p.owners = append(p.owners, o.Scope)
+			if !slices.Contains(possible, id) {
+				possible = append(possible, id)
+			}
 		}
 	}
+	p.git = len(git)
 	if len(matches) == 1 {
-		p.ID, p.Overview, p.Candidates = matches[0], overviewOf(overviews, matches[0]), nil
-		return p, nil
+		p.ID, p.Overview, p.Candidates, p.owners = matches[0], overviewOf(overviews, matches[0]), nil, nil
+		// 唯一相符只決定這是哪個專案。其他可能的專案（例如根提交相同的另一個專案）的限制仍然適用。
+		// 讀不出來或在 PEM 起始標記之後的概覽在這裡不再列為候選，與主線相同；見 docs/access-scope.md 的已知界線。
+		p.also = slices.DeleteFunc(possible, func(id string) bool { return id == p.ID || id == "" })
+		slices.Sort(p.also)
+		return p
 	}
 	for _, path := range broken {
 		p.Candidates = append(p.Candidates, "概覽無法讀取或註解無法解析，不能排除是同一專案："+settings.file(dataRoot, path))
+		p.owners = append(p.owners, ownerOf(dataRoot, path))
 	}
-	return p, nil
+	return p
 }
 
-// FindProject 以識別取得概覽，並找出它在本機的位置。
+// FindProject 以識別取得概覽，並找出它在本機的位置。與 IdentifyProject 相同，不判斷存取授權。
 func FindProject(runtimeRoot, id string) (_ *Project, err error) {
 	defer conceal(runtimeRoot, &err)
 	config, dataRoot, err := openLibrary(runtimeRoot)
 	if err != nil {
 		return nil, err
 	}
+	return findIn(config, dataRoot, id)
+}
+
+func findIn(config map[string]json.RawMessage, dataRoot, id string) (*Project, error) {
 	locations, err := projectLocations(config)
 	if err != nil {
 		return nil, err
@@ -198,7 +473,7 @@ func FindProject(runtimeRoot, id string) (_ *Project, err error) {
 			continue
 		}
 		// 位置可能已換成別的專案，重新辨識後才採用。
-		if p, err := IdentifyProject(runtimeRoot, l.Root); err == nil && p.ID == id {
+		if p, err := identifyEntered(config, dataRoot, l.Root); err == nil && p.ID == id {
 			return p, nil
 		}
 	}
@@ -223,25 +498,39 @@ func (p *Project) DocumentPath(source string) string {
 }
 
 func openLibrary(runtimeRoot string) (config map[string]json.RawMessage, dataRoot string, err error) {
-	if dataRoot, err = ConnectedDataRoot(runtimeRoot); err != nil {
+	if config, err = readConfig(runtimeRoot); err != nil {
 		return nil, "", err
 	}
+	dataRoot, err = libraryIn(runtimeRoot, config)
+	return config, dataRoot, err
+}
+
+// library 與 openLibrary 相同，但使用取得授權時的那一份設定，不重新讀取。
+func (a *Access) library() (dataRoot string, err error) {
+	return libraryIn(a.runtimeRoot, a.config)
+}
+
+// libraryIn 核對 config 接入的記憶庫可以使用。位置與是否啟用取自同一份設定，不會混用前後兩個版本。
+func libraryIn(runtimeRoot string, config map[string]json.RawMessage) (string, error) {
+	dataRoot, err := dataRootIn(runtimeRoot, config)
+	if err != nil {
+		return "", err
+	}
 	if dataRoot == "" {
-		return nil, "", errors.New("尚未接入記憶庫，請先執行 munin memory-init")
+		return "", errors.New("尚未接入記憶庫，請先執行 munin memory-init")
 	}
 	// Requirement 可只記錄位置而不啟用 Memory。
 	var enabled bool
-	if err := ReadConfigKey(runtimeRoot, keyMemoryEnabled, &enabled); err != nil {
-		return nil, "", err
+	if err := configKeyIn(config, keyMemoryEnabled, &enabled); err != nil {
+		return "", err
 	}
 	if !enabled {
-		return nil, "", errors.New("尚未啟用 Memory，請先執行 munin memory-init")
+		return "", errors.New("尚未啟用 Memory，請先執行 munin memory-init")
 	}
 	if info, err := os.Stat(dataRoot); err != nil || !info.IsDir() {
-		return nil, "", fmt.Errorf("記憶庫 %s 目前無法讀取", dataRoot)
+		return "", fmt.Errorf("記憶庫 %s 目前無法讀取", dataRoot)
 	}
-	config, err = readConfig(runtimeRoot)
-	return config, dataRoot, err
+	return dataRoot, nil
 }
 
 func projectLocations(config map[string]json.RawMessage) ([]location, error) {
@@ -254,10 +543,14 @@ func projectLocations(config map[string]json.RawMessage) ([]location, error) {
 	return locations, nil
 }
 
-// rememberLocation 記錄目前位置屬於 p.ID，取代同一位置的舊紀錄。
-func (p *Project) rememberLocation(runtimeRoot string) error {
+// rememberLocation 記錄目前位置屬於 p.ID，取代同一位置的舊紀錄。呼叫端須持有 lockConfig 的鎖。
+// 識別由 access 的記憶庫與授權決定，設定已改變時不寫入，否則會改掉另一個記憶庫的對照。沒有變更時同樣核對。
+func (p *Project) rememberLocation(access *Access) error {
 	p.at.Project = p.ID
-	return UpdateConfig(runtimeRoot, func(config map[string]json.RawMessage) error {
+	return editConfig(access.runtimeRoot, func(config map[string]json.RawMessage) error {
+		if err := access.checkSame(config); err != nil {
+			return err
+		}
 		locations, err := projectLocations(config)
 		if err != nil || slices.Contains(locations, p.at) {
 			return err
@@ -272,10 +565,12 @@ func (l location) matches(other location) bool {
 	return l.Git != "" && other.Git != "" && samePath(l.Git, other.Git) || samePath(l.Root, other.Root)
 }
 
+// hasLocalRoot 表示專案在這台電腦有位置。登記的路徑是連結時，專案就位在連結的目標，同樣算有位置：
+// 它不是「不知道搬去哪裡」，因此不會成為其他目錄的候選，也不適用 hasMovedAway。只有路徑不存在或連結失效才是遺失。
 func hasLocalRoot(locations []location, id string) bool {
 	return slices.ContainsFunc(locations, func(l location) bool {
-		_, err := os.Stat(l.Root)
-		return l.Project == id && err == nil
+		info, err := os.Stat(l.Root)
+		return l.Project == id && err == nil && info.IsDir() // 指到一般檔案的路徑不是專案的位置
 	})
 }
 
@@ -285,30 +580,97 @@ func hasMovedAway(locations []location, id string) bool {
 	return known && !hasLocalRoot(locations, id)
 }
 
-// findRoot 往上找最近的 Git 工作樹或已登記的目錄，都沒有時以 dir 本身為專案。
-func findRoot(dir string, locations []location) (string, location, error) {
-	for at := dir; ; at = filepath.Dir(at) {
-		if hasGit(at) {
-			out, err := git(at, "rev-parse", "--git-common-dir")
-			if err != nil || len(out) != 1 {
-				return "", location{}, fmt.Errorf("無法讀取 %s 的 Git 資料，不能辨識專案：%v", at, err)
-			}
-			common := filepath.FromSlash(out[0])
-			if !filepath.IsAbs(common) {
-				common = filepath.Join(at, common)
-			}
-			common = realPath(common)
-			main := at
-			if filepath.Base(common) == ".git" {
-				main = filepath.Dir(common)
-			}
-			return at, location{Root: main, Git: common}, nil
+// standing 是各個登記對一個目錄的主張，只由 findRoot 決定，與登記的先後、登記路徑的寫法無關。
+type standing struct {
+	root   string   // 實際的邊界：最近的 Git 工作樹，或直接登記的目錄。沒有時為空字串
+	at     location // 邊界的位置
+	direct []string // 直接登記在邊界上的專案，登記的路徑本身沒有經過連結
+	linked []string // 登記的路徑經過連結，而指到目前目錄與邊界之間任何一層的專案。沒有邊界時一路到檔案系統的根
+	// nearest 是 linked 中最靠近目前目錄的一層，near 是那一層的目錄。
+	nearest []string
+	near    string
+}
+
+// findRoot 由實際的目錄往上，列出每一個登記的主張。「是不是同一個目錄」只看檔案系統（samePath），不比對字串。
+// 實際的邊界之內才是同一個專案的目錄樹，因此到邊界為止；邊界以上的登記屬於外層的專案，不適用。
+func findRoot(dir string, locations []location) (s standing, err error) {
+	add := func(list []string, id string) []string {
+		if slices.Contains(list, id) {
+			return list
 		}
-		if slices.ContainsFunc(locations, func(l location) bool { return samePath(l.Root, at) }) {
-			return at, location{Root: at}, nil
+		return append(list, id)
+	}
+	for now := dir; ; now = filepath.Dir(now) {
+		var at location
+		git := hasGit(now)
+		if git {
+			out, err := worktree(now)
+			if err != nil {
+				return s, err
+			}
+			at = out
+		}
+		var direct, via []string
+		for _, l := range locations {
+			if !samePath(l.Root, now) && !(git && l.Git != "" && samePath(l.Git, at.Git)) {
+				continue
+			}
+			if linkFree(l.Root) {
+				direct = add(direct, l.Project)
+			} else {
+				via = add(via, l.Project)
+			}
+		}
+		for _, id := range via {
+			s.linked = add(s.linked, id)
+		}
+		if len(via) > 0 && s.near == "" {
+			s.nearest, s.near = via, now
+		}
+		if git || len(direct) > 0 {
+			if !git {
+				at = location{Root: now}
+			}
+			s.root, s.at, s.direct = now, at, direct
+			slices.Sort(s.direct)
+			slices.Sort(s.nearest)
+			return s, nil
+		}
+		if now == filepath.Dir(now) {
+			slices.Sort(s.nearest)
+			return s, nil
+		}
+	}
+}
+
+// worktree 取得 dir 所在工作樹的主要位置與各工作樹共用的 Git 目錄。
+func worktree(dir string) (location, error) {
+	out, err := git(dir, "rev-parse", "--git-common-dir")
+	if err != nil || len(out) != 1 {
+		return location{}, fmt.Errorf("無法讀取 %s 的 Git 資料，不能辨識專案：%v", dir, err)
+	}
+	common := filepath.FromSlash(out[0])
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(dir, common)
+	}
+	common = realPath(common)
+	main := dir
+	if filepath.Base(common) == ".git" {
+		main = filepath.Dir(common)
+	}
+	return location{Root: main, Git: common}, nil
+}
+
+// linkFree 表示路徑的每一層都不是連結，也就是登記的路徑本身就是那個目錄。只看檔案系統，不比對字串：
+// 不分大小寫的檔案系統上寫法不同仍是直接登記，名稱只差大小寫的連結則不是。
+func linkFree(path string) bool {
+	for at := filepath.Clean(path); ; at = filepath.Dir(at) {
+		info, err := os.Lstat(at)
+		if err != nil || info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+			return false
 		}
 		if at == filepath.Dir(at) {
-			return dir, location{Root: dir}, nil
+			return true
 		}
 	}
 }
@@ -512,12 +874,16 @@ func (s AccessSettings) unreadableOverview(dataRoot string, err error) error {
 	if !errors.As(err, &file) {
 		return err
 	}
+	return file.overview(s.file(dataRoot, filepath.Join(dataRoot, filepath.FromSlash(file.name))))
+}
+
+// overview 是概覽讀取失敗的說明，place 是已決定可以說出來的位置。
+func (file *unreadableFile) overview(place string) error {
 	cause := file.err
 	if failed := (*fs.PathError)(nil); errors.As(cause, &failed) {
 		cause = failed.Err // 原本的訊息含完整路徑
 	}
-	return fmt.Errorf("無法確認這個專案是否已有概覽，未變更任何資料。請使用者檢查下列檔案或目錄的讀取權限，修正後再執行：%s：%w",
-		s.file(dataRoot, filepath.Join(dataRoot, filepath.FromSlash(file.name))), cause)
+	return fmt.Errorf("無法確認這個專案是否已有概覽，未變更任何資料。請使用者檢查下列檔案或目錄的讀取權限，修正後再執行：%s：%w", place, cause)
 }
 
 func overviewOf(overviews []Overview, id string) *Overview {

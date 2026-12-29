@@ -19,14 +19,25 @@ type PendingEntry struct {
 // PEM 起始標記之後可能還有候選，無法得知有幾筆，因此每個檔案列為一項，只有位置。
 func Pending(runtimeRoot string, c Context) (pending []PendingEntry, err error) {
 	defer conceal(runtimeRoot, &err)
-	_, dataRoot, err := openLibrary(runtimeRoot)
+	config, _, err := openLibrary(runtimeRoot)
 	if err != nil {
 		return nil, err
 	}
-	w := &writer{dataRoot: dataRoot}
-	if w.access, err = OpenAccess(runtimeRoot, c); err != nil {
+	access, err := openAccess(runtimeRoot, config, c)
+	if err != nil {
 		return nil, err
 	}
+	return access.Pending()
+}
+
+// Pending 同上，供已取得授權的同一次操作沿用，不再次辨識專案。只讀取取得授權時接入的記憶庫。
+func (a *Access) Pending() (pending []PendingEntry, err error) {
+	defer conceal(a.runtimeRoot, &err)
+	dataRoot, err := a.library()
+	if err != nil {
+		return nil, err
+	}
+	w := &writer{dataRoot: dataRoot, access: a}
 	if err := w.access.Check(Read, Resource{}); err != nil {
 		return nil, err
 	}
@@ -39,7 +50,7 @@ func Pending(runtimeRoot string, c Context) (pending []PendingEntry, err error) 
 			locked := w.shown(&e).duplicated()
 			if locked == nil {
 				locked = w.lockedOverview(e)
-				conceal(runtimeRoot, &locked)
+				conceal(a.runtimeRoot, &locked)
 			}
 			pending = append(pending, PendingEntry{*w.shown(&e), w.shown(w.currentOf(e)), locked})
 		}

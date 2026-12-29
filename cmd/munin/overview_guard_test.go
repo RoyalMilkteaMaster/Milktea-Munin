@@ -631,8 +631,8 @@ func TestDirectWritesAreFoundHoweverTheyAreWritten(t *testing.T) {
 func TestOnlyTheSharedWriterChangesMemory(t *testing.T) {
 	allowed := map[string][]string{
 		"memory": {
-			"writeFiles",                                                                                             // 共用的寫入處
-			"writeTemp", "WriteFileAtomic", "UpdateConfig", "Access.writePreference", "Access.recordChat", "TryLock", // 本機設定、設定值與鎖
+			"writeFiles",                                                                                           // 共用的寫入處
+			"writeTemp", "WriteFileAtomic", "editConfig", "Access.writePreference", "Access.recordChat", "TryLock", // 本機設定、設定值與鎖
 			"writeState",                                       // 這台電腦的匯入紀錄與金鑰
 			"createIfMissing", "excludePrivate", "checkAccess", // memory-init 只建立缺少的檔案與補上 .gitignore
 			"removeFile",                                // 移除檔案的函式，使用它的每一處也要列在這裡
@@ -671,6 +671,7 @@ func TestImportCommandsOnlyShowJudgedContent(t *testing.T) {
 	allowed := map[string]*regexp.Regexp{
 		"milktea-munin/memory": regexp.MustCompile(`^(Import|ImportSources|DecideImport|SetChatScope|ReadHistory|FindHidden|ClearScopeNotices|AllowImportSource|RemoveImportSource` + // 結果由 memory 判定
 			`|ImportReport|ImportRequest|ImportDecision|ImportSource|ImportRange|ImportKind|Candidate|HistoryRequest|Context|InvalidInput|Restricted|NeedsConfirmation|SecretError` + // 型別
+			`|ScopeNotice|HoldConfig` + // 範圍通知的識別與範圍已在 plan 經過 id 與 tags；HoldConfig 只取得設定的鎖並核對記憶庫
 			`|ImportNotes|ImportChats|ImportBudget|ImportFormats|Hidden|None|Read|Write|EstimateTokens|MaskSecrets)$`), // 常數與不接觸記憶庫的函式
 		"os":            regexp.MustCompile(`^(File|ModeCharDevice|Stat)$`), // 判斷輸出是不是終端機，以及背景作業的狀態檔是否存在
 		"path/filepath": regexp.MustCompile(`^Join$`),

@@ -7,6 +7,8 @@ import (
 	"maps"
 	"os"
 	"slices"
+
+	"milktea-munin/memory"
 )
 
 // 結束碼供平台 Skills 判斷下一步。
@@ -29,14 +31,24 @@ func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
 }
 
-func run(args []string, stdout, stderr io.Writer) int {
+func run(args []string, stdout, stderr io.Writer) (code int) {
 	if len(args) > 0 {
 		if maskSecrets(args[0]) {
 			var out maskedOutput
-			defer out.flush()
+			direct := stderr
+			defer func() {
+				if out.flush(nil); out.err == nil {
+					return
+				}
+				fmt.Fprintln(direct, "輸出未能完整送出，命令可能已經執行，重做前先確認結果：", out.err)
+				if code == exitOK {
+					code = exitFailed
+				}
+			}()
 			stdout, stderr = out.stream(stdout), out.stream(stderr)
 		}
 		if c, ok := commands[args[0]]; ok {
+			defer memory.BeginCommand()() // 整個命令沿用同一份本機設定，不會混用兩個記憶庫
 			return c.run(args[1:], stdout, stderr)
 		}
 		fmt.Fprintf(stderr, "未知命令：%s\n", args[0])
