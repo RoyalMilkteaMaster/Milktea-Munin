@@ -57,12 +57,12 @@ type SyncRequest struct {
 
 // Held 是沒有同步的檔案。Path 為空字串時，原因涉及授權限制。
 type Held struct {
-	Path, Reason string
-	Incoming     bool // 其他設備的變更，沒有寫進這台電腦
-	Unverified   bool // 授權沒有核對完，而記憶庫有受限的內容：Path 與 Reason 都是空的，只計數量
+	Path, Reason string // 記憶庫有受限的內容時 Path 是空的，Reason 是固定的分類，Count 是這一類有幾個檔案
+	Incoming     bool   // 其他設備的變更，沒有寫進這台電腦
+	Limited      bool   // 授權限制，只計數量
+	Count        int
 	name         string
 	gone         bool // 來源已經找不到
-	cleared      bool // 見 heldReason.cleared
 }
 
 // SyncResult 分開描述本機與遠端實際發生的事。
@@ -243,67 +243,150 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (_ *SyncResult, err error) 
 	return s.result, errors.Join(err, s.saveState(state, err))
 }
 
-// conceal 是結果離開本模組之前的出口，規則與錯誤相同，見 conceal。能說出名稱的只有授權已經核對完的檔案（見 syncPolicy.cleared）；
-// 其餘的在記憶庫有受限的內容時只留下數量，原因也不留，因為原因裡可能有其他檔案的名稱。名稱含隔離專案的識別時不照原樣說。
-// 訊息與錯誤裡的路徑（包含作業系統回傳的）在設有隔離對象時由 conceal 只留下分類；沒有隔離對象、但有受保護的內容時，這裡照同一個規則處理。
+// conceal 是結果與錯誤離開本模組之前唯一的出口。記憶庫對這次執行有任何受限的內容時（restricts，以這時最新載入的授權與
+// 來源追蹤為準），輸出不含任何記憶檔的名稱、行數、標題或識別，也不含 Git 或作業系統自己的訊息：
+// 訊息裡每一處 either 都換成固定文字（spoken），沒有納入的檔案依固定的原因分類只留數量，錯誤只留同步自己的說明與原因的固定分類（final）。
+// 沒有受限的內容時照常說出名稱與原因。設有隔離對象時，其餘路徑（例如遠端的位址）仍由 conceal 處理。
 func (s *syncRun) conceal(failed *error) {
-	restricted, errs := s.restricts(), []*error{failed, failureOf(s.result)}
-	if restricted {
-		for i, h := range s.result.Held {
-			if h.Path != "" && !h.cleared {
-				s.result.Held[i].Path, s.result.Held[i].Reason, s.result.Held[i].Unverified = "", "", true
-			}
+	restricted := s.restricts()
+	r := s.result
+	r.Skipped, r.Question = spoken(r.Skipped, restricted), spoken(r.Question, restricted)
+	for i, note := range r.Notes {
+		r.Notes[i] = spoken(note, restricted)
+	}
+	var held []Held
+	for _, h := range r.Held {
+		if h.Reason = spoken(h.Reason, restricted); !restricted && !h.Limited {
+			held = append(held, h)
+			continue
 		}
-		// 本機的 Git 指令失敗時，它自己的訊息可能提到檔名（相對路徑，分不出在哪裡結束），因此整段不顯示。連線的指令不會提到工作檔。
-		for _, at := range errs {
-			if git := (*gitError)(nil); at != nil && errors.As(*at, &git) && !slices.Contains(networkCommands, git.command) {
-				*at = &concealed{"git " + git.command + " 失敗。這個記憶庫有受限的內容，Git 的訊息可能提到檔名，因此不顯示；請使用者在記憶庫執行 git status 查看", *at}
-			}
+		h.Path, h.name = "", "" // 只留分類與數量
+		at := slices.IndexFunc(held, func(old Held) bool {
+			return old.Path == "" && old.Limited == h.Limited && old.Incoming == h.Incoming && (h.Limited || old.Reason == h.Reason)
+		})
+		if at < 0 {
+			at, held = len(held), append(held, h)
 		}
+		held[at].Count++
+	}
+	r.Held = held
+	if *failed != nil {
+		*failed = final(*failed, restricted)
+	}
+	if r.Failure != nil {
+		r.Failure.Err = final(r.Failure.Err, restricted)
 	}
 	config, err := readConfig(s.RuntimeRoot)
 	settings := strictSettings(config)
-	if err != nil || s.dataRoot == "" || !settings.isolates() && !restricted {
+	if err != nil || s.dataRoot == "" || !settings.isolates() {
 		return
 	}
-	strict := settings
-	if !settings.isolates() {
-		// 當成設有隔離對象，路徑因此只留下分類。不能用空的專案識別：conceal 會把每一段像路徑的文字都當成含有它
-		strict = AccessSettings{Limits: map[string]Level{"environment:": Isolated}}
+	r.Question = settings.conceal(s.dataRoot, r.Question, nil)
+	for i, note := range r.Notes {
+		r.Notes[i] = settings.conceal(s.dataRoot, note, nil)
 	}
-	hide := func(text string) string { return strict.conceal(s.dataRoot, text, nil) }
-	s.result.Question = hide(s.result.Question)
-	for i, note := range s.result.Notes {
-		s.result.Notes[i] = hide(note)
-	}
-	for i := range s.result.Held {
-		h := &s.result.Held[i]
-		h.Path, h.Reason = settings.known(h.Path), hide(h.Reason)
-	}
-	for _, at := range errs {
-		if at == nil || *at == nil || settings.isolates() { // 設有隔離對象時，路徑由 conceal 處理
-			continue
-		}
-		text := strict.conceal(s.dataRoot, (*at).Error(), pathsIn(*at))
-		var question *NeedsConfirmation
-		switch {
-		case text == (*at).Error():
-		case errors.As(*at, &question): // 呼叫端直接使用 Question
-			*at = &NeedsConfirmation{text}
-		default:
-			*at = &concealed{text, *at}
-		}
-	}
-	if s.result.Failure != nil {
-		conceal(s.RuntimeRoot, &s.result.Failure.Err)
+	if r.Failure != nil {
+		conceal(s.RuntimeRoot, &r.Failure.Err)
 	}
 }
 
-func failureOf(r *SyncResult) *error {
-	if r.Failure == nil {
-		return nil
+// final 是錯誤的輸出文字。restricted 為否時只把 either 換成說出來的那一個，其餘照舊。restricted 為是時，
+// 只留下同步自己組出的說明（syncError 與幾種固定型別），其他來源的錯誤一律換成 cause 的固定分類。
+func final(err error, restricted bool) error {
+	text := spoken(err.Error(), false)
+	if restricted {
+		var parts, causes []string
+		fixedParts(err, &parts, &causes)
+		slices.Sort(causes)
+		if text = strings.Join(parts, "\n"); text == "" {
+			text = "同步未能完成"
+		}
+		if causes = slices.Compact(causes); len(causes) > 0 {
+			text += "\n原因：" + strings.Join(causes, "；") + "。這個記憶庫有授權受限或受保護的內容，其他程式回報的訊息可能提到檔名，因此不顯示"
+		}
 	}
-	return &r.Failure.Err
+	var question *NeedsConfirmation
+	switch {
+	case text == err.Error():
+		return err
+	case errors.As(err, &question): // 呼叫端直接使用 Question
+		return &NeedsConfirmation{text}
+	}
+	return &concealed{text, err}
+}
+
+// fixedParts 走過錯誤與它的每一個原因：同步自己的說明放進 parts（either 取固定文字），其餘的只把分類放進 causes。
+func fixedParts(err error, parts, causes *[]string) {
+	var git *gitError
+	switch e := err.(type) {
+	case nil:
+	case *syncError:
+		*parts = append(*parts, spoken(e.text, true))
+		fixedParts(e.cause, parts, causes)
+	case *NeedsConfirmation:
+		*parts = append(*parts, spoken(e.Question, true))
+	case *Restricted, InvalidInput, *syncStopped: // 文字都是固定的
+		*parts = append(*parts, spoken(e.Error(), true))
+	case *gitError:
+		*causes = append(*causes, gitCause(e))
+	case interface{ Unwrap() []error }:
+		for _, cause := range e.Unwrap() {
+			fixedParts(cause, parts, causes)
+		}
+	case interface{ Unwrap() error }:
+		if inner := e.Unwrap(); errors.As(inner, &git) || inner == nil {
+			fixedParts(inner, parts, causes)
+		} else {
+			found := len(*parts) + len(*causes)
+			if fixedParts(inner, parts, causes); len(*parts)+len(*causes) == found {
+				*causes = append(*causes, osCause(err))
+			}
+		}
+	default:
+		*causes = append(*causes, osCause(err))
+	}
+}
+
+// osCause 是作業系統或其他模組回報的錯誤的固定分類，不含它的文字與路徑。
+func osCause(err error) string {
+	switch {
+	case errors.Is(err, fs.ErrPermission):
+		return "權限不足"
+	case errors.Is(err, syscall.ENOSPC):
+		return "磁碟空間不足"
+	case errors.Is(err, fs.ErrNotExist):
+		return "找不到檔案或資料夾"
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return "逾時或被中止"
+	case errors.Is(err, ErrLocked):
+		return "另一個程序正在使用記憶庫"
+	case errors.Is(err, ErrVersionChanged), errors.Is(err, errWorkChanged):
+		return "檔案在同步期間被改過"
+	}
+	return "讀寫記憶庫或本機狀態時發生錯誤"
+}
+
+// gitCause 是 Git 指令失敗的固定說明：是哪一個操作、屬於哪一類原因、使用者可以自己執行什麼來看完整的訊息。
+// 分類只看 Git 的訊息裡有沒有幾個固定的字樣，訊息本身不輸出。
+func gitCause(e *gitError) string {
+	has := func(parts ...string) bool {
+		return slices.ContainsFunc(parts, func(part string) bool { return strings.Contains(e.detail+" "+e.err.Error(), part) })
+	}
+	if slices.Contains(networkCommands, e.command) {
+		kind := map[string]string{"auth": "驗證失敗或沒有權限", "offline": "無法連線到遠端", "timeout": "連線逾時"}[failureKind(e)]
+		return "git " + e.command + " 失敗（" + cmp.Or(kind, "遠端拒絕、hook 拒絕或其他原因") + "）；這台的內容仍在本機 Git，遠端沒有因為這次操作而改變。" +
+			"請使用者在記憶庫自行執行 git " + e.command + " 查看完整訊息"
+	}
+	kind := "其他原因"
+	switch {
+	case has("index.lock", ".lock': File exists", ".lock': 檔案已存在"):
+		kind = "Git 的索引或參照被鎖住：可能有另一個 Git 正在執行，或上次中斷留下 .git 裡的 .lock 檔"
+	case has("Permission denied", "insufficient permission", "Read-only file system") || errors.Is(e, fs.ErrPermission):
+		kind = "沒有寫入 .git 的權限"
+	case has("No space left on device") || errors.Is(e, syscall.ENOSPC):
+		kind = "磁碟空間不足"
+	}
+	return "本機的 git " + e.command + " 失敗（" + kind + "）。請使用者在記憶庫執行 git status 與 git fsck 查看"
 }
 
 // restricts 見 syncPolicy.restricts。設定還沒有讀成時（例如讀取 private/ 就失敗），以授權設定與保存的來源紀錄判斷。
@@ -316,30 +399,16 @@ func (s *syncRun) restricts() bool {
 	return strictSettings(config).isolates() || err != nil || len(saved) > 0
 }
 
-// shown 是可以寫進輸出的檔案名稱。同步的每一則訊息在組成文字以前逐一經過這裡，不靠事後切分整段文字：名稱可以含空白，
-// 事後切不出它在哪裡結束。經過這裡的都是授權沒有核對過的檔案（連結、讀不到、無法合併、被搬移的），所以記憶庫有受限的內容時
-// 一律不說名稱（見 syncPolicy.restricts）；核對過的檔案只出現在 Held，由 conceal 處理，或明確呼叫 named。
-func (s *syncRun) shown(name string) string {
-	if s.restricts() {
-		return unnamed
-	}
-	return s.named(name)
-}
+// shown 是寫進訊息的檔案名稱，見 either。同步的每一則訊息在組成文字以前逐一經過這裡，不靠事後切分整段文字：
+// 名稱可以含空白，事後切不出它在哪裡結束。說不說由結束時的 conceal 決定。
+func (s *syncRun) shown(name string) string { return either(name, unnamed) }
 
-// named 是授權已經核對完的檔案可以寫進輸出的名稱：名稱含隔離專案的識別時只說分類。
-func (s *syncRun) named(name string) string {
-	config, _ := readConfig(s.RuntimeRoot)
-	return strictSettings(config).known(name)
-}
-
-// shownAll 是 shown 之後的清單，相同的只留一個。
-func (s *syncRun) shownAll(names []string) []string {
-	var list []string
-	for _, name := range names {
-		list = append(list, s.shown(name))
-	}
-	slices.Sort(list)
-	return slices.Compact(list)
+// shownAll 是一串檔名寫進訊息的樣子：說出來時逐一列出（相同的只留一個、太多時省略），不說時只有數量。前後的括號算在裡面。
+func (s *syncRun) shownAll(names []string) string {
+	names = slices.Clone(names)
+	slices.Sort(names)
+	names = slices.Compact(names)
+	return either("（"+strings.Join(shorten(names), "、")+"）", fmt.Sprintf("（%d 個，不顯示名稱）", len(names)))
 }
 
 const remainingCopies = "舊提交、遠端歷史與其他設備仍可能保有副本，清除歷史須由使用者另外決定"
@@ -400,13 +469,13 @@ func (s *syncRun) prepare(ctx context.Context) (skipped string, err error) {
 		return "", err
 	}
 	if s.dataRoot == "" {
-		return "", errors.New("尚未接入記憶庫，請先執行 munin memory-init 或保存環境需求")
+		return "", told("尚未接入記憶庫，請先執行 munin memory-init 或保存環境需求")
 	}
 	if exists, err := hasContent(s.dataRoot); err != nil || !exists {
-		return "", errors.Join(errors.New("記憶庫目前無法讀取或沒有內容，可能已移動或尚未掛載，未執行同步"), err)
+		return "", told("記憶庫目前無法讀取或沒有內容，可能已移動或尚未掛載，未執行同步", err)
 	}
 	if s.root, err = filepath.EvalSymlinks(s.dataRoot); err != nil {
-		return "", errors.Join(errors.New("無法確定記憶庫實際的位置，未執行同步"), err)
+		return "", told("無法確定記憶庫實際的位置，未執行同步", err)
 	}
 	// private 本身是連結時，授權的檢查會先以「本機限定內容不同步」結束，使用者看不到是哪個連結、該怎麼處理，因此先看。
 	if top, _ := os.ReadDir(s.root); slices.ContainsFunc(top, func(d fs.DirEntry) bool {
@@ -414,7 +483,7 @@ func (s *syncRun) prepare(ctx context.Context) (skipped string, err error) {
 	}) {
 		_, links, err := workLinks(s.root)
 		if err == nil {
-			err = privateLinks(links, s.shown)
+			err = privateLinks(links)
 		}
 		if err != nil {
 			return "", err
@@ -597,7 +666,7 @@ func (s *syncRun) execute(state SyncState) error {
 	}
 	if s.Event == SyncChange || s.ReceiveOnly {
 		if (state.Error == "offline" || state.Error == "timeout") && s.Now.Sub(state.Time) < syncRetryInterval && !s.Now.Before(state.Time) {
-			s.retried, s.result.Failure = true, &SyncFailure{state.Error, errors.New("剛才無法連線，稍後再試")}
+			s.retried, s.result.Failure = true, &SyncFailure{state.Error, told("剛才無法連線，稍後再試")}
 			return s.count()
 		}
 	}
@@ -657,7 +726,7 @@ func (s *syncRun) sameRemote() error {
 		return nil
 	}
 	if now, err := s.confirmedRemote(); err != nil || now != name || s.address != address {
-		return cmp.Or(err, errors.New("遠端在同步期間已改變或移除，請重新執行"))
+		return cmp.Or(err, told("遠端在同步期間已改變或移除，請重新執行"))
 	}
 	return nil
 }
@@ -759,7 +828,7 @@ func (s *syncRun) askRemote(hasRemote bool) (string, error) {
 	if known {
 		target, err = s.singleAddress(s.Remote)
 	} else if list, addressErr := git(s.repo.root, "ls-remote", "--get-url", s.Remote); addressErr != nil || len(list) != 1 { // 只套用 Git 的改寫設定，不連線
-		return "", errors.Join(errors.New("無法判斷遠端的實際位址"), addressErr)
+		return "", told("無法判斷遠端的實際位址", addressErr)
 	} else {
 		target, err = list[0], nil
 	}
@@ -864,9 +933,9 @@ type localPlan struct {
 }
 
 func heldFile(name, prefix string, reason *heldReason) Held {
-	h := Held{Path: name, Reason: prefix + reason.text, name: name, gone: reason.gone, cleared: reason.cleared}
+	h := Held{Path: name, Reason: prefix + reason.text, name: name, gone: reason.gone, Limited: reason.restricted}
 	if reason.restricted {
-		h.Path, h.Reason = "", reason.text // 檔名可能透露隔離的對象
+		h.Path, h.Reason = "", "" // 檔名可能透露隔離的對象
 	}
 	return h
 }
@@ -1009,7 +1078,7 @@ func (s *syncRun) plan() (*localPlan, error) {
 	}
 	reason := halfMoved
 	if len(away) > 0 {
-		reason = held("有連結指向記憶庫以外（" + strings.Join(s.shownAll(away), "、") + "），移除的條目可能是搬到那裡，而同步不讀記憶庫以外的內容，需一併處理。把連結改成記憶庫內的相對路徑或移走它，再重新同步")
+		reason = held("有連結指向記憶庫以外" + s.shownAll(away) + "，移除的條目可能是搬到那裡，而同步不讀記憶庫以外的內容，需一併處理。把連結改成記憶庫內的相對路徑或移走它，再重新同步")
 	} else if blind {
 		reason = blindMoved
 	}
@@ -1111,10 +1180,10 @@ func (s *syncRun) move(commit, head string, waiting map[string]gitFile) error {
 	}
 	s.copies += len(dropped) + len(exposed)
 	if n := len(dropped); n > 0 {
-		s.note(fmt.Sprintf("%d 個不應同步的檔案原本被 Git 追蹤（%s），已停止追蹤，檔案仍留在這台電腦。%s", n, strings.Join(shorten(s.shownAll(dropped)), "、"), remainingCopies))
+		s.note(fmt.Sprintf("%d 個不應同步的檔案原本被 Git 追蹤%s，已停止追蹤，檔案仍留在這台電腦。%s%s", n, s.shownAll(dropped), remainingCopies, hintCommitted))
 	}
 	if len(exposed) > 0 {
-		s.note("先前的提交疑似含憑證（" + strings.Join(shorten(s.shownAll(exposed)), "、") + "），請更換該憑證。" + remainingCopies)
+		s.note("先前的提交疑似含憑證" + s.shownAll(exposed) + "，請更換該憑證。" + remainingCopies + hintCommitted)
 	}
 	return nil
 }
@@ -1291,12 +1360,12 @@ func (s *syncRun) merge(theirs string) error {
 		case t == b:
 			next[name] = file
 		default:
-			return &NeedsConfirmation{"兩台設備都改了 " + s.shown(name) + "，其中一方是連結或子模組，無法合併。請使用者以 Git 自行合併後再同步"}
+			return &NeedsConfirmation{"兩台設備都改了 " + s.shown(name) + "，其中一方是連結或子模組，無法合併。請使用者以 Git 自行合併後再同步" + hintBothChanged}
 		}
 	}
 	m, err := mergeLibrary(files[0], files[1], files[2], s.shown)
 	if err == nil && len(m.stuck) > 0 {
-		err = &NeedsConfirmation{"兩台設備已提交的內容有同一筆條目，其中一方的註解或正文無法解析，無法合併。請使用者以 Git 查看兩方的版本並修正後再同步"}
+		err = &NeedsConfirmation{"兩台設備已提交的內容有同一筆條目，其中一方的註解或正文無法解析，無法合併。請使用者以 Git 查看兩方的版本並修正後再同步" + hintBothChanged}
 	}
 	if err != nil {
 		return err
@@ -1497,7 +1566,7 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 			continue
 		}
 		if merged && !reason.restricted && !reason.outside && s.policy.change(name, theirs[name], base[name], ours[name]) == nil {
-			reason = &heldReason{text: "與這台的修改合併後" + reason.text, cleared: reason.cleared}
+			reason = held("與這台的修改合併後" + reason.text)
 		}
 		a.refused[name] = reason
 	}
@@ -1511,7 +1580,7 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 			}
 			reason := a.refused[group[i]]
 			if !reason.restricted && !reason.outside {
-				reason = held("與未套用的 " + s.shown(group[i]) + " 有相同的條目，需一併處理")
+				reason = held("與未套用的" + either(" "+group[i]+" ", "另一個檔案") + "有相同的條目，需一併處理")
 			}
 			for _, name := range group {
 				if _, ready := a.files[name]; a.refused[name] == nil && (ready || !same(base[name], theirs[name]) || !same(base[name], ours[name])) {
@@ -1584,14 +1653,14 @@ func (s *syncRun) edit(name string, current, data []byte) (*fileEdit, *heldReaso
 	if overviewChanged(name, current, data) {
 		tree, links, err := workLinks(s.repo.root)
 		if err != nil {
-			return nil, held(err.Error())
+			return nil, held(either(err.Error(), "無法讀取記憶庫中的連結"))
 		}
 		away := slices.DeleteFunc(slices.Sorted(maps.Keys(links)), func(link string) bool {
 			_, _, outside := tree.resolve(link, links)
 			return !outside || neverRead(link)
 		})
 		if len(away) > 0 {
-			return nil, held("記憶庫內有指向記憶庫以外的連結（" + strings.Join(s.shownAll(away), "、") + "），而同步不讀記憶庫以外的內容，無法確認專案概覽的保護，未變更。把連結改成記憶庫內的相對路徑或移走它，再重新同步")
+			return nil, held("記憶庫內有指向記憶庫以外的連結" + s.shownAll(away) + "，而同步不讀記憶庫以外的內容，無法確認專案概覽的保護，未變更。把連結改成記憶庫內的相對路徑或移走它，再重新同步")
 		}
 	}
 	checked, err := prepareEdits(s.repo.root, fileChange{e.path, func(doc *Document) error {
@@ -1600,7 +1669,7 @@ func (s *syncRun) edit(name string, current, data []byte) (*fileEdit, *heldReaso
 	}})
 	if err != nil {
 		conceal(s.RuntimeRoot, &err) // 可能提到另一個檔案
-		return nil, held(strings.ReplaceAll(err.Error(), s.repo.root+string(filepath.Separator), ""))
+		return nil, held(either(strings.ReplaceAll(err.Error(), s.repo.root+string(filepath.Separator), ""), "寫進這台電腦以前的檢查沒有通過"))
 	}
 	// 名稱與第一次讀到的記憶庫由準備時取得，之後每次核對都用它。原有的內容仍是合併時的那一份，不同時由 write 重新計算。
 	e.after, e.names, e.seen = checked[0].after, checked[0].names, checked[0].seen
@@ -1648,7 +1717,7 @@ func (s *syncRun) applySettings(from, to gitTree) error {
 	return err
 }
 
-var errWorkChanged = errors.New("工作檔在判定後有變動")
+var errWorkChanged = told("工作檔在判定後有變動")
 
 // write 一次寫入 names 的全部改寫並更新 from，任何一個失敗都還原。
 // 只在每個工作檔仍是判定時的內容才寫入，使用者可能正在編輯，有變動時 changed 為 true，須重新計算。
@@ -1682,7 +1751,7 @@ func (s *syncRun) write(names []string, a *arrival, from, to gitTree) (changed b
 		return true, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("無法寫入記憶庫，遠端的變更尚未套用，重新同步即可續做：%w", err)
+		return false, told("無法寫入記憶庫，遠端的變更尚未套用，重新同步即可續做", err)
 	}
 	for _, name := range names {
 		if a.files[name].remove {
@@ -1725,11 +1794,11 @@ func (s *syncRun) publishable(head, theirs string) (string, error) {
 		return head, err
 	}
 	if !s.CleanHistory || !s.Confirmed {
-		return "", &NeedsConfirmation{"尚未送出的提交含不能離開這台電腦的內容：" + strings.Join(shorten(unsafe), "、") +
+		return "", &NeedsConfirmation{"尚未送出的提交含不能離開這台電腦的內容：" + strings.Join(shorten(unsafe), "、") + hintUnpushed +
 			"。沒有推送任何內容。使用者確認後執行 munin memory-sync --clean-history --confirm，只送出目前合格的內容，舊提交留在這台電腦的 refs/munin/ 下，不合格的檔案改為不追蹤"}
 	}
 	if s.repo.commit("HEAD") != head {
-		return "", errors.New("整理期間記憶庫又有新的提交，請重新執行")
+		return "", told("整理期間記憶庫又有新的提交，請重新執行")
 	}
 	tree, err := s.repo.tree(head)
 	if err != nil {
@@ -1780,7 +1849,7 @@ func (s *syncRun) publishable(head, theirs string) (string, error) {
 		}
 	}
 	if clean == "" {
-		return "", errors.New("目前沒有可以送出的內容")
+		return "", told("目前沒有可以送出的內容")
 	}
 	if _, err := s.repo.run(nil, "update-ref", "refs/munin/before-clean-"+head[:12], head); err != nil {
 		return "", err
@@ -1794,7 +1863,7 @@ func (s *syncRun) publishable(head, theirs string) (string, error) {
 	}
 	s.result.Committed = clean != theirs || s.result.Committed
 	if unsafe, err = s.unsafe(clean, theirs); err != nil || len(unsafe) > 0 {
-		return "", errors.Join(errors.New("整理後仍有不能送出的內容，沒有推送"), err)
+		return "", told("整理後仍有不能送出的內容，沒有推送", err)
 	}
 	s.note("只送出目前合格的內容。先前的提交仍留在這台電腦的 refs/munin/ 下，不會隨 Munin 同步")
 	return clean, nil
@@ -1850,11 +1919,8 @@ func (s *syncRun) unsafe(head, theirs string) (found []string, err error) {
 		}
 		s.gone = s.gone || reason.gone
 		text := s.shown(file.path) + "（" + reason.text + "）"
-		switch {
-		case reason.restricted:
+		if reason.restricted {
 			text = "授權受限的內容"
-		case reason.cleared:
-			text = s.named(file.path) + "（" + reason.text + "）"
 		}
 		if !slices.Contains(found, text) {
 			found = append(found, text)
@@ -1935,6 +2001,7 @@ func SyncNeeded(ctx context.Context, r SyncRequest) (_ bool, err error) {
 	defer conceal(r.RuntimeRoot, &err)
 	r.Event = SyncSchedule
 	s := &syncRun{SyncRequest: r, result: &SyncResult{}}
+	defer func() { s.conceal(&err) }()
 	skipped, err := s.prepare(ctx)
 	var restricted *Restricted
 	if errors.As(err, &restricted) { // 依設定不同步，不是失敗

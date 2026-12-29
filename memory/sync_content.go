@@ -130,7 +130,7 @@ func syncSettings(root string, access *Access) (*syncPolicy, error) {
 			return nil, err
 		}
 		if _, _, outside := tree.resolve(settingsFile, links); outside {
-			return nil, fmt.Errorf("%s 是指向記憶庫以外的連結，同步用的設定不在記憶庫內，同步因此停止，尚未完成的步驟不再繼續。請使用者把它換成記憶庫內的檔案，或改成記憶庫內的相對路徑", settingsFile)
+			return nil, told(settingsFile + " 是指向記憶庫以外的連結，同步用的設定不在記憶庫內，同步因此停止，尚未完成的步驟不再繼續。請使用者把它換成記憶庫內的檔案，或改成記憶庫內的相對路徑")
 		}
 	}
 	p := newSyncPolicy(access)
@@ -194,14 +194,15 @@ func openSyncPolicy(runtimeRoot, root string, access *Access, disk diskCache) (*
 // 依連結的名稱與目標逐類處理時，每多一類就可能漏掉一類。dataRoot 須是記憶庫的實體位置。
 func (p *syncPolicy) readPrivate(dataRoot string) error {
 	fail := func(name string, err error) error {
-		return errors.Join(fmt.Errorf("無法讀取本機限定的內容，不能確認其他檔案是否衍生自它，同步因此停止，尚未完成的步驟不再繼續。請使用者檢查 %s", p.shown(name)), err)
+		return told("無法讀取本機限定的內容，不能確認其他檔案是否衍生自它，同步因此停止，尚未完成的步驟不再繼續。請使用者檢查 "+
+			either(name, "private/ 之下每一個檔案與資料夾的讀取權限，以及它們是不是文字檔（不顯示名稱；例如在記憶庫執行 ls -lR private）"), err)
 	}
 	tree, links, err := workLinks(dataRoot)
 	if err != nil {
 		return err
 	}
 	p.root, p.diskTree, p.diskLinks = dataRoot, tree, links
-	if err := privateLinks(links, p.shown); err != nil {
+	if err := privateLinks(links); err != nil {
 		return err
 	}
 	for _, folder := range slices.Sorted(maps.Keys(tree.kids[""])) {
@@ -260,7 +261,7 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 			return fail(f.name, err)
 		}
 		if !utf8.Valid(file.data) {
-			return fail(f.name, errors.New("不是 UTF-8 文字"))
+			return fail(f.name, told("不是 UTF-8 文字"))
 		}
 		p.privateData[f.name] = file.data
 		if f.name == f.real { // 同一個檔案的其他名稱另外解析，寫壞的註解也不重複列
@@ -291,42 +292,79 @@ func (p *syncPolicy) keep(f markdown, doc *Document) {
 	}
 }
 
-// unnamed 代替不能說出名稱的檔案，見 syncRun.shown。
-const unnamed = "不顯示名稱的檔案（這個記憶庫有受限的內容；請在記憶庫執行 git status，或查看 private/ 最近修改的檔案）"
+// 同步的訊息裡，凡是來自檔案的文字（檔名、行數、標題、識別、其他程式的錯誤訊息）都不直接寫成字串，而是以 either 連同
+// 「不說的時候改說什麼」一起包起來。要輸出哪一個，由同步結束時的 restricts 決定（見 syncRun.conceal 與 render）：
+// 組出訊息的當下不決定，所以等待鎖的期間授權收緊了，先前組好的訊息也不會說出名稱。三個記號是私人使用區的字元。
+const altOpen, altMid, altClose = "\ue000", "\ue001", "\ue002"
 
-// shown 是可以寫進訊息的檔案名稱，見 syncRun.shown。
-func (p *syncPolicy) shown(name string) string {
-	switch {
-	case p.access == nil:
-		return name
-	case p.restricts():
-		return unnamed
-	}
-	return p.access.settings.known(name)
+var (
+	altMarks     = strings.NewReplacer(altOpen, "", altMid, "", altClose, "")
+	alternatives = regexp.MustCompile(`(?s)\x{e000}([^\x{e000}\x{e002}]*?)\x{e001}([^\x{e000}\x{e002}]*)\x{e002}`)
+)
+
+// either 的 open 是來自檔案的文字，fixed 是不說的時候的固定文字。open 裡的記號先拿掉，檔名不能自己冒充記號。
+func either(open, fixed string) string {
+	return altOpen + altMarks.Replace(open) + altMid + fixed + altClose
 }
 
-// privateLinks 在 private 本身或它之下有連結時回報錯誤並列出它們。links 是 workLinks 找到的全部連結，shown 見 syncRun.shown：
-// 名稱不能顯示的只說有幾個，不拿分類代替，否則會被看成 private 本身是連結。
-func privateLinks(links map[string][]byte, shown func(string) string) error {
+// listed 與 either 相同，但 open 是已經組好的一段說明，裡面可以再有 either（例如逐一列出的檔名）。
+func listed(open, fixed string) string { return altOpen + open + altMid + fixed + altClose }
+
+// spoken 把訊息中的每一處 either 換成其中一個。restricted 為是時只留下固定文字。
+func spoken(text string, restricted bool) string {
+	pick := "$1"
+	if restricted {
+		pick = "$2"
+	}
+	for strings.Contains(text, altOpen) {
+		next := alternatives.ReplaceAllString(text, pick)
+		if next == text { // 記號不成對：不能確定哪一段是檔案的文字，整段不說
+			return "（訊息無法顯示）"
+		}
+		text = next
+	}
+	return altMarks.Replace(text)
+}
+
+// unnamed 代替不能說出名稱的檔案。
+const unnamed = "不顯示名稱的檔案"
+
+// shown 是寫進訊息的檔案名稱，見 either。同步的每一則訊息提到檔案時都經過這裡或 syncRun.shown。
+func (p *syncPolicy) shown(name string) string { return either(name, unnamed) }
+
+// syncError 是同步自己組出的錯誤說明，cause 是造成它的原因（作業系統、Git 或其他模組回報的）。
+// 記憶庫有受限的內容時只輸出 text 與 cause 的固定分類，不輸出 cause 自己的文字，見 syncRun.conceal。
+type syncError struct {
+	text  string
+	cause error
+}
+
+func (e *syncError) Error() string {
+	if e.cause == nil {
+		return e.text
+	}
+	return e.text + "\n" + e.cause.Error()
+}
+func (e *syncError) Unwrap() error { return e.cause }
+
+// told 建立同步自己的錯誤說明。text 提到檔案時用 shown 或 either。
+func told(text string, cause ...error) error { return &syncError{text, errors.Join(cause...)} }
+
+// privateLinks 在 private 本身或它之下有連結時回報錯誤並列出它們。links 是 workLinks 找到的全部連結。
+func privateLinks(links map[string][]byte) error {
 	var list []string
-	hidden := 0
 	for _, name := range slices.Sorted(maps.Keys(links)) {
-		switch {
-		case !namedPrivate(name):
-		case shown(name) != name:
-			hidden++
-		default:
+		if namedPrivate(name) {
 			list = append(list, name)
 		}
-	}
-	if hidden > 0 {
-		list = append(list, fmt.Sprintf("另有 %d 個名稱不顯示的連結", hidden))
 	}
 	if len(list) == 0 {
 		return nil
 	}
-	return fmt.Errorf("private/ 只能放實際的檔案與資料夾，其中有符號連結：%s。同步不解開它們，不能確認其他檔案是否衍生自本機限定的內容，同步因此停止，尚未完成的步驟不再繼續。"+
-		"請使用者把連結換成實際的檔案，或移出 private/。移出之後，連結指向的檔案會照一般內容同步；要讓它留在這台電腦，請把實際的檔案放進 private/", strings.Join(list, "、"))
+	return told("private/ 只能放實際的檔案與資料夾，其中有符號連結：" +
+		either(strings.Join(list, "、"), fmt.Sprintf("共 %d 個，不顯示名稱。請使用者在記憶庫執行 find private -type l 列出它們", len(list))) +
+		"。同步不解開它們，不能確認其他檔案是否衍生自本機限定的內容，同步因此停止，尚未完成的步驟不再繼續。" +
+		"請使用者把連結換成實際的檔案，或移出 private/。移出之後，連結指向的檔案會照一般內容同步；要讓它留在這台電腦，請把實際的檔案放進 private/")
 }
 
 // forgetTemplates 排除新記憶庫原有的文字。private/ 以相同的標題開頭時，不代表共用檔案衍生自它。
@@ -386,7 +424,6 @@ func plainReference(text string) string {
 type heldReason struct {
 	text       string
 	restricted bool // 授權限制，不列出檔名
-	cleared    bool // 授權已經核對完而且不受限，見 syncPolicy.cleared。沒有核對完的，記憶庫有受限的內容時同樣不列出檔名
 	gone       bool // 來源已經找不到，依先前確定的限制
 	outside    bool // 使用者沒有選擇同步這類內容，不逐檔回報
 }
@@ -396,31 +433,6 @@ func held(text string) *heldReason { return &heldReason{text: text} }
 // verdict 是「能不能進 Git」唯一的判定，nil 才可以。預設拒絕：分類不明、無法解析或無法核對授權的都有原因。
 // 目前的工作檔、既有提交、合併結果與其他設備送來的內容都經過這裡，呼叫端不另外放行。
 func (p *syncPolicy) verdict(name string, data []byte) *heldReason {
-	reason := p.examine(name, data)
-	if reason != nil && !reason.restricted && !reason.outside && p.cleared(name, data) {
-		named := *reason
-		named.cleared = true
-		return &named
-	}
-	return reason
-}
-
-// cleared 表示這個版本的授權已經核對完而且不受限：位置可以同步、內容讀得懂、每一段都判定過。訊息只能說出這種檔案的名稱；
-// 無法解析的註解、不是文字、格式壞掉或不認得的檔案都看不出屬於誰，記憶庫有受限的內容時（見 restricts）一律只列數量。
-// 判斷不看讀不懂的那一部分寫了什麼。
-func (p *syncPolicy) cleared(name string, data []byte) bool {
-	class := classify(name)
-	switch {
-	case !class.syncable(), !utf8.Valid(data), p.restricted(name, data) != nil:
-		return false
-	case class == classPortable:
-		_, err := decodePortable(data)
-		return err == nil
-	}
-	return !slices.ContainsFunc(parseSections(string(data)).sections, unsure) // 起始標記之後的段落也在內
-}
-
-func (p *syncPolicy) examine(name string, data []byte) *heldReason {
 	class, text := classify(name), string(data)
 	switch class {
 	case classNever:
@@ -465,13 +477,7 @@ func (p *syncPolicy) change(name string, data []byte, before ...[]byte) *heldRea
 		}
 	}
 	if data != nil {
-		reason := p.verdict(name, data)
-		if reason != nil && reason.cleared && slices.ContainsFunc(before, func(old []byte) bool { return old != nil && !p.cleared(name, old) }) {
-			blind := *reason // 被取代的版本讀不懂時，同樣不能說出檔名
-			blind.cleared = false
-			return &blind
-		}
-		return reason
+		return p.verdict(name, data)
 	}
 	for _, old := range before {
 		if old != nil && classify(name).syncable() {
@@ -606,7 +612,7 @@ func unsureIn(doc *Document) (list []unsureAt) {
 
 // restricts 表示對這次執行來說，記憶庫有受限的內容或生效的限制：有對象的等級低於同步所需，或來源追蹤判定任何內容的授權不允許
 // （受保護的內容與遺失的紀錄也在其中）。來源還沒有追蹤完時（讀取 private/ 就失敗的時候），這台只要有保存的來源紀錄就算有。
-// 同步的每一則訊息能不能說出沒有核對過授權的檔案，都只問這裡，見 syncRun.shown。
+// 同步的輸出能不能說出檔名、行數與其他程式的訊息，都只問這裡，而且只在結束時問一次，見 syncRun.conceal。
 func (p *syncPolicy) restricts() bool {
 	if p.access != nil && len(p.access.limited(Sync, slices.Collect(maps.Keys(p.access.settings.Limits)))) > 0 {
 		return true
@@ -625,10 +631,29 @@ func (p *syncPolicy) restricts() bool {
 // unsureListed 是停止的說明最多列出幾處。一個檔案可以有幾千處，全部列出只會讓做法被淹沒。
 const unsureListed = 20
 
-// UnnamedAdvice 是不說出檔名時，請使用者自己找到它的做法。做法與檔案的內容無關，Munin 也沒有說出任何名稱。
-const UnnamedAdvice = "這個記憶庫有授權受限或受保護的內容，沒有核對過授權的檔案看不出屬於誰，說出名稱或位置可能顯示不該顯示的檔案。" +
-	"請使用者先在記憶庫執行 git status，看上次同步之後改過的檔案，其他設備送來而沒有套用的也列為已修改；" +
-	"private/ 不在 Git 裡，請看其中最近修改的檔案，以 . 開頭的檔案、資料夾與不是 .md 的文字檔也算"
+// 不說出檔名時，請使用者自己找到它的固定做法。做法與檔案的內容無關，Munin 也沒有說出任何名稱；每一種都有測試實際照做。
+const (
+	// UnnamedAdvice：沒有納入同步、或其他設備送來而沒有套用的檔案。
+	UnnamedAdvice = "這個記憶庫有授權受限或受保護的內容，同步的說明因此不說出任何檔名與位置。" +
+		"請使用者在記憶庫執行 git status：沒有納入同步的檔案列為未追蹤或已修改，其他設備送來而沒有套用的列為已修改或已刪除；" +
+		"private/ 不在 Git 裡，請看其中最近修改的檔案，以 . 開頭的檔案、資料夾與不是 .md 的文字檔也算"
+	// adviceBothChanged：兩台設備都改過、兩邊都已提交的檔案，git status 看不出來。
+	adviceBothChanged = "這個記憶庫有授權受限或受保護的內容，因此不說出檔名。請使用者在記憶庫執行 git diff --name-only HEAD...FETCH_HEAD 與 " +
+		"git diff --name-only FETCH_HEAD...HEAD：前者是其他設備改過的檔案，後者是這台改過的，兩份都有的就是兩台都改過的檔案"
+	// adviceCommitted：這一次提交動到的檔案。
+	adviceCommitted = "這個記憶庫有授權受限或受保護的內容，因此不說出檔名。請使用者在記憶庫執行 git show --stat HEAD 查看這次提交動到的檔案；" +
+		"之後又有新的提交時，改用 git log --stat 往前找"
+	// adviceUnpushed：尚未送出的提交裡的檔案。
+	adviceUnpushed = "這個記憶庫有授權受限或受保護的內容，因此不說出檔名。請使用者在記憶庫執行 git log --stat FETCH_HEAD..HEAD 查看尚未送出的提交動到的檔案" +
+		"（還沒有推送過時用 git log --stat）"
+)
+
+// 接在訊息後面的做法：沒有受限的內容時不出現。
+var (
+	hintBothChanged = either("", "。"+adviceBothChanged)
+	hintCommitted   = either("", "。"+adviceCommitted)
+	hintUnpushed    = either("", "。"+adviceUnpushed)
+)
 
 // UnsureSearchTerms 是 git status 找不到時（例如升級以前就提交過的內容）請使用者搜尋的字串，不分大小寫。它們由判斷本身推得：
 // 無法確定的段落不是有以 munin 開頭的註解（muninComments），就是被主線認成條目註解（hasEntryComment），後者照一般寫法
@@ -655,19 +680,17 @@ func (p *syncPolicy) unsureError(files []*diskFile) error {
 		}
 	}
 	where := strings.Join(items, "、")
-	switch {
-	case p.restricts():
-		where = fmt.Sprintf("共 %d 處，不指出位置。%s。這樣找不到時（升級以前就提交過的內容不會出現在 git status），"+
-			"在整個記憶庫搜尋下列字串並逐一核對：%s。每一筆正常的條目也有這些字串；沒有註解外框、只寫著識別與欄位的文字同樣會被認成條目註解；"+
-			"寫成全形、跳脫或被其他字元隔開時搜尋不到，只能逐一查看最近改過的檔案", total, UnnamedAdvice, strings.Join(UnsureSearchTerms, "、"))
-	case total > len(items):
+	if total > len(items) {
 		where += fmt.Sprintf("、其餘 %d 處未列出，修正後重新同步會繼續指出", total-len(items))
 	}
-	return fmt.Errorf("有段落帶著條目註解，卻無法確定它是哪一筆，同步因此停止，尚未完成的步驟不再繼續。"+
-		"請使用者開啟檔案修正後重新執行 munin memory-sync：註解須緊接在二級標題的下一行，寫成一行 <!-- munin {…} -->，內容是合格的 JSON，"+
-		"每個欄位只寫一次、型別正確（id、kind、status 是文字，scope、sources 是文字的清單），一個二級標題只有一個註解；"+
-		"不是條目的說明文字，不要寫成以 munin 開頭的註解，程式碼區塊裡也一樣；要示範條目註解的寫法時，請把 < 與所有引號改成 HTML 寫法（&lt;、&quot;）。"+
-		"有問題的段落：%s", where)
+	hidden := fmt.Sprintf("共 %d 處，不指出位置。%s。這樣找不到時（升級以前就提交過的內容不會出現在 git status），"+
+		"在整個記憶庫搜尋下列字串並逐一核對：%s。每一筆正常的條目也有這些字串；沒有註解外框、只寫著識別與欄位的文字同樣會被認成條目註解；"+
+		"寫成全形、跳脫或被其他字元隔開時搜尋不到，只能逐一查看最近改過的檔案", total, UnnamedAdvice, strings.Join(UnsureSearchTerms, "、"))
+	return told("有段落帶著條目註解，卻無法確定它是哪一筆，同步因此停止，尚未完成的步驟不再繼續。" +
+		"請使用者開啟檔案修正後重新執行 munin memory-sync：註解須緊接在二級標題的下一行，寫成一行 <!-- munin {…} -->，內容是合格的 JSON，" +
+		"每個欄位只寫一次、型別正確（id、kind、status 是文字，scope、sources 是文字的清單），一個二級標題只有一個註解；" +
+		"不是條目的說明文字，不要寫成以 munin 開頭的註解，程式碼區塊裡也一樣；要示範條目註解的寫法時，請把 < 與所有引號改成 HTML 寫法（&lt;、&quot;）。" +
+		"有問題的段落：" + listed(where, hidden))
 }
 
 // owners 是條目的範圍與來源中，授權不允許同步的。匯入的歷史索引另加只記在這台電腦的限制，與讀取用同一個判斷：
@@ -880,7 +903,7 @@ func decodePortable(data []byte) (file map[string]any, err error) {
 		return nil, err
 	}
 	if decoder.Decode(new(any)) != io.EOF {
-		return nil, errors.New("含多份文件")
+		return nil, told("含多份文件")
 	}
 	return file, nil
 }
@@ -905,7 +928,7 @@ func (p *syncPolicy) portable(name string, data []byte) *heldReason {
 	delete(file, keySyncConflicts) // 只取出這一個，其他位置的同名欄位由擁有者拒絕
 	check := func(file map[string]any) *heldReason {
 		if field, found := oddField(file); found {
-			return held(fmt.Sprintf("含不可同步或不認得的欄位：%q", field))
+			return held("含不可同步或不認得的欄位" + either(fmt.Sprintf("：%q", field), ""))
 		}
 		content, err := json.Marshal(file)
 		owner := portableChecks[topFolder(name)]
@@ -913,7 +936,7 @@ func (p *syncPolicy) portable(name string, data []byte) *heldReason {
 			return held("沒有可用的格式檢查")
 		}
 		if err := owner(content); err != nil {
-			return held("含不可同步或不認得的欄位：" + err.Error())
+			return held("含不可同步或不認得的欄位" + either("："+err.Error(), ""))
 		}
 		return nil
 	}
@@ -931,13 +954,13 @@ func (p *syncPolicy) portable(name string, data []byte) *heldReason {
 		_, exists := holder[field]
 		switch {
 		case holder == nil && !whole, whole && value != deletedVersion, !whole && value == deletedVersion && !exists:
-			return held(keySyncConflicts + " 的 " + key + " 不對應任何欄位，請使用者處理後刪除該項")
+			return held(keySyncConflicts + " 的" + either(" "+key+" ", "某一項") + "不對應任何欄位，請使用者處理後刪除該項")
 		case value == deletedVersion:
 			continue
 		}
 		holder[field] = value
 		if reason := check(trial); reason != nil {
-			return held(keySyncConflicts + " 的 " + key + "：" + reason.text)
+			return held(keySyncConflicts + " 的" + either(" "+key, "某一項") + "：" + reason.text)
 		}
 	}
 	return nil

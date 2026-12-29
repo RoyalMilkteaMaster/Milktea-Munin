@@ -55,7 +55,7 @@ func mergeLibrary(base, ours, theirs map[string][]byte, show func(string) string
 				return nil, err
 			}
 		default:
-			return nil, &NeedsConfirmation{"兩台設備都改了 " + show(name) + "，Munin 無法合併這種檔案。請使用者以 Git 自行合併後再同步"}
+			return nil, &NeedsConfirmation{"兩台設備都改了 " + show(name) + "，Munin 無法合併這種檔案。請使用者以 Git 自行合併後再同步" + hintBothChanged}
 		}
 		if !same(data, t) {
 			result.files[name] = data
@@ -297,7 +297,7 @@ func render(list []*block, name, shown string, ours, theirs []byte, o, t side) (
 	// 合併後以條目層級核對：重新解析必須得到同樣的段落，否則有內容會被另一段吞掉。
 	check := readSide(map[string][]byte{name: []byte(text)}, []string{name})
 	if !slices.Equal(raws(check), texts) {
-		return nil, &NeedsConfirmation{"兩台設備對 " + shown + " 的修改合併後無法正確解析，未變更。請使用者檢查其中未關閉的程式碼區塊"}
+		return nil, &NeedsConfirmation{"兩台設備對 " + shown + " 的修改合併後無法正確解析，未變更。請使用者檢查其中未關閉的程式碼區塊" + hintBothChanged}
 	}
 	if strings.Contains(cmp.Or(string(theirs), string(ours)), "\r\n") {
 		text = strings.ReplaceAll(text, "\n", "\r\n")
@@ -407,11 +407,9 @@ func joinEntries(b, o, t *block) (Entry, bool) {
 func (m *merged) blockOf(e Entry, path, key string) (*block, error) {
 	text, err := e.markdown()
 	if err != nil {
-		detail := err.Error()
-		if m.show(path) == unnamed { // 原因可能含條目的識別，檔名不能說的時候一併不說
-			detail = "其中一筆不符合條目的格式"
-		}
-		return nil, &NeedsConfirmation{"兩台設備對 " + m.show(path) + " 的修改互相矛盾，且無法另存為待確認內容。請使用者檢查這個檔案：" + detail}
+		// 原因可能含條目的識別，檔名不能說的時候一併不說
+		return nil, &NeedsConfirmation{"兩台設備對 " + m.show(path) + " 的修改互相矛盾，且無法另存為待確認內容。請使用者檢查這個檔案：" +
+			either(err.Error(), "其中一筆不符合條目的格式") + hintBothChanged}
 	}
 	return &block{key: key, path: path, raw: text, id: e.ID, entry: ParseDocument([]byte(text)).sections[0].entry}, nil
 }
@@ -609,7 +607,7 @@ func mergeFields(name, shown string, b, o, t []byte) ([]byte, error) {
 			roots[i] = *documents[i].Content[0]
 		}
 		if err != nil || roots[i].Kind != yaml.MappingNode {
-			return nil, &NeedsConfirmation{"兩台設備都改了 " + shown + "，但其中一份的格式無法解析。請使用者修正後再同步"}
+			return nil, &NeedsConfirmation{"兩台設備都改了 " + shown + "，但其中一份的格式無法解析。請使用者修正後再同步" + hintBothChanged}
 		}
 	}
 	nodeOf := func(i int, data []byte) *yaml.Node {
@@ -622,7 +620,7 @@ func mergeFields(name, shown string, b, o, t []byte) ([]byte, error) {
 	root := m.merge("", nodeOf(0, b), nodeOf(1, o), nodeOf(2, t))
 	if len(m.conflicts) > 0 {
 		if root.Kind != yaml.MappingNode {
-			return nil, errors.New("設定合併的結果無效")
+			return nil, told("設定合併的結果無效")
 		}
 		record := lookup(root, keySyncConflicts)
 		if record == nil || record.Kind != yaml.MappingNode {
