@@ -15,11 +15,11 @@ import (
 // 條目引用的對話、原生記憶與文件，歸屬由匯入紀錄得知；要寫入的每一筆、提供與送出的每一筆都由同一個判定核對。
 
 // told 是每一個提供記憶的命令的輸出。
-func told(t *testing.T, word string) string {
+func told(t *testing.T, word string, who ...string) string {
 	t.Helper()
 	var all strings.Builder
 	for _, args := range [][]string{{"memory-read", "--budget", "8000"}, {"memory-check", "--budget", "8000", word}, {"memory-search", "--budget", "8000", word}, {"memory-search", "--deep", "--budget", "8000", word}, {"memory-pending"}} {
-		all.WriteString(munin(t, exitOK, append([]string{args[0], "--project", "none"}, args[1:]...)...))
+		all.WriteString(munin(t, exitOK, slices.Concat(args[:1], []string{"--project", "none"}, who, args[1:])...))
 	}
 	return all.String()
 }
@@ -135,7 +135,7 @@ func TestUnreadableRecordHidesEntriesFromChats(t *testing.T) {
 // 判定不出來的對話，不論怎麼寫、有沒有匯入過，都不能新加為來源。只有原本就引用它的那一筆可以更正。
 func TestUndecidedChatIsRefusedInEveryForm(t *testing.T) {
 	id := chatItem("claude", conversation(2))
-	forms := []string{id, id + "@1-220", "claude:" + conversation(2), "claude-chat:" + conversation(2), "claude-sessions:" + strings.ToUpper(conversation(2)), "file:/合成/claude:" + conversation(2) + ".jsonl"}
+	forms := []string{id, id + "@1-220", "claude:" + conversation(2), "claude-chat:" + conversation(2), "claude-sessions:" + strings.ToUpper(conversation(2)), "file:/合成/claude:" + conversation(2) + ".jsonl", "file:chats/" + conversation(2) + ".jsonl", "claude:" + strings.TrimPrefix(id, "claude-chat:")}
 	for _, recorded := range []bool{false, true} {
 		for scene, hide := range map[string]func(t *testing.T, f importFixture){
 			"撤回": func(t *testing.T, _ importFixture) { withdraw(t) },

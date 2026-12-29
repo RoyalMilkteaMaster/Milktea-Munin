@@ -236,10 +236,13 @@ func itemAI(id string) string {
 }
 
 // owners 是匯入紀錄記下的一個來源項目的歸屬，寫成範圍標籤，引用它的內容都受它們的限制。只看紀錄與工作目錄現在屬於哪個專案，不開啟來源。
-// 沒有紀錄，或紀錄中不明的部分沒有歸屬可用。使用者確認移除的限制不再採用。
+// 沒有紀錄時沒有歸屬可用。帳號不明時見 Context.tags。使用者確認移除的限制不再採用。
 func (t *indexTopics) owners(id string, a *Access) (tags []string) {
 	item := t.record[id]
 	tags = slices.Clone(item.Scope)
+	if item.Chat != "" && len(item.Basis) == 0 { // 讀過這個對話，排除之後沒有留下它屬於哪個帳號
+		tags = append(tags, "account:")
+	}
 	for _, b := range item.Basis {
 		for i, c := range t.contexts(b, itemAI(id), a) {
 			for _, tag := range c.tags() {
@@ -252,10 +255,14 @@ func (t *indexTopics) owners(id string, a *Access) (tags []string) {
 	return tags
 }
 
-// tags 是情境中已知的對象，寫成範圍標籤。
+// tags 是情境中已知的對象，寫成範圍標籤。帳號不明（來源已撤回，或授權時沒有指明）不等於沒有限制，寫成沒有識別的 account:，
+// limitOf 會取所有帳號中最嚴的，與讀取對話時相同。帳號的識別不含平台，因此不能只看同一個平台的。
 func (c Context) tags() (tags []string) {
 	owners := slices.Clone(c.owners)
 	for _, d := range c.dimensions() {
+		if d.kind == "account" && d.id == "" {
+			tags = append(tags, "account:")
+		}
 		owners = append(owners, []string{d.kind + ":" + d.id})
 	}
 	for _, owner := range owners {

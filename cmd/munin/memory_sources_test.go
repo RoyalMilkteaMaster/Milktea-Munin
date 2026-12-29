@@ -224,7 +224,7 @@ func sourceChats(t *testing.T) (f importFixture, save func(source string, more .
 func TestRestrictedChatIsNotASource(t *testing.T) {
 	forms := func(n int) []string {
 		id := chatItem("claude", conversation(n))
-		return []string{id, id + "@1-2", strings.ToUpper(id), "對話:" + id, "claude:" + conversation(n), "claude-chat:" + strings.ToUpper(conversation(n)), "claude-sessions:" + conversation(n)}
+		return []string{id, id + "@1-2", strings.ToUpper(id), "對話:" + id, "claude:" + conversation(n), "claude-chat:" + strings.ToUpper(conversation(n)), "claude-sessions:" + conversation(n), "file:chats/" + conversation(n) + ".jsonl", "claude:" + strings.TrimPrefix(id, "claude-chat:")}
 	}
 	want := func(t *testing.T, code int, got int, source, out string) {
 		t.Helper()

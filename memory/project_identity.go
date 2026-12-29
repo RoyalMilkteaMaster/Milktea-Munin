@@ -63,10 +63,11 @@ type Project struct {
 	Overview   *Overview // 尚無概覽時為 nil
 	Candidates []string  // ID 為空時可能相符的既有專案與原因，須由使用者決定
 
-	next    string     // 不能就地決定歸屬時的下一步，見 Question
-	owners  [][]string // 與 Candidates 對應的適用範圍，供核對授權
-	pending bool       // 這裡沒有實際的登記，而以 Git 的證據相連的專案有兩個以上。匯入其中的對話須等使用者決定歸屬
-	git     int        // 以 Git 的證據（根提交相同或遠端相符）與這個位置相連的專案數
+	next    string            // 不能就地決定歸屬時的下一步，見 Question
+	owners  [][]string        // 與 Candidates 對應的適用範圍，供核對授權
+	files   map[string]string // Candidates 的每一項所依據的概覽檔案，沒有時為空字串，見 hideCandidates
+	pending bool              // 這裡沒有實際的登記，而以 Git 的證據相連的專案有兩個以上。匯入其中的對話須等使用者決定歸屬
+	git     int               // 以 Git 的證據（根提交相同或遠端相符）與這個位置相連的專案數
 	// also 的來源，供 memory-access 說明原因：連結的登記、Git 紀錄相連、資料夾同名。
 	unsettled bool     // 見 identifyIn 的第四步
 	maybe     []string // 歸屬不明時每一個候選的專案識別（概覽讀不出來的候選沒有識別，不在其中），供匯入核對既有索引的限制
@@ -169,6 +170,26 @@ func (a *Access) checkScope(op Operation, scope []string) error {
 	return a.Check(op, Resource{Path: LocalState, Scope: scope})
 }
 
+// candidate 加上一個可能的專案，text 說出 file 這份概覽的名稱或位置。
+func (p *Project) candidate(text, file string) {
+	if p.files == nil {
+		p.files = map[string]string{}
+	}
+	p.Candidates, p.files[text] = append(p.Candidates, text), file
+}
+
+// hiddenCandidate 代替不能提供的概覽。相符的原因也不說，名稱相同就等於說出名稱。
+const hiddenCandidate = "另一個專案，它的概覽依據授權受限的內容，不顯示名稱與識別。須由使用者本人以 munin memory-access 調整授權之後才能查看"
+
+// hideCandidates 在說出候選以前，確認每一份概覽都可以提供，與直接查詢它時相同。
+func (a *Access) hideCandidates(p *Project) {
+	for i, text := range p.Candidates {
+		if file := p.files[text]; file != "" && a.place(file) == unlisted {
+			p.Candidates[i] = hiddenCandidate
+		}
+	}
+}
+
 // checkProject 核對目標專案與它的概覽。歸屬不明的位置可能屬於任何一個候選，因此每一個都須允許，
 // 否則另立新專案或改指定其他專案，就能讓受限的專案脫離限制。
 func (a *Access) checkProject(op Operation, p *Project) error {
@@ -192,6 +213,7 @@ func (a *Access) checkProject(op Operation, p *Project) error {
 			return err
 		}
 	}
+	a.hideCandidates(p)
 	return nil
 }
 
@@ -323,10 +345,16 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 	if err != nil {
 		return nil, err
 	}
+	fileOf := func(id string) string {
+		if o := overviewOf(overviews, id); o != nil {
+			return o.Path
+		}
+		return ""
+	}
 	unclear := func(root string, owners []string) *Project {
 		p := &Project{Root: root, at: location{Root: root}, Name: filepath.Base(root), settings: settings, dataRoot: dataRoot}
 		for _, id := range owners {
-			p.Candidates = append(p.Candidates, "這個目錄同時登記給多個專案，或有多個專案登記的路徑連到這裡："+settings.id(id))
+			p.candidate("這個目錄同時登記給多個專案，或有多個專案登記的路徑連到這裡："+settings.id(id), fileOf(id))
 			p.maybe = append(p.maybe, id)
 			p.owners = append(p.owners, []string{scopeProject + id})
 		}
@@ -383,7 +411,7 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 				p.alsoPrevious = append(p.alsoPrevious, id)
 			}
 		case !slices.ContainsFunc(p.owners, func(owner []string) bool { return slices.Equal(owner, []string{scopeProject + id}) }):
-			p.Candidates = append(p.Candidates, "另一個專案登記的路徑現在是連到這裡的連結："+settings.id(id))
+			p.candidate("另一個專案登記的路徑現在是連到這裡的連結："+settings.id(id), fileOf(id))
 			p.maybe = append(p.maybe, id)
 			p.owners = append(p.owners, []string{scopeProject + id})
 		}
@@ -430,7 +458,7 @@ func identifyAt(settings AccessSettings, locations []location, overviews []Overv
 	}
 	for _, o := range overviews {
 		if o.afterPEM {
-			p.Candidates = append(p.Candidates, "檔案內有 PEM 的起始標記，不能排除標記之後是同一專案。"+maskedAdvice+"："+settings.file(dataRoot, o.Path))
+			p.candidate("檔案內有 PEM 的起始標記，不能排除標記之後是同一專案。"+maskedAdvice+"："+settings.file(dataRoot, o.Path), o.Path)
 			p.owners = append(p.owners, ownerOf(dataRoot, o.Path))
 			continue
 		}
@@ -477,7 +505,7 @@ func identifyAt(settings AccessSettings, locations []location, overviews []Overv
 			case evidence == evidenceMissing:
 				p.alsoNamed = append(p.alsoNamed, id)
 			}
-			p.Candidates = append(p.Candidates, reason+"："+o.label())
+			p.candidate(reason+"："+o.label(), o.Path)
 			p.owners = append(p.owners, o.Scope)
 			if !slices.Contains(possible, id) {
 				possible = append(possible, id)
@@ -495,7 +523,7 @@ func identifyAt(settings AccessSettings, locations []location, overviews []Overv
 	}
 	p.maybe = slices.DeleteFunc(possible, func(id string) bool { return id == "" })
 	for _, path := range broken {
-		p.Candidates = append(p.Candidates, "概覽無法讀取或註解無法解析，不能排除是同一專案："+settings.file(dataRoot, path))
+		p.candidate("概覽無法讀取或註解無法解析，不能排除是同一專案："+settings.file(dataRoot, path), path)
 		p.owners = append(p.owners, ownerOf(dataRoot, path))
 	}
 	return p

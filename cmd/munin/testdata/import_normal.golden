@@ -1408,7 +1408,7 @@ $ munin memory-import --from claude-memory
 同一項有多筆內容時，除最後一筆外都加上 --more。適用情境不同的內容分開保存，不合併。意思、情境或何者有效不明確時加上 --unsure。
 ---- .munin/import-record.json
 claude-chat:ID4 {"seen":"N-N","indexed":"N","open":true,"from":["ID15"],"source":"ID16","topic":"合成的甲對話","basis":[{"auth":"ID17","project":"p-ID3","environment":"HERE","dir":"HOME/work/a"}],"chat":"ID18","scope":["project:p-ID3"],"titles":{"m-ID19":"Claude Code 對話 2026-02-02"}}
-claude-memory:ID1 {"seen":"ID2"}
+claude-memory:ID1 {"seen":"ID2","scope":["account:"]}
 claude-memory:ID20 {"seen":"ID21"}
 codex-chat:ID6 {"seen":"N-N","indexed":"N","open":true,"from":["ID22"],"source":"ID23","done":true,"topic":"合成的乙對話","basis":[{"auth":"ID24","project":"none","environment":"HERE","dir":"HOME/plain"}],"chat":"ID25","titles":{"m-ID26":"Codex 對話 2026-02-02"}}
 ---- agents-memory/.gitignore

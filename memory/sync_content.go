@@ -101,8 +101,7 @@ type syncPolicy struct {
 	traced      bool              // origins 已經算出
 	disk        diskCache         // 讀過的檔案。一次同步重讀設定好幾次，內容沒有變的檔案只解析一次
 	privateDisk map[string]*diskFile
-	topics      *indexTopics // 只記在這台電腦的匯入限制，與讀取用同一個判斷，見 owners
-	diskTree    *linkTree    // 讀取當時的工作目錄與其中每個連結的內容，見 workLinks
+	diskTree    *linkTree // 讀取當時的工作目錄與其中每個連結的內容，見 workLinks
 	diskLinks   map[string][]byte
 
 	// 由 syncRun.trace 計算。
@@ -168,7 +167,6 @@ func openSyncPolicy(runtimeRoot, root string, access *Access, disk diskCache) (*
 		return nil, &Restricted{"匯入紀錄 " + importRecordFile + " 無法讀取，不能確認這台電腦記下的範圍限制，同步因此停止，尚未完成的步驟不再繼續。" +
 			"請先修復本機狀態目錄（預設 ~/.munin）的這個檔案，或由備份放回，再重新同步"}
 	}
-	p.topics = &indexTopics{runtimeRoot: runtimeRoot, strict: true}
 	saved, err := readLimits(runtimeRoot) // 讀不出來時由 trace 回報
 	p.recorded = err != nil || len(saved) > 0
 	config, err := readConfig(runtimeRoot)
@@ -555,6 +553,14 @@ func (m sectionMemo) piecesOf(name string, data []byte) (list []piece) {
 			text += "\n" + strings.Join(valueLines("", file), "\n")
 		}
 		list = append(list, piece{Entry: Entry{Scope: mentionedProjects(text)}, path: name, text: whole, full: searchable(name + "\n" + text)})
+		// 其中認得出的條目可以被引用，它們的識別、範圍與來源照自己的註解，檔案也因此受到它們的限制。
+		if utf8.Valid(data) {
+			for _, s := range parseSections(string(data)).sections {
+				if identityOf(s) != nil {
+					list = append(list, piece{Entry: sectionOf(name, s), path: name, text: sectionText(s), full: searchable(name + "\n" + s.raw)})
+				}
+			}
+		}
 	}
 	if len(list) == 0 {
 		list = []piece{{path: name}}
@@ -703,15 +709,6 @@ func (p *syncPolicy) unsureError(files []*diskFile) error {
 		"有問題的段落：" + listed(where, hidden))
 }
 
-// owners 是條目的範圍與來源中，授權不允許同步的。匯入的歷史索引另加只記在這台電腦的限制，與讀取用同一個判斷：
-// 限制只在本機紀錄、或索引檔的範圍被改寬時，索引與引用它的條目仍然不同步。
-func (p *syncPolicy) owners(e Entry) []string {
-	if p.topics != nil {
-		e.Scope = p.topics.scope(e)
-	}
-	return p.access.owners(Sync, e)
-}
-
 // restricted 核對授權，任何一段或它的來源受限就算。
 func (p *syncPolicy) restricted(name string, data []byte) *heldReason {
 	if !classify(name).syncable() {
@@ -721,8 +718,9 @@ func (p *syncPolicy) restricted(name string, data []byte) *heldReason {
 		return &heldReason{text: err.Error(), restricted: true}
 	}
 	for _, c := range piecesOf(name, data) {
-		if own := len(p.owners(c.Entry)) > 0; own || p.origins.of(c.Sources) == forbidden {
-			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true, gone: !own && p.present.of(c.Sources) != forbidden}
+		basis := p.access.basis(c.Entry)
+		if own := len(p.access.owners(Sync, c.Entry)) > 0; own || p.origins.of(basis) == forbidden {
+			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true, gone: !own && p.present.of(basis) != forbidden}
 		}
 		if len(p.guards) > 0 {
 			candidate := guardFor(c)

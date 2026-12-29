@@ -4,6 +4,7 @@ import (
 	"errors"
 	"regexp"
 	"slices"
+	"strings"
 )
 
 // 條目的來源可以是一個對話或一份原生記憶。匯入紀錄記下的歸屬由讀取、保存與同步共用，見 owners，不開啟來源。
@@ -12,7 +13,8 @@ import (
 // chatRef 是來源中寫到的一個對話或一份原生記憶。
 type chatRef struct {
 	id    string // 匯入的項目識別
-	exact bool   // 看得出就是它：寫的是項目識別，或平台加上平台的對話識別。否則 Munin 知道這個項目時才算，不知道時只是一般的文字
+	exact bool   // 看得出是一個對話：寫的是項目識別，或平台的對話識別（UUID）。否則 Munin 知道這個項目時才算，不知道時只是一般的文字
+	bare  bool   // 只有平台的對話識別，沒有標明平台，例如對話檔的路徑。每個平台各有一筆，實際上最多只有一筆是它
 }
 
 var (
@@ -23,20 +25,29 @@ var (
 
 // chatRefs 列出來源中的對話與原生記憶，接受與其他來源相同的寫法差異，見 plainSource。
 func chatRefs(sources []string) (refs []chatRef) {
-	add := func(id string, exact bool) {
+	add := func(id string, exact, bare bool) {
 		if i := slices.IndexFunc(refs, func(r chatRef) bool { return r.id == id }); i < 0 {
-			refs = append(refs, chatRef{id, exact})
-		} else {
-			refs[i].exact = refs[i].exact || exact
+			refs = append(refs, chatRef{id, exact, bare})
+		} else { // 任何一處標明了平台就算標明
+			old := refs[i]
+			tagged := old.exact && !old.bare || exact && !bare
+			refs[i] = chatRef{id, old.exact || exact, !tagged && (old.bare || bare)}
 		}
 	}
 	for _, source := range sources {
 		text := plainSource(source)
-		tags := typeTag.FindAllStringSubmatch(text, -1)
-		for _, id := range anyUUID.FindAllString(text, -1) { // 平台的對話識別，不論寫在哪裡，例如對話檔的路徑
+		tagged, any := map[string]bool{}, false // 來源標明的平台
+		for _, m := range typeTag.FindAllStringSubmatch(text, -1) {
 			for format, f := range importFormats {
+				if f.chats && (m[1] == format || m[1] == f.ai || m[1] == f.ai+chatTag) {
+					tagged[f.ai], any = true, true
+				}
+			}
+		}
+		for _, id := range anyUUID.FindAllString(text, -1) { // 平台的對話識別，不論寫在哪裡，例如對話檔的路徑
+			for _, f := range importFormats {
 				if f.chats {
-					add(f.ai+chatTag+":"+shortHash(id), slices.ContainsFunc(tags, func(m []string) bool { return m[1] == format || m[1] == f.ai || m[1] == f.ai+chatTag }))
+					add(f.ai+chatTag+":"+shortHash(id), tagged[f.ai] || !any, !any)
 				}
 			}
 		}
@@ -52,12 +63,12 @@ func chatRefs(sources []string) (refs []chatRef) {
 				switch {
 				case !f.chats:
 					if tag == format && hash {
-						add(tag+":"+id, true)
+						add(tag+":"+id, true, false)
 					}
 				case tag == format || tag == f.ai || tag == f.ai+chatTag:
-					add(f.ai+chatTag+":"+shortHash(id), false)
+					add(f.ai+chatTag+":"+shortHash(id), false, false)
 					if hash {
-						add(f.ai+chatTag+":"+id, tag != f.ai)
+						add(f.ai+chatTag+":"+id, true, false)
 					}
 				}
 			}
@@ -112,6 +123,13 @@ func (w *writer) checkSources(s *importScan, refs []chatRef) {
 	for _, ref := range refs {
 		if _, done := w.chats[ref.id]; !done {
 			w.chats[ref.id] = checkSource(s, ref)
+		}
+	}
+	// 沒有標明平台的對話，其中一個平台有它時（匯入紀錄中的也由 s.find 登記為依據），其他平台的就不是它。
+	for _, ref := range refs {
+		_, hash, _ := strings.Cut(ref.id, ":")
+		if ref.bare && s.relied[ref.id] == nil && slices.ContainsFunc(refs, func(r chatRef) bool { return r.bare && strings.HasSuffix(r.id, ":"+hash) && s.relied[r.id] != nil }) {
+			w.chats[ref.id] = nil
 		}
 	}
 }

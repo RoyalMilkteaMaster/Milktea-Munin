@@ -26,7 +26,7 @@ type limitRecord struct {
 	ID       string   `json:"id,omitempty"`
 	Cites    []string `json:"cites,omitempty"`    // 它引用的其他受限來源
 	Mentions []string `json:"mentions,omitempty"` // 它的文字提到的本機限定識別與檔案，或本機限定概覽的專案
-	Owners   []string `json:"owners,omitempty"`   // 受限的範圍，例如 project:<識別>
+	Owners   []string `json:"owners,omitempty"`   // 受限的範圍，例如 project:<識別>，與這些限制來自哪個對話
 	Local    bool     `json:"local,omitempty"`    // 本機限定
 	Project  string   `json:"project,omitempty"`  // 它是這個專案的本機限定概覽
 	Gone     bool     `json:"gone,omitempty"`     // 已經找不到
@@ -128,7 +128,7 @@ func (s *syncRun) trace() error {
 		return err
 	}
 	// 沒有隔離的對象與本機限定的內容時，限制只來自位置與能不能讀取，不必解析內容。
-	chosen := len(p.access.settings.Limits)+len(p.privateFiles)+len(records) > 0
+	chosen := len(p.access.settings.Limits)+len(p.privateFiles)+len(records) > 0 || p.access.restricts(Sync) // 隨拋的限制不在 Limits 裡
 	if never := func(name string) bool { return name != "" && classify(name) == classNever }; !chosen &&
 		!slices.ContainsFunc(seen, func(one origin) bool { return one.local }) &&
 		!slices.ContainsFunc(files, func(file *diskFile) bool { return never(file.name) }) &&
@@ -165,6 +165,10 @@ func (s *syncRun) trace() error {
 	past, err := s.pastPieces(history)
 	if err != nil {
 		return err
+	}
+
+	for _, c := range slices.Concat(now, past) { // 包含剛取得、還沒有套用的版本
+		p.access.noteOverview(c.path, c.Entry)
 	}
 
 	// 受限的版本所在的位置仍有同一筆時，以現在的為準。只剩其他位置的版本不算，因為受限的那一份是被刪除，不是改為可以同步。
@@ -218,7 +222,7 @@ func (s *syncRun) trace() error {
 		switch {
 		case r.Place == guard:
 		case !visible[[2]string{r.Place, cmp.Or(r.ID, r.Path)}]:
-			gone = append(gone, r.origin(p.access.limited(Sync, r.Owners)))
+			gone = append(gone, r.origin(p.access.stillLimited(Sync, r.Owners)))
 		case r.ID != "":
 			seen = append(seen, origin{place: r.Place, path: r.Path, sources: []string{r.ID}})
 		}
@@ -351,7 +355,8 @@ func anyKey(tree gitTree, check func(string) bool) bool {
 
 // origin 是一段內容作為來源時的樣子。
 func (p *syncPolicy) origin(c piece) origin {
-	one := origin{place: c.place, path: c.path, id: c.ID, sources: c.Sources, owners: p.owners(c.Entry), local: p.staysLocal(c)}
+	one := p.access.asSource(Sync, c.Entry)
+	one.place, one.path, one.local = c.place, c.path, p.staysLocal(c)
 	if one.local && !namedPrivate(c.path) {
 		for _, name := range slices.Concat(p.private, p.gonePrivate) {
 			if strings.Contains(c.full, name) {

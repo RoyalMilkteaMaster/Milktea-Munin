@@ -88,42 +88,97 @@ func (o origins) seenBy(one origin) map[string]limit {
 	return o.limits
 }
 
-// owners 是條目的範圍與它引用的對象中，授權不允許的。保存、讀取與同步的判定都由這裡取得，沒有不允許的時為空。
-// 引用的對象是來源直接寫出的專案、帳號、AI 與環境，對話與其他匯入項目在匯入紀錄中的歸屬，以及記憶庫中受限的內容。
-// 同步另外以 Git 的全部內容追蹤條目之間的引用，這裡只補上它看不出來的，見 implied。
-func (a *Access) owners(op Operation, e Entry) []string {
+// 一筆內容能不能提供、寫入、送出與接收，都由下面四個方法決定，本機與同步沒有各自的版本：
+// owners 是它自己的部分，basis 是它依據哪些內容，asSource 是它被引用時的樣子，traceOrigins 再把限制沿著依據傳到底。
+// 兩邊只差看得到哪些內容：同步另看 Git 與 private/ 的保護，見 syncRun.trace；讀取與寫入看工作目錄與同步留下的紀錄，見 sourceLimits。
+
+// owners 是一筆內容的範圍與它的來源直接寫出的對象中，授權不允許的，沒有時為空。引用的對象是專案、帳號、AI 與環境，
+// 以及對話與其他匯入項目在匯入紀錄中的歸屬。匯入的歷史索引只有來源與日期，它自己的對話另依 indexTopics.scope 與
+// indexTopics.title 決定能不能提供與顯示主題，所以判定索引自己時不計；別的內容引用它時照常計入，見 asSource。
+func (a *Access) owners(op Operation, e Entry) []string { return a.ownersOf(op, e, isImportedIndex(e)) }
+
+func (a *Access) ownersOf(op Operation, e Entry, index bool) []string {
 	if !a.restricts(op) {
 		return nil
 	}
-	return append(a.limited(op, e.Scope), a.cites(op, e)...)
+	return append(a.limited(op, a.topics().scope(e)), a.namedBy(op, e, index)...)
 }
 
-// cites 是 owners 中由引用而來的部分。
-func (a *Access) cites(op Operation, e Entry) (list []string) {
-	limits, err := a.sourceLimits(op)
-	list = a.namedBy(op, e)
+// namedBy 是 owners 中由來源而來的部分。
+func (a *Access) namedBy(op Operation, e Entry, index bool) (list []string) {
 	for _, source := range e.Sources {
-		if op != Sync && (err != nil || limits.of([]string{source}) == forbidden) {
-			list = append(list, foldTag(source))
-		}
-	}
-	for _, name := range a.implied(e) {
-		if err == nil && limits.limits[name] == forbidden {
-			list = append(append(list, a.cache().reasons[op][name]...), name)
-		}
-	}
-	return list
-}
-
-// namedBy 是一筆內容的每個來源直接寫出的對象中授權不允許的。匯入的歷史索引只有來源與日期，它自己的對話另依
-// indexTopics.scope 與 indexTopics.title 決定能不能提供與顯示主題，不在這裡重複計算。
-func (a *Access) namedBy(op Operation, e Entry) (list []string) {
-	for _, source := range e.Sources {
-		if !isImportedIndex(e) || !isChat(source) {
+		if !index || !isChat(source) {
 			list = append(list, a.named(op, source)...)
 		}
 	}
+	if index {
+		return list
+	}
+	return append(list, a.recalled(op, e)...)
+}
+
+// asSource 是一筆內容被引用時的樣子，呼叫端另外填寫位置。
+func (a *Access) asSource(op Operation, e Entry) origin {
+	return origin{id: e.ID, sources: a.basis(e), owners: a.ownersOf(op, e, false)}
+}
+
+// basis 是一筆內容依據的來源。Munin 寫入的每日摘要另外依據那個專案的概覽，它的來源沒有寫出來。
+func (a *Access) basis(e Entry) []string {
+	id := projectOf(e)
+	if e.Kind != "daily" || e.Sum == "" || id == "" {
+		return e.Sources
+	}
+	// 概覽一般在這裡。已經刪除而只剩同步的紀錄時也由位置認得，其中包含不在 private/ 的同一個位置，見 phrases。
+	return slices.Concat(e.Sources, []string{"private/project-overviews/" + id + ".md"}, a.cache().overviews[id])
+}
+
+// noteOverview 記下專案概覽的識別與檔案，供 basis 使用。列舉內容的一方在計算來源以前呼叫。
+func (a *Access) noteOverview(path string, e Entry) {
+	if id := projectOf(e); e.Kind == "overview" && id != "" {
+		if a.cache().overviews == nil {
+			a.cache().overviews = map[string][]string{}
+		}
+		for _, name := range (origin{path: path, id: e.ID}).names() {
+			if !slices.Contains(a.cache().overviews[id], name) {
+				a.cache().overviews[id] = append(a.cache().overviews[id], name)
+			}
+		}
+	}
+}
+
+// recalled 是同步先前記下的這一筆的歸屬中仍然受限的，只在它來自一個對話、現在的匯入紀錄卻沒有那個對話時採用：
+// 對話屬於誰已無從得知，先前確定過的不能因此變成沒有限制。紀錄中有它引用的對話，見 named。
+func (a *Access) recalled(op Operation, e Entry) (list []string) {
+	id := plainSource(e.ID)
+	records, _ := a.syncLimits() // 讀不出來時由 sourceLimits 與 syncRun.trace 停止
+	for _, r := range records {
+		if id != "" && r.ID == id && slices.ContainsFunc(chatRefs(e.Sources), func(ref chatRef) bool {
+			_, known := a.topics().record[ref.id]
+			return !known && slices.Contains(r.Owners, ref.id)
+		}) {
+			list = append(list, a.stillLimited(op, r.Owners)...)
+		}
+	}
 	return list
+}
+
+// stillLimited 是同步紀錄的 owners 中仍然受限的，有的時候連同它們來自哪個對話，重新保存時才不會遺失，見 recalled。
+func (a *Access) stillLimited(op Operation, owners []string) []string {
+	list := a.limited(op, owners)
+	if len(list) == 0 {
+		return nil
+	}
+	return append(list, slices.DeleteFunc(slices.Clone(owners), func(tag string) bool { return !isChat(tag) })...)
+}
+
+// syncLimits 是同步記下的限制，一次載入只讀一次。
+func (a *Access) syncLimits() ([]limitRecord, error) {
+	c := a.cache()
+	if !c.recalled {
+		c.records, c.recordsErr = readLimits(a.runtimeRoot)
+		c.recalled = true
+	}
+	return c.records, c.recordsErr
 }
 
 // named 是一個來源直接寫出的對象中授權不允許的，包含它引用的對話與匯入項目的歸屬。同一個來源只算一次。
@@ -132,17 +187,18 @@ func (a *Access) named(op Operation, source string) []string {
 	if done {
 		return list
 	}
-	scope := sourceOwners(source)
+	list = a.limited(op, sourceOwners(source))
 	for _, ref := range chatRefs([]string{source}) {
-		scope = append(append(scope, ref.id), a.topics().owners(ref.id, a)...)
-		if ref.exact {
+		scope := append([]string{ref.id}, a.topics().owners(ref.id, a)...)
+		if _, recorded := a.topics().record[ref.id]; recorded || ref.exact && !ref.bare {
 			scope = append(scope, "ai:"+itemAI(ref.id))
-			if a.topics().damaged && a.topics().record == nil { // 無法得知它屬於誰
-				a.cache().unknown, list = true, append(list, ref.id)
-			}
+		}
+		unknown := a.topics().damaged && a.topics().record == nil // 無法得知它屬於誰，也無法得知有沒有它
+		a.cache().unknown = a.cache().unknown || unknown
+		if found := a.limited(op, scope); unknown || len(found) > 0 {
+			list = append(append(list, ref.id), found...) // 同步的紀錄因此知道這些限制來自這個對話，見 recalled
 		}
 	}
-	list = append(list, a.limited(op, scope)...)
 	if a.cache().owned == nil {
 		a.cache().owned = map[Operation]map[string][]string{}
 	}
@@ -151,24 +207,6 @@ func (a *Access) named(op Operation, source string) []string {
 	}
 	a.cache().owned[op][source] = list
 	return list
-}
-
-// implied 是一筆內容依據、但從它的來源看不出來的對象：Munin 寫入的每日摘要依據那個專案的概覽；
-// 引用的識別只出現在不是 Markdown 的檔案時，同步只知道那個檔案，不知道其中的識別。
-func (a *Access) implied(e Entry) (names []string) {
-	if e.Kind == "daily" && e.Sum != "" {
-		names = append(names, a.cache().overviews[projectOf(e)]...)
-	}
-	if len(a.cache().unlisted) > 0 {
-		for _, source := range e.Sources {
-			for name := range phrases(source, a.cache().longest) {
-				if a.cache().unlisted[name] {
-					names = append(names, name)
-				}
-			}
-		}
-	}
-	return names
 }
 
 func (a *Access) cache() *cited {
@@ -208,13 +246,14 @@ func (a *Access) limited(op Operation, scope []string) (list []string) {
 type cited struct {
 	pieces    []StoredEntry       // 由 citable 列出，nil 表示還沒有讀取
 	links     []origin            // 連結與經它到達的位置，見 linkOrigins
-	unlisted  map[string]bool     // 只出現在不是 Markdown 的檔案中的識別，見 implied
-	overviews map[string][]string // 每個專案的概覽的識別與檔案
-	longest   int                 // unlisted 中最長的
+	overviews map[string][]string // 每個專案的概覽的識別與檔案，見 noteOverview
 	whole     bool                // 已由 rest 列出其餘的檔案
 
+	records    []limitRecord // 見 syncLimits
+	recordsErr error
+	recalled   bool
+
 	traced  map[Operation]origins
-	reasons map[Operation]map[string][]string // unlisted 與 overviews 的每個名稱受限的對象
 	owned   map[Operation]map[string][]string // 見 named
 	topics  *indexTopics                      // 匯入紀錄記下的歸屬
 	chats   map[string]string                 // 記為隨拋的對話，見 ephemeralChats。nil 表示還沒有讀取
@@ -276,7 +315,7 @@ func (a *Access) rest() error {
 	for _, e := range a.cache().pieces {
 		seen[e.Path] = true
 	}
-	a.cache().whole, a.cache().unlisted, a.cache().overviews = true, map[string]bool{}, map[string][]string{}
+	a.cache().whole = true
 	for name, f := range tree.files {
 		file := markdown{name: name, real: name}
 		switch data, err := []byte(nil), error(nil); {
@@ -291,20 +330,10 @@ func (a *Access) rest() error {
 			for _, p := range piecesOf(name, data) {
 				a.cache().pieces = append(a.cache().pieces, StoredEntry{p.Entry, name})
 			}
-			if strings.EqualFold(path.Ext(name), ".md") || namedPrivate(name) || !utf8.Valid(data) {
-				continue
-			}
-			for _, e := range citable(file, pieces(file, data)) {
-				if id := plainSource(e.ID); id != "" {
-					a.cache().pieces, a.cache().unlisted[id], a.cache().longest = append(a.cache().pieces, e), true, max(a.cache().longest, len(id))
-				}
-			}
 		}
 	}
 	for _, e := range a.cache().pieces {
-		if id := projectOf(e.Entry); e.Kind == "overview" && id != "" {
-			a.cache().overviews[id] = append(a.cache().overviews[id], origin{path: e.Path, id: e.ID}.names()...)
-		}
+		a.noteOverview(e.Path, e.Entry)
 	}
 	return nil
 }
@@ -335,7 +364,7 @@ func (a *Access) ephemeralChats() map[string]string {
 	return a.cache().chats
 }
 
-// sourceLimits 是 op 時記憶庫中每個識別與檔案受到的限制，與同步用同一個 traceOrigins 計算，每次載入只算一次。
+// sourceLimits 是讀取或寫入時記憶庫中每個識別與檔案受到的限制，每次載入只算一次。同步另有自己的一份，見 syncRun.trace。
 // 沒有對象的授權不允許 op 時不讀取也不計算。同步記下、現在已經找不到的受限來源仍然算數。
 func (a *Access) sourceLimits(op Operation) (origins, error) {
 	if !a.restricts(op) {
@@ -351,29 +380,25 @@ func (a *Access) sourceLimits(op Operation) (origins, error) {
 	if err := a.rest(); err != nil {
 		return origins{}, err
 	}
-	var records []limitRecord
-	if op != Sync { // 同步自己讀取並更新這份紀錄
-		var err error
-		if records, err = readLimits(a.runtimeRoot); err != nil {
-			return origins{}, fmt.Errorf("本機狀態目錄的 %s 無法讀取，不能確認哪些內容的來源受限，未提供也未變更任何資料。請使用者檢查或由備份放回這個檔案", limitsFile)
-		}
+	records, err := a.syncLimits()
+	if err != nil {
+		return origins{}, fmt.Errorf("本機狀態目錄的 %s 無法讀取，不能確認哪些內容的來源受限，未提供也未變更任何資料。請使用者檢查或由備份放回這個檔案", limitsFile)
 	}
 	seen := slices.Clone(a.cache().links)
-	here, reasons := map[string]bool{}, map[string][]string{}
+	here := map[string]bool{}
 	for _, e := range a.cache().pieces {
-		one := origin{path: e.Path, id: e.ID, sources: slices.Concat(e.Sources, a.implied(e.Entry)), owners: a.limited(op, a.topics().scope(e.Entry))}
-		one.owners = append(one.owners, a.namedBy(op, e.Entry)...)
+		one := a.asSource(op, e.Entry)
+		one.path = e.Path
 		seen = append(seen, one)
 		for _, name := range one.names() {
 			here[name] = true
-			reasons[name] = append(reasons[name], one.owners...)
 		}
 	}
 	for _, r := range records {
 		switch {
 		case r.Place == guard || r.Place == released: // 保護只用來決定能不能離開這台電腦
 		case !here[cmp.Or(r.ID, r.Path)]:
-			seen = append(seen, r.origin(a.limited(op, r.Owners)))
+			seen = append(seen, r.origin(a.stillLimited(op, r.Owners)))
 		case r.ID != "": // 現在仍看得到的以現在的範圍為準，當時所在的檔案仍視為含有它
 			seen = append(seen, origin{path: r.Path, sources: []string{r.ID}})
 		}
@@ -383,9 +408,9 @@ func (a *Access) sourceLimits(op Operation) (origins, error) {
 		found = traceOrigins(seen)
 	}
 	if a.cache().traced == nil {
-		a.cache().traced, a.cache().reasons = map[Operation]origins{}, map[Operation]map[string][]string{}
+		a.cache().traced = map[Operation]origins{}
 	}
-	a.cache().traced[op], a.cache().reasons[op] = found, reasons
+	a.cache().traced[op] = found
 	return found, nil
 }
 
@@ -394,10 +419,11 @@ func (a *Access) checkCited(op Operation, e Entry) error {
 	if len(e.Sources) == 0 && (e.Kind != "daily" || e.Sum == "") {
 		return nil
 	}
-	if _, err := a.sourceLimits(op); err != nil {
+	limits, err := a.sourceLimits(op)
+	if err != nil {
 		return err
 	}
-	if a.restricts(op) && len(a.cites(op, e)) > 0 {
+	if a.restricts(op) && (len(a.namedBy(op, e, isImportedIndex(e))) > 0 || limits.of(a.basis(e)) == forbidden) {
 		return errSource
 	}
 	return nil

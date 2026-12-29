@@ -1,0 +1,354 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+
+	"milktea-munin/memory"
+)
+
+// 同一個來源在讀取、寫入、送出與接收得到同一個答案，不論怎麼寫、經過幾手、限制的是哪一種對象。
+
+// asHome 是不受這些測試的限制影響的對話。
+var asHome = []string{"--ai", "codex", "--account", "codex/home", "--environment", "none"}
+
+// syncHome 以 asHome 同步，第一次時接上 remote。
+func syncHome(t *testing.T, remote string) {
+	t.Helper()
+	syncNow(t, exitOK, append([]string{"--project", "none", "--remote", remote, "--confirm"}, asHome...)...)
+}
+
+// everyForm 是引用第 1 個對話的每一種寫法。直接的，經匯入建立的索引、經另一筆條目、經不是 Markdown 的檔案，以及它們所在的檔案。
+func everyForm(t *testing.T, f importFixture) (names []string, forms map[string]string) {
+	t.Helper()
+	id := chatItem("claude", conversation(1))
+	var index memory.Entry
+	for _, e := range stored(t, f.library, "active") {
+		if e.Kind == "history" && slices.Contains(e.Sources, id) {
+			index = e
+		}
+	}
+	if index.ID == "" {
+		t.Fatal("前提不成立，沒有建立索引")
+	}
+	_, hash, _ := strings.Cut(id, ":")
+	forms = map[string]string{
+		"項目識別": id, "匯入的寫法": id + "@1-220", "平台的對話": "claude:" + conversation(1), "短雜湊": "claude:" + hash, "對話檔的路徑": "file:chats/" + conversation(1) + ".jsonl",
+		"索引": "memory:" + index.ID, "索引檔": "file:history/2026-01.md",
+		"條目": "memory:m-00000000000000c1", "條目檔": "file:decisions/first.md", "再轉一手": "memory:m-00000000000000c2",
+		"其他檔案": "file:decisions/source.txt", "其他檔案中的識別": "memory:m-00000000000000c3",
+	}
+	put(t, device{f.home, f.library}, map[string]string{
+		"decisions/first.md":   sourceOf(0xc1, "第一手", "DERIVED 第一手", id),
+		"decisions/second.md":  sourceOf(0xc2, "第二手", "DERIVED 第二手", "file:decisions/first.md"),
+		"decisions/source.txt": sourceOf(0xc3, "文字檔", "文字檔的正文", id),
+	})
+	for name := range forms {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names, forms
+}
+
+func TestEverySourceGivesTheSameAnswerEverywhere(t *testing.T) {
+	limit := func(target string) func(t *testing.T, f importFixture) {
+		return func(t *testing.T, f importFixture) {
+			memoryAccess(t, exitOK, "--limit", strings.ReplaceAll(target, "甲", f.idA)+"=isolated")
+		}
+	}
+	for target, restrict := range map[string]func(t *testing.T, f importFixture){
+		"專案": limit("project:甲"), "帳號": limit("account:claude/work"), "AI": limit("ai:claude"),
+		"隨拋目錄": func(t *testing.T, f importFixture) {
+			memoryAccess(t, exitOK, "--ephemeral-dir", f.a, "--ephemeral", "isolated")
+		},
+		"隨拋對話": func(t *testing.T, f importFixture) {
+			memoryAccess(t, exitOK, "--ephemeral", "isolated")
+			t.Setenv(memory.EphemeralEnv, "1")
+			munin(t, exitFailed, "memory-read", "--project", "none", "--conversation", conversation(1))
+			t.Setenv(memory.EphemeralEnv, "0")
+		},
+	} {
+		t.Run(target, func(t *testing.T) {
+			f := newImport(t)
+			onDay(t, "2026-01-05")
+			t.Setenv(memory.EphemeralEnv, "0")
+			claudeChat(t, f.path("chats"), 1, f.a, said{"user", "2026-01-02", "甲的對話"})
+			codexChat(t, f.path("codex-chats"), 2, f.b, said{"user", "2026-01-02", "乙的對話"})
+			allow(t, "claude-sessions", f.path("chats"), "--source-account", "claude/work")
+			allow(t, "codex-sessions", f.path("codex-chats"), "--source-account", "codex/home")
+			munin(t, exitOK, "memory-import")
+			here := device{f.home, f.library}
+			names, forms := everyForm(t, f)
+			ordinary := chatItem("codex", conversation(2))
+			files := map[string]string{"decisions/plain.md": sourceOf(0xff, "一般", "PLAIN", ordinary)}
+			for i, name := range names {
+				files[fmt.Sprintf("decisions/form-%02d.md", i)] = sourceOf(0xe00+i, "引用", "DERIVED "+name+"。", forms[name])
+			}
+			put(t, here, files)
+			open := told(t, "DERIVED", asHome...)
+			for _, name := range names {
+				wantContains(t, open, "DERIVED "+name+"。")
+			}
+
+			restrict(t, f)
+			lacks := func(step, text, mark string) {
+				t.Helper()
+				for _, name := range append(slices.Clone(names), "第一手", "第二手") {
+					if strings.Contains(text, mark+" "+name) {
+						t.Errorf("%s：%s", step, name)
+					}
+				}
+			}
+			lacks("讀取", told(t, "DERIVED", asHome...), "DERIVED")
+			wantContains(t, told(t, "PLAIN", asHome...), "PLAIN")
+			save := func(source string) (int, string) {
+				return call(append([]string{"memory-write", "--project", "none", "--basis", "requested", "--kind", "decision", "--scope", "global", "--title", "新的 " + source, "--body", "NEWTEXT " + source, "--source", source}, asHome...)...)
+			}
+			before := snapshot(t, f.library)
+			for _, name := range names {
+				if code, out := save(forms[name]); code != exitFailed || !strings.Contains(out, "受限") && !strings.Contains(out, "不允許") {
+					t.Errorf("寫入：%s 結束碼 %d：%s", name, code, out)
+				}
+			}
+			wantSame(t, before, snapshot(t, f.library))
+			if code, out := save(ordinary); code != exitOK {
+				t.Errorf("一般的來源，結束碼 %d：%s", code, out)
+			}
+
+			remote := bareRemote(t)
+			syncHome(t, remote) // 限制之後的第一次同步
+			sent := published(t, remote)
+			lacks("送出", sent, "DERIVED")
+			wantContains(t, sent, "PLAIN")
+
+			other := newDevice(t, "agents-memory")
+			connectRemote(t, remote)
+			for name, text := range other.work(t) {
+				lacks("第二台的 "+name, text, "DERIVED")
+			}
+			incoming := map[string]string{"decisions/arrives.md": sourceOf(0xfe, "一般", "ARRIVES", "user:2026-01-05")}
+			for i, name := range names {
+				incoming[fmt.Sprintf("decisions/incoming-%02d.md", i)] = sourceOf(0xf00+i, "另一台", "INCOMING "+name+"。", forms[name])
+			}
+			put(t, other, incoming)
+			syncNow(t, exitOK, "--project", "none")
+			for _, name := range names {
+				wantContains(t, published(t, remote), "INCOMING "+name+"。")
+			}
+			here.use(t)
+			t.Chdir(f.home)
+			syncHome(t, remote)
+			for name, text := range here.work(t) {
+				lacks("接收 "+name, text, "INCOMING")
+			}
+			wantContains(t, here.read(t, "decisions/arrives.md"), "ARRIVES")
+		})
+	}
+}
+
+// 每日摘要依據的概覽在同一次接收中被拒絕時，摘要也不接收。
+func TestReceivedDailyFollowsTheRefusedOverview(t *testing.T) {
+	f := newImport(t)
+	onDay(t, "2026-01-05")
+	t.Setenv(memory.EphemeralEnv, "0")
+	remote := bareRemote(t)
+	connectRemote(t, remote)
+	write(t, filepath.Join(f.b, f.idA+".md"), "# 合成\n")
+	munin(t, exitOK, "project-update", "--dir", f.b, "--seen", seen(t, f.b), "--doc", f.idA+".md", "--progress", "INCOMINGDAILY")
+	syncNow(t, exitOK)
+
+	other := newDevice(t, "agents-memory")
+	setLimits(t, other.home, limitTo("project:"+f.idA, memory.Isolated))
+	for range 2 {
+		connectRemote(t, remote)
+		for name, text := range other.work(t) {
+			if strings.Contains(text, "INCOMINGDAILY") {
+				t.Errorf("%s 不應接收", name)
+			}
+		}
+		wantLacks(t, munin(t, exitOK, "memory-search", "--project", f.idB, "--deep", "INCOMINGDAILY"), "- INCOMINGDAILY", "INCOMINGDAILY\n")
+	}
+	memoryAccess(t, exitOK, "--limit", "project:"+f.idA+"=read-write", "--confirm")
+	syncNow(t, exitOK)
+	wantContains(t, other.read(t, "daily/2026-01-05.md"), "INCOMINGDAILY")
+}
+
+// 隔離之後再撤回來源或失去匯入紀錄，原本隱藏的條目都不會重新提供或送出。
+func TestLosingTheAccountDoesNotWiden(t *testing.T) {
+	for name, lose := range map[string]func(t *testing.T, f importFixture){
+		"撤回來源": func(t *testing.T, _ importFixture) {
+			munin(t, exitOK, append([]string{"memory-import-source", "--remove", regexp.MustCompile(`[0-9a-f]{8,}`).FindString(munin(t, exitOK, append([]string{"memory-import-source"}, asHome...)...))}, asHome...)...)
+		},
+		"同步之後失去匯入紀錄": func(t *testing.T, f importFixture) { os.Remove(f.path(".munin", "import-record.json")) },
+	} {
+		for _, synced := range []bool{false, true} {
+			if !synced && strings.HasPrefix(name, "同步之後") {
+				continue
+			}
+			t.Run(fmt.Sprint(name, "／同步過 ", synced), func(t *testing.T) {
+				f := newImport(t)
+				t.Setenv(memory.EphemeralEnv, "0")
+				claudeChat(t, f.path("chats"), 1, f.a, said{"user", "2026-01-02", "甲的對話"})
+				allow(t, "claude-sessions", f.path("chats"), "--source-account", "claude/work")
+				munin(t, exitOK, "memory-import")
+				put(t, device{f.home, f.library}, map[string]string{
+					"decisions/direct.md": sourceOf(0xa1, "直接", "DERIVED 一", chatItem("claude", conversation(1))),
+					"decisions/path.md":   sourceOf(0xa2, "路徑", "DERIVED 二", "file:chats/"+conversation(1)+".jsonl"),
+					"decisions/relay.md":  sourceOf(0xa3, "轉手", "DERIVED 三", "memory:m-00000000000000a1"),
+					"decisions/plain.md":  sourceOf(0xa4, "一般", "PLAIN", "user:2026-01-05"),
+				})
+				memoryAccess(t, exitOK, "--limit", "account:claude/work=isolated")
+				remote := bareRemote(t)
+				if synced {
+					syncHome(t, remote)
+				}
+				lose(t, f)
+				wantLacks(t, told(t, "DERIVED", asHome...), "DERIVED 一", "DERIVED 二", "DERIVED 三")
+				wantContains(t, told(t, "PLAIN", asHome...), "PLAIN")
+				for range 2 {
+					syncHome(t, remote)
+				}
+				wantMissing(t, published(t, remote), "DERIVED")
+				wantContains(t, published(t, remote), "PLAIN")
+				memoryAccess(t, exitOK, "--limit", "account:claude/work=read-write", "--confirm")
+				wantContains(t, told(t, "DERIVED", asHome...), "DERIVED 一", "DERIVED 二", "DERIVED 三")
+			})
+		}
+	}
+}
+
+// 排除之後紀錄不留下對話的帳號，因此有帳號受限時，引用它的條目當成無法確認。索引的範圍不受影響。
+func TestExcludedChatHasAnUnknownAccount(t *testing.T) {
+	f := newImport(t)
+	t.Setenv(memory.EphemeralEnv, "0")
+	claudeChat(t, f.path("chats"), 1, f.a, said{"user", "2026-01-02", "甲的對話"})
+	allow(t, "claude-sessions", f.path("chats"), "--source-account", "claude/work")
+	munin(t, exitOK, "memory-import")
+	put(t, device{f.home, f.library}, map[string]string{"decisions/a.md": sourceOf(0xa1, "要遺忘的", "FORGET", chatItem("claude", conversation(1))), "decisions/b.md": sourceOf(0xa2, "留下的", "DERIVED", "claude:"+conversation(1))})
+	for _, e := range stored(t, f.library, "active") {
+		if e.ID == "m-00000000000000a1" {
+			munin(t, exitOK, "memory-forget", "--project", "none", "--id", e.ID, "--seen", e.Version(), "--confirm")
+		}
+	}
+	wantContains(t, told(t, "DERIVED", asHome...), "留下的")
+	memoryAccess(t, exitOK, "--limit", "account:claude/work=isolated")
+	wantLacks(t, told(t, "DERIVED", asHome...), "留下的")
+	memoryAccess(t, exitOK, "--limit", "account:claude/work=read-write", "--confirm")
+	wantContains(t, told(t, "DERIVED", asHome...), "留下的")
+}
+
+// 決定原生記憶時不知道帳號，之後限制任何帳號，由它而來的條目也當成無法確認。
+func TestNoteWithAnUnknownAccountIsUnsettled(t *testing.T) {
+	f := newImport(t)
+	t.Setenv(memory.EphemeralEnv, "0")
+	root := f.path("claude", "projects")
+	write(t, filepath.Join(root, "synthetic", "memory", "note.md"), "---\nname: 合成\n---\n合成的筆記\n")
+	allow(t, "claude-memory", root)
+	_, items := waiting(t)
+	if len(items) != 1 {
+		t.Fatal("前提不成立，待分類：", items)
+	}
+	apply(t, exitOK, items[0], "--kind", "decision", "--scope", "global", "--title", "由筆記", "--body", "DERIVED")
+	wantContains(t, told(t, "DERIVED", asHome...), "由筆記")
+	memoryAccess(t, exitOK, "--limit", "account:claude/work=isolated")
+	wantLacks(t, told(t, "DERIVED", asHome...), "由筆記")
+}
+
+// 匯入紀錄讀不出來時，同一個對話的每一種寫法都不能確認。
+func TestUnreadableRecordHidesEveryForm(t *testing.T) {
+	f, _ := sourceChats(t)
+	munin(t, exitOK, "memory-import")
+	_, forms := everyForm(t, f)
+	files := map[string]string{}
+	for name, source := range forms {
+		n := len(files)
+		files[fmt.Sprintf("decisions/form-%02d.md", n)] = sourceOf(0xe00+n, "引用", "DERIVED "+name+"。", source)
+	}
+	put(t, device{f.home, f.library}, files)
+	write(t, f.path(".munin", "import-record.json"), "{")
+	wantContains(t, told(t, "DERIVED", asHome...), "DERIVED 對話檔的路徑。")
+	setLimits(t, f.home, limitTo("project:"+f.idB, memory.Isolated))
+	out := told(t, "DERIVED", asHome...)
+	for name := range forms {
+		wantLacks(t, out, "DERIVED "+name+"。")
+	}
+}
+
+// 無法確定目錄屬於哪個專案時，來源受限的概覽不列出名稱與識別，與直接查詢時相同。
+func TestCandidatesWithRestrictedSourcesAreNotNamed(t *testing.T) {
+	f := newImport(t)
+	t.Setenv(memory.EphemeralEnv, "0")
+	dir, moved := f.path("work", "c"), f.path("work", "HIDDENCANDIDATE")
+	write(t, filepath.Join(dir, f.idA+".md"), "# 合成\n")
+	id := idIn(t, munin(t, exitOK, "project-update", "--dir", dir, "--name", "HIDDENCANDIDATE", "--doc", f.idA+".md"))
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	other := f.path("work", "d")
+	if err := os.Mkdir(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ask := func(dir string) string {
+		return munin(t, exitNeedsConfirm, "project-show", "--dir", dir) + munin(t, exitNeedsConfirm, "project-update", "--dir", dir, "--progress", "MARK")
+	}
+	wantContains(t, ask(other), "HIDDENCANDIDATE（"+id+"）")
+	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
+	munin(t, exitFailed, "project-show", "--project", id)
+	for _, at := range []string{other, moved} {
+		out := strings.ReplaceAll(ask(at), at, "")
+		wantLacks(t, out, "HIDDENCANDIDATE", id, "名稱相同")
+		wantContains(t, out, "另一個專案")
+	}
+	munin(t, exitOK, "project-update", "--dir", other, "--new", "--name", "新的")
+}
+
+// 遺忘時一併停用同一個對話的索引與候選，但略過授權受限的，並說明還有沒處理的。
+func TestForgetSkipsRestrictedRelatedEntries(t *testing.T) {
+	f, _ := sourceChats(t)
+	source := chatItem("claude", conversation(2))
+	put(t, device{f.home, f.library}, map[string]string{
+		"decisions/a.md": sourceOf(0xa1, "要遺忘的", "FORGET", source),
+		"history/b.md":   cites(item(0xa2, "索引", "history", `"project:`+f.idA+`"`, "active", "", "KEEP 索引"), source),
+		"history/c.md":   cites(item(0xa3, "索引", "history", `"global"`, "active", "", "TOGETHER"), source),
+		"decisions/d.md": item(0xa4, "候選", "decision", `"project:`+f.idA+`"`, "pending", `,"replaces":"m-00000000000000a1"`, "KEEP 候選"),
+	})
+	forget := func() string {
+		for _, e := range stored(t, f.library, "active") {
+			if e.ID == "m-00000000000000a1" {
+				return munin(t, exitOK, "memory-forget", "--project", "none", "--id", e.ID, "--seen", e.Version(), "--confirm")
+			}
+		}
+		t.Fatal("找不到條目")
+		return ""
+	}
+	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
+	out := forget()
+	wantLacks(t, out, "KEEP", "m-00000000000000a2", "m-00000000000000a4")
+	wantContains(t, out, "因授權限制而沒有停用")
+	all := fmt.Sprint(snapshot(t, f.library))
+	wantContains(t, all, "KEEP 索引", "KEEP 候選")
+	wantLacks(t, all, "FORGET", "TOGETHER")
+}
+
+// 這台沒有匯入過的對話，不影響「現在仍看得到的以現在的範圍為準」：條目自己的範圍改寬之後照常提供與送出。
+func TestRescopedEntryIsNotHeldByOldRecords(t *testing.T) {
+	d := newDevice(t, "agents-memory")
+	const project = "p-00000000000000aa"
+	entry := func(scope string) map[string]string {
+		return map[string]string{"decisions/a.md": cites(item(0xa1, "條目", "decision", `"`+scope+`"`, "active", "", "RESCOPED"), chatItem("claude", conversation(9)))}
+	}
+	setLimits(t, d.home, limitTo("project:"+project, memory.Isolated))
+	put(t, d, entry("project:"+project))
+	remote := bareRemote(t)
+	connectRemote(t, remote)
+	wantMissing(t, published(t, remote), "RESCOPED")
+	put(t, d, entry("global"))
+	wantContains(t, told(t, "RESCOPED"), "條目")
+	syncNow(t, exitOK)
+	wantContains(t, published(t, remote), "RESCOPED")
+}
