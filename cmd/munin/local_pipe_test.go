@@ -45,7 +45,7 @@ func TestCommandsDoNotWaitForPipes(t *testing.T) {
 		{state("device.json"), []string{"keeper-run", "--scheduler", "orca"}, exitFailed, ""},
 		{state("device.json"), []string{"settings"}, exitFailed, refused},
 		{state("device.json"), []string{"settings", "--set", "keeper=off"}, exitFailed, refused},
-		{state("device.json"), []string{"memory-sync"}, exitFailed, refused},
+		{state("device.json"), []string{"memory-sync"}, exitFailed, "無法準備同步"}, // 同步的錯誤只輸出固定分類，見 docs/git-sync.md
 		{state("keeper/state.json"), []string{"keeper-status"}, exitFailed, refused},
 		{state("keeper/state.json"), []string{"keeper-run", "--scheduler", "orca"}, exitFailed, ""},
 		{state("keeper/state.json"), []string{"keeper-done", memory.TidyConflicts}, exitFailed, refused},
