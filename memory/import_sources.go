@@ -183,7 +183,7 @@ func AllowImportSource(runtimeRoot string, s ImportSource, confirmed bool) (err 
 				} else if !contains(other.Path, s.Path) {
 					continue
 				}
-				if err := keepAccount(config, path, was); err != nil {
+				if err := keepAccount(config, path, was, account); err != nil {
 					return err
 				}
 			}
@@ -211,7 +211,7 @@ func RemoveImportSource(runtimeRoot, id string) (err error) {
 			return InvalidInput("沒有這個已授權的來源，執行 munin memory-import-source 可查看識別")
 		}
 		if importFormats[sources[i].Format].ai != None { // 之後可能以另一個帳號重新授權
-			if err := keepAccount(config, sources[i].Path, sourceAccount(runtimeRoot, sources[i])); err != nil {
+			if err := keepAccount(config, sources[i].Path, sourceAccount(runtimeRoot, sources[i]), ""); err != nil {
 				return err
 			}
 		}

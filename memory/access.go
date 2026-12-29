@@ -342,7 +342,7 @@ func (a *Access) pastLimits(r Resource, path string) (periods []LimitPeriod) {
 		if p.then().scopeLevel(r.Scope) < ReadWrite || slices.ContainsFunc(r.Origins, func(c Context) bool { return a.limitedThen(i, p, c) }) {
 			periods = append(periods, p)
 		} else if applies, until := a.accountThen(p, path); applies {
-			if p.To.IsZero() {
+			if !until.IsZero() && (p.To.IsZero() || until.Before(p.To)) {
 				p.To = until
 			}
 			periods = append(periods, p)
@@ -378,7 +378,8 @@ func (a *Access) markPlace(dir string, p *Project) {
 	}
 	places := map[string][]string{}
 	a.limitedAt(dir, at, places)
-	if err := rememberPlaces(a.runtimeRoot, places); err != nil { // 例如平台的沙箱不能寫入。不影響這次的授權，因此不停止
+	// 其他程序正在改寫設定，或平台的沙箱不能寫入時略過。不影響這次的授權，因此不等待也不停止，下一個命令會補記。
+	if err := rememberPlaces(a.runtimeRoot, places, TryLock); err != nil {
 		a.Gaps = append(a.Gaps, "無法記下這個工作目錄屬於受限的對象，之後它若不再認得，稍後匯入可能無從辨識")
 	}
 }

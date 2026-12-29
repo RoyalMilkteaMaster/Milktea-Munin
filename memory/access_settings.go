@@ -75,14 +75,32 @@ func (p LimitPeriod) key() string {
 }
 
 // allPeriods 是 Periods 加上直接寫入設定檔、還沒有記下的限制，後者不知道何時開始。序號與 Periods 相同。
-func (s AccessSettings) allPeriods() []LimitPeriod { return s.periodsSince(s, time.Time{}) }
+// 只供讀取，不結束任何期間：期間只由 UpdateAccessSettings 結束，見 periodsSince。
+func (s AccessSettings) allPeriods() []LimitPeriod { return begin(s.Periods, s.limited(), time.Time{}) }
 
-// rememberPlaces 記下 places，依 LimitPeriod.key 分開。
-func rememberPlaces(runtimeRoot string, places map[string][]string) error {
+// begin 在 periods 之後加上 limited 中還沒有記下的限制，從 from 開始。
+func begin(periods, limited []LimitPeriod, from time.Time) []LimitPeriod {
+	periods = slices.Clone(periods)
+	for _, next := range limited {
+		if !slices.ContainsFunc(periods, func(p LimitPeriod) bool { return p.To.IsZero() && p.same(next) }) {
+			next.From = from
+			periods = append(periods, next)
+		}
+	}
+	return periods
+}
+
+// rememberPlaces 記下 places，依 LimitPeriod.key 分開。lock 決定設定的鎖被占用時等待或放棄。
+func rememberPlaces(runtimeRoot string, places map[string][]string, lock func(string) (func(), error)) error {
 	if len(places) == 0 {
 		return nil
 	}
-	return UpdateConfig(runtimeRoot, func(config map[string]json.RawMessage) (err error) {
+	unlock, err := lockConfigBy(lock, runtimeRoot)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return editConfig(runtimeRoot, func(config map[string]json.RawMessage) (err error) {
 		seen := map[string][]string{}
 		if err := decodeKey(config, keyLimitedPlaces, &seen); err != nil {
 			return err
@@ -203,42 +221,31 @@ func (s AccessSettings) limited() (open []LimitPeriod) {
 // periodsSince 由 current 的期間加上這次的變更：新的限制從 now 開始，解除的到 now 為止。只記到秒，前後都取較長的一邊，因為平台的時間可能較粗。
 func (s AccessSettings) periodsSince(current AccessSettings, now time.Time) []LimitPeriod {
 	now = now.UTC().Truncate(time.Second)
-	periods, after := slices.Clone(current.Periods), s.limited()
-	begin := func(limited []LimitPeriod, from time.Time) {
-		for _, next := range limited {
-			if !slices.ContainsFunc(periods, func(p LimitPeriod) bool { return p.To.IsZero() && p.same(next) }) {
-				next.From = from
-				periods = append(periods, next)
-			}
-		}
-	}
-	begin(current.limited(), time.Time{})
+	periods, after := begin(current.Periods, current.limited(), time.Time{}), s.limited()
 	for i, p := range periods {
 		if p.To.IsZero() && !slices.ContainsFunc(after, p.same) {
 			periods[i].To = now.Add(time.Second)
 		}
 	}
-	begin(after, now)
+	periods = begin(periods, after, now)
 	// 隨拋聊天預設就不能寫入，放寬時才需要記下。
 	return slices.DeleteFunc(periods, func(p LimitPeriod) bool { return p.Target == targetEphemeral && p.From.IsZero() && p.To.IsZero() })
 }
 
 // keepPeriods 在位置 at 換成另一個專案或帳號以前，把它記到先前適用的期間（applied），這些期間因此不隨識別改變而失效。
-// until 不是零值時，還沒有結束的期間在這個位置只到 until 為止。改變對照的程式在寫入設定的同一次呼叫中使用。
+// until 不是零值時，期間在這個位置只到 until 為止，但先前記為適用整段的不因此縮短。改變對照的程式在寫入設定的同一次呼叫中使用。
 func keepPeriods(config map[string]json.RawMessage, at location, until time.Time, applied func(p LimitPeriod) bool) error {
 	var periods []LimitPeriod
 	if err := decodeKey(config, keyAccessPeriods, &periods); err != nil {
 		return err
 	}
 	at.Project = ""
+	whole := at
+	at.Until = until
 	kept := false
 	for i, p := range periods {
-		at.Until = time.Time{}
-		if p.Target == targetEphemeral || p.Target == targetEphemeralDir || slices.Contains(p.Places, at) || !applied(p) {
+		if p.Target == targetEphemeral || p.Target == targetEphemeralDir || slices.Contains(p.Places, whole) || !applied(p) {
 			continue
-		}
-		if p.To.IsZero() {
-			at.Until = until
 		}
 		places := slices.DeleteFunc(slices.Clone(p.Places), func(l location) bool { return l.Root == at.Root && l.Git == at.Git })
 		periods[i].Places, kept = append(places, at), true
@@ -251,11 +258,11 @@ func keepPeriods(config map[string]json.RawMessage, at location, until time.Time
 	return err
 }
 
-// keepAccount 是 path 不再屬於帳號 account 時的 keepPeriods。空字串表示帳號不明，先前適用所有帳號的期間，
-// 但它不一定是受限的帳號，因此只到現在為止，之後依確定的帳號處理。
-func keepAccount(config map[string]json.RawMessage, path, account string) error {
+// keepAccount 是 path 不再屬於帳號 account 時的 keepPeriods，next 是確認後的帳號，還沒有確認時為空字串，例如撤回來源。
+// account 為空字串表示帳號不明，先前適用所有帳號的期間，但它不一定是受限的帳號，因此確認之後只到現在為止，之後依確定的帳號處理。
+func keepAccount(config map[string]json.RawMessage, path, account, next string) error {
 	var until time.Time
-	if account == "" {
+	if account == "" && next != "" {
 		until = time.Now().UTC().Truncate(time.Second).Add(time.Second)
 	}
 	return keepPeriods(config, location{Root: path}, until, func(p LimitPeriod) bool {

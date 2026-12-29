@@ -224,8 +224,14 @@ func TestEveryCommandGoesThroughAccessContext(t *testing.T) {
 			})
 			chat.setup(t)
 			t.Chdir(chat.dir)
-			call("memory-access") // 第一個命令會記下受限的工作目錄，之後的命令都不變更檔案
+			fresh := libraryState(t, f.home)
+			call("memory-access") // 第一個命令只記下受限的工作目錄，之後的命令都不變更檔案
 			before := libraryState(t, f.home)
+			if chat.name == "隔離的專案" { // 之後的唯讀是同一段期間，其他對象與工作目錄無關
+				wantOnlyPlaces(t, fresh, before, f.a)
+			} else {
+				wantOnlyPlaces(t, fresh, before)
+			}
 			for _, name := range slices.Sorted(maps.Keys(points)) {
 				p := points[name]
 				refused := p.write
@@ -288,8 +294,10 @@ func TestCopiesOfAnIsolatedProjectStayIsolated(t *testing.T) {
 			check := func(dir string) {
 				t.Helper()
 				t.Chdir(dir)
-				munin(t, exitOK, "memory-access") // 第一個命令會記下受限的工作目錄，之後的命令都不變更檔案
+				fresh := libraryState(t, home)
+				munin(t, exitFailed, "memory-read") // 第一個命令只記下受限的工作目錄，之後的命令都不變更檔案
 				before := libraryState(t, home)
+				wantOnlyPlaces(t, fresh, before, dir)
 				for _, args := range [][]string{
 					{"memory-read"}, {"memory-read", "--project", "none"}, {"memory-search", "--project", other, "甲"},
 					append([]string{"memory-write", "--project", "none"}, preference("例", "正文")...),
@@ -885,8 +893,10 @@ func TestProjectCommandsRespectTheTarget(t *testing.T) {
 	}
 
 	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
-	refuse("project-show", points["project-show"].read) // 第一次指定時會記下受限的工作目錄，之後的命令都不變更檔案
+	fresh := libraryState(t, f.home)
+	refuse("project-show", points["project-show"].read) // 第一次指定時只記下受限的工作目錄，之後的命令都不變更檔案
 	before := libraryState(t, f.home)
+	wantOnlyPlaces(t, fresh, before, f.a, filepath.Join(f.a, "docs"))
 	refuse("project-show", points["project-show"].read)
 	refuse("project-update", points["project-update"].write)
 	wantSame(t, before, libraryState(t, f.home))
@@ -1041,27 +1051,54 @@ func TestProjectUpdateChecksAccessAfterWaiting(t *testing.T) {
 	if r := <-done; r.code != exitFailed || !strings.Contains(r.out, "受限") || strings.Contains(r.out, "甲") {
 		t.Errorf("結束碼 %d：%s", r.code, r.out)
 	}
-	// 除了記下受限的工作目錄，沒有其他變更。
-	after, config := libraryState(t, f.home), map[string]json.RawMessage{}
-	if err := json.Unmarshal([]byte(after[".munin/config.json"]), &config); err != nil {
-		t.Fatal(err)
+	wantOnlyPlaces(t, before, libraryState(t, f.home), f.a)
+}
+
+// wantOnlyPlaces 確認兩份 libraryState 之間只多記下 dirs 為受限的工作目錄，其他設定與檔案都逐位元組相同。
+func wantOnlyPlaces(t *testing.T, before, after map[string]string, dirs ...string) {
+	t.Helper()
+	places := func(files map[string]string) (rest map[string]string, seen map[string][]string) {
+		config := map[string]json.RawMessage{}
+		if err := json.Unmarshal([]byte(files[".munin/config.json"]), &config); err != nil {
+			t.Fatal(err)
+		}
+		if raw := config["limited_places"]; raw != nil {
+			if err := json.Unmarshal(raw, &seen); err != nil {
+				t.Fatal(err)
+			}
+		}
+		delete(config, "limited_places")
+		text, err := json.MarshalIndent(config, "", "  ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		rest = maps.Clone(files)
+		rest[".munin/config.json"] = string(text) + "\n"
+		return rest, seen
 	}
-	var places map[string][]string
-	if err := json.Unmarshal(config["limited_places"], &places); err != nil || len(places) != 1 {
-		t.Errorf("沒有只記下受限的工作目錄：%s %v", config["limited_places"], err)
-	}
-	for _, dirs := range places {
-		if !slices.Equal(dirs, []string{f.a}) {
-			t.Errorf("記下的位置 %v，應只有 %s", dirs, f.a)
+	restBefore, old := places(before)
+	restAfter, now := places(after)
+	wantSame(t, restBefore, restAfter)
+	var added []string
+	for period, list := range now {
+		for _, dir := range list {
+			if !slices.Contains(old[period], dir) {
+				added = append(added, dir)
+			}
 		}
 	}
-	delete(config, "limited_places")
-	rest, err := json.MarshalIndent(config, "", "  ")
-	if err != nil {
-		t.Fatal(err)
+	for period, list := range old {
+		for _, dir := range list {
+			if !slices.Contains(now[period], dir) {
+				t.Errorf("記下的位置 %s 不見了", dir)
+			}
+		}
 	}
-	after[".munin/config.json"] = string(rest) + "\n"
-	wantSame(t, before, after)
+	slices.Sort(added)
+	slices.Sort(dirs)
+	if !slices.Equal(added, dirs) {
+		t.Errorf("多記下的位置 %v，應為 %v", added, dirs)
+	}
 }
 
 // reach 是一個存取情境實際可讀的條目與可寫的範圍。

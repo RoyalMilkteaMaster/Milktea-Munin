@@ -634,6 +634,9 @@ func TestUnnamedAccountPeriodsOutliveTheIdentity(t *testing.T) {
 				if lifted {
 					other.munin(0, "memory-access", "--limit", "account:claude/limited=read-write", "--confirm")
 					lacks(t, "放寬之後", other.munin(0, "memory-import"), "ROOMTALK 二", "ROOMNOTE")
+					time.Sleep(1100 * time.Millisecond) // 期間以秒分辨
+					c.room(chatID(3), other.dir, room.env...).say(time.Now(), "BETWEENTALK")
+					time.Sleep(1100 * time.Millisecond)
 				}
 				if way == "首次接入" {
 					room.munin(0, "claude-install", "--connect", "another")
@@ -647,9 +650,210 @@ func TestUnnamedAccountPeriodsOutliveTheIdentity(t *testing.T) {
 				later.note("LATERNOTE")
 				listed := other.munin(0, "memory-import")
 				has(t, "識別改變之後", listed, "LATERTALK", "LATERNOTE")
+				if lifted { // 放寬以後、改變以前的內容不在期間內
+					has(t, "識別改變之後", listed, "BETWEENTALK")
+				}
 				lacks(t, "識別改變之後", listed, "ROOMTALK 二", "ROOMNOTE")
 			})
 		}
+	}
+}
+
+// 撤回來源不是確認帳號。撤回之後仍受限時產生的內容，等到確認了帳號再授權，同樣不匯入。
+func TestWithdrawingDoesNotNameTheAccount(t *testing.T) {
+	for _, way := range []string{"首次接入", "補上帳號", "重新授權之後才接入"} {
+		t.Run(way, func(t *testing.T) {
+			t.Parallel()
+			c, private := newComputer(t), newRemote(t)
+			other := c.importer()
+			c.write(filepath.Join(c.home, ".second", "settings.json"), "{}\n")
+			room := c.room(chatID(1), other.dir, "CLAUDE_CONFIG_DIR="+filepath.Join(c.home, ".second"))
+			room.say(time.Now(), "ROOMTALK")
+			other.allow(".second")
+			other.munin(0, "memory-access", "--limit", "account:claude/limited=isolated")
+			for _, m := range regexp.MustCompile(`(\w+)  claude-(?:sessions|memory).*\.second`).FindAllStringSubmatch(other.munin(0, "memory-import-source"), -1) {
+				other.munin(0, "memory-import-source", "--remove", m[1])
+			}
+			time.Sleep(1100 * time.Millisecond) // 期間以秒分辨
+			gap := c.room(chatID(2), other.dir, room.env...)
+			has(t, "撤回之後", gap.munin(0, "memory-access"), "isolated")
+			gap.say(time.Now(), "GAPTALK")
+			gap.note("GAPNOTE")
+			time.Sleep(1100 * time.Millisecond)
+			switch way {
+			case "首次接入":
+				room.munin(0, "claude-install", "--connect", "another")
+				other.allow(".second")
+			case "重新授權之後才接入":
+				other.allow(".second")
+				room.munin(0, "claude-install", "--connect", "another")
+			default:
+				for _, format := range []string{"claude-sessions", "claude-memory"} {
+					other.munin(0, "memory-import-source", "--path", filepath.Join(c.home, ".second", "projects"), "--confirm", "--allow", format, "--source-account", "claude/another")
+				}
+			}
+			time.Sleep(2100 * time.Millisecond)
+			c.room(chatID(4), other.dir, room.env...).say(time.Now(), "NAMEDTALK") // 撤回記為整段，之後確認帳號也不縮短
+			lacks(t, "仍受限時", other.munin(0, "memory-import"), "ROOMTALK", "GAP", "NAMEDTALK")
+			other.munin(0, "memory-access", "--limit", "account:claude/limited=read-write", "--confirm")
+			later := c.room(chatID(3), other.dir, room.env...)
+			later.say(time.Now().Add(2*time.Second), "LATERTALK")
+			listed := other.munin(0, "memory-import")
+			has(t, "解除之後", listed, "LATERTALK")
+			lacks(t, "解除之後", listed, "ROOMTALK", "GAP", "NAMEDTALK")
+			c.connect(private)
+			c.sync()
+			lacks(t, "遠端", objects(t, private), "GAP", indexOf(t, gap.id))
+		})
+	}
+}
+
+// 帳號確認之後的內容不屬於受限的帳號，那個帳號解除限制以後仍可匯入並保存。
+func TestNamedContentStaysAfterTheLimitEnds(t *testing.T) {
+	c := newComputer(t)
+	other := c.importer()
+	c.write(filepath.Join(c.home, ".second", "settings.json"), "{}\n")
+	room := c.room(chatID(1), other.dir, "CLAUDE_CONFIG_DIR="+filepath.Join(c.home, ".second"))
+	room.say(time.Now(), "ROOMTALK")
+	other.allow(".second")
+	other.munin(0, "memory-access", "--limit", "account:claude/limited=isolated")
+	room.say(time.Now(), "ROOMTALK 二")
+	room.note("ROOMNOTE")
+	room.munin(0, "claude-install", "--connect", "another")
+	time.Sleep(2100 * time.Millisecond) // 期間以秒分辨
+	named := c.room(chatID(2), other.dir, room.env...)
+	named.say(time.Now(), "NAMEDTALK")
+	named.note("NAMEDNOTE")
+	listed := other.munin(0, "memory-import")
+	has(t, "仍受限時", listed, "NAMEDTALK", "NAMEDNOTE")
+	time.Sleep(2100 * time.Millisecond)
+	other.munin(0, "memory-access", "--limit", "account:claude/limited=read-write", "--confirm")
+	listed = other.munin(0, "memory-import")
+	has(t, "解除之後", listed, "NAMEDTALK", "NAMEDNOTE")
+	lacks(t, "解除之後", listed, "ROOMTALK 二", "ROOMNOTE")
+	saved := other.munin(0, "memory-import-apply", "--item", itemOf(t, listed, "NAMEDNOTE"), "--kind", "decision", "--scope", "global", "--title", "合成筆記", "--body", "NAMEDNOTE")
+	has(t, "保存", other.munin(0, "memory-search", "NAMEDNOTE"), "合成筆記")
+	lacks(t, "保存", saved, "受限")
+}
+
+// itemOf 是匯入結果中含 word 的那一項的代號。
+func itemOf(t *testing.T, listed, word string) string {
+	t.Helper()
+	ref := ""
+	for line := range strings.Lines(listed) {
+		if m := regexp.MustCompile(`claude-(?:chat|memory):\S+@\S+`).FindString(line); m != "" {
+			ref = m
+		}
+		if strings.Contains(line, word) {
+			return ref
+		}
+	}
+	t.Fatalf("沒有列出 %s：\n%s", word, listed)
+	return ""
+}
+
+// 還沒有以命令解除的期間不因連結移動或直接編輯設定檔而結束，--list 也仍列為受限。
+func TestOpenPeriodsEndOnlyByCommand(t *testing.T) {
+	for _, after := range []string{"移除", "改指別處"} {
+		t.Run("隨拋目錄的連結"+after, func(t *testing.T) {
+			t.Parallel()
+			c, private := newComputer(t), newRemote(t)
+			other := c.importer()
+			scratch, alias := filepath.Join(c.home, "scratch"), filepath.Join(c.home, "alias")
+			room := c.room(chatID(1), scratch)
+			c.must(os.Symlink(scratch, alias))
+			other.munin(0, "memory-access", "--ephemeral-dir", alias)
+			room.say(time.Now(), "ROOMTALK") // 沒有任何 Munin 命令看過這裡
+			room.note("ROOMNOTE")
+			c.room(chatID(2), other.dir).say(time.Now(), "PLAINTALK")
+			c.must(os.Remove(alias))
+			if after == "改指別處" {
+				c.must(os.Symlink(c.room("", filepath.Join(c.home, "elsewhere")).dir, alias))
+			}
+			listed := other.munin(0, "memory-import")
+			has(t, "匯入", listed, "PLAINTALK")
+			lacks(t, "匯入", listed, "ROOM")
+			has(t, "列出期間", other.munin(0, "memory-access", "--list"), "隨拋工作目錄 "+scratch+"：")
+			c.connect(private)
+			c.sync()
+			lacks(t, "遠端", objects(t, private), "ROOM", indexOf(t, room.id))
+		})
+	}
+	for _, kind := range []string{"專案", "帳號", "AI", "隨拋目錄"} {
+		t.Run("直接移除"+kind+"的限制", func(t *testing.T) {
+			t.Parallel()
+			c := newComputer(t)
+			other := c.importer()
+			room := c.room(chatID(1), filepath.Join(c.home, "projects", "room"))
+			target := "project:" + room.project("合成專案")
+			limit := map[string][]string{"專案": {"--limit", target + "=isolated"}, "帳號": {"--limit", "account:claude/limited=isolated"},
+				"AI": {"--limit", "ai:claude=isolated"}, "隨拋目錄": {"--ephemeral-dir", room.dir}}[kind]
+			if kind == "帳號" { // 沒有接入的設定目錄，帳號不明
+				c.write(filepath.Join(c.home, ".second", "settings.json"), "{}\n")
+				room = c.room(room.id, room.dir, "CLAUDE_CONFIG_DIR="+filepath.Join(c.home, ".second"))
+				room.say(time.Now().Add(-time.Hour), "BEFORETALK")
+				other.allow(".second")
+			}
+			other.munin(0, append([]string{"memory-access"}, limit...)...)
+			room.say(time.Now(), "ROOMTALK")
+			room.note("ROOMNOTE")
+			c.config(func(config map[string]any) {
+				delete(config, "access_limits")
+				delete(config, "ephemeral_dirs")
+			})
+			idle := c.room("", other.dir) // 不在平台的對話中，才不受 AI 的限制
+			lacks(t, "匯入", idle.munin(0, "memory-import"), "ROOM")
+		})
+	}
+}
+
+// 核對過來源位置的命令都記下認定的位置，因授權而拒絕時也相同。之後設定與連結都移除，限制期間的內容仍不匯入。
+func TestEveryLookupRemembersTheSource(t *testing.T) {
+	for _, way := range []string{"保存", "略過", "排除", "讀取原文", "調整範圍", "保存原生記憶", "唯讀時讀取原文"} {
+		t.Run(way, func(t *testing.T) {
+			t.Parallel()
+			c, private := newComputer(t), newRemote(t)
+			other := c.importer()
+			open, closed := c.room(chatID(1), filepath.Join(c.home, "projects", "open")), c.room(chatID(9), filepath.Join(c.home, "closed"))
+			open.project("甲")
+			alias := filepath.Join(c.home, "alias")
+			c.must(os.Symlink(closed.dir, alias))
+			crossed := func(r chatroom, words string) { // 同一個對話，工作目錄經由連結換到隨拋目錄
+				r.jsonl(map[string]any{"type": "user", "cwd": alias, "sessionId": r.id, "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "message": map[string]any{"role": "user", "content": words}})
+			}
+			open.say(time.Now(), "BEFORETALK")
+			if way == "排除" {
+				crossed(open, "BEFORETALK") // 排除不讀取來源，只依紀錄中的位置核對
+			}
+			open.note("BEFORENOTE")
+			listed := other.munin(0, "memory-import")
+			chat, note := itemOf(t, listed, "BEFORETALK"), itemOf(t, listed, "BEFORENOTE")
+			id, _, _ := strings.Cut(chat, "@")
+			level, code, said := "isolated", 1, "受限"
+			if way == "唯讀時讀取原文" {
+				level, code, said = "read-only", 0, "DURINGTALK"
+			}
+			other.munin(0, "memory-access", "--ephemeral", level, "--ephemeral-dir", closed.dir)
+			crossed(open, "DURINGTALK")
+			c.forget()
+			save := []string{"--kind", "decision", "--scope", "global", "--title", "合成", "--body", "合成"}
+			args := map[string][]string{"保存": append([]string{"memory-import-apply", "--item", chat}, save...), "略過": {"memory-import-apply", "--item", chat, "--skip"},
+				"排除": {"memory-import-apply", "--item", id, "--exclude"}, "讀取原文": {"memory-history", id}, "唯讀時讀取原文": {"memory-history", id},
+				"調整範圍": {"memory-import-apply", "--item", id, "--scope", "global", "--confirm"}, "保存原生記憶": append([]string{"memory-import-apply", "--item", note}, save...)}[way]
+			has(t, "命令", other.munin(code, args...), said)
+			has(t, "記下位置", c.read(filepath.Join(c.home, ".munin", "config.json")), "limited_places", alias)
+			open.note("DURINGNOTE")
+			other.munin(0, "memory-access", "--remove-ephemeral-dir", closed.dir, "--confirm")
+			c.must(os.Remove(alias))
+			later := c.room(chatID(2), open.dir)
+			later.say(time.Now().Add(2*time.Second), "LATERTALK")
+			listed = other.munin(0, "memory-import")
+			has(t, "移除之後", listed, "LATERTALK")
+			lacks(t, "移除之後", listed, "DURING")
+			c.connect(private)
+			c.sync()
+			lacks(t, "遠端", objects(t, private), "DURING")
+		})
 	}
 }
 

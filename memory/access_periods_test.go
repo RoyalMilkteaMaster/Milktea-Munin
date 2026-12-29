@@ -253,3 +253,71 @@ func TestOnlyEvidenceIsRemembered(t *testing.T) {
 		t.Error("不同的隨拋目錄應分開")
 	}
 }
+
+// 其他程序正在改寫設定時，不為了記下位置而等待。缺口會說明，下一個命令補記。
+func TestRememberingAPlaceDoesNotWait(t *testing.T) {
+	c := newCommitCase(t)
+	dir := t.TempDir()
+	c.must(UpdateAccessSettings(c.runtimeRoot, true, func(s *AccessSettings) { s.EphemeralDirs = []string{dir} }))
+	open := func() (*Access, string) {
+		a, err := OpenAccess(c.runtimeRoot, Context{Dir: dir, AI: None, Account: None, Project: None, Environment: None})
+		c.must(err)
+		return a, c.read(filepath.Join(c.runtimeRoot, configFile))
+	}
+	unlock, err := Lock(filepath.Join(c.runtimeRoot, configFile) + ".lock")
+	c.must(err)
+	start := time.Now()
+	a, config := open()
+	if waited := time.Since(start); waited > 5*time.Second {
+		t.Errorf("等了 %v", waited)
+	}
+	if !strings.Contains(strings.Join(a.Gaps, "\n"), "無法記下這個工作目錄") || strings.Contains(config, keyLimitedPlaces) {
+		t.Errorf("鎖被占用時應略過並說明：%v", a.Gaps)
+	}
+	unlock()
+	if _, config = open(); !strings.Contains(config, keyLimitedPlaces) {
+		t.Errorf("下一個命令應補記：%s", config)
+	}
+}
+
+// 讀取來源的命令需要設定的鎖，被占用時等待後停止（10 秒）。不為了記下位置再等一次。
+func TestRememberingASourceDoesNotWaitAgain(t *testing.T) {
+	c := newCommitCase(t)
+	dir := t.TempDir()
+	c.put(strings.Replace(c.line("user", "2026-02-15", "合成"), `"cwd":""`, `"cwd":"`+dir+`"`, 1))
+	c.must(UpdateAccessSettings(c.runtimeRoot, true, func(s *AccessSettings) { s.EphemeralDirs = []string{dir} }))
+	r, config := c.request(), filepath.Join(c.runtimeRoot, configFile)
+	read := func() error {
+		_, err := ReadHistory(HistoryRequest{RuntimeRoot: r.RuntimeRoot, Context: r.Context, Here: r.Here, Item: c.item})
+		return err
+	}
+	unlock, err := Lock(config + ".lock")
+	c.must(err)
+	start := time.Now()
+	err = read()
+	if waited := time.Since(start); err == nil || waited > 15*time.Second {
+		t.Errorf("等了 %v：%v", waited, err)
+	}
+	unlock()
+	c.must(read())
+	if !strings.Contains(c.read(config), keyLimitedPlaces) {
+		t.Error("下一個命令應補記")
+	}
+}
+
+// 匯入的預檢不寫入任何檔案，也不記下讀到的位置。實際匯入時才記下。
+func TestPreviewRemembersNoPlace(t *testing.T) {
+	c := newCommitCase(t)
+	dir := t.TempDir()
+	c.put(strings.Replace(c.line("user", "2026-02-15", "合成"), `"cwd":""`, `"cwd":"`+dir+`"`, 1))
+	c.must(UpdateAccessSettings(c.runtimeRoot, true, func(s *AccessSettings) { s.EphemeralDirs = []string{dir} }))
+	for _, preview := range []bool{true, false} {
+		r := c.request()
+		r.DryRun = preview
+		_, err := Import(r)
+		c.must(err)
+		if kept := strings.Contains(c.read(filepath.Join(c.runtimeRoot, configFile)), keyLimitedPlaces); kept == preview {
+			t.Errorf("預檢 %v 時記下位置為 %v", preview, kept)
+		}
+	}
+}

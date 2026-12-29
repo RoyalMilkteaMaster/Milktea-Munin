@@ -21,6 +21,7 @@ func SetChatScope(d ImportDecision) (err error) {
 	if err != nil {
 		return err
 	}
+	defer s.keepPlaces(TryLock)
 	known, recorded := s.record[id]
 	switch {
 	case !recorded:

@@ -55,7 +55,7 @@ func ConnectAccount(runtimeRoot, guidance, id string) error {
 		next := map[string]string{folder: id}
 		was, connected := accounts[folder]
 		if connected && was != id {
-			if err := keepAccount(config, folder, was); err != nil {
+			if err := keepAccount(config, folder, was, id); err != nil {
 				return err
 			}
 		}
@@ -64,7 +64,7 @@ func ConnectAccount(runtimeRoot, guidance, id string) error {
 				if hasMarker(filepath.Join(other, filepath.Base(guidance))) {
 					return &NeedsConfirmation{fmt.Sprintf("%s 已由 %s 使用。請為這個帳號指定不同的名稱，才能分別限制。", id, other)}
 				}
-				if err := keepAccount(config, other, used); err != nil {
+				if err := keepAccount(config, other, used, ""); err != nil {
 					return err
 				}
 				continue // 原目錄已移走或不再接入，由新位置接手
@@ -74,7 +74,7 @@ func ConnectAccount(runtimeRoot, guidance, id string) error {
 			}
 			// 同一個平台的設定目錄已不存在時，可能是它搬到這裡。
 			if _, err := os.Stat(other); !connected && used != id && errors.Is(err, fs.ErrNotExist) && path.Dir(used) == path.Dir(id) {
-				if err := keepAccount(config, folder, used); err != nil {
+				if err := keepAccount(config, folder, used, id); err != nil {
 					return err
 				}
 			}
@@ -85,7 +85,7 @@ func ConnectAccount(runtimeRoot, guidance, id string) error {
 		}
 		for _, src := range sources { // 接入以前由使用者指明或不明的帳號，接入之後不再採用。已接入時沒有指明的就是 was，上面已處理
 			if src.Account != id && (src.Account != "" || !connected && importFormats[src.Format].ai != None) && contains(folder, src.Path) {
-				if err := keepAccount(config, src.Path, src.Account); err != nil {
+				if err := keepAccount(config, src.Path, src.Account, id); err != nil {
 					return err
 				}
 			}

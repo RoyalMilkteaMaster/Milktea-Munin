@@ -709,14 +709,8 @@ func Import(r ImportRequest) (_ *ImportReport, err error) {
 	if err := s.findLocal(s.entries); err != nil {
 		return nil, err
 	}
-	if !r.DryRun {
-		places := map[string][]string{}
-		for dir, at := range s.projects {
-			s.access.limitedAt(dir, at, places)
-		}
-		if err := rememberPlaces(r.RuntimeRoot, places); err != nil {
-			return nil, err
-		}
+	if err := s.keepPlaces(Lock); err != nil {
+		return nil, err
 	}
 	s.planned = s.plan(s.access, s.entries)
 	found := s.report
@@ -1226,6 +1220,19 @@ func (s *importScan) place(dir string) place {
 		s.projects[dir] = at
 	}
 	return at
+}
+
+// keepPlaces 記下這次辨識過、認定屬於受限對象的工作目錄。匯入在寫入以前以 Lock 呼叫，記不下來就停止。
+// 其他使用 importScan 的命令在返回時以 TryLock 呼叫，因授權而拒絕時也相同，記不下來不改變命令的結果。預檢不寫入任何檔案。
+func (s *importScan) keepPlaces(lock func(string) (func(), error)) error {
+	if s.DryRun {
+		return nil
+	}
+	places := map[string][]string{}
+	for dir, at := range s.projects {
+		s.access.limitedAt(dir, at, places)
+	}
+	return rememberPlaces(s.RuntimeRoot, places, lock)
 }
 
 func (s *importScan) projectAt(dir string) string { return s.place(dir).project }
@@ -1866,6 +1873,7 @@ func DecideImport(d ImportDecision) (_ *WriteResult, err error) {
 	if i.scan, err = newImportScan(ImportRequest{RuntimeRoot: d.RuntimeRoot, Context: d.Context, Here: d.Here}); err != nil {
 		return nil, err
 	}
+	defer i.scan.keepPlaces(TryLock)
 	if d.Exclude { // 排除對話不需要內容，因此沒有完整讀取時也能使用
 		for _, id := range ids {
 			if isChat(id) {
@@ -2149,6 +2157,7 @@ func ReadHistory(r HistoryRequest) (_ *HistoryText, err error) {
 	if err != nil {
 		return nil, err
 	}
+	defer s.keepPlaces(TryLock)
 	result := &HistoryText{}
 	err = s.find([]string{r.Item}, Read, func(copies []chatCopy, latest *chatCopy) error {
 		for _, c := range copies {
