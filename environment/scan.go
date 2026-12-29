@@ -72,12 +72,17 @@ func Current() string {
 
 // ScanMachine 唯讀盤點這台電腦。在 WSL 中一併查詢 Windows 端。
 // 不讀取登入狀態，MCP 與 ORCA 只取名稱與可攜欄位，不取環境變數或完整參數。
-func ScanMachine() Inventory {
+func ScanMachine() Inventory { return scan(true, true) }
+
+// ScanPart 只盤點 ORCA，或只盤點 ORCA 以外的來源。另一部分不執行任何查詢，也不列入結果。
+func ScanPart(orca bool) Inventory { return scan(!orca, orca) }
+
+func scan(tools, orca bool) Inventory {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return Inventory{}
 	}
-	s := &scanner{}
+	s := &scanner{wantTools: tools, wantOrca: orca}
 	switch env := Current(); env {
 	case "windows":
 		s.windows(home)
@@ -101,7 +106,10 @@ var (
 	mountedWindows = regexp.MustCompile(`^/mnt/[a-z]/`)
 )
 
-type scanner struct{ inventory Inventory }
+type scanner struct {
+	inventory           Inventory
+	wantTools, wantOrca bool
+}
 
 // record 記下一個來源的結果，items 的 ID 此時只含名稱。
 func (s *scanner) record(environment, source string, items []Item, err error) {
@@ -132,6 +140,20 @@ func (s *scanner) record(environment, source string, items []Item, err error) {
 var portableSettings = []string{"wsl", "git-config", "orca-setting", "orca-automation", "orca-bot"}
 
 func (s *scanner) unix(env, home string) {
+	config := cmp.Or(os.Getenv("XDG_CONFIG_HOME"), filepath.Join(home, ".config"))
+	if env == "macos" {
+		config = filepath.Join(home, "Library", "Application Support")
+	}
+	if s.wantTools {
+		s.unixTools(env)
+		s.files(env, home, config, os.Getenv("CLAUDE_CONFIG_DIR"), os.Getenv("CODEX_HOME"))
+	}
+	if s.wantOrca {
+		s.orca(env, filepath.Join(config, "orca"), func(args ...string) ([]byte, error) { return execute(OrcaCLI(), args...) })
+	}
+}
+
+func (s *scanner) unixTools(env string) {
 	table := func(source, kind, name string, args ...string) {
 		out, err := execute(name, args...)
 		s.record(env, source, packages(out, kind), err)
@@ -158,21 +180,33 @@ func (s *scanner) unix(env, home string) {
 	out, err = execute("git", gitConfigArgs...)
 	items, err = gitSettings(out, err)
 	s.record(env, "git-config", items, err)
+}
 
-	config := cmp.Or(os.Getenv("XDG_CONFIG_HOME"), filepath.Join(home, ".config"))
-	if env == "macos" {
-		config = filepath.Join(home, "Library", "Application Support")
-	}
-	s.files(env, home, config, os.Getenv("CLAUDE_CONFIG_DIR"), os.Getenv("CODEX_HOME"))
-	s.orca(env, filepath.Join(config, "orca"), func(args ...string) ([]byte, error) { return execute(OrcaCLI(), args...) })
+// windowsTool 執行 Windows 的工具，不存在時以 127 結束，與執行失敗分開。
+func windowsTool(name, script string) ([]byte, error) {
+	return powershell(fmt.Sprintf(`if (-not (Get-Command '%s' -ErrorAction SilentlyContinue)) { exit 127 }; %s`, name, script))
 }
 
 func (s *scanner) windows(home string) {
 	const env = "windows"
-	// 工具不存在時以 127 結束，與執行失敗分開。
-	tool := func(name, script string) ([]byte, error) {
-		return powershell(fmt.Sprintf(`if (-not (Get-Command '%s' -ErrorAction SilentlyContinue)) { exit 127 }; %s`, name, script))
+	roaming := filepath.Join(home, "AppData", "Roaming")
+	if s.wantTools {
+		s.windowsTools(env)
+		claude, codex := "", ""
+		if runtime.GOOS == "windows" {
+			claude, codex = os.Getenv("CLAUDE_CONFIG_DIR"), os.Getenv("CODEX_HOME")
+		}
+		s.files(env, home, roaming, claude, codex)
 	}
+	if s.wantOrca {
+		s.orca(env, filepath.Join(roaming, "orca"), func(args ...string) ([]byte, error) {
+			return windowsTool("orca", `& orca '`+strings.Join(args, "' '")+`'; exit $LASTEXITCODE`)
+		})
+	}
+}
+
+func (s *scanner) windowsTools(env string) {
+	tool := windowsTool
 	out, err := powershell(`ConvertTo-Json -Compress -InputObject @(Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -and -not $_.SystemComponent -and -not $_.ParentKeyName } | Select-Object @{n='name';e={$_.DisplayName}},@{n='version';e={[string]$_.DisplayVersion}},@{n='location';e={[string]$_.InstallLocation}})`)
 	items, err := windowsItems(out, err, "app")
 	s.record(env, "windows-app", items, err)
@@ -200,16 +234,6 @@ func (s *scanner) windows(home string) {
 	out, err = tool("git.exe", `& git.exe `+strings.Join(gitConfigArgs[:len(gitConfigArgs)-1], " ")+` '`+gitConfigArgs[len(gitConfigArgs)-1]+`'; exit $LASTEXITCODE`)
 	items, err = gitSettings(out, err)
 	s.record(env, "git-config", items, err)
-
-	roaming := filepath.Join(home, "AppData", "Roaming")
-	claude, codex := "", ""
-	if runtime.GOOS == "windows" {
-		claude, codex = os.Getenv("CLAUDE_CONFIG_DIR"), os.Getenv("CODEX_HOME")
-	}
-	s.files(env, home, roaming, claude, codex)
-	s.orca(env, filepath.Join(roaming, "orca"), func(args ...string) ([]byte, error) {
-		return tool("orca", `& orca '`+strings.Join(args, "' '")+`'; exit $LASTEXITCODE`)
-	})
 }
 
 // execute 執行唯讀查詢。WSL 的 PATH 可能含 Windows 工具，由 Windows 端另行盤點。
@@ -359,7 +383,7 @@ func brewFormulae() ([]Item, error) {
 	}), nil
 }
 
-// npmPackages 在相依警告時仍會輸出完整 JSON，以能否解析為準。
+// npmPackages 在相依警告時仍會輸出完整 JSON，以能否解析為準。查詢失敗時也會輸出 JSON，但沒有套件清單，不當成沒有套件。
 func npmPackages(out []byte, err error) ([]Item, error) {
 	var list struct {
 		Dependencies map[string]struct{ Version string }
@@ -369,6 +393,9 @@ func npmPackages(out []byte, err error) ([]Item, error) {
 	}
 	if json.Unmarshal(out, &list) != nil {
 		return nil, errors.New("無法解析 npm 的輸出")
+	}
+	if err != nil && list.Dependencies == nil {
+		return nil, err
 	}
 	var items []Item
 	for _, name := range sortedKeys(list.Dependencies) {
@@ -720,8 +747,13 @@ var profileID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
 // orca 盤點可攜的 ORCA 設定。自動化與 Bot 只取名稱、排程與 AI，指示內容可能含私人資訊，不複製。
 func (s *scanner) orca(env, folder string, run func(args ...string) ([]byte, error)) {
-	if info, err := os.Stat(folder); err != nil || !info.IsDir() {
-		s.record(env, "orca-setting", nil, errAbsent)
+	if _, err := os.Stat(folder); err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			err = errors.New("無法確認 ORCA 的設定目錄是否存在")
+		}
+		for _, source := range []string{"orca-setting", "orca-automation", "orca-bot"} { // 三種都由這個目錄判斷
+			s.record(env, source, nil, err)
+		}
 		return
 	}
 	items, err := orcaPreferences(folder)
@@ -770,7 +802,9 @@ func (s *scanner) orca(env, folder string, run func(args ...string) ([]byte, err
 
 func orcaPreferences(folder string) ([]Item, error) {
 	var index struct{ ActiveProfileID string }
-	if err := readJSON(filepath.Join(folder, "orca-profile-index.json"), &index); err == nil && profileID.MatchString(index.ActiveProfileID) {
+	if err := readJSON(filepath.Join(folder, "orca-profile-index.json"), &index); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, errors.New("ORCA 的設定檔索引無法讀取或解析")
+	} else if profileID.MatchString(index.ActiveProfileID) {
 		folder = filepath.Join(folder, "profiles", index.ActiveProfileID)
 	}
 	if _, err := os.Stat(filepath.Join(folder, "profile-state.db")); err == nil {

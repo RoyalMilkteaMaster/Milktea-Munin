@@ -139,6 +139,7 @@ func init() {
 			Sources: []environment.SourceStatus{{Environment: "wsl", Source: "npm", Status: environment.Scanned}},
 		}
 	}
+	scanPart = func(bool) environment.Inventory { return scanEnvironment() }
 	runCommand = func(context.Context, string, []string, bool) error { return nil }
 }
 `

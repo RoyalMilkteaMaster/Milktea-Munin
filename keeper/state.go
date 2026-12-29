@@ -46,8 +46,12 @@ type TaskState struct {
 	Decisions   int       `json:"decisions,omitempty"`  // 待使用者決定的數量
 	Unfinished  int       `json:"unfinished,omitempty"` // 沒有完成的安全核對
 	AIRequested time.Time `json:"ai_requested,omitzero"`
-	// Items 是待決事項的識別，用來分辨新舊。只有雜湊，不含內容。只回報數量的工作沒有。
+	// Items 是待決事項的識別，用來分辨新舊。只有雜湊與盤點來源的種類，不含內容。只回報數量的工作沒有。
 	Items []string `json:"items,omitempty"`
+	// Judging 是交給 AI 判斷的這一批事項，喚醒時決定，回報完成時只結算這一批。
+	Judging []string `json:"judging,omitempty"`
+	// Undelivered 表示這一批因 AI 不獲准啟動而沒有交付，恢復授權後不等重試間隔。真正請求過 AI 時為 false。
+	Undelivered bool `json:"undelivered,omitempty"`
 	// Ignored 是使用者或 AI 決定不再詢問的事項。
 	// shortcut: 只增不減，每項 16 個字元，造成負擔時再移除已不存在的事項。
 	Ignored []string `json:"ignored,omitempty"`
@@ -55,7 +59,14 @@ type TaskState struct {
 
 type state struct {
 	LastWake time.Time            `json:"last_wake,omitzero"`
+	Refused  *refusal             `json:"refused,omitempty"`
 	Tasks    map[string]TaskState `json:"tasks"`
+}
+
+// refusal 是最近一次喚醒時 AI 不獲准啟動的原因，不含對象識別。查詢者的環境可能與排程不同，因此只顯示喚醒時核對的結果。
+type refusal struct {
+	Agent  string `json:"agent"`
+	Reason string `json:"reason"`
 }
 
 func (k *Keeper) statePath(name string) string { return filepath.Join(k.RuntimeRoot, stateDir, name) }

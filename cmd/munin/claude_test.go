@@ -78,6 +78,7 @@ func TestMain(m *testing.M) {
 	codex.SystemSkills = trap.SystemSkills
 	// 測試須以自己的替身取代這兩個接縫，否則會盤點或安裝到真實電腦。
 	scanEnvironment = func() environment.Inventory { trap.Record("ScanMachine"); return environment.Inventory{} }
+	scanPart = func(bool) environment.Inventory { trap.Record("ScanPart"); return environment.Inventory{} }
 	runCommand = func(_ context.Context, env string, command []string, _ bool) error {
 		trap.Record("RunCommand " + env + " " + strings.Join(command, " "))
 		return errors.New("測試沒有替換安裝接縫")

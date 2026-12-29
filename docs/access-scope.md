@@ -119,13 +119,13 @@ Munin 只管理經由 Munin 的存取，無法阻止有檔案權限的程式直�
 - 一個命令從頭到尾只屬於一個記憶庫。`run` 以 `memory.BeginCommand` 開始，之後各模組讀到的本機設定都是同一份，不需要各自核對。取得跨程序鎖後會重新讀取一次，才能看到等待期間的變更。這時已改接其他記憶庫的話，讀取仍沿用原本的一份，寫入則停止。
 - 寫入在鎖內核對，不一致就停止，不寫入任何內容。記憶庫的寫入鎖與 `UpdateConfig` 都會拒絕已改接的記憶庫。命令沿用的那一份在改接後不會更新，因此取得記憶庫鎖以後才取得設定鎖的寫入（封存、遺忘、復原與徹底刪除的 `writer.hold`），取得後要以 `refreshConfig` 直接讀取並核對，不能只比對沿用的那一份。以對話的授權改寫本機設定時，另外在鎖內核對授權仍與取得時相同。
 - 呼叫其他模組寫入記憶庫或設定時（例如環境清單與 Keeper），以 `memory.HoldConfig` 包住，在裡面取得授權再呼叫。同時要改設定與記憶庫時先改設定，被拒絕時記憶庫才沒有變更。之後的步驟失敗時，在同一個鎖內還原設定與已改寫的檔案。使用者與其他程式可以不經過鎖改寫這些檔案，因此只還原仍是自己寫入的內容，其他的保留並回報，保證的範圍見[寫入失敗與其他程式同時修改](environment-format.md#寫入失敗與其他程式同時修改)。還原環境清單只能以 `environment` 的 `placeNew` 放回、以 `removeEmptyDir` 移除目錄，直接改變檔案的呼叫由 `cmd/munin/restore_guard_test.go` 逐一列出。改寫 `config.json` 或環境清單以前會以 `memory.CheckConfigLocked` 確認持有鎖。鎖的順序是記憶庫、本機設定、Keeper。
-- 只有輸出、沒有寫入的命令可以沿用開始時的授權完成。提供來源原文或位置的匯入命令例外，與寫入使用同一個核對，見[匯入的授權](memory-import.md#授權)。輸出還包含其他模組的狀態時（例如 Keeper），輸出或記錄以前呼叫 `Access.CheckUnchanged`，設定已改變就停止。要記錄時在 `HoldConfig` 內核對。順帶的整理在核對後才執行，例如以 `Keeper.Inspect` 讀取狀態，確定提供結果後再以 `Keeper.Tidy` 移除停用後留下的啟用紀錄。
+- 只有輸出、沒有寫入的命令可以沿用開始時的授權完成。提供來源原文或位置的匯入命令例外，與寫入使用同一個核對，見[匯入的授權](memory-import.md#授權)。輸出還包含其他模組的狀態時（例如 Keeper），輸出或記錄以前呼叫 `Access.CheckUnchanged`，設定已改變就停止。要記錄時在 `HoldConfig` 內核對。順帶的整理在核對後才執行，例如以 `Keeper.Inspect` 讀取狀態，確定提供結果後再以 `Keeper.Tidy` 移除停用後留下的啟用紀錄。對話不可寫時設定 `Keeper.ReadOnly`，這些整理都不執行。
 - 新命令也要列入 `cmd/munin/switch_points_test.go` 的 `pointCommands`。它在命令每次讀取設定、開啟記憶庫檔案或呼叫 Git 時改接另一個記憶庫，結果只能與全程使用原記憶庫相同，或停止且沒有變更。由多個操作組成的命令可能停在兩個操作之間，允許的狀態逐一列在同一個檔案的 `stages`。
 - 讀寫記憶或專案資料的命令以 `contextFlags` 取得情境，傳給核心，不自行組成 `Context`，也不直接使用宣告的專案識別。
 - `IdentifyProject` 與 `FindProject` 不判斷授權，結果不可直接輸出。供對話查詢用 `ShowProject`，更新用 `UpdateProject`，其他用途先以結果的識別呼叫 `Check`。
 - 匯入來源的情境放在 `Resource.Origins`，不經過專案辨識，由匯入端依來源紀錄填寫。無法確認的欄位留空，不填 `none`。
 - 沒有對話的排程工作 `Dir` 留空，`Project` 填 `none`，並逐筆以內容的 `scope` 核對。
-- `keeper-status` 須可讀，`keeper-done` 須可寫，未指明專案時視為 `none`。Keeper 啟動的 AI 偵測不到平台時不套用平台與帳號的限制，工作目錄、環境與每筆內容的 `scope` 照常核對。
+- `keeper-status` 須可讀，`keeper-done` 須可寫，未指明專案時視為 `none`。Keeper 啟動的 AI 偵測不到平台時，以 Keeper 設定中的 AI 與它接入的帳號作為偵測結果，宣告的平台與帳號照常核對，只能收緊。
 - 訊息提到其他檔案的位置以前，先確認這次對話可以讀取。
 - `cmd/munin/access_context_test.go` 走訪命令登記表。新命令須列入 `entryPoints`，說明在受限時被拒絕的呼叫，或不經過存取情境的原因，否則測試失敗。
 

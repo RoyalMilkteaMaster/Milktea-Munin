@@ -198,7 +198,7 @@ func runSettings(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "未提供任何設定：", err)
 			return exitFailed
 		}
-		tidyKeeper(s.runtimeRoot, s.stdout)
+		tidyKeeper(s.runtimeRoot, s.access, s.stdout)
 		out.flush(nil)
 		return code
 	}
@@ -533,11 +533,12 @@ func (s *settingsCenter) moduleSetting(key string) (string, error) {
 		return "", err
 	}
 	if key == "keeper.manager" {
+		k.ReadOnly = !mayWriteState(s.access)
 		status, err := k.Inspect()
 		if err != nil {
 			return "", err
 		}
-		if status.Manager == status.Device.ID {
+		if status.Manager != "" && status.Manager == status.Device.ID {
 			return "this", nil
 		}
 		return status.Manager, nil

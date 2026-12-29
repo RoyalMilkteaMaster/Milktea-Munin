@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"milktea-munin/memory"
 )
@@ -59,7 +60,11 @@ func TestTidyListsOnlyWhatNeedsADecision(t *testing.T) {
 		return saved(id, "lesson", "global", "active", title, body, fmt.Sprintf(`,"level":"orange","reason":%q,"time":"2026-01-05"`, reason))
 	}
 	overview := func(state string) string {
-		return saved(9, "overview", one, "active", "甲", "- 簡介：合成\n- 狀態："+state, "")
+		status := "active"
+		if strings.HasPrefix(state, "已封存") { // 與 project-update 寫入的相同
+			status = "archived"
+		}
+		return saved(9, "overview", one, status, "甲", "- 簡介：合成\n- 狀態："+state, "")
 	}
 	for name, c := range map[string]struct {
 		files map[string][]string
@@ -100,6 +105,12 @@ func TestTidyListsOnlyWhatNeedsADecision(t *testing.T) {
 				"RULES.md": {saved(1, "rule", one, "active", "限制", "單機", ""), saved(2, "rule", one, "archived", "舊限制", "單機", ""), saved(3, "rule", two, "active", "其他", "雲端", "")}},
 			want: map[string][]string{memory.TidyExpired: {"9+1:false"}},
 		},
+		"專案已封存": {
+			files: map[string][]string{"project-overviews/p-0000000000000001.md": {overview("已封存（依據：使用者確認）")}, "RULES.md": {saved(1, "rule", one, "active", "限制", "單機", "")}},
+			want:  map[string][]string{memory.TidyExpired: {"9+1:false"}},
+		},
+		"已完成而只有每日摘要": {files: map[string][]string{"project-overviews/p-0000000000000001.md": {overview("已完成（依據：使用者確認）")},
+			"daily/2026-01-05.md": {saved(1, "daily", one, "active", "甲", "合成進度", "")}}},
 		"已完成但沒有相關內容": {files: map[string][]string{"project-overviews/p-0000000000000001.md": {overview("已封存（依據：使用者確認）")}}},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -135,6 +146,33 @@ func TestTidyCodesFollowTheContent(t *testing.T) {
 	}
 	if changed := code(a, fact(2, "瀏覽器", "Safari")); changed == first {
 		t.Error("內容改變後代號相同")
+	}
+	if again := code(a, strings.Replace(b, `"sources":["user:2026-01-05"]`, `"sources":["user:2026-01-05","document:synthetic"]`, 1)); again != first {
+		t.Error("只補上來源後代號不同")
+	}
+}
+
+// 逐對比較不得每一對都讀取檔案系統。與只讀取、不逐對比較的整理相比，不受電腦快慢影響。
+func TestTidyComparesWithoutTouchingFiles(t *testing.T) {
+	runtimeRoot, library := newLibrary(t)
+	var entries []string
+	for i := range 600 {
+		entries = append(entries, fact(i+1, fmt.Sprintf("主題%d", i), fmt.Sprintf("內容%d", i)))
+	}
+	put(t, library, "PREFERENCES.md", entries...)
+	spent := func(kind string) time.Duration {
+		best := time.Hour
+		for range 3 {
+			start := time.Now()
+			tidied(t, runtimeRoot, kind)
+			best = min(best, time.Since(start))
+		}
+		return best
+	}
+	base, compared := spent(memory.TidyExpired), spent(memory.TidyConflicts)
+	t.Logf("只讀取 %v，逐對比較 %v", base, compared)
+	if compared > 30*base { // 修正以前約 600 倍
+		t.Errorf("逐對比較 %v，只讀取 %v", compared, base)
 	}
 }
 

@@ -165,6 +165,44 @@ func TestScanMachine(t *testing.T) {
 	}
 }
 
+// 確實不存在、查詢失敗與沒有項目分開。ORCA 的三種來源都由同一個目錄判斷，npm 失敗時輸出的 JSON 不是空清單。
+func TestScanTellsAbsentFromFailed(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("以 Linux 指令模擬")
+	}
+	home, bin := t.TempDir(), t.TempDir()
+	for name, value := range map[string]string{"HOME": home, "PATH": bin, "WSL_DISTRO_NAME": "Synthetic", "CLAUDE_CONFIG_DIR": "", "CODEX_HOME": "", "XDG_CONFIG_HOME": "", "ORCA_CLI_COMMAND": ""} {
+		t.Setenv(name, value)
+	}
+	fakeTool(t, bin, "powershell.exe", "USERPROFILE", "!1")
+	want := func(orca bool, status string, sources ...string) {
+		t.Helper()
+		found := ScanPart(orca)
+		for _, source := range sources {
+			if !slices.ContainsFunc(found.Sources, func(s SourceStatus) bool { return s.Environment == "wsl" && s.Source == source && s.Status == status }) {
+				t.Errorf("%s 應為 %s：%+v", source, status, found.Sources)
+			}
+		}
+	}
+	want(true, Absent, "orca-setting", "orca-automation", "orca-bot")
+	folder := filepath.Join(home, ".config", "orca")
+	put(t, filepath.Join(folder, "orca-profile-index.json"), "{壞")
+	want(true, Failed, "orca-setting") // 找不到 orca-data.json 不代表沒有設定
+	if err := os.RemoveAll(folder); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("orca", folder); err != nil { // 指向自己，無法判斷是否存在
+		t.Fatal(err)
+	}
+	want(true, Failed, "orca-setting", "orca-automation", "orca-bot")
+
+	want(false, Absent, "npm")
+	fakeTool(t, bin, "npm", "ls -g", `!1{"error":{"code":"EACCES","summary":"synthetic"}}`)
+	want(false, Failed, "npm")
+	fakeTool(t, bin, "npm", "ls -g", `{"name":"lib"}`)
+	want(false, Scanned, "npm")
+}
+
 // ORCA 指令的尋找順序：本人指定、PATH 的 orca-ide、家目錄的安裝位置。PATH 的 orca 通常是螢幕閱讀器，不使用。
 func TestOrcaCLI(t *testing.T) {
 	if runtime.GOOS != "linux" {

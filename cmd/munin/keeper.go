@@ -13,6 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"milktea-munin/ai-platforms/claude"
+	"milktea-munin/ai-platforms/codex"
+	"milktea-munin/environment"
 	"milktea-munin/keeper"
 	"milktea-munin/memory"
 )
@@ -48,7 +51,39 @@ func newKeeper(runtimeRoot string) (*keeper.Keeper, error) {
 	}
 	return &keeper.Keeper{
 		RuntimeRoot: runtimeRoot, Program: program, Schedulers: keeperSchedulers(), Jobs: keeperJobs, Now: time.Now,
+		Permitted: func(s keeper.Settings) error { return agentPermitted(runtimeRoot, s) },
 	}, nil
+}
+
+// agentContext 是 Keeper 啟動的 AI 的身分。它沿用這個環境的變數，因此帳號與平台自己偵測的結果相同。
+func agentContext(agent string) memory.Context {
+	c := memory.Context{AI: agent, Environment: environment.Current()}
+	if home, runtimeRoot, err := localRoots(); err == nil {
+		switch agent {
+		case "claude":
+			c.Account = claude.Account(home, runtimeRoot)
+		case "codex":
+			c.Account = codex.Account(home, runtimeRoot)
+		}
+	}
+	return c
+}
+
+// agentPermitted 在啟動 AI 以前核對它能否取得記憶並回報。由 ORCA 啟動時看不到它使用哪個帳號，視為無法辨識，套用最嚴的帳號限制；
+// 也看不到它的工作目錄，目錄的限制由它自己的命令核對。
+func agentPermitted(runtimeRoot string, s keeper.Settings) error {
+	c := agentContext(s.Agent)
+	c.Project, c.Ephemeral = memory.None, os.Getenv(memory.EphemeralEnv)
+	if s.Scheduler == "orca" {
+		c.Account, c.Ephemeral = "", cmp.Or(c.Ephemeral, "0")
+	} else {
+		c.Dir = runtimeRoot
+	}
+	access, err := openLocalState(runtimeRoot, c, memory.Write)
+	if err == nil {
+		err = access.Check(memory.Read, memory.Resource{})
+	}
+	return err
 }
 
 func keeperFlags(name string, stderr io.Writer) (flags *flag.FlagSet, runtimeRoot *string) {
@@ -96,18 +131,36 @@ func runKeeperRun(args []string, stdout, stderr io.Writer) int {
 }
 
 // openKeeper 核對目前對話能否查看或變更維護工作的狀態。規則與 settings 相同，不屬於專案的對話不套用專案限制。
-// Keeper 啟動的 AI 偵測不到平台時，與排程相同，不屬於任何帳號。工作目錄、環境與偵測到的平台仍照常核對。
+// Keeper 啟動的 AI 偵測不到平台時，以設定中的 AI 作為平台身分。宣告的識別照常核對，與偵測到的相同，只能收緊。
 func openKeeper(runtimeRoot string, c *memory.Context, op memory.Operation) (*keeper.Keeper, *memory.Access, error) {
 	c.Project = cmp.Or(c.Project, memory.None)
-	if c.AI == "" && os.Getenv(keeper.UnattendedEnv) != "" {
-		c.AI, c.Account = memory.None, memory.None
-	}
 	k, err := newKeeper(runtimeRoot)
 	if err != nil {
 		return nil, nil, err
 	}
+	if os.Getenv(keeper.UnattendedEnv) != "" {
+		s, err := k.Settings()
+		if err != nil {
+			return nil, nil, err
+		}
+		if s.Agent != "" && !slices.ContainsFunc(c.Via, func(v memory.Context) bool { return v.AI == s.Agent }) {
+			agent := agentContext(s.Agent)
+			if c.AI == "" {
+				c.AI, c.Account = agent.AI, cmp.Or(c.Account, agent.Account)
+			}
+			c.Via = append(slices.Clone(c.Via), agent)
+		}
+	}
 	access, err := openLocalState(k.RuntimeRoot, *c, op)
+	if err == nil {
+		k.ReadOnly = !mayWriteState(access)
+	}
 	return k, access, err
+}
+
+// mayWriteState 表示這次對話可以變更本機狀態。只能讀取的查詢不順帶整理或建立任何檔案。
+func mayWriteState(access *memory.Access) bool {
+	return access.Check(memory.Write, memory.Resource{Path: memory.LocalState}) == nil
 }
 
 func runKeeperDone(args []string, stdout, stderr io.Writer) int {
@@ -133,9 +186,6 @@ func runKeeperDone(args []string, stdout, stderr io.Writer) int {
 	finish := func() error { return k.Finish(name, *decisions) }
 	if coded {
 		items, err := memory.Tidy(k.RuntimeRoot, name, *c)
-		if err == nil {
-			err = hasItems(items, ignored)
-		}
 		if err != nil {
 			fmt.Fprintln(stderr, "未變更：", err)
 			return exitFailed
@@ -165,24 +215,25 @@ func hasItems(items []memory.TidyItem, ids []string) error {
 	return nil
 }
 
-// finishTidy 將列出過而沒有標明不需處理的項目記為待決，數量由程式計算。AI 漏掉的項目因此交給使用者，不會消失。
+// finishTidy 將交付過而沒有標明不需處理的項目記為待決，數量由程式計算。AI 漏掉的項目因此交給使用者，不會消失。
+// 沒有交付過的候選不算已判斷，工作維持待判斷，由之後的喚醒處理。
 func finishTidy(k *keeper.Keeper, name string, items []memory.TidyItem, ignored []string) error {
 	last, err := k.Task(name)
 	if err != nil {
 		return err
 	}
-	p := planTidy(items, last)
-	left := p.waiting
-	if last.Result == keeper.NeedsAI {
-		left = slices.Concat(p.waiting, p.judge)
+	p := handedOver(items, last)
+	if err := hasItems(slices.Concat(p.waiting, p.judge), ignored); err != nil {
+		return err
 	}
-	left = slices.DeleteFunc(left, func(i memory.TidyItem) bool { return slices.Contains(ignored, i.ID) })
-	return k.FinishItems(name, tidyIDs(left), ignored, p.later > 0)
+	left := slices.DeleteFunc(slices.Concat(p.waiting, p.judge), func(i memory.TidyItem) bool { return slices.Contains(ignored, i.ID) })
+	return k.FinishItems(name, tidyIDs(left), ignored, len(p.later) > 0)
 }
 
 func runKeeperStatus(args []string, stdout, stderr io.Writer) int {
 	flags, runtimeRoot := keeperFlags("keeper-status", stderr)
 	c := contextFlags(flags)
+	pending := flags.Bool("pending", false, "列出整理工作待使用者決定的內容。省略時只列數量，以及交給 AI 判斷的這一批")
 	if err := flags.Parse(args); err != nil || flags.NArg() > 0 {
 		return exitUsage
 	}
@@ -215,11 +266,7 @@ func runKeeperStatus(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(&details, "\n%s 的內容未列出：%v\n", t.Name, err)
 			continue
 		}
-		p := planTidy(items, t.TaskState)
-		if t.Result != keeper.NeedsAI { // 新出現的內容由下次喚醒處理
-			p.judge, p.later = nil, 0
-		}
-		printTidy(&details, t.Name, p)
+		printTidy(&details, t.Name, handedOver(items, t.TaskState), *pending)
 	}
 	if err := access.CheckUnchanged(); err != nil {
 		fmt.Fprintln(stderr, "未提供 Keeper 狀態：", err)
@@ -252,7 +299,11 @@ func printKeeperStatus(w io.Writer, s *keeper.Status) {
 	default:
 		role = "其他設備 " + s.Manager
 	}
-	fmt.Fprintf(w, "這台設備：%s（%s），管理電腦：%s\n", s.Device.Name, s.Device.ID, role)
+	device := "尚未建立識別" // 只能讀取的查詢不建立
+	if s.Device.ID != "" {
+		device = fmt.Sprintf("%s（%s）", s.Device.Name, s.Device.ID)
+	}
+	fmt.Fprintf(w, "這台設備：%s，管理電腦：%s\n", device, role)
 	fmt.Fprintf(w, "最近喚醒：%s\n", localTime(s.LastWake, "尚無紀錄"))
 	fmt.Fprintln(w, "維護工作：")
 	for _, t := range s.Tasks {

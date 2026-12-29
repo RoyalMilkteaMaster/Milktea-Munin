@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -38,6 +39,7 @@ type Outcome struct {
 	// Unfinished 是目前沒有完成的安全核對，須由使用者處理來源，與待決事項分開計算。
 	Unfinished int
 	Items      []string // 待決事項的識別，見 TaskState.Items
+	Judging    []string // 這次交給 AI 判斷的事項，見 TaskState.Judging
 }
 
 // Unchanged 表示沒有增量，並回報目前的數量。沒有回報時沿用上次的數量。
@@ -72,7 +74,15 @@ type Status struct {
 	Installed bool   // 排程項目實際存在
 	LastWake  time.Time
 	Tasks     []TaskStatus
+	Refused   string // 最近一次喚醒時，設定中的 AI 不獲准啟動的原因
 	Gaps      []string
+}
+
+// Stuck 表示有工作等待 AI 判斷，而 AI 不獲准啟動。
+func (s *Status) Stuck() bool {
+	return s.Settings.Enabled && s.Refused != "" && slices.ContainsFunc(s.Tasks, func(t TaskStatus) bool {
+		return t.Blocked == "" && (t.Result == NeedsAI || len(t.Judging) > 0)
+	})
 }
 
 // Status 讀取設定、排程與各項工作的狀態。停用後不再喚醒，因此查詢時一併整理記憶庫中的啟用紀錄。
@@ -86,7 +96,7 @@ func (k *Keeper) Status() (*Status, error) {
 
 // Tidy 在停用時移除記憶庫中的啟用紀錄，未能移除時記為缺口。
 func (k *Keeper) Tidy(status *Status) {
-	if status.Settings.Enabled {
+	if status.Settings.Enabled || k.ReadOnly {
 		return
 	}
 	if err := k.SyncRecord(); err != nil {
@@ -98,9 +108,6 @@ func (k *Keeper) Tidy(status *Status) {
 func (k *Keeper) Inspect() (*Status, error) {
 	settings, err := k.Settings()
 	if err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(filepath.Join(k.RuntimeRoot, stateDir), 0o700); err != nil {
 		return nil, err
 	}
 	status, err := k.plan(settings)
@@ -123,7 +130,9 @@ func (k *Keeper) Inspect() (*Status, error) {
 	if settings.Enabled && settings.Agent == "" {
 		status.Gaps = append(status.Gaps, "未指定 AI，需要判斷的工作會停在「"+resultText[NeedsAI]+"」")
 	}
-	if settings.Enabled && settings.Agent != "" && slices.ContainsFunc(status.Tasks, func(t TaskStatus) bool {
+	if status.Stuck() {
+		status.Gaps = append(status.Gaps, fmt.Sprintf("最近一次喚醒時 %s 無權處理維護工作，沒有啟動，需要判斷的工作會停在「%s」。調整後由下次喚醒重新核對：%s", settings.Agent, resultText[NeedsAI], status.Refused))
+	} else if settings.Enabled && settings.Agent != "" && slices.ContainsFunc(status.Tasks, func(t TaskStatus) bool {
 		return t.Blocked == "" && t.Result == NeedsAI
 	}) {
 		status.Gaps = append(status.Gaps, "已請求 AI 但尚未回報完成。持續出現時，請確認 "+settings.Agent+" 有執行 munin 及寫入本機狀態目錄的權限")
@@ -131,9 +140,26 @@ func (k *Keeper) Inspect() (*Status, error) {
 	return status, nil
 }
 
+func (k *Keeper) refusal(s Settings) *refusal {
+	if k.Permitted == nil || s.Agent == "" {
+		return nil
+	}
+	if err := k.Permitted(s); err != nil {
+		return &refusal{s.Agent, err.Error()}
+	}
+	return nil
+}
+
 // plan 判斷每項工作是否排入及何時到期，只讀取本機資料。
 func (k *Keeper) plan(settings Settings) (*Status, error) {
-	device, err := LocalDevice(k.RuntimeRoot)
+	device, err := readDevice(filepath.Join(k.RuntimeRoot, deviceFile))
+	if errors.Is(err, fs.ErrNotExist) {
+		if err = nil; !k.ReadOnly {
+			if err = os.MkdirAll(k.RuntimeRoot, 0o700); err == nil {
+				device, err = LocalDevice(k.RuntimeRoot)
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -146,6 +172,9 @@ func (k *Keeper) plan(settings Settings) (*Status, error) {
 		return nil, err
 	}
 	status := &Status{Settings: settings, Device: device, LastWake: state.LastWake}
+	if state.Refused != nil && state.Refused.Agent == settings.Agent {
+		status.Refused = state.Refused.Reason
+	}
 	hasRemote := false
 	if dataRoot != "" {
 		if hasRemote, err = memory.HasRemote(dataRoot); err != nil {
@@ -231,7 +260,8 @@ func (k *Keeper) run(ctx context.Context, scheduler string) (report Report, prob
 
 	// 捨去秒數，排程每次喚醒的秒差不會讓工作延後一輪。
 	now := k.Now().UTC().Truncate(time.Minute)
-	if err := k.updateState(func(s *state) error { s.LastWake = now; return nil }); err != nil {
+	refused := k.refusal(settings)
+	if err := k.updateState(func(s *state) error { s.LastWake, s.Refused = now, refused; return nil }); err != nil {
 		return report, nil, err
 	}
 	status, err := k.plan(settings)
@@ -242,10 +272,13 @@ func (k *Keeper) run(ctx context.Context, scheduler string) (report Report, prob
 	if err := k.SyncRecord(); err != nil {
 		problems = append(problems, "啟用紀錄："+errorKind(err))
 	}
+	var needsAI []string // 核對授權以後才放入 report，途中停止時不會讓 ORCA 啟動 AI
 	for _, t := range status.Tasks {
 		// 時鐘曾被往回調時，未來的紀錄不能擋住工作。
 		clockMovedBack := t.LastRun.After(now) || t.AIRequested.After(now)
-		if t.Blocked != "" || (t.Due.After(now) && !clockMovedBack) {
+		deliver := t.Result == NeedsAI && t.Undelivered && settings.Agent != "" && refused == nil
+		due := !t.Due.After(now) || clockMovedBack || deliver
+		if t.Blocked != "" || !due {
 			continue
 		}
 		next, changed := process(ctx, k.Jobs[t.Name], t.TaskState, now)
@@ -258,15 +291,32 @@ func (k *Keeper) run(ctx context.Context, scheduler string) (report Report, prob
 		}
 		report.Results[t.Name] = next.Result
 		if next.Result == NeedsAI {
-			report.NeedsAI = append(report.NeedsAI, t.Name)
+			needsAI = append(needsAI, t.Name)
 		}
 		if next.Result == Pending && changed {
 			report.Decisions += next.Decisions
 			report.Unfinished += next.Unfinished
 		}
 	}
-	if len(report.NeedsAI) > 0 && settings.Agent == "" {
-		report.NeedsAI = nil
+	if len(needsAI) > 0 && settings.Agent != "" {
+		// 工作執行期間授權可能已改變，因此在啟動以前重新讀取並核對，以這次的結果為準。
+		if err := memory.HoldConfig(k.RuntimeRoot, func() error {
+			refused = k.refusal(settings)
+			return k.updateState(func(s *state) error {
+				s.Refused = refused
+				for _, name := range needsAI {
+					t := s.Tasks[name]
+					t.Undelivered = refused != nil
+					s.Tasks[name] = t
+				}
+				return nil
+			})
+		}); err != nil {
+			return report, problems, err
+		}
+		if refused == nil { // 不允許的原因由 Status 列為缺口
+			report.NeedsAI = needsAI
+		}
 	}
 	if len(report.NeedsAI) > 0 && settings.Scheduler != orcaName {
 		if err := k.startAI(ctx, settings); err != nil {
@@ -306,7 +356,7 @@ func process(ctx context.Context, job Job, t TaskState, now time.Time) (next Tas
 	}
 	switch {
 	case err != nil:
-		return TaskState{LastRun: t.LastRun, Result: Failed, Error: errorKind(err), Decisions: t.Decisions, Unfinished: t.Unfinished, Items: t.Items}, true
+		return TaskState{LastRun: t.LastRun, Result: Failed, Error: errorKind(err), Decisions: t.Decisions, Unfinished: t.Unfinished, Items: t.Items, Judging: t.Judging}, true
 	case !changed:
 		next = TaskState{LastRun: now, Result: Idle, Decisions: same.Decisions, Unfinished: same.Unfinished, Items: same.Items}
 		if next.waiting() {
@@ -318,7 +368,7 @@ func process(ctx context.Context, job Job, t TaskState, now time.Time) (next Tas
 		if outcome.Items == nil { // 沒有識別時數量由 AI 回報，在此之前不減少
 			decisions = max(t.Decisions, decisions)
 		}
-		return TaskState{LastRun: t.LastRun, Result: NeedsAI, Decisions: decisions, Unfinished: outcome.Unfinished, Items: outcome.Items, AIRequested: now}, true
+		return TaskState{LastRun: t.LastRun, Result: NeedsAI, Decisions: decisions, Unfinished: outcome.Unfinished, Items: outcome.Items, Judging: outcome.Judging, AIRequested: now}, true
 	}
 	next = TaskState{LastRun: now, Decisions: outcome.Decisions, Unfinished: outcome.Unfinished, Items: outcome.Items}
 	next.settle()
@@ -380,6 +430,9 @@ func (k *Keeper) FinishItems(name string, items, ignored []string, more bool) er
 			return fmt.Errorf("%s 目前沒有%s或待決的內容，未變更", name, resultText[NeedsAI])
 		}
 		t.Decisions, t.Items = len(items), items
+		if t.Result == NeedsAI { // 失敗的工作保留這一批，之後重試
+			t.Judging = nil
+		}
 		for _, id := range ignored {
 			if !slices.Contains(t.Ignored, id) {
 				t.Ignored = append(t.Ignored, id)
@@ -410,7 +463,7 @@ func (k *Keeper) finish(name string, change func(*TaskState) error) error {
 		}
 		if err == nil {
 			if t.Result == NeedsAI {
-				t.LastRun, t.AIRequested = k.Now().UTC().Truncate(time.Minute), time.Time{}
+				t.LastRun, t.AIRequested, t.Undelivered = k.Now().UTC().Truncate(time.Minute), time.Time{}, false
 			}
 			t.settle()
 		}
