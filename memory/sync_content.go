@@ -148,7 +148,8 @@ func syncSettings(root string, access *Access) (*syncPolicy, error) {
 			return nil, err
 		}
 		if !slices.Contains(setting.values, value) {
-			return nil, InvalidInput(fmt.Sprintf("%s 的設定值 %q 無效，請執行 munin settings 修正", setting.key, value)) // 不退回較寬的預設
+			// 不退回較寬的預設。值來自記憶庫裡的 settings.json，不說名稱的時候也不回顯
+			return nil, invalid(setting.key + " 的設定值" + either(fmt.Sprintf(" %q ", value), "") + "無效，請執行 munin settings 修正")
 		}
 		*setting.into = value
 	}
@@ -195,7 +196,7 @@ func openSyncPolicy(runtimeRoot, root string, access *Access, disk diskCache) (*
 func (p *syncPolicy) readPrivate(dataRoot string) error {
 	fail := func(name string, err error) error {
 		return told("無法讀取本機限定的內容，不能確認其他檔案是否衍生自它，同步因此停止，尚未完成的步驟不再繼續。請使用者檢查 "+
-			either(name, "private/ 之下每一個檔案與資料夾的讀取權限，以及它們是不是文字檔（不顯示名稱；例如在記憶庫執行 ls -lR private）"), err)
+			either(name, "private/ 之下每一個檔案與資料夾的讀取權限，以及它們是不是文字檔（不顯示名稱；例如在記憶庫執行 ls -laR private，隱藏的檔案與資料夾也要看）"), err)
 	}
 	tree, links, err := workLinks(dataRoot)
 	if err != nil {
@@ -349,6 +350,14 @@ func (e *syncError) Unwrap() error { return e.cause }
 
 // told 建立同步自己的錯誤說明。text 提到檔案時用 shown 或 either。
 func told(text string, cause ...error) error { return &syncError{text, errors.Join(cause...)} }
+
+// syncInvalid 是同步自己指出的輸入錯誤，呼叫端仍以 InvalidInput 辨識。
+// 其他模組的 InvalidInput 可能回顯設定檔或輸入的值，受限時只留分類，見 fixedParts。
+type syncInvalid struct{ text string }
+
+func (e *syncInvalid) Error() string { return e.text }
+func (e *syncInvalid) Unwrap() error { return InvalidInput(e.text) }
+func invalid(text string) error      { return &syncInvalid{text} }
 
 // privateLinks 在 private 本身或它之下有連結時回報錯誤並列出它們。links 是 workLinks 找到的全部連結。
 func privateLinks(links map[string][]byte) error {
@@ -633,18 +642,19 @@ const unsureListed = 20
 
 // 不說出檔名時，請使用者自己找到它的固定做法。做法與檔案的內容無關，Munin 也沒有說出任何名稱；每一種都有測試實際照做。
 const (
+	whyUnnamed = "這個記憶庫有授權受限或受保護的內容，或這次無法確認有沒有" // 授權不明時同樣不說
 	// UnnamedAdvice：沒有納入同步、或其他設備送來而沒有套用的檔案。
-	UnnamedAdvice = "這個記憶庫有授權受限或受保護的內容，同步的說明因此不說出任何檔名與位置。" +
-		"請使用者在記憶庫執行 git status：沒有納入同步的檔案列為未追蹤或已修改，其他設備送來而沒有套用的列為已修改或已刪除；" +
+	UnnamedAdvice = whyUnnamed + "，同步的說明因此不說出任何檔名與位置。" +
+		"請使用者在記憶庫執行 git status --untracked-files=all：沒有納入同步的檔案列為未追蹤或已修改，其他設備送來而沒有套用的列為已修改或已刪除；" +
 		"private/ 不在 Git 裡，請看其中最近修改的檔案，以 . 開頭的檔案、資料夾與不是 .md 的文字檔也算"
 	// adviceBothChanged：兩台設備都改過、兩邊都已提交的檔案，git status 看不出來。
-	adviceBothChanged = "這個記憶庫有授權受限或受保護的內容，因此不說出檔名。請使用者在記憶庫執行 git diff --name-only HEAD...FETCH_HEAD 與 " +
+	adviceBothChanged = whyUnnamed + "，因此不說出檔名。請使用者在記憶庫執行 git diff --name-only HEAD...FETCH_HEAD 與 " +
 		"git diff --name-only FETCH_HEAD...HEAD：前者是其他設備改過的檔案，後者是這台改過的，兩份都有的就是兩台都改過的檔案"
 	// adviceCommitted：這一次提交動到的檔案。
-	adviceCommitted = "這個記憶庫有授權受限或受保護的內容，因此不說出檔名。請使用者在記憶庫執行 git show --stat HEAD 查看這次提交動到的檔案；" +
+	adviceCommitted = whyUnnamed + "，因此不說出檔名。請使用者在記憶庫執行 git show --stat HEAD 查看這次提交動到的檔案；" +
 		"之後又有新的提交時，改用 git log --stat 往前找"
 	// adviceUnpushed：尚未送出的提交裡的檔案。
-	adviceUnpushed = "這個記憶庫有授權受限或受保護的內容，因此不說出檔名。請使用者在記憶庫執行 git log --stat FETCH_HEAD..HEAD 查看尚未送出的提交動到的檔案" +
+	adviceUnpushed = whyUnnamed + "，因此不說出檔名。請使用者在記憶庫執行 git log --stat FETCH_HEAD..HEAD 查看尚未送出的提交動到的檔案" +
 		"（還沒有推送過時用 git log --stat）"
 )
 

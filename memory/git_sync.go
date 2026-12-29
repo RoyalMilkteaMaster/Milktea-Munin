@@ -151,6 +151,7 @@ type syncRun struct {
 	versions   []introducedFile       // 見 everyVersion
 	versionsOf []string
 	disk       diskCache
+	unknown    bool // 最近一次核對授權沒有完成：這時授權不明，輸出取保守的一邊，見 restricts
 	gone       bool // 尚未送出的歷史有內容引用已經找不到的來源
 }
 
@@ -302,7 +303,7 @@ func final(err error, restricted bool) error {
 			text = "同步未能完成"
 		}
 		if causes = slices.Compact(causes); len(causes) > 0 {
-			text += "\n原因：" + strings.Join(causes, "；") + "。這個記憶庫有授權受限或受保護的內容，其他程式回報的訊息可能提到檔名，因此不顯示"
+			text += "\n原因：" + strings.Join(causes, "；") + "。" + whyUnnamed + "；其他程式回報的訊息可能提到檔名，因此不顯示"
 		}
 	}
 	var question *NeedsConfirmation
@@ -325,8 +326,12 @@ func fixedParts(err error, parts, causes *[]string) {
 		fixedParts(e.cause, parts, causes)
 	case *NeedsConfirmation:
 		*parts = append(*parts, spoken(e.Question, true))
-	case *Restricted, InvalidInput, *syncStopped: // 文字都是固定的
+	case *syncInvalid:
+		*parts = append(*parts, spoken(e.text, true))
+	case *Restricted, *syncStopped: // 文字都是固定的，整個套件的 Restricted 由 TestSyncTextLeavesOnlyThroughOneExit 核對
 		*parts = append(*parts, spoken(e.Error(), true))
+	case InvalidInput: // 其他模組的：可能回顯設定檔或輸入的值
+		*causes = append(*causes, "設定或輸入的內容無效")
 	case *gitError:
 		*causes = append(*causes, gitCause(e))
 	case interface{ Unwrap() []error }:
@@ -373,9 +378,19 @@ func gitCause(e *gitError) string {
 		return slices.ContainsFunc(parts, func(part string) bool { return strings.Contains(e.detail+" "+e.err.Error(), part) })
 	}
 	if slices.Contains(networkCommands, e.command) {
-		kind := map[string]string{"auth": "驗證失敗或沒有權限", "offline": "無法連線到遠端", "timeout": "連線逾時"}[failureKind(e)]
-		return "git " + e.command + " 失敗（" + cmp.Or(kind, "遠端拒絕、hook 拒絕或其他原因") + "）；這台的內容仍在本機 Git，遠端沒有因為這次操作而改變。" +
-			"請使用者在記憶庫自行執行 git " + e.command + " 查看完整訊息"
+		kind := failureKind(e)
+		reached := "無法確定遠端是否已收到這次的內容，下一次同步會重新核對" // 逾時或斷線時，遠端可能已經收完
+		if e.command != "push" || kind == "auth" {
+			reached = "遠端沒有因為這次操作而改變"
+		}
+		// 不請使用者直接推送：那會真的送出內容，而且跳過同步送出前的檢查。這裡給的做法都不送出也不取得內容。
+		check := "git ls-remote <遠端名稱>：它只向遠端詢問分支清單，檢查連線與驗證，不會送出或取得任何內容"
+		if e.command == "push" {
+			check = "git push --dry-run <遠端名稱> HEAD：它只檢查連線、驗證與這台的 pre-push hook，不會送出任何內容。" +
+				"遠端那一邊拒絕的原因這樣看不到，請到提供遠端的服務查看；不要直接執行 git push，它會跳過 Munin 送出前的檢查"
+		}
+		return "git " + e.command + " 失敗（" + cmp.Or(map[string]string{"auth": "驗證失敗或沒有權限", "offline": "無法連線到遠端", "timeout": "連線逾時"}[kind], "遠端拒絕、hook 拒絕或其他原因") +
+			"）；這台的內容仍在本機 Git，" + reached + "。要看完整訊息，請使用者在記憶庫以 git remote 查看遠端名稱，再執行 " + check
 	}
 	kind := "其他原因"
 	switch {
@@ -386,17 +401,29 @@ func gitCause(e *gitError) string {
 	case has("No space left on device") || errors.Is(e, syscall.ENOSPC):
 		kind = "磁碟空間不足"
 	}
-	return "本機的 git " + e.command + " 失敗（" + kind + "）。請使用者在記憶庫執行 git status 與 git fsck 查看"
+	return "本機的 git " + e.command + " 失敗（" + kind + "）。請使用者在記憶庫執行 git status --untracked-files=all 與 git fsck 查看"
 }
 
 // restricts 見 syncPolicy.restricts。設定還沒有讀成時（例如讀取 private/ 就失敗），以授權設定與保存的來源紀錄判斷。
 func (s *syncRun) restricts() bool {
-	if s.policy != nil {
+	switch {
+	case s.unknown: // 授權不明就是受限，以核對失敗本身為準，不再去讀設定
+		return true
+	case s.policy != nil:
 		return s.policy.restricts()
 	}
-	config, _ := readConfig(s.RuntimeRoot)
+	config, failed := readConfig(s.RuntimeRoot)
 	saved, err := readLimits(s.RuntimeRoot)
-	return strictSettings(config).isolates() || err != nil || len(saved) > 0
+	return failed != nil || strictSettings(config).isolates() || err != nil || len(saved) > 0
+}
+
+// SyncSetupError 是同步的請求還沒有建立就失敗時（例如讀不到這台設備的識別），錯誤要輸出的樣子。這時還問不到記憶庫
+// 有沒有受限的內容，一律取保守的一邊：只留固定的說明與原因的分類，與 conceal 對其他錯誤的處理相同。
+func SyncSetupError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return final(told("無法準備同步：讀不到這台電腦的本機狀態（預設 ~/.munin）。請使用者檢查那個資料夾與其中檔案的權限", err), true)
 }
 
 // shown 是寫進訊息的檔案名稱，見 either。同步的每一則訊息在組成文字以前逐一經過這裡，不靠事後切分整段文字：
@@ -491,10 +518,10 @@ func (s *syncRun) prepare(ctx context.Context) (skipped string, err error) {
 	}
 	if s.Remote != "" {
 		if explicitSecret(s.Remote, "") != nil {
-			return "", InvalidInput("遠端位址不可包含帳號密碼或 Token，請改用 SSH 或 Git 的憑證管理")
+			return "", invalid("遠端位址不可包含帳號密碼或 Token，請改用 SSH 或 Git 的憑證管理")
 		}
 		if strings.HasPrefix(s.Remote, "-") || strings.ContainsAny(s.Remote, "\r\n\x00") {
-			return "", InvalidInput("遠端位址無效")
+			return "", invalid("遠端位址無效")
 		}
 	}
 	access, err := s.authorize()
@@ -552,7 +579,8 @@ func (s *syncRun) prepare(ctx context.Context) (skipped string, err error) {
 	return "", nil
 }
 
-func (s *syncRun) authorize() (*Access, error) {
+func (s *syncRun) authorize() (_ *Access, err error) {
+	defer func() { s.unknown = err != nil }()
 	access, err := OpenAccess(s.RuntimeRoot, s.Context.outside()) // 沒有指明專案時由工作目錄辨識，與讀取相同
 	if err != nil {
 		return nil, err
@@ -690,6 +718,7 @@ func (s *syncRun) lock() (unlock func(), err error) {
 
 // hold 取得一個鎖，並確認等待之後這次同步仍然要做。同步的每一個鎖都由這裡取得，sync.lock 例外，由 execute 開頭的 renew 確認。
 func (s *syncRun) hold(take func() (func(), error)) (unlock func(), err error) {
+	s.unknown = true // 等鎖期間什麼都可能改變：取得鎖或之後的核對有任何一步沒有完成，授權就算不明
 	if unlock, err = take(); err != nil {
 		return nil, err
 	}
@@ -732,6 +761,9 @@ func (s *syncRun) sameRemote() error {
 }
 
 func (s *syncRun) reload() error {
+	// 重新核對完成以前授權都算不明：設定讀不到或無效、已改接、對話不再有授權，任何一步失敗都停在這個狀態，
+	// 先前那一份授權（s.policy）不能再用來決定輸出。
+	s.unknown = true
 	if err := refreshConfig(s.RuntimeRoot); err != nil { // 命令沿用開始時的設定，等待鎖的期間已改接時只有這裡看得到
 		return err
 	}
@@ -812,8 +844,8 @@ func confirmAddress(target string) string {
 // addressText 是訊息中的遠端位址與確認的做法。位址含隔離專案的識別時不能顯示，也不能把替代的文字放進要使用者執行的命令：
 // 改請使用者自己查出實際位址，再以它確認。
 func (s *syncRun) addressText(target string) (shown, confirm string) {
-	config, _ := readConfig(s.RuntimeRoot)
-	if !strictSettings(config).names(target) {
+	config, err := readConfig(s.RuntimeRoot)
+	if err == nil && !strictSettings(config).names(target) { // 設定讀不到就無法確認位址有沒有受限專案的名稱
 		return shownAddress(target), confirmAddress(target)
 	}
 	return "（位址含受限專案的名稱，不在這裡顯示）", "請使用者在記憶庫的目錄執行 git ls-remote --get-url <輸入的遠端名稱或位址> 查看實際位址，" +

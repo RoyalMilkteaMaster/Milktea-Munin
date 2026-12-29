@@ -48,15 +48,16 @@ func syncRequest(runtimeRoot string, c memory.Context, event memory.SyncEvent) (
 	if event == memory.SyncStart || event == memory.SyncChange { // 使用者正在等待
 		timeout = 8 * time.Second
 	}
+	// 請求還沒有建立，同步的出口管不到這裡的錯誤：同樣只留固定的說明與原因的分類，不輸出作業系統的訊息與路徑。
 	device, err := keeper.LocalDevice(runtimeRoot)
-	return memory.SyncRequest{RuntimeRoot: runtimeRoot, Context: c, Device: device.ID, Event: event, Timeout: timeout, Now: time.Now()}, err
+	return memory.SyncRequest{RuntimeRoot: runtimeRoot, Context: c, Device: device.ID, Event: event, Timeout: timeout, Now: time.Now()}, memory.SyncSetupError(err)
 }
 
 // keeperSync 是排程喚醒時的情境。偵測不到平台時沒有對話、帳號或專案，環境限制仍然適用。
 func keeperSync() (memory.SyncRequest, error) {
 	_, runtimeRoot, err := localRoots()
 	if err != nil {
-		return memory.SyncRequest{}, err
+		return memory.SyncRequest{}, memory.SyncSetupError(err)
 	}
 	c := *contextFlags(flag.NewFlagSet("git-sync", flag.ContinueOnError))
 	if c.AI == "" {
@@ -81,7 +82,7 @@ func keeperFailure(err error) error {
 func syncLibrary(runtimeRoot string, c memory.Context, event memory.SyncEvent) (*memory.SyncResult, error) {
 	dataRoot, err := memory.ConnectedDataRoot(runtimeRoot)
 	if err != nil || !memory.HasRepository(dataRoot) {
-		return nil, err
+		return nil, memory.SyncSetupError(err)
 	}
 	r, err := syncRequest(runtimeRoot, c, event)
 	if err != nil {
@@ -139,6 +140,7 @@ func runMemorySync(args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 	_, runtimeRoot, err := localRoots()
+	err = memory.SyncSetupError(err)
 	var r memory.SyncRequest
 	if err == nil {
 		if _, statErr := os.Stat(runtimeRoot); statErr != nil { // 尚未使用任何功能，不建立設備識別
