@@ -30,6 +30,7 @@ type origin struct {
 	local    bool     // 只能留在這台電腦
 	project  string   // 它是這個專案的本機限定概覽
 	link     bool     // 它是經連結到達的位置，sources 是在同一個版本解到底的實際位置；失效時沒有 sources，local 為真
+	outside  bool     // 同上，而且連結指向記憶庫以外，只用來說明原因
 }
 
 func (o origin) own() limit {
@@ -56,7 +57,20 @@ func (o origin) names() (list []string) {
 type origins struct {
 	limits  map[string]limit
 	direct  map[string]limit // 同上，但不計經連結到達的位置；連結的實際位置只看這一份
+	outside map[string]bool  // 指向記憶庫以外的連結
 	longest int
+}
+
+// leaves 表示這些來源直接寫到了指向記憶庫以外的連結。
+func (o origins) leaves(sources []string) bool {
+	for _, source := range sources {
+		for name := range phrases(source, o.longest) {
+			if o.outside[name] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // seenBy 是一筆內容查詢它的來源時用的限制。連結已經在自己的版本解到底，實際位置在那個版本一定不是連結，
@@ -96,12 +110,13 @@ func (a *Access) limited(op Operation, scope []string) (list []string) {
 
 // traceOrigins 沿著來源把限制傳到底，不限層數，互相引用也會結束。seen 須包含這台看得到的全部內容，含 private/。
 func traceOrigins(seen []origin) origins {
-	known, longest := map[string]bool{}, 0
+	known, outside, longest := map[string]bool{}, map[string]bool{}, 0
 	names := make([][]string, len(seen))
 	for i, one := range seen {
 		names[i] = one.names()
 		for _, name := range names[i] {
 			known[name], longest = true, max(longest, len(name))
+			outside[name] = outside[name] || one.outside
 		}
 	}
 	found, direct := map[string]limit{}, map[string]limit{}
@@ -132,7 +147,7 @@ func traceOrigins(seen []origin) origins {
 			}
 		}
 	}
-	return origins{found, direct, longest}
+	return origins{found, direct, outside, longest}
 }
 
 // of 是這些來源加起來的限制。

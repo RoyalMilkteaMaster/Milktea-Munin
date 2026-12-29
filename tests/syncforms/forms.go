@@ -49,6 +49,8 @@ func (l Link) At(root, alias string) Link {
 }
 
 // Written 是連結內容的每一種寫法，值是由 decisions/ 或 topics/ 之下的連結到達記憶庫根目錄的開頭。
+// 只有相對的寫法留在記憶庫之內。其餘三種是絕對路徑或往上離開了記憶庫，一律視為指向記憶庫以外，
+// 不論它在這台電腦上最後是否繞回庫內，引用它的內容都不同步。
 var Written = map[string]string{"相對": "../", "絕對": "<庫>/", "經別名": "<別名>/", "離開再繞回": "../../<庫名>/"}
 
 // table 是整張表中一種寫法的每一種目標。連結取名 b.txt，不是 Markdown，讀取記憶庫時不會另外列到它。
@@ -57,7 +59,7 @@ func table(written, to string) []Link {
 	keep := LinkEntry("m-0c22", "global", "SYNTHETIC_KEEP")
 	one := func(name, target string, files map[string]string, blocked bool) Link {
 		return Link{Name: written + "：" + name, Written: written, Links: map[string]string{"decisions/b.txt": to + target}, Files: files, Cite: "file:decisions/b.txt",
-			Isolated: slices.Contains(slices.Collect(maps.Values(files)), held), Blocked: blocked}
+			Isolated: slices.Contains(slices.Collect(maps.Values(files)), held), Blocked: blocked || written != "相對"}
 	}
 	plain := map[string]string{"topics/plain.md": free}
 	both := map[string]string{"topics/real.md": held, "topics/plain.md": free}

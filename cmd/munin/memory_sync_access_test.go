@@ -2412,7 +2412,11 @@ func TestLinksDoNotDependOnPlace(t *testing.T) {
 				put(t, held, map[string]string{"decisions/e.md": plainEntry("m-0c06", "戊", "SYNTHETIC_E", []string{cmp.Or(form.Cite, "file:decisions/b.md")})})
 				for range 2 {
 					held.use(t)
-					syncNow(t, exitOK, "--project", "none")
+					out := syncNow(t, exitOK, "--project", "none")
+					if form.Written != "" && form.Written != "相對" { // 說明真正的原因與下一步，不說成衍生自本機限定的內容
+						wantContains(t, out, "decisions/e.md，來源經過指向記憶庫以外的連結", "下一步：")
+						wantMissing(t, out, "衍生自本機限定")
+					}
 					sent := strings.Contains(published(t, remote), "SYNTHETIC_E")
 					other.use(t)
 					syncNow(t, exitOK, "--project", "none")
@@ -2425,8 +2429,84 @@ func TestLinksDoNotDependOnPlace(t *testing.T) {
 	}
 }
 
-// 同一個目標不論連結的內容怎麼寫，都依檔案系統實際到達的位置得到相同的限制（Reviewer B 的重現）。
+// 連結的解析不看記憶庫以外的檔案系統，所以庫外的東西怎麼變，結果都一樣（Reviewer B 的重現）。
+// 歷史中的 decisions/b.txt 經庫外的別名指向受限的來源，之後的提交把它改指一般的檔案；E 的來源是 file:decisions/b.txt。
+// 第一次同步擋下之後，只把庫外的別名改指一般內容所在的目錄，E、分支、受限的檔案與授權都不動，再同步仍然擋下。
+// 另外兩格：絕對路徑指向庫外的具名管道，以及要經過沒有權限的目錄才到得了的位置，同步照常結束，結果相同。
+func TestLinksNeverLookOutsideTheLibrary(t *testing.T) {
+	held, free := syncforms.LinkEntry("m-0c20", syncforms.Project, "SYNTHETIC_REAL"), syncforms.LinkEntry("m-0c21", "global", "SYNTHETIC_PLAIN")
+	local := plainEntry("m-0c26", "本機", "SYNTHETIC_LOCAL", []string{"user:2026-01-05"})
+	copied := syncforms.LinkEntry("m-0c23", "global", "SYNTHETIC_WHOLE")
+	for name, c := range map[string]struct {
+		files map[string]string
+		to    string // 別名一開始指向記憶庫的哪個目錄；空字串表示這一格不用別名
+		link  func(t *testing.T, outside string) string
+	}{
+		"別名改指，原本指向本機限定的條目":   {files: map[string]string{"private/real.md": local, "topics/real.md": free}, to: "private"},
+		"別名改指，原本指向隔離專案的條目":   {files: map[string]string{"other/real.md": held, "topics/real.md": free}, to: "other"},
+		"別名改指，原本指向本機限定的整份副本": {files: map[string]string{"other/real.md": copied, "private/whole.txt": copied, "topics/real.md": free}, to: "other"},
+		"指向庫外的具名管道": {files: map[string]string{"topics/real.md": free}, link: func(t *testing.T, outside string) string {
+			pipe := filepath.Join(outside, "pipe")
+			if err := exec.Command("mkfifo", pipe).Run(); err != nil {
+				t.Skip("這個環境不能建立具名管道：", err)
+			}
+			return pipe
+		}},
+		"要經過沒有權限的目錄": {files: map[string]string{"topics/real.md": free}, link: func(t *testing.T, outside string) string {
+			closed := filepath.Join(outside, "closed")
+			if err := os.Mkdir(closed, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			return filepath.Join(closed, "inside", "real.md")
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			device, other, remote := twoDevices(t, nil)
+			device.use(t)
+			memoryAccess(t, exitOK, "--limit", syncforms.Project+"=isolated")
+			put(t, device, c.files)
+			syncNow(t, exitOK, "--project", "none")
+			outside := t.TempDir()
+			alias := filepath.Join(outside, "alias")
+			target := filepath.Join(alias, "real.md")
+			if c.to == "" {
+				target = c.link(t, outside)
+			} else if err := os.Symlink(filepath.Join(device.library, c.to), alias); err != nil {
+				t.Skip("這個環境不能建立符號連結：", err)
+			}
+			folder := filepath.Join(t.TempDir(), "side")
+			device.git(t, "worktree", "add", "-q", "--detach", folder, "HEAD")
+			commitLinkStep(t, folder, linkStep{links: map[string]string{"decisions/b.txt": target}})
+			commitLinkStep(t, folder, linkStep{links: map[string]string{"decisions/b.txt": "../topics/real.md"}})
+			device.git(t, "update-ref", "refs/heads/other", strings.TrimSpace(gitIn(t, folder, "rev-parse", "HEAD")))
+			device.git(t, "worktree", "remove", "--force", folder)
+			put(t, device, map[string]string{"decisions/e.md": plainEntry("m-0c06", "戊", "SYNTHETIC_E", []string{"file:decisions/b.txt"})})
+			check := func(step string) {
+				t.Helper()
+				for range 2 {
+					device.use(t)
+					wantContains(t, syncNow(t, exitOK, "--project", "none"), "decisions/e.md，來源經過指向記憶庫以外的連結")
+					sent := strings.Contains(published(t, remote), "SYNTHETIC_E") || strings.Contains(device.git(t, "log", "-p", "--all", "--", "decisions/e.md"), "SYNTHETIC_E")
+					other.use(t)
+					syncNow(t, exitOK, "--project", "none")
+					if _, exists := other.text("decisions/e.md"); sent || exists {
+						t.Errorf("%s：E 進入本機的提交或遠端 %t，第二台有檔案 %t", step, sent, exists)
+					}
+				}
+			}
+			check("第一次同步")
+			if c.to != "" {
+				if err := errors.Join(os.Remove(alias), os.Symlink(filepath.Join(device.library, "topics"), alias)); err != nil {
+					t.Fatal(err)
+				}
+				check("別名改指之後")
+			}
+		})
+	}
+}
+
 // decisions/dir 是指向 topics 的連結，topics/l.txt 以各種寫法經過 topics/jump 再往上一層，E 的來源是 file:decisions/dir/l.txt。
+// 相對的寫法依它在記憶庫內實際到達的位置判定；絕對路徑、經別名、離開再繞回都視為指向記憶庫以外，不論目標是什麼都不同步。
 // 目標 × 寫法各一格以一般的同步送出；絕對路徑的寫法另外核對手動提交後推送、完整同步接收與讀取觸發接收。
 func TestWrittenLinksReachTheSamePlace(t *testing.T) {
 	held, free := syncforms.LinkEntry("m-0c20", syncforms.Project, "SYNTHETIC_REAL"), syncforms.LinkEntry("m-0c21", "global", "SYNTHETIC_PLAIN")
@@ -2451,6 +2531,7 @@ func TestWrittenLinksReachTheSamePlace(t *testing.T) {
 					continue
 				}
 				t.Run(name+"/"+written+"/"+way, func(t *testing.T) {
+					c.blocked = c.blocked || written != "相對"
 					device, other, remote := twoDevices(t, nil)
 					device.use(t)
 					memoryAccess(t, exitOK, "--limit", syncforms.Project+"=isolated")

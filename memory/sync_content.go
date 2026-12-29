@@ -94,7 +94,6 @@ type syncPolicy struct {
 	privateProjects map[string]bool // 概覽為本機限定的專案
 
 	privateData map[string][]byte // 記憶檔案的內容
-	links       map[string]string // 經連結到達的記憶檔案與實際位置
 
 	// 由 syncRun.trace 計算。
 	origins      origins         // 受限的來源
@@ -107,7 +106,7 @@ type syncPolicy struct {
 }
 
 func newSyncPolicy(access *Access) *syncPolicy {
-	return &syncPolicy{access: access, privateIDs: map[string]bool{}, privateFiles: map[string]bool{}, privateText: map[string]bool{}, privateProjects: map[string]bool{}, privateData: map[string][]byte{}, links: map[string]string{}}
+	return &syncPolicy{access: access, privateIDs: map[string]bool{}, privateFiles: map[string]bool{}, privateText: map[string]bool{}, privateProjects: map[string]bool{}, privateData: map[string][]byte{}}
 }
 
 // syncSettings 只取得設定，尚未讀取本機限定的內容。
@@ -211,9 +210,6 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 		}
 	}
 	for _, f := range files {
-		if f.name != f.real {
-			p.links[f.name] = f.real
-		}
 		if !namedPrivate(f.name) && !namedPrivate(f.real) {
 			continue
 		}
@@ -563,7 +559,12 @@ func (p *syncPolicy) document(name, text string) *heldReason {
 			return reason
 		}
 		if p.origins.of(e.Sources) != unlimited {
-			return &heldReason{text: "來源衍生自本機限定的內容", gone: p.present.of(e.Sources) == unlimited}
+			text := "來源衍生自本機限定的內容"
+			if p.origins.leaves(e.Sources) {
+				text = "來源經過指向記憶庫以外的連結（內容是絕對路徑，或往上離開了記憶庫），其他設備無法得到相同的位置。" +
+					"下一步：把來源改成實際檔案在記憶庫內的路徑，或把連結改成記憶庫內的相對路徑"
+			}
+			return &heldReason{text: text, gone: p.present.of(e.Sources) == unlimited}
 		}
 	}
 	return nil

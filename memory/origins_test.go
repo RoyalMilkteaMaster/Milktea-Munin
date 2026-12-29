@@ -252,28 +252,35 @@ func fileSystemLinks(t *testing.T, root string) (want []string) {
 	return slices.Compact(want)
 }
 
-// 連結的每一種寫法在每個位置都依檔案系統實際到達的位置判定。同一組檔案與連結寫進目錄：一份由 everyFile 當成工作檔讀出，
-// 一份做成 Git 的檔案清單由同一段程式解開（索引、分支與歷史都走這裡），另外只用檔案系統走一次，三者必須逐筆相同。
+// 連結只在記憶庫之內解開，不看記憶庫以外的檔案系統：內容是絕對路徑，或往上離開了記憶庫，就視為指向記憶庫以外。
+// 對照的方式是把同一組檔案與連結（連結的內容一字不改）另外放到別的位置，在那裡只用檔案系統走一次：
+// 換了位置之後，絕對路徑、經別名與離開再繞回的寫法都到不了那一份記憶庫之內，留在庫內的相對寫法則與原來相同。
+// 原來的位置上，一份由 everyFile 當成工作檔讀出，一份做成 Git 的檔案清單由同一段程式解開（索引、分支與歷史都走這裡），
+// 三者必須逐筆相同。在原來的位置，那些寫法實際上到得了庫內，所以解析若偷看了檔案系統，結果就會不同。
 func TestLinksInGitResolveLikeWorkFiles(t *testing.T) {
 	for _, form := range syncforms.Links() {
 		t.Run(form.Name, func(t *testing.T) {
-			root, alias := realPath(t.TempDir()), filepath.Join(t.TempDir(), "alias")
+			root, moved, alias := realPath(t.TempDir()), realPath(t.TempDir()), filepath.Join(t.TempDir(), "alias")
 			if err := os.Symlink(root, alias); err != nil {
 				t.Skip("這個環境不能建立符號連結：", err)
 			}
 			form := form.At(root, alias)
 			tree, contents := gitTree{}, map[string][]byte{}
 			for file, text := range form.Files {
-				full := filepath.Join(root, filepath.FromSlash(file))
-				if err := errors.Join(os.MkdirAll(filepath.Dir(full), 0o700), os.WriteFile(full, []byte(text), 0o600)); err != nil {
-					t.Fatal(err)
+				for _, root := range []string{root, moved} {
+					full := filepath.Join(root, filepath.FromSlash(file))
+					if err := errors.Join(os.MkdirAll(filepath.Dir(full), 0o700), os.WriteFile(full, []byte(text), 0o600)); err != nil {
+						t.Fatal(err)
+					}
 				}
 				tree[file] = gitFile{"100644", file}
 			}
 			for file, target := range form.Links {
-				full := filepath.Join(root, filepath.FromSlash(file))
-				if err := errors.Join(os.MkdirAll(filepath.Dir(full), 0o700), os.Symlink(filepath.FromSlash(target), full)); err != nil {
-					t.Fatal(err)
+				for _, root := range []string{root, moved} {
+					full := filepath.Join(root, filepath.FromSlash(file))
+					if err := errors.Join(os.MkdirAll(filepath.Dir(full), 0o700), os.Symlink(filepath.FromSlash(target), full)); err != nil {
+						t.Fatal(err)
+					}
 				}
 				tree[file], contents["link:"+file] = gitFile{"120000", "link:" + file}, []byte(target)
 			}
@@ -294,17 +301,18 @@ func TestLinksInGitResolveLikeWorkFiles(t *testing.T) {
 					t.Errorf("%s 是經連結到達的位置，沒有標示", one.path)
 				}
 			}
-			want := fileSystemLinks(t, root)
+			want := fileSystemLinks(t, moved)
 			if work, git := linkLines(seen), linkLines(found); len(want) == 0 || !slices.Equal(work, want) || !slices.Equal(git, want) {
-				t.Errorf("工作檔\n%s\nGit 的檔案清單\n%s\n檔案系統是\n%s", strings.Join(work, "\n"), strings.Join(git, "\n"), strings.Join(want, "\n"))
+				t.Errorf("工作檔\n%s\nGit 的檔案清單\n%s\n換了位置之後的檔案系統是\n%s", strings.Join(work, "\n"), strings.Join(git, "\n"), strings.Join(want, "\n"))
 			}
 		})
 	}
 }
 
-// 連結解開的結果以實際的檔案系統為準。隨機建立目錄、各種副檔名的檔案與連結（指向檔案、目錄、另一個連結、
+// 連結解開的結果以檔案系統為準，但只看記憶庫之內。隨機建立目錄、各種副檔名的檔案與連結（指向檔案、目錄、另一個連結、
 // 不存在的位置、記憶庫以外、繞回上層；相對路徑、絕對路徑、經記憶庫的別名、離開記憶庫再繞回），由 everyFile 列出經連結到達的每個位置；
-// 另外只用 os 與 EvalSymlinks 走一次，兩邊必須逐筆相同：到達的名稱、實際位置，以及哪些視為本機限定。
+// 另外把同樣的內容放到別的位置，只用 os 與 EvalSymlinks 走一次（見 TestLinksInGitResolveLikeWorkFiles），
+// 兩邊必須逐筆相同：到達的名稱、實際位置，以及哪些視為本機限定。
 func TestLinkOriginsMatchTheFileSystem(t *testing.T) {
 	dirs := []string{"a", "b", "c", "a/x", "b/y", "empty"}
 	targets := []string{"../a", "../b", "..", ".", "x", "../a/x", "f.md", "../a/f.md", "../b/g.txt", "../c/none.md", "none", "l1", "../a/l1", "../b/l2",
@@ -315,24 +323,31 @@ func TestLinkOriginsMatchTheFileSystem(t *testing.T) {
 	}
 	for seed := range 40 {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
-			r, root, alias := rand.New(rand.NewSource(int64(seed))), realPath(t.TempDir()), filepath.Join(t.TempDir(), "alias")
+			r, root, moved, alias := rand.New(rand.NewSource(int64(seed))), realPath(t.TempDir()), realPath(t.TempDir()), filepath.Join(t.TempDir(), "alias")
 			if err := os.Symlink(root, alias); err != nil {
 				t.Skip("這個環境不能建立符號連結：", err)
 			}
-			for _, dir := range dirs {
-				if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(dir)), 0o700); err != nil {
-					t.Fatal(err)
+			both := func(make func(root string) error) { // 兩個位置放一樣的內容
+				for _, root := range []string{root, moved} {
+					if err := make(root); err != nil && !errors.Is(err, os.ErrExist) {
+						t.Skip("無法建立合成的目錄或連結：", err)
+					}
 				}
+			}
+			for _, dir := range dirs {
+				both(func(root string) error { return os.MkdirAll(filepath.Join(root, filepath.FromSlash(dir)), 0o700) })
 			}
 			for _, dir := range dirs[:5] {
 				for _, name := range []string{"f.md", "g.txt"} {
 					if r.Intn(3) > 0 {
-						os.WriteFile(filepath.Join(root, filepath.FromSlash(dir), name), []byte("SYNTHETIC\n"), 0o600)
+						both(func(root string) error {
+							return os.WriteFile(filepath.Join(root, filepath.FromSlash(dir), name), []byte("SYNTHETIC\n"), 0o600)
+						})
 					}
 				}
 			}
 			for range 2 + r.Intn(6) {
-				name := filepath.Join(root, filepath.FromSlash(dirs[r.Intn(5)]), fmt.Sprint("l", 1+r.Intn(3), []string{"", ".md", ".txt"}[r.Intn(3)]))
+				name := filepath.Join(filepath.FromSlash(dirs[r.Intn(5)]), fmt.Sprint("l", 1+r.Intn(3), []string{"", ".md", ".txt"}[r.Intn(3)]))
 				target := filepath.FromSlash(targets[r.Intn(len(targets))])
 				switch r.Intn(12) {
 				case 0, 1, 2, 3: // 絕對路徑、經記憶庫的別名、離開記憶庫再繞回，各有經過連結或目錄再往上一層的寫法
@@ -346,19 +361,118 @@ func TestLinkOriginsMatchTheFileSystem(t *testing.T) {
 				case 4:
 					target = outside
 				}
-				if err := os.Symlink(target, name); err != nil && !errors.Is(err, os.ErrExist) {
-					t.Skip("這個環境不能建立符號連結：", err)
-				}
+				both(func(root string) error { return os.Symlink(target, filepath.Join(root, name)) })
 			}
 			s := syncRun{policy: newSyncPolicy(&Access{dataRoot: root}), repo: &repository{root: root}}
 			_, seen, err := s.everyFile()
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got, want := linkLines(seen), fileSystemLinks(t, root); len(want) == 0 || !slices.Equal(got, want) {
-				t.Errorf("解開的結果\n%s\n檔案系統是\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+			if got, want := linkLines(seen), fileSystemLinks(t, moved); len(want) == 0 || !slices.Equal(got, want) {
+				t.Errorf("解開的結果\n%s\n換了位置之後的檔案系統是\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 			}
 		})
+	}
+}
+
+// 連結的內容是不是絕對路徑，不依執行的作業系統判斷：同一份內容會同步到其他系統，各處必須得到相同的答案。
+// 絕對路徑、往上離開根目錄的相對路徑都視為指向記憶庫以外；留在庫內的相對路徑照常解開。
+func TestLinksLeavingTheLibraryAreOutside(t *testing.T) {
+	for to, outside := range map[string]bool{
+		"/home/synthetic/library/topics/plain.md": true, "/": true, `\topics\plain.md`: true, "//host/share/plain.md": true, `\\host\share\plain.md`: true,
+		"C:/library/topics/plain.md": true, `c:\library\topics\plain.md`: true, "Z:plain.md": true,
+		"../../outside.md": true, "../..": true, "../topics/../../outside.md": true, "../../decisions/../topics/plain.md": true,
+		"../topics/plain.md": false, "..": false, "../topics/./../topics//plain.md": false, "plain.md": false, "c/plain.md": false, "1:plain.md": false,
+	} {
+		tree := gitTree{"decisions/b.txt": {"120000", "b"}, "topics/plain.md": {"100644", "p"}, "decisions/plain.md": {"100644", "p"},
+			"decisions/c/plain.md": {"100644", "p"}, "decisions/1:plain.md": {"100644", "p"}}
+		target, ok, left := newLinkTree(tree).resolve("decisions/b.txt", map[string][]byte{"b": []byte(to)})
+		if left != outside || ok == outside {
+			t.Errorf("%q：到達 %q，找得到 %t，指向記憶庫以外 %t，預期指向記憶庫以外 %t", to, target, ok, left, outside)
+		}
+		list := linkOrigins("", "decisions/b.txt", newLinkTree(tree), map[string][]byte{"b": []byte(to)})
+		at := slices.IndexFunc(list, func(one origin) bool { return one.path == "decisions/b.txt" })
+		if at < 0 || list[at].outside != outside || list[at].local != outside || !list[at].link || outside && len(list) != 1 {
+			t.Errorf("%q：來源 %+v，預期指向記憶庫以外 %t", to, list, outside)
+		}
+	}
+}
+
+// 解開連結的程式不碰檔案系統：resolve、leavesLibrary 與 linkOrigins 之內不得使用 os 與 filepath。
+// 它們只看交給它們的檔案清單與連結內容，所以記憶庫以外有什麼、之後怎麼變，都不影響結果，也不會等待。
+func TestLinkResolutionTouchesNoFileSystem(t *testing.T) {
+	uses := func(source string) (found []string) {
+		files := token.NewFileSet()
+		file, err := parser.ParseFile(files, "sync_limits.go", source, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen := 0
+		for _, decl := range file.Decls {
+			f, ok := decl.(*ast.FuncDecl)
+			if !ok || !slices.Contains([]string{"resolve", "leavesLibrary", "linkOrigins"}, f.Name.Name) {
+				continue
+			}
+			seen++
+			ast.Inspect(f, func(node ast.Node) bool {
+				if pick, ok := node.(*ast.SelectorExpr); ok {
+					if pkg, ok := pick.X.(*ast.Ident); ok && (pkg.Name == "os" || pkg.Name == "filepath") {
+						found = append(found, fmt.Sprintf("%s 使用 %s.%s", f.Name.Name, pkg.Name, pick.Sel.Name))
+					}
+				}
+				return true
+			})
+		}
+		if seen != 3 {
+			t.Fatalf("應該找到三個函式，實際 %d 個", seen)
+		}
+		return found
+	}
+	source, err := os.ReadFile("sync_limits.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if found := uses(string(source)); len(found) > 0 {
+		t.Errorf("解開連結的程式碰了檔案系統：%v", found)
+	}
+	// 注入：在 resolve 加回一次查看庫外的呼叫，守門必須指出。
+	injected := strings.Replace(string(source), "	var at []string\n	rest := strings.Split(name, \"/\")", "	var at []string\n	os.Lstat(filepath.Dir(name))\n	rest := strings.Split(name, \"/\")", 1)
+	if found := uses(injected); injected == string(source) || len(found) != 2 {
+		t.Errorf("注入兩處查看檔案系統的呼叫，守門指出 %v", found)
+	}
+}
+
+// 記憶庫以外有什麼都不影響結果：絕對路徑的連結指向庫外的一般檔案、目錄、指回庫內的連結、不存在的位置，
+// 工作檔得到的都是同一筆「指向記憶庫以外」。
+func TestOutsideTargetsAllLookTheSame(t *testing.T) {
+	root, outside := realPath(t.TempDir()), t.TempDir()
+	for _, name := range []string{"topics/plain.md", "decisions/keep.md"} {
+		full := filepath.Join(root, filepath.FromSlash(name))
+		if err := errors.Join(os.MkdirAll(filepath.Dir(full), 0o700), os.WriteFile(full, []byte("SYNTHETIC\n"), 0o600)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(os.WriteFile(filepath.Join(outside, "file.md"), []byte("SYNTHETIC\n"), 0o600), os.Mkdir(filepath.Join(outside, "dir"), 0o700),
+		os.Symlink(filepath.Join(root, "topics", "plain.md"), filepath.Join(outside, "back.md")), os.Symlink(root, filepath.Join(outside, "alias"))); err != nil {
+		t.Skip("這個環境不能建立符號連結：", err)
+	}
+	for i, target := range []string{"file.md", "dir", "back.md", "alias/topics/plain.md", "none.md", "none/deeper/x.md"} {
+		if err := os.Symlink(filepath.Join(outside, filepath.FromSlash(target)), filepath.Join(root, "decisions", fmt.Sprint("l", i, ".txt"))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := syncRun{policy: newSyncPolicy(&Access{dataRoot: root}), repo: &repository{root: root}}
+	_, seen, err := s.everyFile()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(seen) != 6 {
+		t.Fatalf("六個連結應該各有一筆，實際 %+v", seen)
+	}
+	for _, one := range seen {
+		if !one.outside || !one.local || !one.link || len(one.sources) > 0 {
+			t.Errorf("%s 應該是指向記憶庫以外，沒有來源：%+v", one.path, one)
+		}
 	}
 }
 
@@ -469,7 +583,7 @@ func TestPastLinksMatchEveryCommit(t *testing.T) {
 				if err != nil || repo.load(tree) != nil {
 					t.Fatal(err)
 				}
-				at := newLinkTree(root, tree)
+				at := newLinkTree(tree)
 				for name := range at.links {
 					each = append(each, linkOrigins(anywhere, name, at, repo.contents)...)
 					count++
