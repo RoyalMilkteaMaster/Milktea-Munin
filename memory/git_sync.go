@@ -150,7 +150,6 @@ type syncRun struct {
 	versionsOf []string
 	disk       map[string]*diskFile
 	gone       bool // 尚未送出的歷史有內容引用已經找不到的來源
-	preview    bool // 只判定，不保存任何紀錄，見 trace
 }
 
 const remoteMeaning = "接入同一遠端的設備會取得全部已同步內容與歷史，已送出的內容無法收回。"
@@ -796,7 +795,6 @@ type localPlan struct {
 	drop     []string           // 不應被追蹤的檔案
 	held     []Held
 	notes    []string
-	unmarked []string // 這次移除記號的對話，提交後記下
 }
 
 func heldFile(name, prefix string, reason *heldReason) Held {
@@ -907,9 +905,6 @@ func (s *syncRun) plan() (*localPlan, error) {
 		}
 		p.put[name] = current.data
 	}
-	if err := s.planMarks(p); err != nil {
-		return nil, err
-	}
 	next := maps.Clone(kept)
 	for name, data := range p.put {
 		next[name] = data
@@ -998,7 +993,7 @@ func (s *syncRun) commitLocal() error {
 		s.note(text)
 	}
 	if len(p.put)+len(p.drop) == 0 {
-		return s.clearUnmark(p.unmarked)
+		return nil
 	}
 	next := maps.Clone(p.tree)
 	for _, name := range p.drop {
@@ -1007,7 +1002,7 @@ func (s *syncRun) commitLocal() error {
 	if err := s.storeAll(next, p.put); err != nil {
 		return err
 	}
-	commit, err := s.repo.commitTree(next, "munin: 保存本機變更\n\n"+NewID("c-"), p.head) // 兩台在同一秒的相同修改仍是兩個提交，合併才看得出各自改過
+	commit, err := s.repo.commitTree(next, "munin: 保存本機變更", p.head)
 	if err != nil {
 		return err
 	}
@@ -1015,7 +1010,7 @@ func (s *syncRun) commitLocal() error {
 		return err
 	}
 	s.result.Committed = true
-	return s.clearUnmark(p.unmarked)
+	return nil
 }
 
 // move 是唯一移動分支的地方。不應同步的檔案與憑證離開追蹤後就沒有比對依據，因此不論由提交、接收或整理歷史造成，都在這裡記下。
@@ -1240,7 +1235,7 @@ func (s *syncRun) merge(theirs string) error {
 	if err != nil {
 		return err
 	}
-	if err := errors.Join(s.storeAll(next, m.files), s.keepMarks(next, trees[1])); err != nil {
+	if err := s.storeAll(next, m.files); err != nil {
 		return err
 	}
 	waiting, err := s.repo.waiting(head)
@@ -1362,7 +1357,7 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 	base, ours, theirs := map[string][]byte{}, map[string][]byte{}, map[string][]byte{}
 	for name := range all {
 		b, t := from[name], to[name]
-		if classify(name) == classNever || classify(name) == classExcluded || b.id != "" && !b.regular() || t.id != "" && !t.regular() {
+		if classify(name) == classNever || b.id != "" && !b.regular() || t.id != "" && !t.regular() {
 			delete(work, name) // 任一方是連結或子模組時沒有可寫入的正文，工作檔維持原狀
 			continue
 		}

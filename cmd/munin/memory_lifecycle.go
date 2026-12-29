@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 
-	"milktea-munin/keeper"
 	"milktea-munin/memory"
 )
 
@@ -23,10 +22,6 @@ const archivedText = "已封存（%s），退出日常讀取，以 munin memory-
 // lifecycleFlags 登記封存、遺忘與徹底刪除共用的參數。
 func lifecycleFlags(name string) (flags *flag.FlagSet, r *memory.LifecycleRequest, context *memory.Context) {
 	r = &memory.LifecycleRequest{Now: now()}
-	r.Device = func() string {
-		device, _ := keeper.LocalDevice(r.RuntimeRoot)
-		return device.ID
-	}
 	flags = flag.NewFlagSet(name, flag.ContinueOnError)
 	context = contextFlags(flags)
 	flags.StringVar(&r.ID, "id", "", "條目`識別`")
@@ -130,19 +125,12 @@ func printForgotten(w io.Writer, r *memory.ForgetResult) {
 	if r.Sources > 0 {
 		fmt.Fprintf(w, "來源：%d 個來源項目不再匯入，同一來源的其他項目不受影響。項目是整個對話時，之後的新訊息也不匯入\n", r.Sources)
 	}
-	printUnmarked(w, r.Unmarked)
 	fmt.Fprintf(w, "遠端：%s\n", r.Remote)
 	if r.Restricted {
 		fmt.Fprintln(w, "注意：有候選、索引或摘要因授權限制而沒有停用，在允許的對話仍可能出現")
 	}
 	fmt.Fprintf(w, "注意：其他獨立來源若記載相同資訊，仍可能再次匯入。原始來源、Git 歷史與其他設備的副本沒有變更，要徹底刪除先執行 munin memory-purge --id %s 查看範圍\n", visible(r.Entry.ID, false))
 	printRemaining(w, r.Remaining)
-}
-
-func printUnmarked(w io.Writer, why string) {
-	if why != "" {
-		fmt.Fprintf(w, "注意：%s，因此沒有為其他設備留下排除記號。已同步的部分會從 Git 移除，但其他設備仍可能再次匯入同一個對話\n", why)
-	}
 }
 
 // printDailies 逐行列出隨概覽整筆移出的每日摘要，使用者才看得到其中較早的進度。
@@ -343,7 +331,6 @@ func runMemoryPurge(args []string, stdout, stderr io.Writer) int {
 	list("無法由 Munin 清除或確認，須由使用者自行處理：", report.Keep)
 	printRemaining(stdout, report.Remaining)
 	if report.Done {
-		printUnmarked(stdout, report.Unmarked)
 		syncChange(stdout, r.RuntimeRoot, r.Context)
 		return exitOK
 	}

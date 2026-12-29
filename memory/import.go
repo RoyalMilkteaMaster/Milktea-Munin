@@ -151,7 +151,6 @@ type importScan struct {
 	dataRoot string
 	sources  []ImportSource
 	record   importRecord
-	marks    exclusions
 	entries  []StoredEntry
 	taken    map[string]string // 由條目來源得知已匯入的版本
 	roots    []string
@@ -281,9 +280,6 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 		return nil, err
 	}
 	s.entries = w.entries
-	if s.marks, err = loadExclusions(r.RuntimeRoot, dataRoot); err != nil {
-		return nil, err
-	}
 	s.taken = importedFrom(s.entries)
 	locations, err := projectLocations(config)
 	if err != nil {
@@ -1098,9 +1094,6 @@ func (s *importScan) consider(src ImportSource, item sourceItem, asked bool) err
 			return nil
 		}
 	}
-	if s.marks.has(item.id) { // 不允許的已照常計入，沒有權限的對話看不出有沒有記號
-		return nil
-	}
 	if chat {
 		s.copies[item.id] = append(s.copies[item.id], chatCopy{src, item, o, asked})
 		return nil
@@ -1551,14 +1544,12 @@ var errOutside = InvalidInput("來源中仍有這個項目，但來源授權的�
 
 var errIncomplete = errors.New("這個對話的來源沒有完整讀取，先前遮蔽的內容暫不提供。執行 munin memory-import 可查看原因與處理方式")
 
-var errExcluded = InvalidInput("這個項目已排除，不再讀取")
-
 // find 由已授權的來源取得指定項目，並核對目前的範圍與授權。對話一律以所有副本判斷，copies 是全部副本，latest 是最新的一份。
 func (s *importScan) find(ids []string, op Operation, use func(copies []chatCopy, latest *chatCopy) error) error {
 	wanted := map[string]bool{}
 	for _, id := range ids {
 		if wanted[id] = true; s.record[id].Excluded {
-			return errExcluded
+			return InvalidInput("這個項目已排除，不再讀取")
 		}
 		s.recall(id)
 	}
@@ -1607,9 +1598,6 @@ func (s *importScan) find(ids []string, op Operation, use func(copies []chatCopy
 		}
 		if len(copies) == 0 {
 			return InvalidInput("這台電腦已授權的來源中沒有指定的項目。來源已不存在（例如平台自動清除舊對話）、已改變、已撤回授權，或屬於另一台設備")
-		}
-		if s.marks.has(id) { // 到這裡才說，沒有權限的對話得不到任何線索
-			return errExcluded
 		}
 		latest := &copies[0]
 		if isChat(id) {
@@ -1868,17 +1856,13 @@ func (i *imported) unprocessed(w *writer) error {
 			return err
 		}
 	}
-	marks, err := loadExclusions(w.access.runtimeRoot, w.dataRoot)
-	if err != nil {
-		return err
-	}
 	i.taken = importedFrom(w.entries)
 	for id, version := range i.items {
 		item, recorded := record[id]
 		if !recorded {
 			item.Seen = i.taken[id]
 		}
-		if item.Excluded || marks.has(id) || !(i.exclude && isChat(id)) && reached(id, item.Seen, version) {
+		if item.Excluded || !(i.exclude && isChat(id)) && reached(id, item.Seen, version) {
 			return errProcessed
 		}
 	}

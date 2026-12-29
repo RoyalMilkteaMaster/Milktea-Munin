@@ -1,7 +1,10 @@
 package memory
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -15,9 +18,6 @@ type LifecycleRequest struct {
 	ID, Seen    string // 條目與所見的版本
 	Confirmed   bool   // 使用者本人已確認解除或恢復紅燈
 	Now         time.Time
-
-	// Device 取得這個執行環境的設備識別，與 SyncRequest 的相同。只在須確認由哪個環境負責 Git 時呼叫，可為 nil。
-	Device func() string
 }
 
 // openLibrary 取得記憶庫的鎖。要變更資料時另須 hold。
@@ -88,7 +88,12 @@ var errLimitsUnknown = &Restricted{"匯入紀錄 " + importRecordFile + " 無法
 // checkLocalLimits 在匯入紀錄存在卻無法完整讀出時停止整個命令。這台電腦已知的限制只記在那裡，破壞性的操作不能依不完整的授權執行，
 // 也不逐一判斷哪些條目與復原紀錄和匯入有關。名稱確實不存在時表示這台電腦沒有匯入過，沒有只記在本機的限制，照常執行。
 func checkLocalLimits(runtimeRoot string) error {
-	if _, err := loadImportRecord(runtimeRoot); err != nil {
+	path := filepath.Join(runtimeRoot, importRecordFile)
+	_, err := loadImportRecord(runtimeRoot)
+	if _, gone := os.Lstat(path); err == nil && !errors.Is(gone, fs.ErrNotExist) {
+		_, err = os.Stat(path) // 名稱還在而目標不見的連結，loadImportRecord 會當成沒有紀錄
+	}
+	if err != nil {
 		return errLimitsUnknown
 	}
 	return nil

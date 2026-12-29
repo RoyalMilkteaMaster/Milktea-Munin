@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -26,10 +25,6 @@ type importedItem struct {
 	Indexed  string `json:"indexed,omitempty"`  // 已建索引的位置，對話檔與匯出檔各一個，見 indexedAt
 	Hidden   int    `json:"hidden,omitempty"`   // 疑似含憑證而沒有提供的訊息數，不重讀時仍能告知
 	Excluded bool   `json:"excluded,omitempty"` // 不論內容是否改變都不再匯入，遺忘時由此防止同源項目回來
-
-	// 這台須有排除記號，與已復原、等下一次提交移除記號。值是當時的提交，表示屬於哪一個記憶庫，見 exclusion.go。
-	Mark   []string `json:"mark,omitempty"`
-	Unmark []string `json:"unmark,omitempty"`
 
 	Open   bool     `json:"open,omitempty"`   // 上次完整判斷沒有任何遮蔽，之後也沒有讀到遮蔽。沒有時都當成可能有
 	From   []string `json:"from,omitempty"`   // 提供過副本，或與未完成的核對有關的來源。沒有時表示不知道
@@ -71,13 +66,9 @@ type importRecord map[string]importedItem
 
 func loadImportRecord(runtimeRoot string) (importRecord, error) {
 	record := importRecord{}
-	path := filepath.Join(runtimeRoot, importRecordFile)
-	data, err := readRegular(path)
+	data, err := readRegular(filepath.Join(runtimeRoot, importRecordFile))
 	if errors.Is(err, fs.ErrNotExist) {
-		if _, gone := os.Lstat(path); errors.Is(gone, fs.ErrNotExist) {
-			return record, nil
-		}
-		data, err = readRegular(path) // 名稱還在而目標不見的連結不是沒有紀錄。剛才才由另一個程序寫入的，這次就讀得到
+		return record, nil
 	}
 	if err == nil {
 		if err = json.Unmarshal(data, &record); err == nil && record == nil {

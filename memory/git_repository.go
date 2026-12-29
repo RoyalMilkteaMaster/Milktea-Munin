@@ -482,7 +482,7 @@ func (r *repository) updateIndex(from, to gitTree) error {
 			}
 		}
 	}
-	var removed, added, marks bytes.Buffer // 記號不在工作目錄，標明後 git status 與 git commit -a 才不會當成刪除
+	var removed, added bytes.Buffer
 	for path, file := range from {
 		if _, kept := to[path]; !kept && index[path] == file {
 			fmt.Fprintf(&removed, "0 %s\t%s\x00", strings.Repeat("0", len(file.id)), path)
@@ -491,19 +491,13 @@ func (r *repository) updateIndex(from, to gitTree) error {
 	for path, file := range to {
 		if from[path] != file && index[path] == from[path] {
 			fmt.Fprintf(&added, "%s %s\t%s\x00", file.mode, file.id, path)
-			if classify(path) == classExcluded {
-				marks.WriteString(path + "\x00")
-			}
 		}
 	}
 	if removed.Len()+added.Len() == 0 {
 		return nil
 	}
-	if _, err = r.run(append(removed.Bytes(), added.Bytes()...), "update-index", "-z", "--index-info"); err != nil || marks.Len() == 0 {
-		return err
-	}
-	_, _ = r.run(marks.Bytes(), "update-index", "-z", "--skip-worktree", "--stdin") // 只影響使用者看到的狀態，失敗時索引仍然正確
-	return nil
+	_, err = r.run(append(removed.Bytes(), added.Bytes()...), "update-index", "-z", "--index-info")
+	return err
 }
 
 type introducedFile struct {

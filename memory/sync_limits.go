@@ -326,9 +326,6 @@ func (s *syncRun) trace() error {
 	if !chosen && !slices.ContainsFunc(list, func(r limitRecord) bool { return len(r.Cites) > 0 }) {
 		return nil // 只是有不會同步的檔案，沒有內容引用它們
 	}
-	if s.preview {
-		return nil
-	}
 	return keepLimits(s.RuntimeRoot, saved, list)
 }
 

@@ -40,7 +40,6 @@ const (
 	classHistory                   // 歷史索引與歷史內容，由內容區分
 	classPortable                  // 可攜需求與核准設定
 	classIgnore                    // .gitignore
-	classExcluded                  // 排除記號，只存在於提交，見 exclusion.go
 )
 
 var (
@@ -58,8 +57,6 @@ func classify(name string) syncClass {
 		return classIgnore
 	case portableFiles.MatchString(name):
 		return classPortable
-	case exclusionFiles.MatchString(name):
-		return classExcluded
 	case top == "environment": // 其餘是這台電腦的盤點與快照
 		return classNever
 	case neverRead(name) || !strings.EqualFold(path.Ext(name), ".md"):
@@ -72,8 +69,7 @@ func classify(name string) syncClass {
 	return classFormal
 }
 
-// syncable 表示由工作目錄同步。
-func (c syncClass) syncable() bool { return c > classNever && c != classExcluded }
+func (c syncClass) syncable() bool { return c > classNever }
 
 func (c syncClass) markdown() bool {
 	return c == classFormal || c == classDaily || c == classHistory
@@ -382,11 +378,6 @@ func (p *syncPolicy) verdict(name string, data []byte) *heldReason {
 		return held("屬於本機限定、執行狀態或憑證檔")
 	case classOther:
 		return held("不是可辨識的記憶或設定")
-	case classExcluded: // 內容固定，沒有其他須檢查的
-		if toLF(text) != string(exclusionData(name)) {
-			return held("不是 Munin 產生的排除記號")
-		}
-		return nil
 	}
 	if !utf8.Valid(data) {
 		return held("不是 UTF-8 文字，無法檢查")
@@ -905,7 +896,7 @@ func readWork(root string, tracked gitTree) (files map[string]workFile, others i
 			return fs.SkipDir
 		case d.IsDir() || class == classNever:
 			return nil
-		case class == classOther || class == classExcluded:
+		case class == classOther:
 			if !neverRead(name) {
 				others++
 			}
