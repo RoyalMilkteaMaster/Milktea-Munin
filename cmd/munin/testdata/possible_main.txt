@@ -84,9 +84,9 @@
 名稱相符的一個候選｜甲、丁都連到這裡｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	甲	project:甲
 名稱相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
 名稱相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
-名稱相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:甲,project:乙
-名稱相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-名稱相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+名稱相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+名稱相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+名稱相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 名稱相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
 名稱相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
 名稱相符的一個候選｜甲、丁都連到這裡｜路徑不存在｜乙｜isolated	2121110000111000000000	甲	project:甲;project:甲;project:甲
@@ -182,9 +182,9 @@
 名稱相符的一個候選｜甲連到這裡｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	甲	project:甲
 名稱相符的一個候選｜甲連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
 名稱相符的一個候選｜甲連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
-名稱相符的一個候選｜甲連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:甲,project:乙
-名稱相符的一個候選｜甲連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-名稱相符的一個候選｜甲連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+名稱相符的一個候選｜甲連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+名稱相符的一個候選｜甲連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+名稱相符的一個候選｜甲連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 名稱相符的一個候選｜甲連到這裡｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
 名稱相符的一個候選｜甲連到這裡｜指到這裡的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
 名稱相符的一個候選｜甲連到這裡｜路徑不存在｜乙｜isolated	2121110000111000000000	甲	project:甲;project:甲;project:甲
@@ -302,13 +302,13 @@
 名稱相符的兩個候選｜甲、丁都連到這裡｜指到一般檔案的連結｜無關｜read-only	2121110000111000000000	甲	project:甲;project:甲;project:甲
 名稱相符的兩個候選｜甲、丁都連到這裡｜指到一般檔案的連結｜甲｜isolated	2121000000000000000000	甲	project:甲
 名稱相符的兩個候選｜甲、丁都連到這裡｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	甲	project:甲
-名稱相符的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜丙｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-名稱相符的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜丙｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+名稱相符的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜丙｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+名稱相符的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜丙｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 名稱相符的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
 名稱相符的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
-名稱相符的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:甲,project:乙
-名稱相符的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-名稱相符的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+名稱相符的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+名稱相符的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+名稱相符的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 名稱相符的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
 名稱相符的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
 名稱相符的兩個候選｜甲、丁都連到這裡｜路徑不存在｜丙｜isolated	2121110000111000000000	甲	project:甲;project:甲;project:甲
@@ -428,13 +428,13 @@
 名稱相符的兩個候選｜甲連到這裡｜指到一般檔案的連結｜無關｜read-only	2121110000111000000000	甲	project:甲;project:甲;project:甲
 名稱相符的兩個候選｜甲連到這裡｜指到一般檔案的連結｜甲｜isolated	2121000000000000000000	甲	project:甲
 名稱相符的兩個候選｜甲連到這裡｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	甲	project:甲
-名稱相符的兩個候選｜甲連到這裡｜指到這裡的連結｜丙｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-名稱相符的兩個候選｜甲連到這裡｜指到這裡的連結｜丙｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+名稱相符的兩個候選｜甲連到這裡｜指到這裡的連結｜丙｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+名稱相符的兩個候選｜甲連到這裡｜指到這裡的連結｜丙｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 名稱相符的兩個候選｜甲連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
 名稱相符的兩個候選｜甲連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
-名稱相符的兩個候選｜甲連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:甲,project:乙
-名稱相符的兩個候選｜甲連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-名稱相符的兩個候選｜甲連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+名稱相符的兩個候選｜甲連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+名稱相符的兩個候選｜甲連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+名稱相符的兩個候選｜甲連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 名稱相符的兩個候選｜甲連到這裡｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
 名稱相符的兩個候選｜甲連到這裡｜指到這裡的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
 名稱相符的兩個候選｜甲連到這裡｜路徑不存在｜丙｜isolated	2121110000111000000000	甲	project:甲;project:甲;project:甲
@@ -532,9 +532,9 @@
 根提交相同的一個候選｜甲、丁都連到這裡｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	甲	project:甲
 根提交相同的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
 根提交相同的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
-根提交相同的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:甲,project:乙
-根提交相同的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-根提交相同的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+根提交相同的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+根提交相同的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+根提交相同的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 根提交相同的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
 根提交相同的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
 根提交相同的一個候選｜甲、丁都連到這裡｜路徑不存在｜乙｜isolated	2121110000111000000000	甲	project:甲;project:甲;project:甲
@@ -630,9 +630,9 @@
 根提交相同的一個候選｜甲連到這裡｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	甲	project:甲
 根提交相同的一個候選｜甲連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
 根提交相同的一個候選｜甲連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
-根提交相同的一個候選｜甲連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:甲,project:乙
-根提交相同的一個候選｜甲連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-根提交相同的一個候選｜甲連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+根提交相同的一個候選｜甲連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+根提交相同的一個候選｜甲連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+根提交相同的一個候選｜甲連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 根提交相同的一個候選｜甲連到這裡｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
 根提交相同的一個候選｜甲連到這裡｜指到這裡的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
 根提交相同的一個候選｜甲連到這裡｜路徑不存在｜乙｜isolated	2121110000111000000000	甲	project:甲;project:甲;project:甲
@@ -750,13 +750,13 @@
 根提交相同的兩個候選｜甲、丁都連到這裡｜指到一般檔案的連結｜無關｜read-only	2121110000111000000000	甲	project:甲;project:甲;project:甲
 根提交相同的兩個候選｜甲、丁都連到這裡｜指到一般檔案的連結｜甲｜isolated	2121000000000000000000	甲	project:甲
 根提交相同的兩個候選｜甲、丁都連到這裡｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	甲	project:甲
-根提交相同的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜丙｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-根提交相同的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜丙｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+根提交相同的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜丙｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+根提交相同的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜丙｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 根提交相同的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
 根提交相同的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
-根提交相同的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:甲,project:乙
-根提交相同的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-根提交相同的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+根提交相同的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+根提交相同的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+根提交相同的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 根提交相同的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
 根提交相同的兩個候選｜甲、丁都連到這裡｜指到這裡的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
 根提交相同的兩個候選｜甲、丁都連到這裡｜路徑不存在｜丙｜isolated	2121110000111000000000	甲	project:甲;project:甲;project:甲
@@ -876,13 +876,13 @@
 根提交相同的兩個候選｜甲連到這裡｜指到一般檔案的連結｜無關｜read-only	2121110000111000000000	甲	project:甲;project:甲;project:甲
 根提交相同的兩個候選｜甲連到這裡｜指到一般檔案的連結｜甲｜isolated	2121000000000000000000	甲	project:甲
 根提交相同的兩個候選｜甲連到這裡｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	甲	project:甲
-根提交相同的兩個候選｜甲連到這裡｜指到這裡的連結｜丙｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-根提交相同的兩個候選｜甲連到這裡｜指到這裡的連結｜丙｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+根提交相同的兩個候選｜甲連到這裡｜指到這裡的連結｜丙｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+根提交相同的兩個候選｜甲連到這裡｜指到這裡的連結｜丙｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 根提交相同的兩個候選｜甲連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
 根提交相同的兩個候選｜甲連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
-根提交相同的兩個候選｜甲連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:甲,project:乙
-根提交相同的兩個候選｜甲連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-根提交相同的兩個候選｜甲連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+根提交相同的兩個候選｜甲連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+根提交相同的兩個候選｜甲連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+根提交相同的兩個候選｜甲連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 根提交相同的兩個候選｜甲連到這裡｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
 根提交相同的兩個候選｜甲連到這裡｜指到這裡的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
 根提交相同的兩個候選｜甲連到這裡｜路徑不存在｜丙｜isolated	2121110000111000000000	甲	project:甲;project:甲;project:甲
@@ -980,9 +980,9 @@
 沒有候選｜甲、丁都連到這裡｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	甲	project:甲
 沒有候選｜甲、丁都連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
 沒有候選｜甲、丁都連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
-沒有候選｜甲、丁都連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:甲,project:乙
-沒有候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-沒有候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+沒有候選｜甲、丁都連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+沒有候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+沒有候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 沒有候選｜甲、丁都連到這裡｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
 沒有候選｜甲、丁都連到這裡｜指到這裡的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
 沒有候選｜甲、丁都連到這裡｜路徑不存在｜乙｜isolated	2121110000111000000000	甲	project:甲;project:甲;project:甲
@@ -1078,9 +1078,9 @@
 沒有候選｜甲連到這裡｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	甲	project:甲
 沒有候選｜甲連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
 沒有候選｜甲連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
-沒有候選｜甲連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:甲,project:乙
-沒有候選｜甲連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-沒有候選｜甲連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+沒有候選｜甲連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+沒有候選｜甲連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+沒有候選｜甲連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 沒有候選｜甲連到這裡｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
 沒有候選｜甲連到這裡｜指到這裡的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
 沒有候選｜甲連到這裡｜路徑不存在｜乙｜isolated	2121110000111000000000	甲	project:甲;project:甲;project:甲
@@ -1176,9 +1176,9 @@
 甲、乙來自同一個範本｜甲、丁都連到這裡｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	甲	project:甲
 甲、乙來自同一個範本｜甲、丁都連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
 甲、乙來自同一個範本｜甲、丁都連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
-甲、乙來自同一個範本｜甲、丁都連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:甲,project:乙
-甲、乙來自同一個範本｜甲、丁都連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-甲、乙來自同一個範本｜甲、丁都連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+甲、乙來自同一個範本｜甲、丁都連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+甲、乙來自同一個範本｜甲、丁都連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+甲、乙來自同一個範本｜甲、丁都連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 甲、乙來自同一個範本｜甲、丁都連到這裡｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
 甲、乙來自同一個範本｜甲、丁都連到這裡｜指到這裡的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
 甲、乙來自同一個範本｜甲、丁都連到這裡｜路徑不存在｜乙｜isolated	2121110000111000000000	甲	project:甲;project:甲;project:甲
@@ -1274,9 +1274,9 @@
 甲、乙來自同一個範本｜甲連到這裡｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	甲	project:甲
 甲、乙來自同一個範本｜甲連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
 甲、乙來自同一個範本｜甲連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
-甲、乙來自同一個範本｜甲連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:甲,project:乙
-甲、乙來自同一個範本｜甲連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-甲、乙來自同一個範本｜甲連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+甲、乙來自同一個範本｜甲連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+甲、乙來自同一個範本｜甲連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+甲、乙來自同一個範本｜甲連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 甲、乙來自同一個範本｜甲連到這裡｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
 甲、乙來自同一個範本｜甲連到這裡｜指到這裡的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
 甲、乙來自同一個範本｜甲連到這裡｜路徑不存在｜乙｜isolated	2121110000111000000000	甲	project:甲;project:甲;project:甲
@@ -1372,9 +1372,9 @@
 甲、乙同根提交，只有甲有遠端｜甲、丁都連到這裡｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	甲	project:甲
 甲、乙同根提交，只有甲有遠端｜甲、丁都連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
 甲、乙同根提交，只有甲有遠端｜甲、丁都連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
-甲、乙同根提交，只有甲有遠端｜甲、丁都連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:甲,project:乙
-甲、乙同根提交，只有甲有遠端｜甲、丁都連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-甲、乙同根提交，只有甲有遠端｜甲、丁都連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+甲、乙同根提交，只有甲有遠端｜甲、丁都連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+甲、乙同根提交，只有甲有遠端｜甲、丁都連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+甲、乙同根提交，只有甲有遠端｜甲、丁都連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 甲、乙同根提交，只有甲有遠端｜甲、丁都連到這裡｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
 甲、乙同根提交，只有甲有遠端｜甲、丁都連到這裡｜指到這裡的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
 甲、乙同根提交，只有甲有遠端｜甲、丁都連到這裡｜路徑不存在｜乙｜isolated	2121110000111000000000	甲	project:甲;project:甲;project:甲
@@ -1470,9 +1470,9 @@
 甲、乙同根提交，只有甲有遠端｜甲連到這裡｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	甲	project:甲
 甲、乙同根提交，只有甲有遠端｜甲連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
 甲、乙同根提交，只有甲有遠端｜甲連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
-甲、乙同根提交，只有甲有遠端｜甲連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:甲,project:乙
-甲、乙同根提交，只有甲有遠端｜甲連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-甲、乙同根提交，只有甲有遠端｜甲連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+甲、乙同根提交，只有甲有遠端｜甲連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+甲、乙同根提交，只有甲有遠端｜甲連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+甲、乙同根提交，只有甲有遠端｜甲連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 甲、乙同根提交，只有甲有遠端｜甲連到這裡｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
 甲、乙同根提交，只有甲有遠端｜甲連到這裡｜指到這裡的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
 甲、乙同根提交，只有甲有遠端｜甲連到這裡｜路徑不存在｜乙｜isolated	2121110000111000000000	甲	project:甲;project:甲;project:甲
@@ -1678,6 +1678,398 @@
 甲、乙同根提交，各有遠端｜甲連到這裡｜路徑不存在｜無關｜read-only	2121110000111000000000	甲	project:甲;project:甲;project:甲
 甲、乙同根提交，各有遠端｜甲連到這裡｜路徑不存在｜甲｜isolated	2121000000000000000000	甲	project:甲
 甲、乙同根提交，各有遠端｜甲連到這裡｜路徑不存在｜甲｜read-only	2121000000001000000000	甲	project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜一般檔案｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜一般檔案｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜一般檔案｜沒有任何限制｜isolated	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜一般檔案｜無關｜isolated	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜一般檔案｜無關｜read-only	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜一般檔案｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜一般檔案｜甲｜read-only	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜上層換成連結｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜上層換成連結｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜上層換成連結｜沒有任何限制｜isolated	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜上層換成連結｜無關｜isolated	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜上層換成連結｜無關｜read-only	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜上層換成連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜上層換成連結｜甲｜read-only	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜失效的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜失效的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜失效的連結｜沒有任何限制｜isolated	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜失效的連結｜無關｜isolated	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜失效的連結｜無關｜read-only	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜失效的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜失效的連結｜甲｜read-only	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜實際的目錄｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜實際的目錄｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜實際的目錄｜沒有任何限制｜isolated	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜實際的目錄｜無關｜isolated	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜實際的目錄｜無關｜read-only	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜實際的目錄｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜實際的目錄｜甲｜read-only	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜指到一般檔案的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜指到一般檔案的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜指到一般檔案的連結｜沒有任何限制｜isolated	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜指到一般檔案的連結｜無關｜isolated	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜指到一般檔案的連結｜無關｜read-only	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜指到一般檔案的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜指到一般檔案的連結｜甲｜read-only	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜指到這裡的連結｜沒有任何限制｜isolated	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜指到這裡的連結｜無關｜isolated	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜指到這裡的連結｜無關｜read-only	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜指到這裡的連結｜甲｜read-only	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜路徑不存在｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜路徑不存在｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜路徑不存在｜沒有任何限制｜isolated	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜路徑不存在｜無關｜isolated	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜路徑不存在｜無關｜read-only	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜路徑不存在｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜沒有連結的登記｜路徑不存在｜甲｜read-only	2121110000001110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜一般檔案｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜一般檔案｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜一般檔案｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜一般檔案｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜一般檔案｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜一般檔案｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜一般檔案｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜上層換成連結｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜上層換成連結｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜上層換成連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜上層換成連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜上層換成連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜上層換成連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜上層換成連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜失效的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜失效的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜失效的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜失效的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜失效的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜失效的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜失效的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜實際的目錄｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜實際的目錄｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜實際的目錄｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜實際的目錄｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜實際的目錄｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜實際的目錄｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜實際的目錄｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜指到一般檔案的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜指到一般檔案的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜指到一般檔案的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜指到一般檔案的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜指到一般檔案的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜指到一般檔案的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜指到一般檔案的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜指到這裡的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜路徑不存在｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜路徑不存在｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜路徑不存在｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜路徑不存在｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜路徑不存在｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜路徑不存在｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲、丁都連到這裡｜路徑不存在｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜一般檔案｜乙｜isolated	2121010000011000000000	乙	project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜一般檔案｜乙｜read-only	2121010000011000000000	乙	project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜一般檔案｜沒有任何限制｜isolated	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜一般檔案｜無關｜isolated	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜一般檔案｜無關｜read-only	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜一般檔案｜甲｜isolated	2121100000000100000000	乙	project:乙;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜一般檔案｜甲｜read-only	2121100000001100000000	乙	project:乙;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜上層換成連結｜乙｜isolated	2121010000011000000000	乙	project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜上層換成連結｜乙｜read-only	2121010000011000000000	乙	project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜上層換成連結｜沒有任何限制｜isolated	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜上層換成連結｜無關｜isolated	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜上層換成連結｜無關｜read-only	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜上層換成連結｜甲｜isolated	2121100000000100000000	乙	project:乙;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜上層換成連結｜甲｜read-only	2121100000001100000000	乙	project:乙;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜失效的連結｜乙｜isolated	2121010000011000000000	乙	project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜失效的連結｜乙｜read-only	2121010000011000000000	乙	project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜失效的連結｜沒有任何限制｜isolated	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜失效的連結｜無關｜isolated	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜失效的連結｜無關｜read-only	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜失效的連結｜甲｜isolated	2121100000000100000000	乙	project:乙;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜失效的連結｜甲｜read-only	2121100000001100000000	乙	project:乙;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜實際的目錄｜乙｜isolated	2121010000011000000000	乙	project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜實際的目錄｜乙｜read-only	2121010000011000000000	乙	project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜實際的目錄｜沒有任何限制｜isolated	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜實際的目錄｜無關｜isolated	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜實際的目錄｜無關｜read-only	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜實際的目錄｜甲｜isolated	2121100000000100000000	乙	project:乙;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜實際的目錄｜甲｜read-only	2121100000001100000000	乙	project:乙;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜指到一般檔案的連結｜乙｜isolated	2121010000011000000000	乙	project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜指到一般檔案的連結｜乙｜read-only	2121010000011000000000	乙	project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜指到一般檔案的連結｜沒有任何限制｜isolated	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜指到一般檔案的連結｜無關｜isolated	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜指到一般檔案的連結｜無關｜read-only	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜指到一般檔案的連結｜甲｜isolated	2121100000000100000000	乙	project:乙;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜指到一般檔案的連結｜甲｜read-only	2121100000001100000000	乙	project:乙;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜指到這裡的連結｜乙｜isolated	2121010000011000000000	乙	project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜指到這裡的連結｜乙｜read-only	2121010000011000000000	乙	project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜指到這裡的連結｜沒有任何限制｜isolated	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜指到這裡的連結｜無關｜isolated	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜指到這裡的連結｜無關｜read-only	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜指到這裡的連結｜甲｜isolated	2121100000000100000000	乙	project:乙;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜指到這裡的連結｜甲｜read-only	2121100000001100000000	乙	project:乙;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜路徑不存在｜乙｜isolated	2121010000011000000000	乙	project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜路徑不存在｜乙｜read-only	2121010000011000000000	乙	project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜路徑不存在｜沒有任何限制｜isolated	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜路徑不存在｜無關｜isolated	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜路徑不存在｜無關｜read-only	2121110000011100000000	乙	project:乙;project:甲;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜路徑不存在｜甲｜isolated	2121100000000100000000	乙	project:乙;project:甲
+這裡已是乙實際的登記｜甲連到子目錄、丁連到上層｜路徑不存在｜甲｜read-only	2121100000001100000000	乙	project:乙;project:甲
+這裡已是乙實際的登記｜甲連到這裡｜一般檔案｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲連到這裡｜一般檔案｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲連到這裡｜一般檔案｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜一般檔案｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜一般檔案｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜一般檔案｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲連到這裡｜一般檔案｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲連到這裡｜上層換成連結｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲連到這裡｜上層換成連結｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲連到這裡｜上層換成連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜上層換成連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜上層換成連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜上層換成連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲連到這裡｜上層換成連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲連到這裡｜失效的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲連到這裡｜失效的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲連到這裡｜失效的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜失效的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜失效的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜失效的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲連到這裡｜失效的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲連到這裡｜實際的目錄｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲連到這裡｜實際的目錄｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲連到這裡｜實際的目錄｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜實際的目錄｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜實際的目錄｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜實際的目錄｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲連到這裡｜實際的目錄｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲連到這裡｜指到一般檔案的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲連到這裡｜指到一般檔案的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲連到這裡｜指到一般檔案的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜指到一般檔案的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜指到一般檔案的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜指到一般檔案的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲連到這裡｜指到一般檔案的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲連到這裡｜指到這裡的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲連到這裡｜路徑不存在｜乙｜isolated	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲連到這裡｜路徑不存在｜乙｜read-only	2121000000001000000000	乙	project:甲
+這裡已是乙實際的登記｜甲連到這裡｜路徑不存在｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜路徑不存在｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜路徑不存在｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+這裡已是乙實際的登記｜甲連到這裡｜路徑不存在｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡已是乙實際的登記｜甲連到這裡｜路徑不存在｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜一般檔案｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜一般檔案｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜一般檔案｜沒有任何限制｜isolated	2121112110111110000000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜一般檔案｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜一般檔案｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜一般檔案｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜一般檔案｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜上層換成連結｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜上層換成連結｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜上層換成連結｜沒有任何限制｜isolated	2121112110111110000000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜上層換成連結｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜上層換成連結｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜上層換成連結｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜上層換成連結｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜失效的連結｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜失效的連結｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜失效的連結｜沒有任何限制｜isolated	2121112110111110000000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜失效的連結｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜失效的連結｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜失效的連結｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜失效的連結｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜實際的目錄｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜實際的目錄｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜實際的目錄｜沒有任何限制｜isolated	2121112110111110000000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜實際的目錄｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜實際的目錄｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜實際的目錄｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜實際的目錄｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜指到一般檔案的連結｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜指到一般檔案的連結｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜指到一般檔案的連結｜沒有任何限制｜isolated	2121112110111110000000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜指到一般檔案的連結｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜指到一般檔案的連結｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜指到一般檔案的連結｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜指到這裡的連結｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜指到這裡的連結｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜指到這裡的連結｜沒有任何限制｜isolated	2121112110111110000000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜指到這裡的連結｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜指到這裡的連結｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜指到這裡的連結｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜指到這裡的連結｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜路徑不存在｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜路徑不存在｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜路徑不存在｜沒有任何限制｜isolated	2121112110111110000000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜路徑不存在｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜路徑不存在｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜路徑不存在｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜沒有連結的登記｜路徑不存在｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜一般檔案｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜一般檔案｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜一般檔案｜沒有任何限制｜isolated	2121113111111111110000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜一般檔案｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜一般檔案｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜一般檔案｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜一般檔案｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜上層換成連結｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜上層換成連結｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜上層換成連結｜沒有任何限制｜isolated	2121113111111111110000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜上層換成連結｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜上層換成連結｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜上層換成連結｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜上層換成連結｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜失效的連結｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜失效的連結｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜失效的連結｜沒有任何限制｜isolated	2121113111111111110000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜失效的連結｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜失效的連結｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜失效的連結｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜失效的連結｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜實際的目錄｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜實際的目錄｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜實際的目錄｜沒有任何限制｜isolated	2121113111111111110000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜實際的目錄｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜實際的目錄｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜實際的目錄｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜實際的目錄｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜指到一般檔案的連結｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜指到一般檔案的連結｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜指到一般檔案的連結｜沒有任何限制｜isolated	2121113111111111110000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜指到一般檔案的連結｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜指到一般檔案的連結｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜指到一般檔案的連結｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121113111111111110000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜指到這裡的連結｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜指到這裡的連結｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜指到這裡的連結｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜指到這裡的連結｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜路徑不存在｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜路徑不存在｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜路徑不存在｜沒有任何限制｜isolated	2121113111111111110000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜路徑不存在｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜路徑不存在｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜路徑不存在｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲、丁都連到這裡｜路徑不存在｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜一般檔案｜乙｜isolated	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜一般檔案｜乙｜read-only	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜一般檔案｜沒有任何限制｜isolated	2121111100111100000000	3	global;project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜一般檔案｜無關｜isolated	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜一般檔案｜無關｜read-only	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜一般檔案｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜一般檔案｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜上層換成連結｜乙｜isolated	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜上層換成連結｜乙｜read-only	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜上層換成連結｜沒有任何限制｜isolated	2121111100111100000000	3	global;project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜上層換成連結｜無關｜isolated	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜上層換成連結｜無關｜read-only	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜上層換成連結｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜上層換成連結｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜失效的連結｜乙｜isolated	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜失效的連結｜乙｜read-only	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜失效的連結｜沒有任何限制｜isolated	2121111100111100000000	3	global;project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜失效的連結｜無關｜isolated	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜失效的連結｜無關｜read-only	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜失效的連結｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜失效的連結｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜實際的目錄｜乙｜isolated	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜實際的目錄｜乙｜read-only	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜實際的目錄｜沒有任何限制｜isolated	2121111100111100000000	3	global;project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜實際的目錄｜無關｜isolated	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜實際的目錄｜無關｜read-only	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜實際的目錄｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜實際的目錄｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜指到一般檔案的連結｜乙｜isolated	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜指到一般檔案的連結｜乙｜read-only	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜指到一般檔案的連結｜沒有任何限制｜isolated	2121111100111100000000	3	global;project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜指到一般檔案的連結｜無關｜isolated	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜指到一般檔案的連結｜無關｜read-only	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜指到一般檔案的連結｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜指到這裡的連結｜乙｜isolated	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜指到這裡的連結｜乙｜read-only	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜指到這裡的連結｜沒有任何限制｜isolated	2121111100111100000000	3	global;project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜指到這裡的連結｜無關｜isolated	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜指到這裡的連結｜無關｜read-only	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜指到這裡的連結｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜指到這裡的連結｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜路徑不存在｜乙｜isolated	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜路徑不存在｜乙｜read-only	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜路徑不存在｜沒有任何限制｜isolated	2121111100111100000000	3	global;project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜路徑不存在｜無關｜isolated	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜路徑不存在｜無關｜read-only	2121010000011000000000	3	project:甲;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜路徑不存在｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到子目錄、丁連到上層｜路徑不存在｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜一般檔案｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜一般檔案｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜一般檔案｜沒有任何限制｜isolated	2121113111111111110000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜一般檔案｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜一般檔案｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜一般檔案｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜一般檔案｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜上層換成連結｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜上層換成連結｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜上層換成連結｜沒有任何限制｜isolated	2121113111111111110000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜上層換成連結｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜上層換成連結｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜上層換成連結｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜上層換成連結｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜失效的連結｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜失效的連結｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜失效的連結｜沒有任何限制｜isolated	2121113111111111110000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜失效的連結｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜失效的連結｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜失效的連結｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜失效的連結｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜實際的目錄｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜實際的目錄｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜實際的目錄｜沒有任何限制｜isolated	2121113111111111110000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜實際的目錄｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜實際的目錄｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜實際的目錄｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜實際的目錄｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜指到一般檔案的連結｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜指到一般檔案的連結｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜指到一般檔案的連結｜沒有任何限制｜isolated	2121113111111111110000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜指到一般檔案的連結｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜指到一般檔案的連結｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜指到一般檔案的連結｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121113111111111110000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜指到這裡的連結｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜指到這裡的連結｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜指到這裡的連結｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜指到這裡的連結｜甲｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜路徑不存在｜乙｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜路徑不存在｜乙｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜路徑不存在｜沒有任何限制｜isolated	2121113111111111110000	3	global;global;project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜路徑不存在｜無關｜isolated	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜路徑不存在｜無關｜read-only	2121000000001000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜路徑不存在｜甲｜isolated	2121000000000000000000	3	project:甲
+這裡登記為乙，Git 紀錄已不相符｜甲連到這裡｜路徑不存在｜甲｜read-only	2121000000001000000000	3	project:甲
 遠端相符的一個候選｜沒有連結的登記｜一般檔案｜乙｜isolated	2121000000001000000000	乙	project:甲
 遠端相符的一個候選｜沒有連結的登記｜一般檔案｜乙｜read-only	2121000000001000000000	乙	project:甲
 遠端相符的一個候選｜沒有連結的登記｜一般檔案｜沒有任何限制｜isolated	2121110000001110000000	乙	project:乙;project:乙;project:甲
@@ -1764,9 +2156,9 @@
 遠端相符的一個候選｜甲、丁都連到這裡｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	甲	project:甲
 遠端相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
 遠端相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
-遠端相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:甲,project:乙
-遠端相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-遠端相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+遠端相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+遠端相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+遠端相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 遠端相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
 遠端相符的一個候選｜甲、丁都連到這裡｜指到這裡的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
 遠端相符的一個候選｜甲、丁都連到這裡｜路徑不存在｜乙｜isolated	2121110000111000000000	甲	project:甲;project:甲;project:甲
@@ -1862,9 +2254,9 @@
 遠端相符的一個候選｜甲連到這裡｜指到一般檔案的連結｜甲｜read-only	2121000000001000000000	甲	project:甲
 遠端相符的一個候選｜甲連到這裡｜指到這裡的連結｜乙｜isolated	2121000000001000000000	乙	project:甲
 遠端相符的一個候選｜甲連到這裡｜指到這裡的連結｜乙｜read-only	2121000000001000000000	乙	project:甲
-遠端相符的一個候選｜甲連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:甲,project:乙
-遠端相符的一個候選｜甲連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
-遠端相符的一個候選｜甲連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲,project:乙
+遠端相符的一個候選｜甲連到這裡｜指到這裡的連結｜沒有任何限制｜isolated	2121110000000111010000	乙	project:乙;project:乙;project:乙,project:甲
+遠端相符的一個候選｜甲連到這裡｜指到這裡的連結｜無關｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
+遠端相符的一個候選｜甲連到這裡｜指到這裡的連結｜無關｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:乙,project:甲
 遠端相符的一個候選｜甲連到這裡｜指到這裡的連結｜甲｜isolated	2121110000000110000000	乙	project:乙;project:乙;project:甲
 遠端相符的一個候選｜甲連到這裡｜指到這裡的連結｜甲｜read-only	2121110000000110000000	乙	project:乙;project:乙;project:甲
 遠端相符的一個候選｜甲連到這裡｜路徑不存在｜乙｜isolated	2121110000111000000000	甲	project:甲;project:甲;project:甲

@@ -196,16 +196,23 @@ func openAccess(runtimeRoot string, config map[string]json.RawMessage, c Context
 	case !ephemeral && !known && strings.TrimSpace(c.Ephemeral) == "":
 		a.Gaps = append(a.Gaps, "環境未提供隨拋標識，無法確認是否為隨拋聊天，依一般對話處理")
 	}
+	// 只說出確實存在、而且真的帶來限制的原因：每一種原因只看屬於它的專案有沒有限制。確認歸屬後這裡成為實際的登記，
+	// 先前的登記、Git 紀錄與名稱帶來的限制就不再適用；連結的登記仍然適用。
 	if c.Project != "" && len(c.owners) > 0 && a.here != nil {
-		// 只說出確實存在的原因。確認歸屬後這裡成為實際的登記，Git 紀錄與名稱帶來的限制就不再適用；連結的登記仍然適用。
 		const confirm = "確定這裡是哪個專案時，在這裡執行 munin project-update --project <專案識別> 確認一次即可解除；被那個專案的限制擋住而無法執行時，由使用者先以 munin memory-access 放寬它，確認後再恢復"
-		if a.here.alsoLinked {
+		limited := func(ids []string) bool {
+			return slices.ContainsFunc(ids, func(id string) bool { return a.scopeLevel([]string{scopeProject + id}) < ReadWrite })
+		}
+		if limited(a.here.alsoLinked) {
 			a.Gaps = append(a.Gaps, "另一個專案登記的路徑現在是連到這個工作目錄的連結，已一併套用它的限制。要解除請移除那個連結，或由使用者調整那個專案的授權")
 		}
-		if a.here.alsoGit {
+		if limited(a.here.alsoPrevious) {
+			a.Gaps = append(a.Gaps, "這個位置先前登記為另一個專案，而現在的 Git 紀錄與它不同，無法排除仍有它的內容，已一併套用它的限制。"+confirm)
+		}
+		if limited(a.here.alsoGit) {
 			a.Gaps = append(a.Gaps, "這個工作目錄的 Git 紀錄也與另一個已登記的專案相連，無法排除是它，已一併套用它的限制。"+confirm)
 		}
-		if a.here.alsoNamed {
+		if limited(a.here.alsoNamed) {
 			a.Gaps = append(a.Gaps, "另一個已登記的專案與這個資料夾同名，而且沒有可比對的 Git 紀錄，無法排除是它，已一併套用它的限制。"+confirm)
 		}
 	}

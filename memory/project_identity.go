@@ -64,10 +64,15 @@ type Project struct {
 	pending bool       // 這裡沒有實際的登記，而以 Git 的證據相連的專案有兩個以上。匯入其中的對話須等使用者決定歸屬
 	git     int        // 以 Git 的證據（根提交相同或遠端相符）與這個位置相連的專案數
 	// also 的來源，供 memory-access 說明原因：連結的登記、Git 紀錄相連、資料夾同名。
-	alsoLinked, alsoGit, alsoNamed bool
-	also                           []string // 另外適用限制的專案：它們登記的路徑現在是連結，指到這個目錄或它在本專案內的上層
-	at                             location // 目前位置，尚未寫入設定
-	mapped                         bool     // ID 來自本機對照
+	unsettled bool     // 見 identifyIn 的第四步
+	maybe     []string // 歸屬不明時每一個候選的專案識別（概覽讀不出來的候選沒有識別，不在其中），供匯入核對既有索引的限制
+	// 先前的直接登記是這個位置登記過的專案，而現在的 Git 紀錄已與它不同。
+	// 各是哪些專案，說明時只提其中真的帶來限制的。
+	alsoLinked, alsoGit, alsoNamed, alsoPrevious []string
+	links                                        []location // 由這個位置往上到實際的邊界為止，路徑經過連結而通到途中任何一層的每一筆登記（findRoot 的結果）
+	also                                         []string   // 另外適用限制的專案：它們登記的路徑現在是連結，指到這個目錄或它在本專案內的上層
+	at                                           location   // 目前位置，尚未寫入設定
+	mapped                                       bool       // ID 來自本機對照
 
 	settings AccessSettings // 只供決定怎麼說出位置
 	dataRoot string
@@ -299,6 +304,7 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 		p := &Project{Root: root, at: location{Root: root}, Name: filepath.Base(root), settings: settings, dataRoot: dataRoot}
 		for _, id := range owners {
 			p.Candidates = append(p.Candidates, "這個目錄同時登記給多個專案，或有多個專案登記的路徑連到這裡："+settings.id(id))
+			p.maybe = append(p.maybe, id)
 			p.owners = append(p.owners, []string{scopeProject + id})
 		}
 		return p
@@ -342,12 +348,20 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 	for _, id := range applies {
 		switch {
 		case id == p.ID:
-		case p.ID != "" && !slices.Contains(p.also, id):
-			p.also, p.alsoLinked = append(p.also, id), true
 		case p.ID != "":
-			p.alsoLinked = true
+			if !slices.Contains(p.also, id) {
+				p.also = append(p.also, id)
+			}
+			// 直接登記在這裡、而沒有被認定的專案，是這個位置先前的登記，不是連結。
+			if slices.Contains(s.linked, id) {
+				p.alsoLinked = append(p.alsoLinked, id)
+			}
+			if slices.Contains(s.direct, id) && !slices.Contains(p.alsoPrevious, id) {
+				p.alsoPrevious = append(p.alsoPrevious, id)
+			}
 		case !slices.ContainsFunc(p.owners, func(owner []string) bool { return slices.Equal(owner, []string{scopeProject + id}) }):
 			p.Candidates = append(p.Candidates, "另一個專案登記的路徑現在是連到這裡的連結："+settings.id(id))
+			p.maybe = append(p.maybe, id)
 			p.owners = append(p.owners, []string{scopeProject + id})
 		}
 	}
@@ -358,6 +372,10 @@ func identifyIn(config map[string]json.RawMessage, dataRoot, dir string) (*Proje
 	// 兩種強證據指向不同的專案（Git 的證據認定為一個專案，而另一個專案登記的路徑連到這裡）時相同。
 	conflict := p.ID != "" && !p.mapped && slices.ContainsFunc(s.linked, func(id string) bool { return id != p.ID })
 	p.pending = len(s.direct) == 0 && (git >= 2 || conflict || p.ID == "" && len(p.owners) > 0 && len(s.linked) > 0)
+	// 這裡有實際的登記、卻因為 Git 紀錄已不同而歸屬不明，又有另一個專案登記的路徑連過來：以實際路徑記下的對話同樣
+	// 等使用者決定（照歸屬不明的規則會以全域建立索引）。經由那個連結路徑記下的對話仍歸給登記它的專案，見 placeOf。
+	p.unsettled = len(s.direct) > 0 && p.ID == "" && len(p.owners) > 0 && len(s.linked) > 0
+	p.links = s.links
 	return p, nil
 }
 
@@ -427,8 +445,14 @@ func identifyAt(settings AccessSettings, locations []location, overviews []Overv
 			reason = "此位置先前屬於它，但 Git 紀錄已不同"
 		}
 		if reason != "" {
-			if !slices.Contains(matches, id) {
-				p.alsoGit, p.alsoNamed = p.alsoGit || evidence != evidenceMissing, p.alsoNamed || evidence == evidenceMissing
+			switch linked := evidence == evidenceSame || evidence == evidenceSameRoot || evidence == evidencePartial; {
+			case slices.Contains(matches, id):
+			case id == previous:
+				p.alsoPrevious = append(p.alsoPrevious, id)
+			case linked:
+				p.alsoGit = append(p.alsoGit, id)
+			case evidence == evidenceMissing:
+				p.alsoNamed = append(p.alsoNamed, id)
 			}
 			p.Candidates = append(p.Candidates, reason+"："+o.label())
 			p.owners = append(p.owners, o.Scope)
@@ -446,6 +470,7 @@ func identifyAt(settings AccessSettings, locations []location, overviews []Overv
 		slices.Sort(p.also)
 		return p
 	}
+	p.maybe = slices.DeleteFunc(possible, func(id string) bool { return id == "" })
 	for _, path := range broken {
 		p.Candidates = append(p.Candidates, "概覽無法讀取或註解無法解析，不能排除是同一專案："+settings.file(dataRoot, path))
 		p.owners = append(p.owners, ownerOf(dataRoot, path))
@@ -586,6 +611,8 @@ type standing struct {
 	at     location // 邊界的位置
 	direct []string // 直接登記在邊界上的專案，登記的路徑本身沒有經過連結
 	linked []string // 登記的路徑經過連結，而指到目前目錄與邊界之間任何一層的專案。沒有邊界時一路到檔案系統的根
+	// links 是 linked 所依據的每一筆登記。同一個專案可以有幾筆登記，要問「是不是這一筆登記通到這裡」時看它，不看專案識別。
+	links []location
 	// nearest 是 linked 中最靠近目前目錄的一層，near 是那一層的目錄。
 	nearest []string
 	near    string
@@ -618,7 +645,7 @@ func findRoot(dir string, locations []location) (s standing, err error) {
 			if linkFree(l.Root) {
 				direct = add(direct, l.Project)
 			} else {
-				via = add(via, l.Project)
+				via, s.links = add(via, l.Project), append(s.links, l)
 			}
 		}
 		for _, id := range via {
