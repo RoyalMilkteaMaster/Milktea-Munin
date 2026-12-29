@@ -151,7 +151,7 @@ type syncRun struct {
 	versions   []introducedFile       // 見 everyVersion
 	versionsOf []string
 	disk       diskCache
-	unknown    bool // 最近一次核對授權沒有完成：這時授權不明，輸出取保守的一邊，見 restricts
+	unknown    bool // 授權不明：一建立就是，只有 authorize 成功才清掉，每次等鎖以前再設一次。這時輸出取保守的一邊，見 restricts
 	gone       bool // 尚未送出的歷史有內容引用已經找不到的來源
 }
 
@@ -161,7 +161,7 @@ const remoteMeaning = "接入同一遠端的設備會取得全部已同步內容
 // 錯誤表示本機沒有完成。遠端的問題列在結果中，兩者不混為一談。
 func SyncLibrary(ctx context.Context, r SyncRequest) (_ *SyncResult, err error) {
 	defer conceal(r.RuntimeRoot, &err)
-	s := &syncRun{SyncRequest: r, result: &SyncResult{Remote: RemoteNone}}
+	s := &syncRun{SyncRequest: r, result: &SyncResult{Remote: RemoteNone}, unknown: true}
 	defer func() { s.conceal(&err) }()
 	skipped, err := s.prepare(ctx)
 	if err == nil && (skipped != "" || s.result.Question != "") {
@@ -178,6 +178,7 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (_ *SyncResult, err error) 
 	if r.Event != SyncManual {
 		lock = TryLock
 	}
+	s.unknown = true // 等這把鎖的期間授權可能改變：取得後由 execute 開頭的 renew 重新核對，取不到就停在不明
 	unlock, err := lock(filepath.Join(r.RuntimeRoot, "sync.lock"))
 	if errors.Is(err, ErrLocked) && r.Event != SyncManual {
 		s.result.Skipped = "另一個同步正在進行，由它一併處理"
@@ -423,7 +424,8 @@ func SyncSetupError(err error) error {
 	if err == nil {
 		return nil
 	}
-	return final(told("無法準備同步：讀不到這台電腦的本機狀態（預設 ~/.munin）。請使用者檢查那個資料夾與其中檔案的權限", err), true)
+	return final(told("無法準備同步：讀不到這台電腦的本機狀態（預設 ~/.munin）。請使用者檢查那個資料夾與其中檔案的權限；"+
+		"也可能是其中檔案的內容無效，或 HOME、MUNIN_RUNTIME_ROOT 的設定不正確，可執行 munin keeper-status 查看", err), true)
 }
 
 // shown 是寫進訊息的檔案名稱，見 either。同步的每一則訊息在組成文字以前逐一經過這裡，不靠事後切分整段文字：
@@ -2032,7 +2034,7 @@ func (state SyncState) save(runtimeRoot string) error {
 func SyncNeeded(ctx context.Context, r SyncRequest) (_ bool, err error) {
 	defer conceal(r.RuntimeRoot, &err)
 	r.Event = SyncSchedule
-	s := &syncRun{SyncRequest: r, result: &SyncResult{}}
+	s := &syncRun{SyncRequest: r, result: &SyncResult{}, unknown: true}
 	defer func() { s.conceal(&err) }()
 	skipped, err := s.prepare(ctx)
 	var restricted *Restricted

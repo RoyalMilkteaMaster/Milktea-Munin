@@ -995,7 +995,7 @@ func TestFinalKeepsOnlyFixedTextWhenRestricted(t *testing.T) {
 	}
 	// 同步的請求還沒有建立就失敗時問不到授權，一律只留固定分類。
 	setup := SyncSetupError(&fs.PathError{Op: "open", Path: "/synthetic/SYNTH_PATH/.munin/device.json", Err: syscall.EACCES}).Error()
-	if strings.Contains(setup, "SYNTH") || strings.Contains(setup, "denied") || !strings.Contains(setup, "無法準備同步") || !strings.Contains(setup, "原因：權限不足") || SyncSetupError(nil) != nil {
+	if strings.Contains(setup, "SYNTH") || strings.Contains(setup, "denied") || !strings.Contains(setup, "無法準備同步") || !strings.Contains(setup, "munin keeper-status") || !strings.Contains(setup, "原因：權限不足") || SyncSetupError(nil) != nil {
 		t.Errorf("同步的請求建不起來時輸出 %q", setup)
 	}
 	var question *NeedsConfirmation
@@ -1124,7 +1124,7 @@ func o(name string) error {
 
 // syncTextProblems 找出會輸出的文字裡沒有經過 either、shown，也不在 ledger 裡的運算元。它看的是：
 // held、told、invalid、InvalidInput、s.note 的文字，heldFile 與 hold 接在原因前面的那一段，加進 notes 的項目，
-// 下列型別的文字欄位（不論以常值建立或事後指定），這些文字用到的區域變數在同一個函式裡的每一次指定、append 與 range，
+// 下列型別以常值建立時的文字欄位，事後指定的 .Skipped、.Question、.Reason（其他欄位的事後指定與整個換掉 Notes 看不到），這些文字用到的區域變數在同一個函式裡的每一次指定、append 與 range，
 // 以及 ledger 裡以 CALL 記下的同步函式所回傳的每一個非 error 的值。
 // error 的值不算文字：出口只保留這裡檢查過的幾種型別的文字，其餘換成固定分類（見 fixedParts）。
 // only 有值時只檢查那幾種型別的常值（含套件層級的變數），供整個套件核對用。

@@ -1512,7 +1512,7 @@ func TestEveryWaitFollowsTheLatestState(t *testing.T) {
 func TestEverySyncLockIsRechecked(t *testing.T) {
 	locks := map[string]bool{"Lock": true, "TryLock": true, "lock": true, "lockLibrary": true, "lockShared": true, "openWriter": true, "UpdateConfig": true, "lockConfig": true, "HoldConfig": true}
 	allowed := map[string]string{
-		"SyncLibrary":  "sync.lock，由 execute 開頭的 renew 確認",
+		"SyncLibrary":  "sync.lock：等待以前設為授權不明，取得後由 execute 開頭的 renew 重新核對；取不到時就停在不明，輸出只有固定分類",
 		"updateCopies": "不等待，只記錄副本，不變更記憶庫",
 		"lockShared":   "lockLibrary 的一部分",
 	}
@@ -3439,8 +3439,14 @@ func TestPrivateFolderLinks(t *testing.T) {
 				t.Errorf("只改了記憶庫以外的東西，同步的結果不同。\n之前：\n%s\n之後：\n%s", before, after)
 			}
 			device.use(t)
-			wantContains(t, syncNow(t, exitFailed, "--project", "none"), "其中有符號連結：private。", "把連結換成實際的檔案，或移出 private/",
-				"連結指向的檔案會照一般內容同步", "請把實際的檔案放進 private/")
+			// 這項檢查在第一次核對授權以前：授權還不明，所以不說是哪一個連結，照說明做找得到。
+			wantContains(t, syncNow(t, exitFailed, "--project", "none"), "其中有符號連結：共 1 個，不顯示名稱。請使用者在記憶庫執行 find private -type l 列出它們。",
+				"把連結換成實際的檔案，或移出 private/", "連結指向的檔案會照一般內容同步", "請把實際的檔案放進 private/")
+			find := exec.Command("find", "private", "-type", "l")
+			find.Dir = device.library
+			if found, err := find.Output(); err != nil || strings.TrimSpace(string(found)) != "private" {
+				t.Errorf("照說明做找到的是 %q（%v），預期 private", found, err)
+			}
 			wantMissing(t, published(t, remote), "SYNTHETIC_LOCAL", "SYNTHETIC_PLAIN")
 		})
 	}
@@ -5134,11 +5140,14 @@ func TestNamesFollowTheAuthorizationLoadedLast(t *testing.T) {
 		d.editConfig(t, "data_root", filepath.Join(d.home, "另一個記憶庫"))
 	}
 	const project, ai, account = "project:" + isolatedProject, "ai:claude", "account:claude/self"
-	changes := map[string]struct {
+	type change struct {
 		apply   func(t *testing.T, d device)
-		running string // 執行時宣告的專案，預設 none
-	}{
+		running string                       // 執行時宣告的專案，預設 none
+		before  func(t *testing.T, d device) // 命令開始以前就有的設定
+	}
+	changes := map[string]change{
 		"沒有改變":              {},
+		"起初就有隔離":            {before: limit(project)},
 		"內容的專案改為隔離":         {apply: limit(project)},
 		"內容的專案與目前的 AI 改為隔離": {apply: limit(project, ai)},
 		"內容的專案與目前的帳號改為隔離":   {apply: limit(project, account)},
@@ -5157,39 +5166,96 @@ func TestNamesFollowTheAuthorizationLoadedLast(t *testing.T) {
 			d.editConfig(t, "access_limits", map[string]string{project: "SYNTH_LEVEL"})
 		}},
 	}
-	for _, point := range []string{"寫入設定前", "合併前", "提交前"} {
+	run := func(t *testing.T, point string, c change, lost bool) (b device, code int, out string) {
+		a, b, _ := twoDevices(t, nil)
+		a.use(t)
+		put(t, a, map[string]string{"settings.json": incoming})
+		syncNow(t, exitOK)
+		b.use(t)
+		put(t, b, map[string]string{name: rawEntry("m-0000000000000f06", "乙", `"scope":["project:`+isolatedProject+`"]`, `位於 C:\Users\someone\work`)})
+		if c.before != nil {
+			c.before(t, b)
+		}
+		code, out = atWaitPoint(t, b, point, func() {
+			if c.apply != nil {
+				c.apply(t, b)
+			}
+			if lost { // 等待的那把鎖之後再也取不到
+				lock := waitPoints[point].lock(b)
+				if err := os.Chmod(lock, 0); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { os.Chmod(lock, 0o600) })
+			}
+		}, "memory-sync", "--project", cmp.Or(c.running, "none"), "--ai", "claude", "--account", "claude/self")
+		return b, code, out
+	}
+	unnamed := func(t *testing.T, b device, out string) {
+		t.Helper()
+		wantMissing(t, out, "SYNTH", b.home, "denied", "unexpected end", ".lock")
+	}
+	for _, point := range []string{"開始", "寫入設定前", "合併前", "提交前"} {
 		for change, c := range changes {
+			if point == "寫入設定前" && c.before != nil {
+				continue // 起初就隔離時，其他設備送來的那一份設定不會寫入，同步不等這把鎖
+			}
 			t.Run(point+"/"+change, func(t *testing.T) {
-				a, b, _ := twoDevices(t, nil)
-				a.use(t)
-				put(t, a, map[string]string{"settings.json": incoming})
-				syncNow(t, exitOK)
-				b.use(t)
-				put(t, b, map[string]string{name: rawEntry("m-0000000000000f06", "乙", `"scope":["project:`+isolatedProject+`"]`, `位於 C:\Users\someone\work`)})
-				code, out := atWaitPoint(t, b, point, func() {
-					if c.apply != nil {
-						c.apply(t, b)
-					}
-				}, "memory-sync", "--project", cmp.Or(c.running, "none"), "--ai", "claude", "--account", "claude/self")
-				if c.apply == nil {
+				b, code, out := run(t, point, c, false)
+				if c.apply == nil && c.before == nil {
 					if wantContains(t, out, "未納入同步："+name+"，含這台電腦或使用者目錄的路徑"); code != exitOK {
 						t.Errorf("結束碼 %d：%s", code, out)
 					}
 					return
 				}
-				for _, told := range []string{"SYNTH", b.home, "denied", "unexpected end"} {
-					wantMissing(t, out, told)
-				}
-				if change == "內容的專案改為隔離" { // 授權核對完成，同步照新的授權繼續；檔案在哪一步被判定，決定它算哪一類
-					if wantContains(t, out, map[bool]string{true: unnamedHeld(1, "含這台電腦或使用者目錄的路徑"), false: "未納入同步：另有 2 個檔案受授權限制"}[point == "寫入設定前"]); code != exitOK {
+				unnamed(t, b, out)
+				switch {
+				case change == "內容的專案改為隔離", change == "起初就有隔離": // 授權核對完成，同步照新的授權繼續；檔案在哪一步被判定，決定它算哪一類
+					early := point == "寫入設定前" && c.before == nil
+					if wantContains(t, out, map[bool]string{true: unnamedHeld(1, "含這台電腦或使用者目錄的路徑"), false: "未納入同步：另有 2 個檔案受授權限制"}[early]); code != exitOK {
 						t.Errorf("結束碼 %d：%s", code, out)
 					}
-				} else if code == exitOK {
+				case code == exitOK:
 					t.Errorf("授權已經不明，卻回報成功：%s", out)
 				}
 			})
 		}
 	}
+	// 最外層的同步鎖在等待之後取不到：這時沒有機會重新核對授權，不論等待期間有沒有改變、起初有沒有隔離，
+	// 輸出都只有固定的分類，沒有作業系統的訊息與本機狀態的路徑。
+	for _, change := range []string{"沒有改變", "內容的專案改為隔離", "起初就有隔離"} {
+		t.Run("開始，之後取不到鎖/"+change, func(t *testing.T) {
+			b, code, out := run(t, "開始", changes[change], true)
+			if unnamed(t, b, out); code != exitFailed {
+				t.Errorf("結束碼 %d：%s", code, out)
+			}
+			wantContains(t, out, "失敗： 同步未能完成", "原因：權限不足")
+		})
+	}
+	// 第一次核對授權以前就失敗（這裡是記憶庫的資料夾讀不到）：同樣是授權不明，沒有任何隔離的記憶庫也只有固定的分類。
+	t.Run("核對授權以前就失敗", func(t *testing.T) {
+		_, b, _ := twoDevices(t, nil)
+		b.use(t)
+		if err := os.Chmod(b.library, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(b.library, 0o700) })
+		code, out := runMunin("memory-sync", "--project", "none")
+		if unnamed(t, b, out); code != exitFailed {
+			t.Errorf("結束碼 %d：%s", code, out)
+		}
+		wantContains(t, out, "記憶庫目前無法讀取或沒有內容，可能已移動或尚未掛載，未執行同步", "原因：權限不足")
+		job := keeperJobs["git-sync"] // 排程的檢查與同步走同一條路
+		_, checked := job.Check(context.Background())
+		_, ran := job.Run(context.Background())
+		for entry, err := range map[string]error{"Keeper 的檢查": checked, "Keeper 的同步": ran} {
+			if err == nil {
+				t.Errorf("%s應回報失敗", entry)
+				continue
+			}
+			unnamed(t, b, err.Error())
+			wantContains(t, err.Error(), "記憶庫目前無法讀取或沒有內容", "原因：權限不足")
+		}
+	})
 }
 
 // 沒有隔離的對象、只有受保護的內容時也一樣：沒有納入的檔案只留分類與數量，作業系統回傳的路徑也不顯示。
