@@ -93,6 +93,7 @@ func TestOldComputerToNewComputer(t *testing.T) {
 	t.Parallel()
 	old := oldComputer(t, true, true)
 	listed := old.backUp()
+	lacks(t, "舊電腦盤點", listed, "munin-") // 入口由 Munin 的安裝帶入
 	has(t, "舊電腦盤點", listed, "orca-setting:theme", "orca-automation:每週整理")
 	// Keeper 的喚醒項目由接回 Keeper 重建，當成需求帶走會多出一份舊設備的排程。
 	lacks(t, "舊電腦盤點", listed, "Munin Keeper")
@@ -192,6 +193,47 @@ func TestOldComputerToNewComputer(t *testing.T) {
 		}
 		lacks(t, path, text, old.home, secret, privateOne)
 	}
+}
+
+// A10：兩個平台的入口由 Munin 的安裝命令帶入，不列為待決，也不成為另一台電腦的缺項。使用者自己的 Skill 照常列出。
+func TestMuninEntriesAreNotRequirements(t *testing.T) {
+	t.Parallel()
+	const notNeeded = "由 Munin 的安裝帶入，不需列為需求"
+	m := newMachine(t)
+	m.installMunin()
+	m.write(m.path(".codex/AGENTS.md"), "我的 Codex 指令\n")
+	m.munin(0, "codex-install")
+	mine := m.read(m.path(".codex/skills/munin-settings/SKILL.md"))
+	m.write(m.path(".codex/skills/my-settings/SKILL.md"), mine) // 由入口改名的副本，重新安裝不會帶回
+	list := filepath.Join(t.TempDir(), "list.yaml")
+	m.write(list, "items:\n  - {name: munin-settings, purpose: 設定, category: required}\n")
+
+	out := m.munin(3, "requirement-backup", "--list", list)
+	has(t, "盤點", out, "有 2 項待決", "command:git", "codex-skill:my-settings｜類型 skill｜環境 wsl｜來源不明")
+	has(t, "本人清單", group(out, notNeeded), "claude-skill:munin-settings", "codex-skill:munin-settings")
+	lacks(t, "沒有寫在本人清單的入口", out, "munin-memory-init")
+	m.apply(0, "requirement-backup", "ignore: [\"codex-skill:my-settings\", \"command:git\"]\n", "--list", list)
+	lacks(t, "可攜需求", m.read(filepath.Join(m.library(), "environment/common/requirements.yaml")), "munin-")
+	has(t, "本機基準的來源", m.read(m.path(".munin/environment/baseline.json")), `"source": "munin claude-install"`, `"source": "munin codex-install"`)
+	lacks(t, "再次盤點", m.munin(0, "requirement-backup"), "munin-")
+
+	// 同名但不是由 Munin 安裝的 Skill 是使用者自己的，仍要確認。
+	m.write(m.path(".codex/skills/munin-settings/SKILL.md"), "我的 Skill\n")
+	has(t, "自己的同名 Skill", m.munin(3, "requirement-backup"), "有 1 項待決", "codex-skill:munin-settings｜類型 skill｜環境 wsl｜來源不明")
+	m.write(m.path(".codex/skills/munin-settings/SKILL.md"), mine)
+
+	// 先前已確認為需求的入口仍視為已安裝，不要求重新確認來源。改為忽略後，只安裝另一個平台的電腦不再列出。
+	common := filepath.Join(m.library(), "environment/common/requirements.yaml")
+	m.write(common, m.read(common)+"  - {id: \"codex-skill:munin-settings\", name: munin-settings, kind: skill, purpose: 設定, source: \"https://example.invalid/munin\", category: required, environments: [wsl]}\n")
+	lacks(t, "先前已確認", m.munin(0, "requirement-backup"), "munin-")
+	m.apply(0, "requirement-backup", "items:\n  - {id: \"codex-skill:munin-settings\", category: ignored, scope: common}\n")
+
+	pc := newComputer(t)
+	m.must(os.CopyFS(pc.library(), os.DirFS(m.library())))
+	out = pc.munin(0, append([]string{"requirement-setup"}, pc.at()...)...)
+	lacks(t, "另一台電腦", group(out, "需人工處理"), "munin-")
+	pc.apply(0, "requirement-setup", "install: {}\n", pc.at()...)
+	lacks(t, "另一台電腦盤點", pc.munin(3, "requirement-backup"), "munin-")
 }
 
 // A12：四種組合都只接回原先啟用的功能，不需另外初始化，重跑沒有第二份庫或重複排程。

@@ -141,6 +141,7 @@ func printBackupReport(w io.Writer, r *environment.Report) {
 	}
 	section("ORCA 自動化與 Bot 的指示內容不會保存，清除這台電腦前請本人另行保存", instructionsNotSaved(r))
 	section("可攜需求疑似含憑證，會隨私人資料同步，請移除", r.Suspicious)
+	section("由 Munin 的安裝帶入，不需列為需求", r.Bundled)
 	section("版本有變，不影響需求", r.Updated)
 	var missing, gaps []string
 	for _, item := range r.Missing {
