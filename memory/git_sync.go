@@ -59,8 +59,10 @@ type SyncRequest struct {
 type Held struct {
 	Path, Reason string
 	Incoming     bool // 其他設備的變更，沒有寫進這台電腦
+	Unverified   bool // 授權沒有核對完，而記憶庫有受限的內容：Path 與 Reason 都是空的，只計數量
 	name         string
 	gone         bool // 來源已經找不到
+	cleared      bool // 見 heldReason.cleared
 }
 
 // SyncResult 分開描述本機與遠端實際發生的事。
@@ -159,7 +161,7 @@ const remoteMeaning = "接入同一遠端的設備會取得全部已同步內容
 func SyncLibrary(ctx context.Context, r SyncRequest) (_ *SyncResult, err error) {
 	defer conceal(r.RuntimeRoot, &err)
 	s := &syncRun{SyncRequest: r, result: &SyncResult{Remote: RemoteNone}}
-	defer s.conceal()
+	defer func() { s.conceal(&err) }()
 	skipped, err := s.prepare(ctx)
 	if err == nil && (skipped != "" || s.result.Question != "") {
 		err = s.updateCopies(ctx)
@@ -241,14 +243,35 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (_ *SyncResult, err error) 
 	return s.result, errors.Join(err, s.saveState(state, err))
 }
 
-// conceal 是結果離開本模組之前的出口，規則與錯誤相同，見 conceal。結果中的檔案都已確認可以告知，只有名稱含隔離專案的識別時不照原樣說。
-func (s *syncRun) conceal() {
+// conceal 是結果離開本模組之前的出口，規則與錯誤相同，見 conceal。能說出名稱的只有授權已經核對完的檔案（見 syncPolicy.cleared）；
+// 其餘的在記憶庫有受限的內容時只留下數量，原因也不留，因為原因裡可能有其他檔案的名稱。名稱含隔離專案的識別時不照原樣說。
+// 訊息與錯誤裡的路徑（包含作業系統回傳的）在設有隔離對象時由 conceal 只留下分類；沒有隔離對象、但有受保護的內容時，這裡照同一個規則處理。
+func (s *syncRun) conceal(failed *error) {
+	restricted, errs := s.restricts(), []*error{failed, failureOf(s.result)}
+	if restricted {
+		for i, h := range s.result.Held {
+			if h.Path != "" && !h.cleared {
+				s.result.Held[i].Path, s.result.Held[i].Reason, s.result.Held[i].Unverified = "", "", true
+			}
+		}
+		// 本機的 Git 指令失敗時，它自己的訊息可能提到檔名（相對路徑，分不出在哪裡結束），因此整段不顯示。連線的指令不會提到工作檔。
+		for _, at := range errs {
+			if git := (*gitError)(nil); at != nil && errors.As(*at, &git) && !slices.Contains(networkCommands, git.command) {
+				*at = &concealed{"git " + git.command + " 失敗。這個記憶庫有受限的內容，Git 的訊息可能提到檔名，因此不顯示；請使用者在記憶庫執行 git status 查看", *at}
+			}
+		}
+	}
 	config, err := readConfig(s.RuntimeRoot)
 	settings := strictSettings(config)
-	if err != nil || s.dataRoot == "" || !settings.isolates() {
+	if err != nil || s.dataRoot == "" || !settings.isolates() && !restricted {
 		return
 	}
-	hide := func(text string) string { return settings.conceal(s.dataRoot, text, nil) }
+	strict := settings
+	if !settings.isolates() {
+		// 當成設有隔離對象，路徑因此只留下分類。不能用空的專案識別：conceal 會把每一段像路徑的文字都當成含有它
+		strict = AccessSettings{Limits: map[string]Level{"environment:": Isolated}}
+	}
+	hide := func(text string) string { return strict.conceal(s.dataRoot, text, nil) }
 	s.result.Question = hide(s.result.Question)
 	for i, note := range s.result.Notes {
 		s.result.Notes[i] = hide(note)
@@ -257,14 +280,54 @@ func (s *syncRun) conceal() {
 		h := &s.result.Held[i]
 		h.Path, h.Reason = settings.known(h.Path), hide(h.Reason)
 	}
+	for _, at := range errs {
+		if at == nil || *at == nil || settings.isolates() { // 設有隔離對象時，路徑由 conceal 處理
+			continue
+		}
+		text := strict.conceal(s.dataRoot, (*at).Error(), pathsIn(*at))
+		var question *NeedsConfirmation
+		switch {
+		case text == (*at).Error():
+		case errors.As(*at, &question): // 呼叫端直接使用 Question
+			*at = &NeedsConfirmation{text}
+		default:
+			*at = &concealed{text, *at}
+		}
+	}
 	if s.result.Failure != nil {
 		conceal(s.RuntimeRoot, &s.result.Failure.Err)
 	}
 }
 
-// shown 是可以寫進輸出的檔案名稱：名稱含隔離專案的識別時只說分類。同步的每一則訊息在組成文字以前逐一經過這裡，
-// 不靠事後切分整段文字：名稱可以含空白，事後切不出它在哪裡結束。
+func failureOf(r *SyncResult) *error {
+	if r.Failure == nil {
+		return nil
+	}
+	return &r.Failure.Err
+}
+
+// restricts 見 syncPolicy.restricts。設定還沒有讀成時（例如讀取 private/ 就失敗），以授權設定與保存的來源紀錄判斷。
+func (s *syncRun) restricts() bool {
+	if s.policy != nil {
+		return s.policy.restricts()
+	}
+	config, _ := readConfig(s.RuntimeRoot)
+	saved, err := readLimits(s.RuntimeRoot)
+	return strictSettings(config).isolates() || err != nil || len(saved) > 0
+}
+
+// shown 是可以寫進輸出的檔案名稱。同步的每一則訊息在組成文字以前逐一經過這裡，不靠事後切分整段文字：名稱可以含空白，
+// 事後切不出它在哪裡結束。經過這裡的都是授權沒有核對過的檔案（連結、讀不到、無法合併、被搬移的），所以記憶庫有受限的內容時
+// 一律不說名稱（見 syncPolicy.restricts）；核對過的檔案只出現在 Held，由 conceal 處理，或明確呼叫 named。
 func (s *syncRun) shown(name string) string {
+	if s.restricts() {
+		return unnamed
+	}
+	return s.named(name)
+}
+
+// named 是授權已經核對完的檔案可以寫進輸出的名稱：名稱含隔離專案的識別時只說分類。
+func (s *syncRun) named(name string) string {
 	config, _ := readConfig(s.RuntimeRoot)
 	return strictSettings(config).known(name)
 }
@@ -801,7 +864,7 @@ type localPlan struct {
 }
 
 func heldFile(name, prefix string, reason *heldReason) Held {
-	h := Held{Path: name, Reason: prefix + reason.text, name: name, gone: reason.gone}
+	h := Held{Path: name, Reason: prefix + reason.text, name: name, gone: reason.gone, cleared: reason.cleared}
 	if reason.restricted {
 		h.Path, h.Reason = "", reason.text // 檔名可能透露隔離的對象
 	}
@@ -1434,7 +1497,7 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 			continue
 		}
 		if merged && !reason.restricted && !reason.outside && s.policy.change(name, theirs[name], base[name], ours[name]) == nil {
-			reason = held("與這台的修改合併後" + reason.text)
+			reason = &heldReason{text: "與這台的修改合併後" + reason.text, cleared: reason.cleared}
 		}
 		a.refused[name] = reason
 	}
@@ -1787,8 +1850,11 @@ func (s *syncRun) unsafe(head, theirs string) (found []string, err error) {
 		}
 		s.gone = s.gone || reason.gone
 		text := s.shown(file.path) + "（" + reason.text + "）"
-		if reason.restricted {
+		switch {
+		case reason.restricted:
 			text = "授權受限的內容"
+		case reason.cleared:
+			text = s.named(file.path) + "（" + reason.text + "）"
 		}
 		if !slices.Contains(found, text) {
 			found = append(found, text)

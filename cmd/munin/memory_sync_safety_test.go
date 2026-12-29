@@ -95,8 +95,8 @@ func TestUnsafeFilesStayOnThisDevice(t *testing.T) {
 	}
 	out := connectRemote(t, remote)
 	wantContains(t, out, "decisions/a-secret.md，疑似含憑證", "b-path.md，含這台電腦", "c-users.md，含這台電腦", "e-conflict.md，含未處理的 Git 衝突標記",
-		"f-ref.md，引用本機限定", "keeper.json，格式無法解析", "另有 1 個檔案受授權限制", "遠端：已同步")
-	wantMissing(t, out, "d-isolated", "隔離標題")
+		"f-ref.md，引用本機限定", "另有 1 個檔案受授權限制", unverifiedFiles(1), "遠端：已同步")
+	wantMissing(t, out, "d-isolated", "隔離標題", "keeper.json") // 格式壞掉的檔案沒有核對過授權，這台有隔離的專案，所以只計數量
 	files := remoteFiles(t, remote)
 	wantContains(t, files, "decisions/ok.md")
 	wantMissing(t, files, "a-secret", "b-path", "c-users", "d-isolated", "e-conflict", "f-ref", "keeper.json")

@@ -500,7 +500,14 @@ func (d *Document) Bytes() []byte {
 }
 
 // Put 依識別取代條目，沒有同一識別時加在結尾。
-func (d *Document) Put(e Entry) error {
+func (d *Document) Put(e Entry) (err error) {
+	// 回傳錯誤時文件與呼叫前相同。有的呼叫端記下錯誤之後仍然寫入同一個檔案的其他條目，被拒絕的這一筆不能跟著寫進去。
+	before := slices.Clone(d.sections)
+	defer func() {
+		if err != nil {
+			d.sections = before
+		}
+	}()
 	text, err := e.markdown()
 	if err != nil {
 		return err

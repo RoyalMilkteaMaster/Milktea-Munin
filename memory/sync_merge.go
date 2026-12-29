@@ -407,7 +407,11 @@ func joinEntries(b, o, t *block) (Entry, bool) {
 func (m *merged) blockOf(e Entry, path, key string) (*block, error) {
 	text, err := e.markdown()
 	if err != nil {
-		return nil, &NeedsConfirmation{"兩台設備對 " + m.show(path) + " 的修改互相矛盾，且無法另存為待確認內容。請使用者檢查這個檔案：" + err.Error()}
+		detail := err.Error()
+		if m.show(path) == unnamed { // 原因可能含條目的識別，檔名不能說的時候一併不說
+			detail = "其中一筆不符合條目的格式"
+		}
+		return nil, &NeedsConfirmation{"兩台設備對 " + m.show(path) + " 的修改互相矛盾，且無法另存為待確認內容。請使用者檢查這個檔案：" + detail}
 	}
 	return &block{key: key, path: path, raw: text, id: e.ID, entry: ParseDocument([]byte(text)).sections[0].entry}, nil
 }

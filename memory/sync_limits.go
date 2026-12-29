@@ -136,7 +136,8 @@ func (s *syncRun) trace() error {
 		!slices.ContainsFunc(states, func(at gitState) bool { return anyKey(at.tree, never) }) &&
 		!slices.ContainsFunc(history, func(file introducedFile) bool { return never(file.path) }) &&
 		!slices.ContainsFunc(slices.Concat(links, s.pastLinks), func(one origin) bool { return one.local }) {
-		return p.unsureError(found) // 沒有隔離的對象，每個檔案都可以指出
+		p.traced = true // 沒有任何限制要追蹤
+		return p.unsureError(found)
 	}
 	now := s.current(files, &seen)
 	visible := map[[2]string]bool{} // 位置與其中現在看得到的識別、檔案
@@ -328,7 +329,7 @@ func (s *syncRun) trace() error {
 		}
 	}
 	follow() // 剩下的紀錄剛指出的對象也要在這一次就跟上，保存的保護才與這次判定用的相同
-	p.origins = traceOrigins(append(slices.Clone(seen), gone...))
+	p.origins, p.traced = traceOrigins(append(slices.Clone(seen), gone...)), true
 	if err := p.unsureError(found); err != nil { // 停止時不保存這次算出的紀錄：無法確定的段落原本的識別與來源都不在其中
 		return err
 	}

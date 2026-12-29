@@ -2357,8 +2357,8 @@ const stoppedUnsure = "卻無法確定它是哪一筆，同步因此停止"
 
 // hiddenPlaces 是記憶庫有受限的內容時，停止的說明列出位置的那一部分：只說有幾處，並告訴使用者怎麼自己找。
 func hiddenPlaces(n int) string {
-	return fmt.Sprintf("有問題的段落：共 %d 處，不指出位置。這個記憶庫有授權受限或受保護的內容，無法解析的註解看不出它屬於誰，指出位置可能說出不該顯示的檔案。"+
-		"請使用者在記憶庫的資料夾（含 private/）搜尋 munin 與 <!--，逐一核對每個二級標題下的註解", n)
+	return fmt.Sprintf("有問題的段落：共 %d 處，不指出位置。%s。這樣找不到時（升級以前就提交過的內容不會出現在 git status），在整個記憶庫搜尋下列字串並逐一核對：%s。",
+		n, memory.UnnamedAdvice, strings.Join(memory.UnsureSearchTerms, "、"))
 }
 
 func putVersion(t *testing.T, d device, place, version string) {
@@ -3652,8 +3652,8 @@ func TestOutsideLinkAdviceWorks(t *testing.T) {
 	}
 }
 
-// 同步的訊息會列出檔案與連結的名稱。名稱含隔離專案的識別時不照原樣說，其他名稱照常列出；識別前後是橫線、空白、
-// 全形空白或定位字元都一樣：每個名稱在組成訊息以前各自判斷，不靠事後切分整段文字。
+// 同步的訊息不會說出含隔離專案識別的檔案與連結名稱；識別前後是橫線、空白、全形空白或定位字元都一樣。
+// 這台設有隔離的專案，而連結、被擋下的檔案與停止追蹤的檔案都沒有核對過授權，所以名稱沒有識別的那幾個也不說，只有數量。
 // 涵蓋搬移與概覽的連結清單、private/ 的連結清單、停止追蹤的檔案，以及推送前列出的提交內容。
 func TestLinkNamesDoNotRevealIsolatedProjects(t *testing.T) {
 	first, second := entryText("m-0001", "decision", "甲題", "原文一", active), entryText("m-0002", "decision", "乙題", "原文二", active)
@@ -3677,26 +3677,27 @@ func TestLinkNamesDoNotRevealIsolatedProjects(t *testing.T) {
 			put(t, b, map[string]string{"topics/alpha.md": first})
 			linkTo(t, b, note, "topics/x"+gap+isolatedProject+gap+"out.md")
 			linkTo(t, b, note, "topics/open.md")
+			// 這台有隔離的專案：連結與被它們擋下的檔案都沒有核對過授權，一律只計數量，名稱沒有隔離專案識別的那一個也不說
 			out := syncNow(t, exitOK, "--project", "none")
-			wantContains(t, out, "有連結指向記憶庫以外（", "記憶庫內有指向記憶庫以外的連結（", "topics/open.md")
-			wantMissing(t, out, isolatedProject)
+			wantContains(t, out, "不列出名稱與原因")
+			wantMissing(t, out, isolatedProject, "open.md", "alpha.md")
 
-			// 已追蹤、不該同步的檔案：停止追蹤的說明與推送前的確認都會列出名稱
+			// 已追蹤、不該同步的檔案：停止追蹤的說明與推送前的確認都不說名稱
 			logged := "topics/x" + gap + isolatedProject + ".log"
 			put(t, b, map[string]string{logged: "SYNTHETIC_LOG\n", "topics/open.log": "SYNTHETIC_LOG\n"})
 			b.git(t, "add", "-f", logged, "topics/open.log")
 			b.git(t, "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-qm", "synthetic")
 			_, out = runMunin("memory-sync", "--project", "none")
-			wantContains(t, out, "topics/open.log")
-			wantMissing(t, out, isolatedProject)
+			wantContains(t, out, "已停止追蹤", "不顯示名稱的檔案")
+			wantMissing(t, out, isolatedProject, "open.log")
 			_, out = runMunin("memory-sync", "--project", "none", "--clean-history", "--confirm")
-			wantMissing(t, out, isolatedProject)
+			wantMissing(t, out, isolatedProject, "open.log")
 
 			linkTo(t, b, note, "private/x"+gap+isolatedProject+".txt")
 			linkTo(t, b, note, "private/open.txt")
 			out = syncNow(t, exitFailed, "--project", "none")
-			wantContains(t, out, "其中有符號連結：private/open.txt、另有 1 個名稱不顯示的連結。")
-			wantMissing(t, out, isolatedProject)
+			wantContains(t, out, "其中有符號連結：另有 2 個名稱不顯示的連結。")
+			wantMissing(t, out, isolatedProject, "open.txt")
 		})
 	}
 }
@@ -4443,6 +4444,18 @@ func TestStopNoticesHideEveryPlaceWhenAnythingIsRestricted(t *testing.T) {
 						t.Fatalf("結束碼 %d：\n%s", code, out)
 					}
 				}
+				state := func() string { // 遠端的全部物件，加上第二台同步之後的工作檔
+					other.use(t)
+					syncNow(t, exitOK)
+					files := other.work(t)
+					text := gitIn(t, remote, "rev-list", "--all", "--objects")
+					for _, name := range slices.Sorted(maps.Keys(files)) {
+						text += name + "\n" + files[name] + "\n"
+					}
+					device.use(t)
+					return text
+				}
+				before := state()
 				put(t, device, map[string]string{"topics/synthetic-sensitive.md": c.text, // 同時寫壞的一般檔案也不指出
 					"topics/open.md": broken(rawEntry("m-0f09", "公開", `"scope":["global"]`, "SYNTHETIC_OPEN"))})
 				code, out := sync()
@@ -4451,11 +4464,13 @@ func TestStopNoticesHideEveryPlaceWhenAnythingIsRestricted(t *testing.T) {
 				}
 				wantContains(t, out, stoppedUnsure, hiddenPlaces(2))
 				wantMissing(t, out, "synthetic-sensitive", "open.md", "x.md", "space", "double", "名字", "行起的段落")
-				wantMissing(t, published(t, remote), "SYNTHETIC_X", "SYNTHETIC_CITING", "SYNTHETIC_OPEN", `"status":1`)
-				other.use(t)
-				syncNow(t, exitOK)
-				if text, exists := other.text("topics/synthetic-sensitive.md"); exists && (!synced || strings.Contains(text, `"status":1`)) {
-					t.Errorf("第二台取得了寫壞的檔案：\n%s", text)
+				if after := state(); after != before {
+					t.Errorf("同步停止時遠端或第二台仍有變動。\n之前：\n%s\n之後：\n%s", before, after)
+				}
+				all := published(t, remote)
+				wantMissing(t, all, "SYNTHETIC_X", "SYNTHETIC_OPEN", `"status":1`)
+				if !synced { // 沒有先同步過的版本，正文與引用的條目都不該在遠端
+					wantMissing(t, all, "SYNTHETIC_Y", "SYNTHETIC_CITING")
 				}
 			})
 		}
@@ -4719,6 +4734,312 @@ func TestStopNoticesCostIsLinearInFileSize(t *testing.T) {
 				if used := after.TotalAlloc - before.TotalAlloc; used > uint64(len(text))*2000 {
 					t.Fatalf("%d 位元組的檔案配置了 %d 位元組", len(text), used)
 				}
+			}
+		})
+	}
+}
+
+// 寫入被拒絕時，檔案與輸出一致：匯入建立的歷史索引被手動加上以 munin 開頭的註解，對話又多了一則訊息，
+// 重新匯入要更新這一筆索引時被拒。索引檔不變、每一次都提醒，不會第一次悄悄寫入、第二次就不再說。
+func TestRefusedIndexUpdateLeavesTheFileUnchanged(t *testing.T) {
+	f := newImport(t)
+	prefer(t, "history_import=full")
+	root := f.path(".claude", "projects")
+	chat := claudeChat(t, root, 1, f.a, said{"user", "2026-02-02", "討論快取"})
+	allow(t, "claude-sessions", root)
+	munin(t, exitOK, "memory-import")
+	index := filepath.Join(f.library, "history", "2026-02.md")
+	edited := strings.TrimRight(readFile(t, index), "\n") + "\n<!-- munin 之後再整理 -->\n"
+	write(t, index, edited)
+	write(t, chat, claudeLines(f.a, said{"user", "2026-02-02", "討論快取"}, said{"user", "2026-02-03", "再討論一次"}))
+	for range 2 {
+		code, out := runMunin("memory-import")
+		if code == exitOK {
+			t.Errorf("更新被拒絕卻回報成功：\n%s", out)
+		}
+		wantContains(t, out, "不能有以 munin 開頭的註解")
+		if now := readFile(t, index); now != edited {
+			t.Fatalf("被拒絕的索引仍然寫進了檔案：\n%s", now)
+		}
+	}
+}
+
+// unverifiedFiles 是輸出中不列出名稱的那一行：授權沒有核對完的檔案只計數量。
+func unverifiedFiles(n int) string {
+	return fmt.Sprintf("未納入同步或未套用：另有 %d 個檔案，內容無法解析、無法讀取，或不是 Munin 核對過授權的記憶，不列出名稱與原因。%s", n, memory.UnnamedAdvice)
+}
+
+// 同步的每一則訊息都一樣：授權沒有核對完的檔案，記憶庫有受限的內容時不說出名稱，不論無法解析的註解裡寫了什麼。
+// 其他設備送來的（完整同步與讀取觸發的接收）與只留在本機提交裡的都只列數量；沒有任何限制的對照組仍說出檔名與原因。
+func TestUnparsedFilesFromElsewhereAreOnlyCounted(t *testing.T) {
+	const name = "topics/SYNTH_FILE.md"
+	entry := func(fields, sources string) string {
+		text := rawEntry("m-0000000000000f05", "乙", fields, "SYNTHETIC_MUST_STAY")
+		return strings.Replace(strings.Replace(text, `["user:2026-01-05"]`, sources, 1), `"status":"active"`, `"status":1`, 1)
+	}
+	isolated := rawEntry("m-0000000000000f01", "受限", `"scope":["project:`+isolatedProject+`"]`, "SYNTHETIC_X")
+	author := []string{"-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid"}
+	for label, c := range map[string]struct{ limit, text string }{
+		"範圍是隔離的帳號":     {"account:codex/work", entry(`"scope":["account:codex/work"]`, `["user:2026-01-05"]`)},
+		"範圍是隔離專案的正式識別": {"project:" + isolatedProject, entry(`"scope":["project:`+isolatedProject+`"]`, `["user:2026-01-05"]`)},
+		"引用隔離專案的條目":    {"project:" + isolatedProject, entry(`"scope":["global"]`, `["memory:m-0000000000000f01"]`)},
+		"引用檔名含空白的隔離檔案": {"project:" + isolatedProject, entry(`"scope":["global"]`, `["file:topics/x space.md"]`)},
+		"沒有任何限制":       {"", entry(`"scope":["global"]`, `["user:2026-01-05"]`)},
+	} {
+		for _, way := range []string{"完整同步的接收", "讀取觸發的接收", "只留在本機的提交"} {
+			t.Run(label+"/"+way, func(t *testing.T) {
+				a, b, _ := twoDevices(t, nil)
+				run := func(command string) (int, string) {
+					return runMunin(command, "--project", "none", "--ai", "claude", "--account", "claude/test")
+				}
+				holder := a // 手動提交寫壞的檔案的那一台
+				if way == "只留在本機的提交" {
+					holder = b
+				}
+				b.use(t)
+				if c.limit != "" {
+					memoryAccess(t, exitOK, "--limit", c.limit+"=isolated")
+					put(t, b, map[string]string{"topics/x space.md": isolated})
+					if code, out := run("memory-sync"); code != exitOK {
+						t.Fatalf("結束碼 %d：\n%s", code, out)
+					}
+				}
+				holder.use(t)
+				if code, out := run("memory-sync"); code != exitOK { // 先取得另一台剛送出的內容，手動推送才接得上
+					t.Fatalf("結束碼 %d：\n%s", code, out)
+				}
+				put(t, holder, map[string]string{name: c.text})
+				holder.git(t, "add", "-f", name)
+				holder.git(t, append(slices.Clone(author), "commit", "-qm", "synthetic")...)
+				command := "memory-sync"
+				switch way {
+				case "只留在本機的提交":
+					remove(t, b, name)
+				case "讀取觸發的接收":
+					command = "memory-read"
+					fallthrough
+				default:
+					a.git(t, "push", "-q", "origin", "HEAD:main") // 另一台繞過 Munin 手動推送
+				}
+				for range 2 {
+					b.use(t)
+					_, out := run(command)
+					if _, exists := b.text(name); exists {
+						t.Fatal("寫壞的檔案被寫進工作目錄")
+					}
+					wantMissing(t, out, "SYNTHETIC_MUST_STAY", "x space")
+					switch {
+					case c.limit != "":
+						wantMissing(t, out, "SYNTH_FILE")
+					case way == "完整同步的接收":
+						wantContains(t, out, "未套用其他設備的變更："+name+"，條目註解無法解析，不能核對授權範圍")
+					case way == "只留在本機的提交":
+						wantContains(t, out, name+"（條目註解無法解析，不能核對授權範圍）")
+					}
+					// 註解寫著隔離專案的正式識別時，來源的判定已經認得它受限；其餘的是授權沒有核對完。兩種都只有數量
+					if c.limit != "" && way == "完整同步的接收" && !strings.Contains(out, unverifiedFiles(1)) && !strings.Contains(out, "個檔案受授權限制") {
+						t.Errorf("沒有說明有一個檔案未套用：\n%s", out)
+					}
+				}
+			})
+		}
+	}
+}
+
+// 只列數量時，說明的做法確實找得到問題：沒有註解外框、只寫著識別與欄位的一行也會被認成條目註解，檔案裡沒有 munin 也沒有 <!--。
+// 一格在二級標題下，一格在 private/ 的隱藏、不是 Markdown 的文字檔。先照說明看 git status 或 private/ 最近修改的檔案，
+// 再照說明列出的每一個字串實際搜尋整個記憶庫；把引號改成 HTML 寫法後同步恢復。
+func TestHiddenPlacesCanBeFoundByTheAdvice(t *testing.T) {
+	const bare = `{"id":"m-0123456789abcdef","kind":"decision","status":"active","scope":["global"]}`
+	for name, text := range map[string]string{"topics/example.md": "## 範例\n" + bare + "\n", "private/.data.json": bare + "\n"} {
+		t.Run(name, func(t *testing.T) {
+			device, _, remote := twoDevices(t, nil)
+			device.use(t)
+			memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated") // 與這個檔案無關的隔離專案
+			put(t, device, map[string]string{"topics/plain.md": plainEntry("m-0c22", "一般", "SYNTHETIC_KEEP", []string{"user:2026-01-05"})})
+			syncNow(t, exitOK, "--project", "none")
+			put(t, device, map[string]string{name: text})
+			for range 2 {
+				out := syncNow(t, exitFailed, "--project", "none")
+				wantContains(t, out, stoppedUnsure, hiddenPlaces(1), "沒有註解外框、只寫著識別與欄位的文字同樣會被認成條目註解")
+				wantMissing(t, out, name, "行起的段落")
+			}
+			if strings.HasPrefix(name, "private/") { // private/ 不在 Git 裡：最近修改的就是它
+				var latest string
+				var when time.Time
+				for file := range snapshot(t, filepath.Join(device.library, "private")) {
+					if info, err := os.Stat(filepath.Join(device.library, "private", file)); err == nil && !info.IsDir() && info.ModTime().After(when) {
+						latest, when = "private/"+file, info.ModTime()
+					}
+				}
+				if latest != name {
+					t.Errorf("private/ 最近修改的檔案是 %q", latest)
+				}
+			} else if status := device.git(t, "status", "--porcelain", "--untracked-files=all"); strings.TrimSpace(status) != "?? "+name {
+				t.Errorf("git status 列出的不是只有這個檔案：\n%s", status)
+			}
+			files := snapshot(t, device.library)
+			for _, term := range memory.UnsureSearchTerms { // 說明列出的每一個字串都實際搜尋一次
+				var hits []string
+				for file, content := range files {
+					if !strings.HasPrefix(file, ".git/") && strings.Contains(strings.ToLower(content), strings.ToLower(term)) {
+						hits = append(hits, file)
+					}
+				}
+				if found := slices.Contains(hits, name); found != strings.Contains(strings.ToLower(text), strings.ToLower(term)) {
+					t.Errorf("搜尋 %q 找到 %v", term, hits)
+				}
+			}
+			if !slices.ContainsFunc(memory.UnsureSearchTerms, func(term string) bool { return strings.Contains(strings.ToLower(text), strings.ToLower(term)) }) {
+				t.Error("沒有任何一個搜尋詞找得到這個檔案")
+			}
+			put(t, device, map[string]string{name: strings.ReplaceAll(text, `"`, "&quot;")})
+			syncNow(t, exitOK, "--project", "none")
+			wantContains(t, published(t, remote), "SYNTHETIC_KEEP")
+		})
+	}
+}
+
+// 同步的其他訊息也用同一個規則：格式壞掉、不是文字、讀不到、是連結的檔案，private/ 之下讀不到的檔案與連結，
+// 以及原本被 Git 追蹤的本機限定檔案，都沒有核對過授權。沒有任何限制時照常說出名稱；設了與它們無關的隔離專案後，
+// 每一則訊息都不再出現這些名稱，只有數量與自己尋找的做法。
+func TestUnverifiedFilesAreNotNamedWhenAnythingIsRestricted(t *testing.T) {
+	names := []string{"keeper.json", "topics/binary.md", "topics/locked.md", "topics/link.md", "private/locked.md", "private/link.md", "private/tracked.md"}
+	for _, restricted := range []bool{false, true} {
+		for stage, prepare := range map[string]func(t *testing.T, d device) (code int, shown []string){
+			"未納入同步的檔案": func(t *testing.T, d device) (int, []string) {
+				put(t, d, map[string]string{"keeper.json": "{", "topics/binary.md": "## 題\n\xff\xfe\n", "topics/locked.md": "## 鎖\n合成\n"})
+				if err := errors.Join(os.Chmod(filepath.Join(d.library, "topics", "locked.md"), 0), os.Symlink("plain.md", filepath.Join(d.library, "topics", "link.md"))); err != nil {
+					t.Fatal(err)
+				}
+				return exitOK, []string{"keeper.json", "topics/binary.md", "topics/locked.md", "topics/link.md"}
+			},
+			"private 讀不到的檔案": func(t *testing.T, d device) (int, []string) {
+				put(t, d, map[string]string{"private/locked.md": "## 私\n合成\n"})
+				if err := os.Chmod(filepath.Join(d.library, "private", "locked.md"), 0); err != nil {
+					t.Fatal(err)
+				}
+				return exitFailed, []string{"private/locked.md"}
+			},
+			"private 之下的連結": func(t *testing.T, d device) (int, []string) {
+				put(t, d, map[string]string{"private/real.md": "## 私\n合成\n"})
+				if err := os.Symlink("real.md", filepath.Join(d.library, "private", "link.md")); err != nil {
+					t.Fatal(err)
+				}
+				return exitFailed, []string{"private/link.md"}
+			},
+			"原本被追蹤的本機限定檔案": func(t *testing.T, d device) (int, []string) {
+				put(t, d, map[string]string{"private/tracked.md": "## 私\n合成\n"})
+				d.git(t, "add", "-f", "private/tracked.md")
+				d.git(t, "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-qm", "synthetic")
+				return exitNeedsConfirm, []string{"private/tracked.md"}
+			},
+		} {
+			t.Run(fmt.Sprintf("%s/有隔離的專案=%t", stage, restricted), func(t *testing.T) {
+				device, _, _ := twoDevices(t, nil)
+				device.use(t)
+				put(t, device, map[string]string{"topics/plain.md": plainEntry("m-0c22", "一般", "SYNTHETIC_KEEP", []string{"user:2026-01-05"})})
+				syncNow(t, exitOK, "--project", "none")
+				if restricted {
+					memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+				}
+				want, shown := prepare(t, device)
+				t.Cleanup(func() {
+					for _, name := range []string{"topics/locked.md", "private/locked.md"} {
+						os.Chmod(filepath.Join(device.library, filepath.FromSlash(name)), 0o600)
+					}
+				})
+				code, out := runMunin("memory-sync", "--project", "none")
+				if code != want {
+					t.Fatalf("結束碼 %d，預期 %d：\n%s", code, want, out)
+				}
+				if !restricted {
+					wantContains(t, out, shown...)
+					return
+				}
+				wantMissing(t, out, names...)
+				wantMissing(t, out, "binary", "locked", "tracked", "link.md")
+				if stage == "未納入同步的檔案" {
+					wantContains(t, out, unverifiedFiles(len(shown)))
+				}
+			})
+		}
+	}
+}
+
+// 沒有隔離的對象、只有受保護的內容時也一樣：沒有核對過授權的檔案不說名稱，作業系統回傳的路徑也不顯示。
+func TestProtectedLibraryDoesNotNameUnverifiedFiles(t *testing.T) {
+	held, _, _ := guardedLibrary(t, true, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01")
+	for _, id := range []string{isolatedProject, readOnlyProject} {
+		memoryAccess(t, exitOK, "--confirm", "--limit", "project:"+id+"=read-write")
+	}
+	put(t, held, map[string]string{"keeper.json": "{"})
+	out := syncNow(t, exitOK, "--project", "none")
+	wantContains(t, out, unverifiedFiles(1))
+	wantMissing(t, out, "keeper.json")
+	locked := filepath.Join(held.library, "private", "locked.md")
+	write(t, locked, "## 私\n合成\n")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(locked, 0o600) })
+	out = syncNow(t, exitFailed, "--project", "none")
+	wantContains(t, out, "無法讀取本機限定的內容", "不顯示名稱的檔案")
+	wantMissing(t, out, "locked.md", held.library)
+}
+
+// 被取代的版本也算：提交裡先有一版註解寫壞，下一個提交改好了、卻含這台電腦的路徑。新的版本讀得懂，
+// 但被它取代的那一版沒有核對過授權，所以推送前的說明同樣不說出檔名；沒有任何限制時照常說出。
+func TestReplacedUnparsedVersionsKeepTheFileUnnamed(t *testing.T) {
+	const name = "topics/SYNTH_FILE.md"
+	good := rawEntry("m-0000000000000f05", "乙", `"scope":["global"]`, `位於 C:\Users\someone\work`)
+	author := []string{"-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid"}
+	for _, restricted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("有隔離的專案=%t", restricted), func(t *testing.T) {
+			_, b, _ := twoDevices(t, nil)
+			b.use(t)
+			if restricted {
+				memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+			}
+			for _, text := range []string{strings.Replace(good, `"status":"active"`, `"status":1`, 1), good} {
+				put(t, b, map[string]string{name: text})
+				b.git(t, "add", "-f", name)
+				b.git(t, append(slices.Clone(author), "commit", "-qm", "synthetic")...)
+			}
+			remove(t, b, name)
+			_, out := runMunin("memory-sync", "--project", "none")
+			wantContains(t, out, "尚未送出的提交含不能離開這台電腦的內容")
+			if restricted {
+				wantMissing(t, out, "SYNTH_FILE")
+			} else {
+				wantContains(t, out, name+"（含這台電腦或使用者目錄的路徑）")
+			}
+		})
+	}
+}
+
+// 本機的 Git 指令失敗時，Git 自己的訊息可能提到檔名。沒有任何限制時照原樣附上；記憶庫有受限的內容時不顯示。
+// 以 hook 讓提交失敗並印出一個合成的檔名。
+func TestLocalGitMessagesAreHiddenWhenAnythingIsRestricted(t *testing.T) {
+	for _, restricted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("有隔離的專案=%t", restricted), func(t *testing.T) {
+			device, _, _ := twoDevices(t, nil)
+			device.use(t)
+			if restricted {
+				memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+			}
+			hook := filepath.Join(device.library, ".git", "hooks", "reference-transaction")
+			write(t, hook, "#!/bin/sh\n[ \"$1\" = prepared ] || exit 0\necho 'error: unable to index file topics/SYNTH_HOOK.md' >&2\nexit 1\n")
+			if err := os.Chmod(hook, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			put(t, device, map[string]string{"topics/plain.md": plainEntry("m-0c22", "一般", "SYNTHETIC_KEEP", []string{"user:2026-01-05"})})
+			out := syncNow(t, exitFailed, "--project", "none")
+			if wantContains(t, out, "失敗"); restricted {
+				wantContains(t, out, "Git 的訊息可能提到檔名，因此不顯示")
+				wantMissing(t, out, "SYNTH_HOOK")
+			} else {
+				wantContains(t, out, "topics/SYNTH_HOOK.md")
 			}
 		})
 	}

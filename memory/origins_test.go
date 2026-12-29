@@ -835,3 +835,113 @@ func TestPutJudgesTheSectionAsWritten(t *testing.T) {
 		}
 	}
 }
+
+// 找不到位置時請使用者搜尋的字串，與判斷綁在一起：照一般寫法（沒有全形、跳脫或夾字）會被判為無法確定的文字，至少含其中一個。
+// 樣本涵蓋判斷的每一條路：以 munin 開頭的註解、被認成條目註解的各種寫壞的註解，以及沒有註解外框的識別與欄位。
+func TestSearchTermsFindWhatIsUncertain(t *testing.T) {
+	ok := "## 題目\n<!-- munin {\"id\":\"m-0123456789abcdef\",\"kind\":\"decision\",\"scope\":[\"global\"],\"sources\":[\"user:2026-01-05\"],\"status\":\"active\"} -->\n正文\n"
+	bare := `{"id":"m-0123456789abcdef","kind":"decision","status":"active","scope":["global"]}`
+	samples := []string{
+		strings.Replace(ok, `"status":"active"`, `"status":1`, 1),
+		strings.Replace(ok, "<!-- munin ", "<-- munin ", 1),
+		strings.Replace(ok, "<!-- munin ", "<!-- ", 1),
+		strings.Replace(ok, "<!-- munin ", "<!-- muninn ", 1),
+		strings.Replace(ok, `{"id":`, `{"id":"m-0f98","id":`, 1),
+		ok + ok[strings.Index(ok, "\n")+1:],
+		"## 筆記\n<!-- munin 之後再整理 -->\n",
+		"## 筆記\n結尾是 <!-- munin",
+		"## 範例\n" + bare + "\n",
+		bare + "\n",
+		"## 範例\n[\"project:p-00000000000000aa\"] m-0123456789abcdef\n",
+		"## 範例\n'kind': 'decision', 'scope': ['account:x'], 'status': 'active' munin {\n",
+	}
+	for _, form := range syncforms.All() {
+		if form.Stray {
+			samples = append(samples, form.Version)
+		}
+	}
+	for _, text := range samples {
+		if len(unsureIn(parseSections(text))) == 0 {
+			t.Errorf("樣本沒有被判為無法確定，不能用來核對搜尋詞：\n%s", text)
+		}
+		if !slices.ContainsFunc(UnsureSearchTerms, func(term string) bool { return strings.Contains(strings.ToLower(text), term) }) {
+			t.Errorf("沒有任何搜尋詞找得到：\n%s", text)
+		}
+	}
+}
+
+// 同步的訊息能不能說出沒有核對過授權的檔案，只看記憶庫有沒有受限的內容：有隔離的對象、來源追蹤判定任何內容不允許，
+// 或來源還沒有追蹤完而這台已有來源紀錄時，一律不說名稱。
+func TestUnverifiedNamesNeedAnUnrestrictedLibrary(t *testing.T) {
+	const name = "topics/a b.md"
+	open := func() *syncPolicy {
+		p := newSyncPolicy(&Access{})
+		p.traced = true
+		return p
+	}
+	if got := open().shown(name); got != name {
+		t.Errorf("沒有任何限制時應說出名稱：%q", got)
+	}
+	for why, change := range map[string]func(p *syncPolicy){
+		"有隔離的對象":       func(p *syncPolicy) { p.access.settings.Limits = map[string]Level{"account:codex/work": Isolated} },
+		"來源追蹤有不允許的內容":  func(p *syncPolicy) { p.origins.limits = map[string]limit{"m-0001": forbidden} },
+		"還沒有追蹤，已有來源紀錄": func(p *syncPolicy) { p.traced, p.recorded = false, true },
+	} {
+		p := open()
+		change(p)
+		s := syncRun{policy: p}
+		if p.shown(name) != unnamed || s.shown(name) != unnamed || len(s.shownAll([]string{name, "topics/c.md"})) != 1 {
+			t.Errorf("%s：仍然說出名稱", why)
+		}
+	}
+	readOnly := open()
+	readOnly.access.settings.Limits = map[string]Level{"project:p-00000000000000ab": ReadOnly}
+	if got := readOnly.shown(name); got != name {
+		t.Errorf("只有唯讀的對象時應說出名稱：%q", got)
+	}
+	// 設定還沒有讀成（例如讀取 private/ 就失敗）時，以保存的來源紀錄判斷。
+	root := t.TempDir()
+	early := &syncRun{SyncRequest: SyncRequest{RuntimeRoot: root}}
+	if got := early.shown(name); got != name {
+		t.Errorf("沒有任何設定與紀錄時應說出名稱：%q", got)
+	}
+	if err := os.WriteFile(filepath.Join(root, limitsFile), []byte(`[{"id":"m-0001","local":true}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := early.shown(name); got != unnamed {
+		t.Errorf("已有來源紀錄、還沒有追蹤時不應說出名稱：%q", got)
+	}
+}
+
+// 同步把檔名寫進訊息只有三個出口：conceal（結果中核對過授權的檔案）、shown（沒有核對過的，受 restricts 管）與 named（明確核對過的）。
+// 其他地方直接呼叫 known 或 named，就繞過了「沒有核對過授權的不說名稱」。
+func TestSyncNamesFilesThroughTheSameGate(t *testing.T) {
+	want := map[string][]string{"known": {"conceal", "named", "shown"}, "named": {"shown", "unsafe"}}
+	got := map[string][]string{}
+	for _, file := range []string{"git_sync.go", "sync_content.go", "sync_limits.go", "sync_merge.go", "sync_copies.go", "origins.go"} {
+		parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, decl := range parsed.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			ast.Inspect(fn, func(n ast.Node) bool {
+				if call, ok := n.(*ast.CallExpr); ok {
+					// section.known 沒有參數，不是這裡要找的
+					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && len(call.Args) == 1 && want[sel.Sel.Name] != nil && !slices.Contains(got[sel.Sel.Name], fn.Name.Name) {
+						got[sel.Sel.Name] = append(got[sel.Sel.Name], fn.Name.Name)
+					}
+				}
+				return true
+			})
+		}
+	}
+	for name := range want {
+		if slices.Sort(got[name]); !slices.Equal(got[name], want[name]) {
+			t.Errorf("呼叫 %s 的函式是 %v，預期只有 %v", name, got[name], want[name])
+		}
+	}
+}

@@ -97,6 +97,8 @@ type syncPolicy struct {
 	privateData map[string][]byte // 記憶檔案的內容
 	root        string            // 記憶庫的實體位置，見 readPrivate
 	unsure      []*diskFile       // private/ 之下有無法確定身分的段落的檔案，由 trace 連同其他工作檔一起回報
+	recorded    bool              // 這台有保存的來源紀錄，或讀不出來。來源追蹤完成以前，restricts 以此代替追蹤的結果
+	traced      bool              // origins 已經算出
 	disk        diskCache         // 讀過的檔案。一次同步重讀設定好幾次，內容沒有變的檔案只解析一次
 	privateDisk map[string]*diskFile
 	topics      *indexTopics // 只記在這台電腦的匯入限制，與讀取用同一個判斷，見 owners
@@ -166,6 +168,8 @@ func openSyncPolicy(runtimeRoot, root string, access *Access, disk diskCache) (*
 			"請先修復本機狀態目錄（預設 ~/.munin）的這個檔案，或由備份放回，再重新同步"}
 	}
 	p.topics = &indexTopics{runtimeRoot: runtimeRoot, strict: true}
+	saved, err := readLimits(runtimeRoot) // 讀不出來時由 trace 回報
+	p.recorded = err != nil || len(saved) > 0
 	config, err := readConfig(runtimeRoot)
 	if err == nil {
 		err = decodeKey(config, keyMemoryEnabled, &p.memoryEnabled)
@@ -287,10 +291,16 @@ func (p *syncPolicy) keep(f markdown, doc *Document) {
 	}
 }
 
+// unnamed 代替不能說出名稱的檔案，見 syncRun.shown。
+const unnamed = "不顯示名稱的檔案（這個記憶庫有受限的內容；請在記憶庫執行 git status，或查看 private/ 最近修改的檔案）"
+
 // shown 是可以寫進訊息的檔案名稱，見 syncRun.shown。
 func (p *syncPolicy) shown(name string) string {
-	if p.access == nil {
+	switch {
+	case p.access == nil:
 		return name
+	case p.restricts():
+		return unnamed
 	}
 	return p.access.settings.known(name)
 }
@@ -376,6 +386,7 @@ func plainReference(text string) string {
 type heldReason struct {
 	text       string
 	restricted bool // 授權限制，不列出檔名
+	cleared    bool // 授權已經核對完而且不受限，見 syncPolicy.cleared。沒有核對完的，記憶庫有受限的內容時同樣不列出檔名
 	gone       bool // 來源已經找不到，依先前確定的限制
 	outside    bool // 使用者沒有選擇同步這類內容，不逐檔回報
 }
@@ -385,6 +396,31 @@ func held(text string) *heldReason { return &heldReason{text: text} }
 // verdict 是「能不能進 Git」唯一的判定，nil 才可以。預設拒絕：分類不明、無法解析或無法核對授權的都有原因。
 // 目前的工作檔、既有提交、合併結果與其他設備送來的內容都經過這裡，呼叫端不另外放行。
 func (p *syncPolicy) verdict(name string, data []byte) *heldReason {
+	reason := p.examine(name, data)
+	if reason != nil && !reason.restricted && !reason.outside && p.cleared(name, data) {
+		named := *reason
+		named.cleared = true
+		return &named
+	}
+	return reason
+}
+
+// cleared 表示這個版本的授權已經核對完而且不受限：位置可以同步、內容讀得懂、每一段都判定過。訊息只能說出這種檔案的名稱；
+// 無法解析的註解、不是文字、格式壞掉或不認得的檔案都看不出屬於誰，記憶庫有受限的內容時（見 restricts）一律只列數量。
+// 判斷不看讀不懂的那一部分寫了什麼。
+func (p *syncPolicy) cleared(name string, data []byte) bool {
+	class := classify(name)
+	switch {
+	case !class.syncable(), !utf8.Valid(data), p.restricted(name, data) != nil:
+		return false
+	case class == classPortable:
+		_, err := decodePortable(data)
+		return err == nil
+	}
+	return !slices.ContainsFunc(parseSections(string(data)).sections, unsure) // 起始標記之後的段落也在內
+}
+
+func (p *syncPolicy) examine(name string, data []byte) *heldReason {
 	class, text := classify(name), string(data)
 	switch class {
 	case classNever:
@@ -429,7 +465,13 @@ func (p *syncPolicy) change(name string, data []byte, before ...[]byte) *heldRea
 		}
 	}
 	if data != nil {
-		return p.verdict(name, data)
+		reason := p.verdict(name, data)
+		if reason != nil && reason.cleared && slices.ContainsFunc(before, func(old []byte) bool { return old != nil && !p.cleared(name, old) }) {
+			blind := *reason // 被取代的版本讀不懂時，同樣不能說出檔名
+			blind.cleared = false
+			return &blind
+		}
+		return reason
 	}
 	for _, old := range before {
 		if old != nil && classify(name).syncable() {
@@ -563,10 +605,14 @@ func unsureIn(doc *Document) (list []unsureAt) {
 }
 
 // restricts 表示對這次執行來說，記憶庫有受限的內容或生效的限制：有對象的等級低於同步所需，或來源追蹤判定任何內容的授權不允許
-// （受保護的內容與遺失的紀錄也在其中）。由 trace 在算完來源之後呼叫。
+// （受保護的內容與遺失的紀錄也在其中）。來源還沒有追蹤完時（讀取 private/ 就失敗的時候），這台只要有保存的來源紀錄就算有。
+// 同步的每一則訊息能不能說出沒有核對過授權的檔案，都只問這裡，見 syncRun.shown。
 func (p *syncPolicy) restricts() bool {
 	if p.access != nil && len(p.access.limited(Sync, slices.Collect(maps.Keys(p.access.settings.Limits)))) > 0 {
 		return true
+	}
+	if !p.traced {
+		return p.recorded
 	}
 	for _, level := range p.origins.limits {
 		if level == forbidden {
@@ -578,6 +624,16 @@ func (p *syncPolicy) restricts() bool {
 
 // unsureListed 是停止的說明最多列出幾處。一個檔案可以有幾千處，全部列出只會讓做法被淹沒。
 const unsureListed = 20
+
+// UnnamedAdvice 是不說出檔名時，請使用者自己找到它的做法。做法與檔案的內容無關，Munin 也沒有說出任何名稱。
+const UnnamedAdvice = "這個記憶庫有授權受限或受保護的內容，沒有核對過授權的檔案看不出屬於誰，說出名稱或位置可能顯示不該顯示的檔案。" +
+	"請使用者先在記憶庫執行 git status，看上次同步之後改過的檔案，其他設備送來而沒有套用的也列為已修改；" +
+	"private/ 不在 Git 裡，請看其中最近修改的檔案，以 . 開頭的檔案、資料夾與不是 .md 的文字檔也算"
+
+// UnsureSearchTerms 是 git status 找不到時（例如升級以前就提交過的內容）請使用者搜尋的字串，不分大小寫。它們由判斷本身推得：
+// 無法確定的段落不是有以 munin 開頭的註解（muninComments），就是被主線認成條目註解（hasEntryComment），後者照一般寫法
+// 一定有 munin、m- 開頭的識別，或 kind、scope、sources、status 這幾個欄位中的一個。測試把這份清單與判斷綁在一起。
+var UnsureSearchTerms = []string{"munin", "<!--", "m-", "kind", "scope", "sources", "status"}
 
 // unsureError 是工作檔有 unsure 的段落時停止同步的說明，沒有時為 nil。做法寫在前面、位置列在最後：
 // 名稱疑似含憑證時輸出會遮掉它之後的文字，做法不能跟著不見。同步可能已經做到一半，因此不說提交或推送了沒有，由結果的其他部分回報。
@@ -601,8 +657,9 @@ func (p *syncPolicy) unsureError(files []*diskFile) error {
 	where := strings.Join(items, "、")
 	switch {
 	case p.restricts():
-		where = fmt.Sprintf("共 %d 處，不指出位置。這個記憶庫有授權受限或受保護的內容，無法解析的註解看不出它屬於誰，指出位置可能說出不該顯示的檔案。"+
-			"請使用者在記憶庫的資料夾（含 private/）搜尋 munin 與 <!--，逐一核對每個二級標題下的註解", total)
+		where = fmt.Sprintf("共 %d 處，不指出位置。%s。這樣找不到時（升級以前就提交過的內容不會出現在 git status），"+
+			"在整個記憶庫搜尋下列字串並逐一核對：%s。每一筆正常的條目也有這些字串；沒有註解外框、只寫著識別與欄位的文字同樣會被認成條目註解；"+
+			"寫成全形、跳脫或被其他字元隔開時搜尋不到，只能逐一查看最近改過的檔案", total, UnnamedAdvice, strings.Join(UnsureSearchTerms, "、"))
 	case total > len(items):
 		where += fmt.Sprintf("、其餘 %d 處未列出，修正後重新同步會繼續指出", total-len(items))
 	}
