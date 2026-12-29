@@ -746,7 +746,7 @@ func Import(r ImportRequest) (_ *ImportReport, err error) {
 
 func (s *importScan) countPending(entries []StoredEntry) (count int) {
 	for _, e := range entries {
-		if e.Status == "pending" && s.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
+		if e.Status == "pending" && s.access.sees(e) {
 			count++
 		}
 	}
@@ -2023,19 +2023,24 @@ func (i *sourceItem) offered(part span, done spans) (text string, at time.Time, 
 
 // acceptUnread 不讀取來源，只依先前的紀錄核對權限。
 func (i *imported) acceptUnread(id string) error {
-	known, recorded := i.scan.record[id]
-	if !recorded {
+	if _, recorded := i.scan.record[id]; !recorded {
 		return InvalidInput("沒有這個對話的匯入紀錄，識別須照 munin memory-import 列出的內容填寫")
 	}
-	o := i.scan.basisOrigin(id, known)
-	if i.scan.access.chatLevel(known.Chat) < ReadWrite {
-		return &Restricted{"這個對話記為唯讀或隔離的隨拋聊天，未變更"}
+	o, err := i.scan.checkRecorded(id)
+	if err == nil {
+		i.origins = append(i.origins, o)
 	}
-	if err := i.scan.access.Check(Write, Resource{Path: LocalState, Scope: known.Scope, Origins: o.contexts}); err != nil {
-		return err
+	return err
+}
+
+// checkRecorded 由紀錄還原對話的情境，並核對目前能不能寫入。
+func (s *importScan) checkRecorded(id string) (itemOrigin, error) {
+	known := s.record[id]
+	o := s.basisOrigin(id, known)
+	if s.access.chatLevel(known.Chat) < ReadWrite {
+		return o, &Restricted{"這個對話記為唯讀或隔離的隨拋聊天，未變更"}
 	}
-	i.origins = append(i.origins, o)
-	return nil
+	return o, s.access.Check(Write, Resource{Path: LocalState, Scope: known.Scope, Origins: o.contexts})
 }
 
 // basisOrigin 由紀錄還原對話的情境，沒有紀錄時只知道平台。
@@ -2098,7 +2103,7 @@ func (i *imported) unprocessed(w *writer) error {
 }
 
 // prepare 在共用的寫入流程取得鎖之後執行。
-func (i *imported) prepare(w *writer, r WriteRequest, policy WritePolicy) (release func(), err error) {
+func (i *imported) prepare(w *writer, r WriteRequest, policy WritePolicy, sources []string) (release func(), err error) {
 	limit := densityLimits[policy.Density]
 	if !r.Confirmed && limit > 0 && utf8.RuneCountInString(r.Entry.Body+r.Entry.Reason) > limit {
 		return nil, InvalidInput(fmt.Sprintf("內容超過目前保存密度的 %d 字，請濃縮。細節由來源追溯", limit))
@@ -2106,7 +2111,21 @@ func (i *imported) prepare(w *writer, r WriteRequest, policy WritePolicy) (relea
 	for _, o := range i.origins {
 		w.origins = append(w.origins, o.contexts...)
 	}
-	return i.recheck(w)
+	w.chats = map[string]error{}
+	for id := range i.items { // 已由 accept 核對
+		w.chats[id] = nil
+	}
+	if w.access.limitsChats() {
+		w.checkSources(i.scan, chatRefs(sources))
+	}
+	if release, err = i.recheck(w); err != nil {
+		return nil, err
+	}
+	if err = w.confirmSources(i.scan); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
 }
 
 // question 是匯入內容須由使用者決定的原因。紅燈與手動策略已由 WritePolicy 處理。

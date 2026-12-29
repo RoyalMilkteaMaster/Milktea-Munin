@@ -88,9 +88,10 @@ type writer struct {
 	broken    []StoredEntry // 未能讀取或條目註解有問題的檔案，見 loadEntries
 	masked    []StoredEntry // 有內容在 PEM 起始標記之後的位置，見 loadEntries
 	notSecret bool
-	origins   []Context // 匯入內容原本的存取情境
-	automatic string    // 這次自動加入的日期來源，使用者明確指定時為空字串
-	local     bool      // 封存與遺忘：匯入的索引帶上這台電腦已知的限制再核對授權，見 mark
+	origins   []Context        // 匯入內容原本的存取情境
+	automatic string           // 這次自動加入的日期來源，使用者明確指定時為空字串
+	chats     map[string]error // 對話與原生記憶作為來源時的核對結果，nil 表示這項操作不核對，見 holdSources
+	local     bool             // 封存與遺忘：匯入的索引帶上這台電腦已知的限制再核對授權，見 mark
 }
 
 // Remember 新增或更正一筆記憶。與所見版本不同時不覆蓋，另存為待確認條目以保留雙方。
@@ -130,13 +131,24 @@ func remember(r WriteRequest, words string) (result *WriteResult, err error) {
 	if err != nil {
 		return nil, err
 	}
-	if r.imported != nil {
-		release, err := r.imported.prepare(w, r, policy)
-		if err != nil {
-			return nil, err
+	sources := slices.Clone(r.Entry.Sources)
+	for _, e := range w.entries { // 更正保留的來源同樣核對
+		if r.Entry.ID != "" && e.ID == r.Entry.ID {
+			sources = append(sources, e.Sources...)
 		}
-		defer release()
 	}
+	var release func()
+	if r.imported != nil {
+		release, err = r.imported.prepare(w, r, policy, sources)
+	} else if release, err = w.holdSources(sources); err == nil {
+		if policy, err = w.access.WritePolicy(); err != nil { // 等待期間偏好也可能改變
+			release()
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	if r.Entry.ID != "" {
 		return w.correct(r, policy, words)
 	}
@@ -153,7 +165,7 @@ func (w *writer) add(r WriteRequest, policy WritePolicy) (*WriteResult, error) {
 	}
 	for _, tag := range next.Scope {
 		if id, ok := strings.CutPrefix(tag, scopeProject); ok {
-			if _, err := FindProject(w.access.runtimeRoot, id); err != nil {
+			if _, err := findIn(w.access.config, w.dataRoot, id); err != nil {
 				return nil, err
 			}
 		}
@@ -336,12 +348,19 @@ func openWriter(runtimeRoot string, c Context) (w *writer, unlock func(), err er
 
 // load 載入所有條目，並標示使用相同識別的各筆位置，這次對話無權得知的不列出。
 func (w *writer) load() (err error) {
-	if w.entries, w.broken, w.masked, err = loadEntries(w.dataRoot); err != nil {
+	var pieces *[]StoredEntry
+	if w.access.cited = (&cited{}); len(w.access.settings.Limits) > 0 { // 沒有限制時不必為來源留下每一段
+		pieces = &w.access.cited.pieces
+	}
+	if w.entries, w.broken, w.masked, err = loadEntries(w.dataRoot, pieces); err != nil {
 		var file *unreadableFile
 		if errors.As(err, &file) {
 			place, _ := w.access.tell(file.name, locate(file.name).Scope, nil)
 			return errors.New("無法讀取，不能確認既有內容：" + cmp.Or(place, w.dataRoot))
 		}
+		return err
+	}
+	if _, err := w.access.sourceLimits(Read); err != nil { // 之後逐筆核對時不再說明原因
 		return err
 	}
 	if w.local {
@@ -364,7 +383,7 @@ func (w *writer) mark() {
 	places := map[string][]string{}
 	for _, e := range w.entries {
 		path := w.access.settings.known(e.Path)
-		if w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) != nil {
+		if !w.access.sees(e) {
 			path = elsewhere
 		}
 		places[e.ID] = append(places[e.ID], path)
@@ -398,8 +417,9 @@ func (e *unreadableFile) Unwrap() error { return e.err }
 // loadEntries 讀取記憶庫的所有條目，broken 是未能讀取或條目註解有問題的檔案，只有位置與已知的範圍，不能直接寫進訊息，見 Access.tell。
 // 列舉的檔案與每一筆的判定都與 ReadMemory 相同，否則會以對話讀不到的內容當成現值。
 // PEM 起始標記之後的內容沒有載入，masked 只有位置、由位置決定的種類，以及供核對授權的範圍。
+// cited 不是 nil 時加上每個名稱可以被引用的每一段，見 citable。
 // shortcut: 每次寫入都讀取整個記憶庫，條目多到寫入變慢時再加上可重建的索引。
-func loadEntries(dataRoot string) (entries []StoredEntry, broken, masked []StoredEntry, err error) {
+func loadEntries(dataRoot string, cited *[]StoredEntry) (entries []StoredEntry, broken, masked []StoredEntry, err error) {
 	files, unreadable, blocked := markdownFiles(dataRoot)
 	damaged := func(name string, scope []string) {
 		broken = append(broken, StoredEntry{Entry{Scope: scope}, filepath.FromSlash(name)})
@@ -433,6 +453,15 @@ func loadEntries(dataRoot string) (entries []StoredEntry, broken, masked []Store
 			return nil, nil, nil, &unreadableFile{path, err}
 		}
 		doc, err := parseText(path, data)
+		if cited != nil {
+			for _, f := range names[real] {
+				var list []judgedPiece
+				if err == nil {
+					list = sectionPieces(f, doc.sections)
+				}
+				*cited = append(*cited, citable(f, list)...)
+			}
+		}
 		if err != nil {
 			damaged(path, placeOf(names[real][0]).Scope)
 			continue
@@ -539,8 +568,7 @@ func (w *writer) find(next Entry, path string, private bool, match func(existing
 	at := StoredEntry{next, path}
 	for i, e := range w.entries {
 		if !e.automatic() && !next.automatic() && !e.deep() && e.Kind == next.Kind && e.ID != next.ID && w.isPrivate(e.Path) == private &&
-			e.day() == at.day() && match(e, at) &&
-			w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
+			e.day() == at.day() && match(e, at) && w.access.sees(e) {
 			return &w.entries[i]
 		}
 	}
@@ -635,7 +663,14 @@ func (w *writer) checkWrite(path string, next Entry, target *StoredEntry) error 
 	if target != nil {
 		r.From = []Resource{{Path: target.Path, Scope: target.Scope}}
 	}
-	return w.access.Check(Write, r)
+	err := w.access.Check(Write, r)
+	if err == nil {
+		err = w.access.checkCited(Write, next)
+	}
+	if err == nil && target != nil {
+		err = w.access.checkCited(Write, target.Entry)
+	}
+	return cmp.Or(err, w.checkChats(next))
 }
 
 func (w *writer) unchanged(current *StoredEntry) *WriteResult {
@@ -657,7 +692,7 @@ func (w *writer) undecided(reason string, next Entry, target *StoredEntry, path 
 	}
 	for i, e := range w.entries {
 		if e.Status == "pending" && e.Replaces == next.Replaces && sameTopic(e, StoredEntry{next, path}) && sameContent(e.Entry, next) &&
-			len(missing(append(slices.Clone(e.Sources), w.automatic), next.Sources)) == 0 && w.isPrivate(e.Path) == w.isPrivate(path) {
+			len(missing(append(slices.Clone(e.Sources), w.automatic), next.Sources)) == 0 && w.isPrivate(e.Path) == w.isPrivate(path) && w.access.sees(e) {
 			result.Proposal = &w.entries[i]
 			return result, nil
 		}
@@ -719,7 +754,8 @@ func (w *writer) save(next Entry, target *StoredEntry, path string, also ...file
 	}
 	settled := func(e StoredEntry) bool {
 		return e.Status == "pending" && !next.automatic() && len(e.twice) == 0 && e.ID != next.ID && sameContent(e.Entry, next) && sameTopic(e, StoredEntry{next, e.Path}) &&
-			(e.Replaces == "" || e.Replaces == next.ID) && len(missingSources(next.Sources, e.Sources)) == 0 && sameExtra(e.Entry, next)
+			(e.Replaces == "" || e.Replaces == next.ID) && len(missingSources(next.Sources, e.Sources)) == 0 && sameExtra(e.Entry, next) &&
+			w.checkWrite(e.Path, e.Entry, nil) == nil // 來源會併入這一筆
 	}
 	for _, e := range w.entries { // 候選的日期可能由使用者指定，移除候選前先併入
 		if (e.Path == path || target != nil && e.Path == target.Path) && settled(e) {

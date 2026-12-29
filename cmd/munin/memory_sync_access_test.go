@@ -447,7 +447,8 @@ func TestContentFromIsolatedProjectIsNotSynced(t *testing.T) {
 				a, b, remote := twoDevices(t, nil)
 				a.use(t)
 				memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
-				write()
+				// 隔離時不能再寫入引用它的內容，因此直接放入先前就已存在的一筆。
+				put(t, a, map[string]string{map[string]string{"decision": "decisions/derived.md", "daily": "daily/2026-01-05.md"}[kind]: cites(item(0x0f01, "SYNTHETIC_SRC", kind, `"global"`, "active", "", "SYNTHETIC_SUMMARY"), source)})
 				wantContains(t, syncNow(t, exitOK, "--project", "none"), "1 個檔案受授權限制")
 				wantMissing(t, published(t, remote), "SYNTHETIC_SUMMARY", isolatedProject)
 

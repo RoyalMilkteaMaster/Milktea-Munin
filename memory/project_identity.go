@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -177,7 +178,7 @@ func (a *Access) checkProject(op Operation, p *Project) error {
 		}
 	}
 	if p.Overview != nil {
-		if err := a.checkScope(op, p.Overview.Scope); err != nil {
+		if err := cmp.Or(a.checkScope(op, p.Overview.Scope), a.checkCited(op, p.Overview.Entry)); err != nil {
 			return err
 		}
 	}

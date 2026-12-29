@@ -117,7 +117,7 @@ func TestRuleVersionMatchesTheRules(t *testing.T) {
 	c.must(err)
 	record, err := loadImportRecord(c.runtimeRoot)
 	c.must(err)
-	entries, _, _, err := loadEntries(c.library)
+	entries, _, _, err := loadEntries(c.library, nil)
 	c.must(err)
 	indexes := indexesOf(entries)
 	var out strings.Builder

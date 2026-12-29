@@ -146,7 +146,7 @@ func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
 			continue
 		}
 		next, sure := s.revise(e.Entry, p.items)
-		readable := a.Check(Read, Resource{Path: e.Path, Scope: next.Scope}) == nil
+		readable := a.sees(StoredEntry{next, e.Path})
 		if !sure {
 			for _, id := range chats {
 				unsure[id] = true
@@ -352,7 +352,7 @@ func (s *importScan) unreadIndexes() (places []string) {
 			}
 			e := p.judged
 			e.Scope = topics.scope(e)
-			if s.access.Check(Read, Resource{Path: filepath.FromSlash(f.name), Scope: e.Scope}) == nil &&
+			if s.access.sees(StoredEntry{e, filepath.FromSlash(f.name)}) &&
 				serve(e, f.name, s.fits(e.Scope, s.access.viewer()), topics, s.access).barred != "" {
 				add(f.name)
 			}

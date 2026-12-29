@@ -80,7 +80,7 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	}
 	overviews = slices.DeleteFunc(overviews, func(o Overview) bool { return projectOf(o.Entry) != p.ID })
 	for _, o := range overviews { // 同一專案的概覽可能另外限定帳號或平台
-		if err := access.checkScope(Write, o.Scope); err != nil {
+		if err := cmp.Or(access.checkScope(Write, o.Scope), access.checkCited(Write, o.Entry)); err != nil {
 			return nil, false, err
 		}
 	}

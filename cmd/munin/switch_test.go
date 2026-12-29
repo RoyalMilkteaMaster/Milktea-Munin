@@ -130,7 +130,7 @@ func TestLibrarySwitchedDuringCommand(t *testing.T) {
 		}
 	}
 
-	// 寫入時以舊的授權都不能變更乙庫。memory-write 的授權與寫入都屬於甲庫，等同在切換以前完成，其他命令停止。
+	// 寫入時以舊的授權都不能變更任何一個記憶庫。取得本機設定的鎖之後才發現已改接，因此停止。
 	for _, args := range [][]string{
 		append([]string{"memory-write", "--project", "none"}, preference("新偏好", "新正文。")...),
 		{"memory-policy", "--project", "none", "--strategy", "manual", "--layer", "global"},
@@ -139,16 +139,10 @@ func TestLibrarySwitchedDuringCommand(t *testing.T) {
 	} {
 		write(t, config, setA)
 		before := [2]map[string]string{snapshot(t, first), snapshot(t, second)}
-		want := exitFailed
-		if args[0] == "memory-write" {
-			want = exitOK
+		if code, out := switchDuring(t, home, setB, args...); code != exitFailed || strings.Contains(out, "乙庫") {
+			t.Errorf("munin %v 結束碼 %d，預期 %d\n%s", args, code, exitFailed, out)
 		}
-		if code, out := switchDuring(t, home, setB, args...); code != want || strings.Contains(out, "乙庫") {
-			t.Errorf("munin %v 結束碼 %d，預期 %d\n%s", args, code, want, out)
-		}
-		if want == exitFailed {
-			wantSame(t, before[0], snapshot(t, first))
-		}
+		wantSame(t, before[0], snapshot(t, first))
 		wantSame(t, before[1], snapshot(t, second))
 	}
 }

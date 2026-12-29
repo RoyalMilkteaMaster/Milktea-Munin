@@ -24,7 +24,7 @@ var outputRules = map[string]string{
 	"projectOf": "只用於辨識這次對話屬於哪一個專案", "Entry.Version": "雜湊", "shortHash": "雜湊", "NewID": "隨機識別", "writer.shown": "同 AccessSettings.shown",
 	"writer.known": "逐一經 AccessSettings.known", "writer.otherPlace": "固定文字與經過 AccessSettings.known 的位置",
 	"Access.listed": "同 AccessSettings.shown，範圍無法辨識時不顯示", "writer.named": "不能說出時是固定文字，否則經過 id 與 known", "writer.remote": "固定的狀態",
-	"writer.remaining": "逐項經過 listed 與 known，函式內的輸出點照常檢查", "StoredEntry.label": "固定的種類名稱", "Entry.unresolved": "固定的原因", "sourceItems": "只回傳符合固定格式的項目識別", "itemsOf": "同 sourceItems", "gitHistory.copies": "只有提交的數量",
+	"writer.remaining": "逐項經過 listed 與 known，函式內的輸出點照常檢查", "StoredEntry.label": "固定的種類名稱", "Entry.unresolved": "固定的原因", "sourceItems": "只回傳符合固定格式的項目識別", "itemsOf": "同 sourceItems", "chatRefs": "只回傳已知的來源種類與 16 位的識別摘要", "gitHistory.copies": "只有提交的數量",
 	// Ticket 03 的專案辨識改在 memory 套件內執行，會讀取概覽的檔名。匯入與讀取只取用下列兩個函式的結果。
 	"Access.projectOf": "這次對話所屬的專案識別，對話的專案受限時命令已先被拒絕。可能的專案只供計算限制，不輸出",
 	"Access.placeOf":   "來源工作目錄所屬的專案識別，專案受限時該來源的項目不會列出。另外適用的專案只供計算限制，不輸出",
@@ -41,8 +41,8 @@ var rawFields = []string{"ID", "Scope", "Path"}
 var displayOnly = []string{"AccessSettings.id", "AccessSettings.tags", "AccessSettings.place", "AccessSettings.known", "AccessSettings.shown", "Access.listed", "writer.shown", "writer.known", "writer.named", "Access.tell"}
 
 // judgements 是決定內容能不能提供的函式，接收者與參數都須是原文。
-var judgements = []string{"StoredEntry.Withheld", "Overview.Withheld", "AccessSettings.withheld", "ParseDocument", "parseText", "parseSections", "pieces", "judge", "judgeAt", "match", "unrecognized", "misread",
-	"serve", "indexTopics.title", "indexTopics.scope", "Access.Check", "Access.scopeLevel", "narrower", "ownerScope", "projectOf", "hasPEM", "isImportedIndex", "StoredEntry.topic", "Found.contextual", "Found.countHits",
+var judgements = []string{"StoredEntry.Withheld", "Overview.Withheld", "AccessSettings.withheld", "ParseDocument", "parseText", "parseSections", "pieces", "sectionPieces", "judge", "judgeAt", "match", "unrecognized", "misread",
+	"serve", "indexTopics.title", "indexTopics.scope", "Access.Check", "Access.sees", "Access.checkCited", "Access.scopeLevel", "narrower", "ownerScope", "projectOf", "hasPEM", "isImportedIndex", "StoredEntry.topic", "Found.contextual", "Found.countHits",
 	"importScan.offered", "importScan.fits"}
 
 // settled 是可以接受顯示用條目的函式。

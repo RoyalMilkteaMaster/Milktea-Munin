@@ -296,7 +296,6 @@ func pointCommands(f pointFixture) map[string][][]string {
 		"memory-pending": {chat, with(append(f.accept, "--accept")...), with(append(f.accept, "--discard")...)},
 		"memory-write": {
 			body("--scope", "global"), body("--scope", "project:"+f.idA),
-			// 既有窗口：memory/write.go 的 add 以 FindProject 重新讀取設定，由 Ticket 04 處理。見 TestSwitchAtEveryPoint。
 			body("--scope", "project:"+f.idB),
 			with("--basis", "handoff", "--kind", "daily", "--scope", "global", "--title", "交接", "--body", "交接內容。"),
 			with("--basis", "requested", "--id", f.active.ID, "--seen", f.active.Version(), "--body", "更正後的正文。"),
@@ -746,13 +745,6 @@ func (h *pointHome) stages(t *testing.T, args []string, before, whole pointResul
 	return states
 }
 
-// knownWindows 是已確認的提交點問題，都在 memory/write.go，由 Ticket 04 處理，這裡只標明、不當成已解決。
-//   - 授權以後、寫入以前收緊授權，memory-write 與 memory-pending 的 --accept、--discard 仍會寫入並以 0 結束。結果與收緊前完成時相同，逐時點測試因此不能分辨，
-//     只計算收緊以後才開始寫入的次數並列在紀錄中。
-//   - add 以 FindProject 重新讀取設定。命令沿用同一份設定時不受影響，所以指定乙庫專案的 memory-write 在這裡同樣要求成立，
-//     直接呼叫 memory.Remember 的程式仍有這個窗口。
-const knownWindows = "已知項目，由 Ticket 04 在 memory/write.go 處理"
-
 // 判準本身：切換當時的甲庫設定不是預期的一份時，完整成功、部分完成與停止都不能接受。
 func TestPointResultComparesConfig(t *testing.T) {
 	const next = "乙庫的設定"
@@ -806,7 +798,8 @@ func TestPointResultComparesImportRecord(t *testing.T) {
 
 // 每個命令在讀取設定、開啟記憶庫內的檔案或呼叫 git 的每一個時點都可能遇到改接記憶庫。
 // 逐一在第 k 個時點換成乙庫的設定，再逐一換成只收緊授權的設定，k 由 1 到命令實際經過的次數，結果都要符合 wrong 的說明。
-// 尚未解決的部分見 knownWindows。
+// 收緊授權的命令須持有本機設定的鎖，因此保存記憶的命令讀取記憶庫之後，須在鎖內重新讀取設定，在那以前收緊的授權都要生效。
+// 這裡直接換掉檔案，不等鎖，所以重新讀取之後的時點只要求結果完整。
 func TestSwitchAtEveryPoint(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("時點以 Unix 的系統呼叫記錄")
@@ -851,7 +844,7 @@ func TestSwitchAtEveryPoint(t *testing.T) {
 				}
 				states := h.stages(t, args, before, whole)
 				var failures []string
-				partial, known := 0, 0
+				partial := 0
 				for k, point := range whole.points {
 					r := h.run(t, args, f.configA, f.configB, k+1)
 					hidden := []string{onlyInB, "記憶庫乙", f.idB}
@@ -885,6 +878,7 @@ func TestSwitchAtEveryPoint(t *testing.T) {
 					started.left = before.config
 					states = append(states, started)
 				}
+				loaded := slices.IndexFunc(whole.points, func(point string) bool { return strings.HasPrefix(point, filepath.Join(h.home, "記憶庫甲")) }) // 開始讀取記憶庫
 				for k, point := range whole.points {
 					r := h.run(t, args, f.configA, f.tightA, k+1)
 					same := r.code == tight.code && r.out == tight.out && sameConfig(r.config, tight.config) && r.told == tight.told && difference(tight.a, r.a) == ""
@@ -906,8 +900,9 @@ func TestSwitchAtEveryPoint(t *testing.T) {
 						partial++
 					}
 					// 目標檔的暫存檔在切換以後才建立，表示收緊時還沒有寫入。
-					if (args[0] == "memory-write" || args[0] == "memory-pending") && r.code == exitOK && slices.ContainsFunc(r.points[k:], temporary.MatchString) {
-						known++
+					if (args[0] == "memory-write" || args[0] == "memory-pending") && r.code == exitOK && tight.code != exitOK &&
+						!slices.Contains(whole.points[min(loaded, k):k], config) && slices.ContainsFunc(r.points[k:], temporary.MatchString) {
+						problem = "收緊之後沒有重新讀取設定，仍依舊的授權寫入"
 					}
 					if problem != "" {
 						failures = append(failures, fmt.Sprintf("  收緊授權，第 %d 個時點（%s）%s，結束碼 %d", k+1, strings.TrimPrefix(point, h.home+"/"), problem, r.code))
@@ -922,9 +917,6 @@ func TestSwitchAtEveryPoint(t *testing.T) {
 				t.Logf("munin %v：%d 個時點，全程使用甲庫的結束碼 %d", args, len(whole.points), whole.code)
 				if partial > 0 {
 					t.Logf("munin %v：其中 %d 次屬於 stages 列出的部分完成", args, partial)
-				}
-				if known > 0 {
-					t.Logf("munin %v：有 %d 個時點在收緊授權後仍寫入。%s", args, known, knownWindows)
 				}
 				if len(failures) > 0 {
 					t.Errorf("munin %v 有 %d 個時點不成立：\n%s", args, len(failures), strings.Join(failures, "\n"))

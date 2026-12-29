@@ -87,7 +87,11 @@ type judgedPiece struct {
 // pieces 列出檔案中讀取會提供或列為缺口的每一段，包含沒有條目註解的手寫內容，略過沒有內容的段落。
 // 讀取與匯入判斷「有沒有缺口」時都用它，只看 Document.Entries 會漏掉手寫內容。
 func pieces(file markdown, data []byte) (list []judgedPiece) {
-	sections, place := ParseDocument(data).sections, placeOf(file)
+	return sectionPieces(file, ParseDocument(data).sections)
+}
+
+func sectionPieces(file markdown, sections []section) (list []judgedPiece) {
+	place := placeOf(file)
 	for _, s := range sections {
 		p := judgedPiece{section: s}
 		switch {

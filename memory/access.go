@@ -129,6 +129,7 @@ type Access struct {
 	config      map[string]json.RawMessage // 授權、記憶庫位置與專案的對照都取自這一份
 	here        *Project                   // 工作目錄的辨識結果，沒有辨識時為 nil
 	declined    bool                       // 宣告的專案與採用的不同
+	cited       *cited                     // 來源的限制，見 sourceLimits
 	unkept      error                      // 記不下工作目錄的原因，讀取來源的命令因此停止
 }
 
@@ -174,7 +175,7 @@ func openAccess(runtimeRoot string, config map[string]json.RawMessage, c Context
 	if err := decodeKey(config, keyDataRoot, &dataRoot); err != nil {
 		return nil, err
 	}
-	a := &Access{settings: settings, runtimeRoot: runtimeRoot, dataRoot: dataRoot, config: config}
+	a := &Access{settings: settings, runtimeRoot: runtimeRoot, dataRoot: dataRoot, config: config, cited: &cited{}}
 	c.Project = foldTag(c.Project) // 宣告的寫法在核定時統一，其他地方不再讀取宣告
 	declared := c.Project
 	c.Project, c.owners = a.projectOf(c)
@@ -612,7 +613,7 @@ func (a *Access) tell(name string, scope, domains []string) (place string, ok bo
 // offers 表示可以對這次對話，或 contexts 中的任一情境，說出一筆既有內容的標題與識別。
 // 設有隔離對象時還須適用其中一個情境，因為寫錯的範圍可能只是看起來屬於別的對象。目前專案不明時當成不屬於任何專案。
 func (a *Access) offers(e StoredEntry, contexts ...Context) bool {
-	return a.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil && (!a.settings.isolates() ||
+	return a.sees(e) && (!a.settings.isolates() ||
 		slices.ContainsFunc(append(contexts, a.viewer()), func(c Context) bool {
 			c.Project = cmp.Or(c.Project, None)
 			return match(e.Scope, c, nil) >= matchUnknown

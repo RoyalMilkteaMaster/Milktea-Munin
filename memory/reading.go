@@ -116,18 +116,24 @@ func ReadMemory(r ReadRequest) (_ *ReadResult, err error) {
 		result.Gaps = append(result.Gaps, access.Gaps...)
 	}
 	if r.Stage == Lookup && isTitleList(r.Continue) { // 以初載的條件重新收集，授權、適用範圍與排序因此都相同
-		found := result.collect(ReadRequest{RuntimeRoot: r.RuntimeRoot, Domains: r.Domains}, access, nil)
+		found, err := result.collect(ReadRequest{RuntimeRoot: r.RuntimeRoot, Domains: r.Domains}, access, nil)
+		if err != nil {
+			return nil, err
+		}
 		sortFound(found, Background)
 		result.listTitles(found, r, budget)
 		return result, nil
 	}
-	found := result.collect(r, access, terms)
+	found, err := result.collect(r, access, terms)
+	if err != nil {
+		return nil, err
+	}
 	result.choose(found, r, terms, budget)
 	return result, nil
 }
 
 // collect 讀取全部 Markdown，只留下已授權、適用且符合這次讀取時機的內容。
-func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Found {
+func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) ([]Found, error) {
 	var all, found []Found
 	withheld, otherDomain := 0, 0
 	problem := func(name, reason string) {
@@ -163,16 +169,17 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 	if !slices.ContainsFunc(files, func(f markdown) bool { return f.name == "RULES.md" }) {
 		problem("RULES.md", "找不到共同規則")
 	}
-	for _, file := range files {
+	// 來源可能在後面的檔案，因此先切開每一個檔案，再逐筆決定能不能提供。每個檔案只讀取與解析一次。
+	lists, broken := access.cut(files)
+	unreadable = append(unreadable, broken...)
+	if _, err := access.sourceLimits(Read); err != nil {
+		return nil, err
+	}
+	for i, file := range files {
 		name := file.name
-		data, err := readRegular(filepath.Join(r.dataRoot, filepath.FromSlash(name)))
-		if err != nil || !utf8.Valid(data) {
-			unreadable = append(unreadable, name)
-			continue
-		}
 		place, marked := placeOf(file), "" // marked 指出標記所在的條目
 		faults := map[string]*faultCount{}
-		for _, section := range pieces(file, data) {
+		for _, section := range lists[i] {
 			if section.hidden { // 沒有種類與等級可以判斷，因此視為可能是必讀的紅燈。不論後面有什麼，每個檔案只列一次
 				fits := matchNo
 				for _, e := range maskedOwners(file, section.section) {
@@ -212,7 +219,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 			}
 			e, own := section.judged, section.own
 			e.Scope = topics.scope(e) // 判定之後才加上這台電腦已知的限制，只會更嚴
-			if access.Check(Read, Resource{Path: filepath.FromSlash(name), Scope: e.Scope}) != nil {
+			if !access.sees(StoredEntry{e, filepath.FromSlash(name)}) {
 				continue
 			}
 			fits := match(e.Scope, viewer, q.Domains)
@@ -316,7 +323,7 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) []Fo
 	if otherDomain > 0 {
 		r.Gaps = append(r.Gaps, plural(otherDomain, "紅燈限定其他領域，工作涉及時以 --domain 重讀"))
 	}
-	return found
+	return found, nil
 }
 
 // faultCount 是一個檔案內各種註解問題的數量，依 fault 編號。

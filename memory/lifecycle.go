@@ -61,6 +61,15 @@ func (w *writer) hold() (release func(), err error) {
 	if release, err = lockConfig(w.access.runtimeRoot); err != nil {
 		return nil, err
 	}
+	if err = w.renew(); err != nil {
+		release()
+		return nil, err
+	}
+	return release, nil
+}
+
+// renew 重新讀取授權與條目，須持有本機設定的鎖，見 hold。
+func (w *writer) renew() (err error) {
 	// 命令沿用的設定在改接記憶庫或停用 Memory 後不會更新，須直接讀取才看得到，否則會以舊的授權寫入原本的記憶庫。
 	if err = refreshConfig(w.access.runtimeRoot); err == nil {
 		w.access, err = OpenAccess(w.access.runtimeRoot, w.access.context)
@@ -74,11 +83,7 @@ func (w *writer) hold() (release func(), err error) {
 	if err == nil {
 		err = w.load()
 	}
-	if err != nil {
-		release()
-		return nil, err
-	}
-	return release, nil
+	return err
 }
 
 // errLimitsUnknown 是匯入紀錄存在卻無法完整讀出時的固定說明。
@@ -100,7 +105,7 @@ func checkLocalLimits(runtimeRoot string) error {
 }
 
 func (w *writer) canRead(e StoredEntry) bool {
-	return w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil
+	return w.access.sees(e)
 }
 
 func (w *writer) has(id string) bool {

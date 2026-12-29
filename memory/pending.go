@@ -46,7 +46,7 @@ func (a *Access) Pending() (pending []PendingEntry, err error) {
 	}
 	for _, e := range w.entries {
 		// 正文含標記的候選不能採用也不能捨棄，由所在的檔案代表。
-		if e.Status == "pending" && !hasPEM(e.raw) && w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
+		if e.Status == "pending" && !hasPEM(e.raw) && w.access.sees(e) {
 			locked := w.shown(&e).duplicated()
 			if locked == nil {
 				locked = w.lockedOverview(e)
@@ -134,6 +134,25 @@ func Decide(d Decision) (result *WriteResult, err error) {
 	defer unlock()
 	defer func() { w.show(result) }()
 	w.notSecret = d.NotSecret
+	var sources []string
+	if d.Accept { // 捨棄不會寫成條目，不核對對話，否則引用受限對話的候選永遠不能移除
+		for _, e := range w.entries {
+			if e.ID == d.ID {
+				sources = append(sources, e.Sources...)
+				if current := w.currentOf(e); current != nil {
+					sources = append(sources, current.Sources...)
+				}
+			}
+		}
+	}
+	release, err := w.holdSources(sources)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if !d.Accept {
+		w.chats = nil
+	}
 	proposal, err := w.byID(d.ID)
 	if err != nil {
 		return nil, err
@@ -225,7 +244,7 @@ func (w *writer) currentOf(proposal StoredEntry) *StoredEntry {
 	if i < 0 {
 		return masked(w.maskedFiles(nil))
 	}
-	if w.access.Check(Read, Resource{Path: w.entries[i].Path, Scope: w.entries[i].Scope}) != nil {
+	if !w.access.sees(w.entries[i]) {
 		return nil
 	}
 	return &w.entries[i]
