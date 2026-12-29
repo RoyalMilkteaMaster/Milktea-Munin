@@ -16,7 +16,7 @@
 - 上述位置已有同名 Skill、標記不完整，或 `AGENTS.md` 是失效的連結時，停止並說明，不覆寫也不建立第二份。
 - 接入須先啟用 Memory。帳號識別為 `codex/<名稱>`，接入後固定，授權限制以它為準，見 `munin memory-access`。
 - 接入以設定目錄為單位登記在 `~/.munin/config.json`。多個帳號共用同一份 `AGENTS.md` 時，指引會一起載入，但只有登記過的帳號能讀寫記憶。
-- 在 Codex 內執行時，帳號依 `CODEX_HOME`、對話依 `CODEX_THREAD_ID` 判斷。`--ai`、`--account`、`--environment` 與 `--conversation` 只能讓限制變嚴，不能放寬，與 Claude Code 相同。`--project` 不在此列，目前仍採用參數值。
+- 在 Codex 內執行時，帳號依 `CODEX_HOME`、對話依 `CODEX_THREAD_ID` 判斷。專案依工作目錄判斷。`--ai`、`--account`、`--project`、`--environment` 與 `--conversation` 都不能讓可讀寫的範圍比偵測到的更寬，與 Claude Code 相同。工作目錄不屬於任何已登記的專案時，`--project` 才生效。
 - 由 Claude Code 啟動 Codex，或反過來時，兩個帳號都須接入且未受限，才能讀寫記憶。
 - `munin update` 會更新程式與流程。入口與指引區段在重新執行 `~/.munin/app/munin codex-install` 時更新。
 - 移除：刪除 `<設定目錄>/skills/` 的四個 `munin-*` 資料夾，以及 `AGENTS.md` 中兩個標記與其間的內容。記憶庫不受影響。

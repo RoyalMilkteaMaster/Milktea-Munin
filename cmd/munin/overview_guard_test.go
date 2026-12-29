@@ -206,11 +206,17 @@ func (g overviewGuard) find(t *testing.T, name string) (found []overviewCommand,
 	return found, runs
 }
 
+// aroundItem 是復原紀錄中隨檔案其餘內容改變的欄位：其餘內容的摘要與整批的鑑別碼。
+var aroundItem = regexp.MustCompile(`"(?:rest|mac)":"[0-9a-f]+"`)
+
 // withoutMark 略過加在結尾的標記與空白行，供比較可見與遮蔽後的變更。
 func withoutMark(files map[string]string) map[string]string {
 	plain := map[string]string{}
 	for name, text := range files {
 		plain[name] = strings.TrimRight(strings.TrimSuffix(text, strings.TrimLeft(guardMark, "\n")), "\n")
+	}
+	if text, ok := plain[".munin/forgotten.json"]; ok {
+		plain[".munin/forgotten.json"] = aroundItem.ReplaceAllString(text, "")
 	}
 	return plain
 }
@@ -275,6 +281,65 @@ func TestEveryCommandGuardsMaskedOverviews(t *testing.T) {
 	}
 	if writers["memory-pending"] == 0 || writers["project-update"] == 0 {
 		t.Errorf("列舉沒有找到已知會改變概覽的命令：%v", writers)
+	}
+}
+
+// 徹底刪除須有當時的範圍代碼，復原須先有遺忘的內容，上面的列舉走不到，因此另外執行。
+func TestPurgeAndRestoreGuardMaskedOverviews(t *testing.T) {
+	g := newOverviewGuard(t)
+	at := func(place string) string { return filepath.Join(g.library, filepath.FromSlash(place)) }
+	version := func(files map[string]string, id string) string {
+		for _, text := range files {
+			for _, e := range memory.ParseDocument([]byte(text)).Entries() {
+				if e.ID == id {
+					return e.Version()
+				}
+			}
+		}
+		t.Fatal("找不到", id)
+		return ""
+	}
+	purged := func(id string) (int, string) {
+		code, out := safely("memory-purge", "--id", id)
+		if code != exitNeedsConfirm {
+			return code, out
+		}
+		return safely("memory-purge", "--id", id, "--confirm", field(t, out, "範圍代碼："))
+	}
+	seen := map[bool]int{}
+	for _, place := range []string{
+		"project-overviews/" + g.idA + ".md", "project-overviews/" + g.idB + ".md", "project-overviews/copy.md", "private/project-overviews/p-copy.md",
+		"notes.md", "private/notes.md", "MEMORY.md", "private/archive/x.md", "lessons/red/data.md", "preferences/z.md",
+	} {
+		for i, id := range g.ids {
+			project := []string{g.idA, g.idB, g.idA, orphan}[i]
+			for name, act := range map[string]func() (int, string){
+				"徹底刪除": func() (int, string) { return purged(id) },
+				"復原":   func() (int, string) { return safely("memory-restore", "--id", id) },
+			} {
+				restore(t, g.home, g.base)
+				if name == "復原" {
+					munin(t, exitOK, "memory-forget", "--id", id, "--seen", version(g.base, id), "--confirm")
+				}
+				old, _ := os.ReadFile(at(place))
+				write(t, at(place), strings.TrimRight(string(old), "\n")+"\n"+guardMark)
+				before := snapshot(t, g.home)
+				code, out := safely("project-update", "--project", project, "--summary", "基準")
+				refused := code == exitFailed && strings.Contains(out, "PEM 的起始標記")
+				restore(t, g.home, before)
+				code, out = act()
+				seen[refused]++
+				if refused && (code != exitFailed || !strings.Contains(out, "PEM 的起始標記") || changes(before, snapshot(t, g.home)) != "") {
+					t.Errorf("標記在 %s，project-update 會被拒，但%s %s 的結束碼是 %d：\n%s", place, name, id, code, out)
+				}
+				if data := readFile(t, at(place)); !strings.HasSuffix(data, strings.TrimLeft(guardMark, "\n")) || strings.Contains(out, "MIIE") {
+					t.Errorf("%s %s 後標記與之後的內容應不變，也不顯示：\n%s\n%s", name, id, data, out)
+				}
+			}
+		}
+	}
+	if seen[true] == 0 || seen[false] == 0 {
+		t.Errorf("兩種情況都要測到：%v", seen)
 	}
 }
 
@@ -464,7 +529,7 @@ func TestMaskedTailKeepsTheChoiceOfProject(t *testing.T) {
 var writers = map[string]*regexp.Regexp{
 	"os":                   regexp.MustCompile(`^(WriteFile|Rename|Remove|RemoveAll|Create|CreateTemp|OpenFile|OpenRoot|NewFile|Truncate|Symlink|Link|CopyFS)$`),
 	"io/ioutil":            regexp.MustCompile(`^(WriteFile|TempFile)$`),
-	"milktea-munin/memory": regexp.MustCompile(`^WriteFileAtomic$`),
+	"milktea-munin/memory": regexp.MustCompile(`^(WriteFileAtomic|removeFile)$`),
 	// 系統呼叫只允許檔案鎖。
 	"syscall": regexp.MustCompile(`^(Open|Creat|Rename|Unlink|Rmdir|Truncate|Ftruncate|Link|Symlink|Write|Pwrite|Syscall|RawSyscall|CreateFile|MoveFile|DeleteFile|RemoveDirectory|WriteFile|NewLazyDLL|LoadDLL|LoadLibrary)`),
 }
@@ -472,7 +537,12 @@ var writers = map[string]*regexp.Regexp{
 // directWrites 列出原始碼中直接使用上述函式的位置，格式是「所在的函式 使用的函式」，套件層級的宣告沒有所在的函式。
 // 以匯入路徑辨識套件，因此別名與句點匯入也算。所有引用都算，不只呼叫，因此先把函式放進變數或當成參數也算。
 // inside 是檔案所屬套件的匯入路徑，套件內不寫套件名稱也能使用自己的函式。
-func directWrites(t *testing.T, name string, source any, inside string) (found []string) {
+func directWrites(t *testing.T, name string, source any, inside string) []string {
+	t.Helper()
+	return directUses(t, name, source, inside, func(at, name string) bool { return writers[at] != nil && writers[at].MatchString(name) })
+}
+
+func directUses(t *testing.T, name string, source any, inside string, writes func(at, name string) bool) (found []string) {
 	t.Helper()
 	tree, err := parser.ParseFile(token.NewFileSet(), name, source, parser.SkipObjectResolution)
 	if err != nil {
@@ -490,7 +560,6 @@ func directWrites(t *testing.T, name string, source any, inside string) (found [
 			packages[spec.Name.Name] = at
 		}
 	}
-	writes := func(at, name string) bool { return writers[at] != nil && writers[at].MatchString(name) }
 	for _, decl := range tree.Decls {
 		in := ""
 		if f, ok := decl.(*ast.FuncDecl); ok {
@@ -562,11 +631,16 @@ func TestDirectWritesAreFoundHoweverTheyAreWritten(t *testing.T) {
 func TestOnlyTheSharedWriterChangesMemory(t *testing.T) {
 	allowed := map[string][]string{
 		"memory": {
-			"writeFiles",                                                                                             // 共用的寫入處
-			"writeTemp", "WriteFileAtomic", "UpdateConfig", "Access.writePreference", "Access.recordChat", "TryLock", // 本機設定、設定值與鎖
+			"writeFiles",                                                                                           // 共用的寫入處
+			"writeTemp", "WriteFileAtomic", "editConfig", "Access.writePreference", "Access.recordChat", "TryLock", // 本機設定、設定值與鎖
+			"writeState",                                       // 這台電腦的匯入紀錄與金鑰
 			"createIfMissing", "excludePrivate", "checkAccess", // memory-init 只建立缺少的檔案與補上 .gitignore
 			"claimExecutor", "repository.commitTree", "SyncState.save", "keepLimits", // Git 目錄內的執行者與暫存索引，以及 Runtime Root 的同步狀態與限制的紀錄
-			"syncRun.removeEmptyFolders", // 只移除空目錄
+			"syncRun.removeEmptyFolders",                // 只移除空目錄
+			"removeFile",                                // 移除檔案的函式，使用它的每一處也要列在這裡
+			"saveForgotten", "exclude", "writer.forget", // 只移除這台電腦的復原紀錄、它的金鑰與匯入紀錄
+			"openRegular", // 只以唯讀開啟，需要 OpenFile 才能指定不等待具名管道
+			"unwrite",     // 還原時只移除這次建立、現在是空的目錄，檔案的還原仍經過 writeFiles
 		},
 		"cmd/munin": {"tellOnce"}, // 通知的紀錄，由主線的 notices.go 提供
 	}
@@ -591,5 +665,40 @@ func TestOnlyTheSharedWriterChangesMemory(t *testing.T) {
 	})
 	if err != nil || checked == 0 {
 		t.Fatal(checked, err)
+	}
+}
+
+// 匯入的命令只能使用下列已由 memory 套件判定過的結果，不能自行讀取記憶庫或另外判斷。memory 套件內的輸出由 TestMemoryContentIsJudgedBeforeItIsShown 檢查。
+func TestImportCommandsOnlyShowJudgedContent(t *testing.T) {
+	allowed := map[string]*regexp.Regexp{
+		"milktea-munin/memory": regexp.MustCompile(`^(Import|ImportSources|DecideImport|SetChatScope|ReadHistory|FindHidden|ClearScopeNotices|AllowImportSource|RemoveImportSource` + // 結果由 memory 判定
+			`|ImportReport|ImportRequest|ImportDecision|ImportSource|ImportRange|ImportKind|Candidate|HistoryRequest|Context|InvalidInput|Restricted|NeedsConfirmation|SecretError` + // 型別
+			`|ScopeNotice|HoldConfig` + // 範圍通知的識別與範圍已在 plan 經過 id 與 tags；HoldConfig 只取得設定的鎖並核對記憶庫
+			`|ImportNotes|ImportChats|ImportBudget|ImportFormats|Hidden|None|Read|Write|EstimateTokens|MaskSecrets)$`), // 常數與不接觸記憶庫的函式
+		"os":            regexp.MustCompile(`^(File|ModeCharDevice|Stat)$`), // 判斷輸出是不是終端機，以及背景作業的狀態檔是否存在
+		"path/filepath": regexp.MustCompile(`^Join$`),
+		"io/fs":         regexp.MustCompile(`^$`),
+		"io/ioutil":     regexp.MustCompile(`^$`),
+	}
+	files, err := filepath.Glob("memory_import*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for _, file := range files {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		for _, use := range directUses(t, file, nil, "milktea-munin/cmd/munin", func(at, name string) bool {
+			if allowed[at] != nil {
+				checked++
+			}
+			return allowed[at] != nil && !allowed[at].MatchString(name)
+		}) {
+			t.Errorf("%s 的 %s：確認結果已由 memory 套件判定，不會說出讀取不提供的內容時，才加入清單", file, use)
+		}
+	}
+	if checked < 30 {
+		t.Errorf("只檢查了 %d 處", checked)
 	}
 }

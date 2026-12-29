@@ -81,8 +81,9 @@ func splitMoves(next, old, wanted map[string][]byte, blind bool) (back []string)
 				continue
 			}
 			for _, s := range parseSections(toLF(string(data))).sections {
-				if s.entry != nil && s.entry.ID != "" && !slices.Contains(found[s.entry.ID], name) {
-					found[s.entry.ID] = append(found[s.entry.ID], name)
+				// 正文另有問題而不提供內容的條目仍然在這個檔案裡：不算的話，搬到那裡的條目會被當成已經刪除，移除就單獨送出。
+				if own := s.known(); own != nil && own.ID != "" && !slices.Contains(found[own.ID], name) {
+					found[own.ID] = append(found[own.ID], name)
 				}
 			}
 		}

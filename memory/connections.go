@@ -16,7 +16,9 @@ import (
 // 平台安裝程式只更新自己的區段，初始化以此判斷是否已接入。
 const GuidanceMarker = "<!-- munin:begin"
 
-var platforms = []struct{ name, homeVar, folder, guidance string }{
+type platform struct{ name, homeVar, folder, guidance string }
+
+var platforms = []platform{
 	{"Codex", "CODEX_HOME", ".codex", "AGENTS.md"},
 	{"Claude Code", "CLAUDE_CONFIG_DIR", ".claude", "CLAUDE.md"},
 }
@@ -34,7 +36,7 @@ func ConnectedAccount(runtimeRoot, guidance string) string {
 }
 
 func hasMarker(guidance string) bool {
-	text, err := readFile(guidance)
+	text, err := readRegular(guidance)
 	return err == nil && strings.Contains(string(text), GuidanceMarker)
 }
 
@@ -80,7 +82,7 @@ func checkPlatforms(home, runtimeRoot string, report *InitReport) {
 			}
 			found = true
 			account := fmt.Sprintf("%s（%s）", p.name, folder)
-			guidance, err := readFile(filepath.Join(folder, p.guidance))
+			guidance, err := readRegular(filepath.Join(folder, p.guidance))
 			switch {
 			case err != nil && !errors.Is(err, fs.ErrNotExist):
 				report.Gaps = append(report.Gaps, account+"：無法讀取全域指引，不能確認是否接入")
@@ -159,15 +161,20 @@ func enclosingRepositories(root string) []string {
 
 // git 對指定的 repository 執行唯讀命令。
 func git(repository string, args ...string) ([]string, error) {
+	out, err := gitCommand(repository, args...).Output()
+	if len(out) == 0 {
+		return nil, err
+	}
+	return strings.Split(strings.TrimSpace(string(out)), "\n"), err
+}
+
+// gitCommand 的參數其他程序看得到，不可含記憶的內容。
+func gitCommand(repository string, args ...string) *exec.Cmd {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = repository
 	// 避免採用外層 Git 環境或更上層的儲存庫。
 	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(v string) bool {
 		return strings.HasPrefix(v, "GIT_")
 	}), "GIT_CEILING_DIRECTORIES="+filepath.Dir(repository))
-	out, err := cmd.Output()
-	if len(out) == 0 {
-		return nil, err
-	}
-	return strings.Split(strings.TrimSpace(string(out)), "\n"), err
+	return cmd
 }

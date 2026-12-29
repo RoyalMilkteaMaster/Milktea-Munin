@@ -194,6 +194,7 @@ var hostPath = regexp.MustCompile("[\"`]/(mnt|etc|usr|opt|var|bin|sbin|run)/[^\"
 var known = map[string]string{
 	"environment/scan.go":           "\"/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe \"/mnt/", // 後者只轉換路徑
 	"ai-platforms/codex/install.go": "\"/etc/codex/skills",
+	"memory/import.go":              "\"/mnt/", // 只比對使用者授權的位置
 }
 
 // unguarded 列出沒有隔離的地方，以及有測試的套件數。fs.FS 的路徑在所有系統都使用斜線，不需轉換。

@@ -1,9 +1,10 @@
 package memory
 
 import (
+	"encoding/json"
+	"maps"
 	"path/filepath"
 	"slices"
-	"strings"
 	"time"
 )
 
@@ -16,34 +17,46 @@ type PendingEntry struct {
 
 // Pending 列出目前對話可讀的待確認內容，不變更任何資料。
 // PEM 起始標記之後可能還有候選，無法得知有幾筆，因此每個檔案列為一項，只有位置。
-func Pending(runtimeRoot string, c Context) ([]PendingEntry, error) {
-	_, dataRoot, err := openLibrary(runtimeRoot)
+func Pending(runtimeRoot string, c Context) (pending []PendingEntry, err error) {
+	defer conceal(runtimeRoot, &err)
+	config, _, err := openLibrary(runtimeRoot)
 	if err != nil {
 		return nil, err
 	}
-	w := &writer{dataRoot: dataRoot}
-	if w.access, err = OpenAccess(runtimeRoot, c); err != nil {
+	access, err := openAccess(runtimeRoot, config, c)
+	if err != nil {
 		return nil, err
 	}
+	return access.Pending()
+}
+
+// Pending 同上，供已取得授權的同一次操作沿用，不再次辨識專案。只讀取取得授權時接入的記憶庫。
+func (a *Access) Pending() (pending []PendingEntry, err error) {
+	defer conceal(a.runtimeRoot, &err)
+	dataRoot, err := a.library()
+	if err != nil {
+		return nil, err
+	}
+	w := &writer{dataRoot: dataRoot, access: a}
 	if err := w.access.Check(Read, Resource{}); err != nil {
 		return nil, err
 	}
 	if err := w.load(); err != nil {
 		return nil, err
 	}
-	var pending []PendingEntry
 	for _, e := range w.entries {
 		// 正文含標記的候選不能採用也不能捨棄，由所在的檔案代表。
 		if e.Status == "pending" && !hasPEM(e.raw) && w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil {
-			locked := e.duplicated()
+			locked := w.shown(&e).duplicated()
 			if locked == nil {
 				locked = w.lockedOverview(e)
+				conceal(a.runtimeRoot, &locked)
 			}
-			pending = append(pending, PendingEntry{e, w.currentOf(e), locked})
+			pending = append(pending, PendingEntry{*w.shown(&e), w.shown(w.currentOf(e)), locked})
 		}
 	}
 	for _, path := range w.maskedFiles(nil) {
-		pending = append(pending, PendingEntry{Proposal: maskedIn(path)})
+		pending = append(pending, PendingEntry{Proposal: maskedIn(w.access.settings.known(path))})
 	}
 	return pending, nil
 }
@@ -80,7 +93,7 @@ func CheckAccept(current, proposal *StoredEntry) error {
 // lockedOverview 提早說明候選為何因概覽的保護而不能採用也不能捨棄，並依授權決定能否提供位置。寫入時另由 guardOverviews 檢查。
 func (w *writer) lockedOverview(e StoredEntry) error {
 	path, whole := e.Path, false // whole 表示位於概覽目錄內含標記的檔案，判斷與 guardOverviews 相同
-	if slices.ContainsFunc(w.masked, func(m StoredEntry) bool { return m.Path == path }) {
+	if slices.ContainsFunc(w.masked, func(m StoredEntry) bool { return m.Path == path && !m.deep() }) {
 		file, err := fileAt(w.dataRoot, filepath.Join(w.dataRoot, path))
 		if err != nil {
 			return err
@@ -93,7 +106,7 @@ func (w *writer) lockedOverview(e StoredEntry) error {
 		}
 		overviews, _, err := loadOverviews(w.dataRoot)
 		if err != nil {
-			return err
+			return w.access.settings.unreadableOverview(w.dataRoot, err)
 		}
 		if path, err = maskedOverview(w.dataRoot, projectOf(e.Entry), overviews); path == "" {
 			return err
@@ -105,11 +118,12 @@ func (w *writer) lockedOverview(e StoredEntry) error {
 	if !slices.Contains(w.maskedFiles(nil), path) {
 		path = unlisted
 	}
-	return maskedError(path)
+	return maskedError(w.access.settings.known(path))
 }
 
 // Decide 採用或捨棄待確認內容。顯示後任一方又有變更時不執行，回傳雙方的現況。
-func Decide(d Decision) (*WriteResult, error) {
+func Decide(d Decision) (result *WriteResult, err error) {
+	defer conceal(d.RuntimeRoot, &err)
 	if err := CheckSecret(d.ID, false); err != nil {
 		return nil, err
 	}
@@ -118,6 +132,7 @@ func Decide(d Decision) (*WriteResult, error) {
 		return nil, err
 	}
 	defer unlock()
+	defer func() { w.show(result) }()
 	w.notSecret = d.NotSecret
 	proposal, err := w.byID(d.ID)
 	if err != nil {
@@ -135,9 +150,9 @@ func Decide(d Decision) (*WriteResult, error) {
 		currentVersion = current.Version()
 	}
 	if d.Accept {
-		err = CheckAccept(current, proposal)
+		err = CheckAccept(w.shown(current), w.shown(proposal))
 	} else if hasPEM(proposal.raw) {
-		err = maskedError(proposal.Path)
+		err = maskedError(w.shown(proposal).Path)
 	}
 	if err == nil {
 		err = w.lockedOverview(*proposal)
@@ -171,6 +186,15 @@ func Decide(d Decision) (*WriteResult, error) {
 	next.Title, next.Body, next.Level, next.Reason = proposal.Title, proposal.Body, proposal.Level, proposal.Reason
 	next.Time, next.Exceptions, next.unclear = proposal.Time, proposal.Exceptions, proposal.unclear
 	next.Sources = mergeSources(mergeSources(next.Sources, proposal.Sources...), "user:"+d.Now.Format(time.DateOnly))
+	if len(proposal.extra) > 0 { // 候選隨後移除，它的自訂欄位一併保留
+		next.extra = map[string]json.RawMessage{}
+		maps.Copy(next.extra, current.extra)
+		maps.Copy(next.extra, proposal.extra)
+		if !sameExtra(current.Entry, next) {
+			return nil, InvalidInput("待確認內容與現值有名稱相同但值不同的自訂欄位，未變更。請使用者先修改檔案，只保留要採用的值")
+		}
+	}
+	next.twice = slices.Concat(current.twice, proposal.twice) // 候選中另一個值也會遺失，由保存前的檢查拒絕
 	path := w.destination(next, current, d.Now)
 	if err := w.checkWrite(path, next, proposal); err != nil { // 本機限定的候選不能寫入可同步的現值
 		return nil, err
@@ -185,7 +209,7 @@ func (w *writer) currentOf(proposal StoredEntry) *StoredEntry {
 		if len(files) == 0 {
 			return nil
 		}
-		e := maskedIn(strings.Join(files, "、"))
+		e := maskedIn(w.known(files))
 		return &e
 	}
 	if proposal.Replaces == "" {
@@ -209,13 +233,16 @@ func (w *writer) currentOf(proposal StoredEntry) *StoredEntry {
 
 // removal 移除一筆待確認條目，已不存在時不變更。
 func (w *writer) removal(e *StoredEntry) fileChange {
-	return w.change(e.Path, func(doc *Document) error {
-		for _, existing := range doc.Entries() {
-			if existing.ID == e.ID && existing.Version() != e.Version() {
-				return ErrVersionChanged
-			}
+	return w.change(e.Path, func(doc *Document) error { return removeSeen(doc, *e) })
+}
+
+// removeSeen 移除條目，讀取後又有改動時不變更。
+func removeSeen(doc *Document, e StoredEntry) error {
+	for _, existing := range doc.Entries() {
+		if existing.ID == e.ID && existing.Version() != e.Version() {
+			return ErrVersionChanged
 		}
-		doc.Remove(e.ID)
-		return nil
-	})
+	}
+	doc.Remove(e.ID)
+	return nil
 }

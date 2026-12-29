@@ -116,7 +116,8 @@ const (
 
 // ReadSyncState 讀取最近一次同步的結果，從未同步時為零值。
 func ReadSyncState(runtimeRoot string) (s SyncState, err error) {
-	data, err := readFile(filepath.Join(runtimeRoot, syncStateFile))
+	defer conceal(runtimeRoot, &err)
+	data, err := readRegular(filepath.Join(runtimeRoot, syncStateFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		return s, nil
 	}
@@ -155,8 +156,10 @@ const remoteMeaning = "接入同一遠端的設備會取得全部已同步內容
 
 // SyncLibrary 保存可同步的變更到本機 Git，已設定私人遠端時再與它同步。
 // 錯誤表示本機沒有完成。遠端的問題列在結果中，兩者不混為一談。
-func SyncLibrary(ctx context.Context, r SyncRequest) (*SyncResult, error) {
+func SyncLibrary(ctx context.Context, r SyncRequest) (_ *SyncResult, err error) {
+	defer conceal(r.RuntimeRoot, &err)
 	s := &syncRun{SyncRequest: r, result: &SyncResult{Remote: RemoteNone}}
+	defer s.conceal()
 	skipped, err := s.prepare(ctx)
 	if err == nil && (skipped != "" || s.result.Question != "") {
 		err = s.updateCopies(ctx)
@@ -238,6 +241,27 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (*SyncResult, error) {
 	return s.result, errors.Join(err, s.saveState(state, err))
 }
 
+// conceal 是結果離開本模組之前的出口，規則與錯誤相同，見 conceal。結果中的檔案都已確認可以告知，只有名稱含隔離專案的識別時不照原樣說。
+func (s *syncRun) conceal() {
+	config, err := readConfig(s.RuntimeRoot)
+	settings := strictSettings(config)
+	if err != nil || s.dataRoot == "" || !settings.isolates() {
+		return
+	}
+	hide := func(text string) string { return settings.conceal(s.dataRoot, text, nil) }
+	s.result.Question = hide(s.result.Question)
+	for i, note := range s.result.Notes {
+		s.result.Notes[i] = hide(note)
+	}
+	for i := range s.result.Held {
+		h := &s.result.Held[i]
+		h.Path, h.Reason = settings.known(h.Path), hide(h.Reason)
+	}
+	if s.result.Failure != nil {
+		conceal(s.RuntimeRoot, &s.result.Failure.Err)
+	}
+}
+
 const remainingCopies = "舊提交、遠端歷史與其他設備仍可能保有副本，清除歷史須由使用者另外決定"
 
 // updateCopies 在不使用 Git 時仍核對並保存副本的紀錄。先前送出的副本還在，移回共用也要記下，再次移入時才會重新說明。
@@ -312,9 +336,6 @@ func (s *syncRun) prepare(ctx context.Context) (skipped string, err error) {
 			return "", InvalidInput("遠端位址無效")
 		}
 	}
-	if s.Context.Project = foldTag(s.Context.Project); s.Context.Project == "" {
-		s.Context.Project = identify(s.RuntimeRoot, s.Context.Dir)
-	}
 	access, err := s.authorize()
 	if err != nil {
 		return "", err
@@ -371,11 +392,15 @@ func (s *syncRun) prepare(ctx context.Context) (skipped string, err error) {
 }
 
 func (s *syncRun) authorize() (*Access, error) {
-	access, err := OpenAccess(s.RuntimeRoot, s.Context)
+	access, err := OpenAccess(s.RuntimeRoot, s.Context.outside()) // 沒有指明專案時由工作目錄辨識，與讀取相同
 	if err != nil {
 		return nil, err
 	}
 	if access.dataRoot != s.dataRoot {
+		return nil, &Restricted{"接入的記憶庫已改變，請重新執行"}
+	}
+	// 設定的路徑沒有變，但它是連結而且等鎖期間被改指時，同樣已經是另一個記憶庫：授權與設定經設定的路徑讀取，其餘用 s.root，不能各看一處。
+	if now, err := filepath.EvalSymlinks(s.dataRoot); err != nil || now != s.root {
 		return nil, &Restricted{"接入的記憶庫已改變，請重新執行"}
 	}
 	return access, access.Check(Sync, Resource{Path: ".gitignore"})
@@ -401,7 +426,7 @@ func claimExecutor(dir, device string, takeOver bool) (mine bool, err error) {
 		_, err = file.WriteString(device + "\n")
 		return true, errors.Join(err, file.Close())
 	}
-	current, err := readFile(name)
+	current, err := readRegular(name)
 	return err == nil && strings.TrimSpace(string(current)) == device, err
 }
 
@@ -546,6 +571,9 @@ func (s *syncRun) sameRemote() error {
 }
 
 func (s *syncRun) reload() error {
+	if err := refreshConfig(s.RuntimeRoot); err != nil { // 命令沿用開始時的設定，等待鎖的期間已改接時只有這裡看得到
+		return err
+	}
 	access, err := s.authorize()
 	if err == nil {
 		s.policy, err = openSyncPolicy(s.RuntimeRoot, s.root, access)
@@ -854,7 +882,7 @@ func (s *syncRun) plan() (*localPlan, error) {
 		real, ok, outside := tree.resolve(name, links)
 		data, err := []byte(nil), fs.ErrNotExist
 		if ok {
-			data, err = readFile(filepath.Join(s.repo.root, filepath.FromSlash(real)))
+			data, err = readRegular(filepath.Join(s.repo.root, filepath.FromSlash(real)))
 		}
 		if outside {
 			away = append(away, name)
@@ -1369,7 +1397,7 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 }
 
 func readOptional(full string) ([]byte, error) {
-	data, err := readFile(full)
+	data, err := readRegular(full)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -1413,7 +1441,9 @@ func (s *syncRun) apply(from, to gitTree) (left map[string]gitFile, err error) {
 // replaceFile 是以 data 取代整個檔案的改寫，data 為 nil 表示刪除。只供不是記憶條目的檔案直接使用。
 func (s *syncRun) replaceFile(name string, current, data []byte) *fileEdit {
 	full := filepath.Join(s.repo.root, filepath.FromSlash(name))
-	return &fileEdit{path: full, real: full, before: current, after: &Document{[]section{{raw: string(data)}}}, exists: current != nil, remove: data == nil, whole: true}
+	links, _ := followLinks(full)
+	return &fileEdit{path: full, real: full, names: []seenName{{full, links}}, seen: seenLibraryAt(s.repo.root),
+		before: current, after: &Document{sections: []section{{raw: string(data)}}}, exists: current != nil, remove: data == nil, whole: true}
 }
 
 // edit 是接收一個檔案的改寫。記憶檔案先通過共用寫入處的全部檢查，沒有通過的不套用，其他檔案照常。
@@ -1441,9 +1471,11 @@ func (s *syncRun) edit(name string, current, data []byte) (*fileEdit, *heldReaso
 		return nil
 	}})
 	if err != nil {
+		conceal(s.RuntimeRoot, &err) // 可能提到另一個檔案
 		return nil, held(strings.ReplaceAll(err.Error(), s.repo.root+string(filepath.Separator), ""))
 	}
-	e.after = checked[0].after
+	// 名稱與第一次讀到的記憶庫由準備時取得，之後每次核對都用它。原有的內容仍是合併時的那一份，不同時由 write 重新計算。
+	e.after, e.names, e.seen = checked[0].after, checked[0].names, checked[0].seen
 	return e, nil
 }
 
@@ -1475,7 +1507,7 @@ func (e *fileEdit) content() []byte {
 
 // applySettings 寫入一般偏好。授權與偏好以 config.json 的鎖協調，等待期間授權可能收緊，因此取得鎖以後才判定。
 func (s *syncRun) applySettings(from, to gitTree) error {
-	unlock, err := s.hold(func() (func(), error) { return Lock(filepath.Join(s.RuntimeRoot, configFile+".lock")) })
+	unlock, err := s.hold(func() (func(), error) { return lockConfig(s.RuntimeRoot) })
 	if err != nil {
 		return err
 	}
@@ -1515,6 +1547,7 @@ func (s *syncRun) write(names []string, a *arrival, from, to gitTree) (changed b
 		return nil
 	}
 	if err = unchanged(); err == nil { // 建立暫存檔以前也要確認位置不是連結
+		defer closeFolders(edits)
 		err = writeFiles(edits, unchanged)
 	}
 	if errors.Is(err, errWorkChanged) && !errors.Is(err, ErrNotRestored) {
@@ -1540,7 +1573,7 @@ func (s *syncRun) write(names []string, a *arrival, from, to gitTree) (changed b
 // removeEmptyFolders 移除刪除檔案後留下的空目錄。
 func (s *syncRun) removeEmptyFolders(dir string) {
 	for ; dir != "."; dir = path.Dir(dir) {
-		if os.Remove(filepath.Join(s.repo.root, filepath.FromSlash(dir))) != nil {
+		if syscall.Rmdir(filepath.Join(s.repo.root, filepath.FromSlash(dir))) != nil { // 位置已被換成檔案時不會移除它
 			return // 還有其他內容
 		}
 	}
@@ -1767,7 +1800,8 @@ func (state SyncState) save(runtimeRoot string) error {
 }
 
 // SyncNeeded 判斷定期補同步有沒有待辦，供 Keeper 在呼叫 SyncLibrary 前使用。只讀取，不變更記憶庫。
-func SyncNeeded(ctx context.Context, r SyncRequest) (bool, error) {
+func SyncNeeded(ctx context.Context, r SyncRequest) (_ bool, err error) {
+	defer conceal(r.RuntimeRoot, &err)
 	r.Event = SyncSchedule
 	s := &syncRun{SyncRequest: r, result: &SyncResult{}}
 	skipped, err := s.prepare(ctx)

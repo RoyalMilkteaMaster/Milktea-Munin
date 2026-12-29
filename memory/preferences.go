@@ -140,7 +140,15 @@ func (a *Access) editPreference(file map[string]json.RawMessage, layer Preferenc
 	return save()
 }
 
-var errNoProject = errors.New("目前對話沒有可辨識的專案，無法設定專案偏好")
+var errNoProject = errors.New("目前對話沒有可辨識的專案，無法設定專案偏好。" + otherProject)
+
+// errOtherProject 對每一個沒有採用的宣告都相同，不論它是否存在或受限。
+const errOtherProject = InvalidInput("宣告的專案與工作目錄所屬的專案不同，沒有採用。" + otherProject)
+
+// CheckProjectPreference 核對能否設定目前專案的偏好，供變更其他設定以前先確認。
+func (a *Access) CheckProjectPreference() error {
+	return a.checkPreference(Write, ProjectPreference, settingsFile)
+}
 
 // checkPreference 核對該層的授權，path 是共用偏好在記憶庫中的位置。
 func (a *Access) checkPreference(op Operation, layer PreferenceLayer, path string) error {
@@ -154,7 +162,13 @@ func (a *Access) checkPreference(op Operation, layer PreferenceLayer, path strin
 		if project == "" || project == None {
 			return errNoProject
 		}
-		return a.Check(op, Resource{Path: path, Scope: []string{"project:" + project}})
+		if err := a.Check(op, Resource{Path: path, Scope: []string{"project:" + project}}); err != nil {
+			return err
+		}
+		if op == Write && a.declined {
+			return errOtherProject
+		}
+		return nil
 	}
 	return fmt.Errorf("偏好層級 %q 無法設定", layer)
 }
@@ -167,7 +181,7 @@ func (a *Access) readPreferenceFile(layer PreferenceLayer) (map[string]json.RawM
 }
 
 func readSettings(path string) (map[string]json.RawMessage, error) {
-	data, err := readFile(path)
+	data, err := readRegular(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return map[string]json.RawMessage{}, nil
 	}

@@ -7,7 +7,7 @@ description: 查看或調整 Munin 的有效設定、Keeper 維護、通知、�
 
 只改使用者要求的設定，不順帶啟用 Memory、Keeper 或環境備份，不安裝工具。
 
-1. 執行 `munin settings`，加上平台可提供的 `--ai`、`--account`、`--project`、`--environment`、`--conversation`。專案識別由 `munin project-show` 取得，不屬於任何專案時為 `none`。
+1. 執行 `munin settings`，加上平台可提供的 `--ai`、`--account`、`--conversation`。專案與環境由程式判斷，只在工作目錄不屬於任何已登記的專案時加上 `--project none`。要調整另一個專案的偏好時，到那個專案的目錄執行。
 2. 使用者只想查看時，依類別摘要有效值與來源，再分別說明本機保存、遠端同步、維護工作與版本更新，最後列出待處理事項。標示「功能尚未提供」的項目，說明目前只保存選擇、不會生效。
 3. 使用者要調整時，把要求對應到輸出中的設定名稱與可用值，不確定時先問。以相同參數執行：
 
@@ -18,6 +18,7 @@ description: 查看或調整 Munin 的有效設定、Keeper 維護、通知、�
    - 值留空表示恢復預設。`--layer` 只影響一般偏好：`global` 跨設備沿用，`local` 只限這台，`project` 只限目前專案。
    - 啟用 Keeper 用 `keeper=on`，停用用 `keeper=off`。需要 AI 判斷的工作另設 `keeper.agent=codex` 或 `claude`，由使用者選擇。`keeper.sync`、`keeper.import`、`keeper.tidy` 是各組的自訂間隔，例如 `12h`、`2w`。`keeper.tasks` 以逗號分隔，只執行列出的工作。
    - 共享與隔離用 `munin memory-access --limit "<對象>=<等級>"`，`--list` 可查看。
+   - 匯入來源用 `munin memory-import-source` 查看、授權或撤回，授權須本人確認。使用者要求匯入時執行 `munin memory-import`，依輸出的說明處理。使用者要知道哪些內容疑似含憑證而未提供時，執行 `munin memory-import --hidden`，將位置與「找到檔案」的指令原樣轉交使用者，不代為執行或開啟檔案。匯入結果的第一行是「未完成安全核對」時，結束碼 0 不代表全部完成，須把這一行、每一項與「未取得」的缺口轉告使用者。排除對話、撤回來源、移除範圍限制與舊版索引的標題都由使用者決定。
 4. 依結束碼處理：
    - `0`：輸出是重新讀取的結果，據此回報，包含標示「隨之改變」的設定。
    - `3`：尚未變更。把問題交給使用者決定，不替使用者推定。本人確認後以相同參數加上 `--confirm`，或依輸出補上需要的設定。

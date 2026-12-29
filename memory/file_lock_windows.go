@@ -7,7 +7,7 @@ import (
 
 const errorSharingViolation = syscall.Errno(32)
 
-// TryLock 嘗試取得跨程序鎖，已被持有時立即回傳 ErrLocked。
+// TryLock 嘗試取得跨程序鎖，已被持有時立即回傳 ErrLocked。取得後，目前的命令會重新讀取本機設定。
 // 以不共用的方式開啟檔案，其他程序在關閉前無法再開啟。
 func TryLock(path string) (unlock func(), err error) {
 	name, err := syscall.UTF16PtrFromString(path)
@@ -21,5 +21,6 @@ func TryLock(path string) (unlock func(), err error) {
 	if err != nil {
 		return nil, err
 	}
+	expireConfig()
 	return func() { syscall.CloseHandle(handle) }, nil
 }

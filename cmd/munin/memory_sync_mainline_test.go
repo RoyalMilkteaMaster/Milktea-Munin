@@ -72,8 +72,8 @@ func TestIncomingMarkDoesNotDeleteEntries(t *testing.T) {
 	wantContains(t, out, untouched+"topics/x.md")
 	wantContains(t, out, "未納入同步：topics/y.md，與未套用的 topics/x.md 有相同的條目")
 	wantMissing(t, out, untouched+"topics/y.md", "待確認")
-	wantText(t, b.read(t, "topics/x.md"), "# 一般\n")
-	wantText(t, b.read(t, "topics/y.md"), entry)
+	wantTrimmed(t, b.read(t, "topics/x.md"), "# 一般\n")
+	wantTrimmed(t, b.read(t, "topics/y.md"), entry)
 	wantOnce(t, remote)
 	write(t, filepath.Join(clone, "topics", "x.md"), "# 一般\n\n"+entry)
 	gitIn(t, clone, "commit", "-qam", "移除標記")
@@ -83,8 +83,8 @@ func TestIncomingMarkDoesNotDeleteEntries(t *testing.T) {
 		syncNow(t, exitOK)
 		wantOnce(t, remote)
 	}
-	wantText(t, b.read(t, "topics/y.md"), entry)
-	wantText(t, gitIn(t, remote, "show", "main:topics/y.md"), entry)
+	wantTrimmed(t, b.read(t, "topics/y.md"), entry)
+	wantTrimmed(t, gitIn(t, remote, "show", "main:topics/y.md"), entry)
 }
 
 // 標記之後的範圍決定能不能說出檔名，以跳脫字元寫成時也一樣。
@@ -129,7 +129,7 @@ func TestReceivingLeavesMaskedFilesAlone(t *testing.T) {
 							wantMissing(t, out, "需要使用者決定", b.library)
 						}
 						wantMissing(t, out, "U1lOVEhF")
-						wantText(t, b.read(t, name), mask)
+						wantTrimmed(t, b.read(t, name), mask)
 						wantContains(t, b.read(t, "topics/open.md"), "甲的新檔")
 						if _, err := os.Stat(filepath.Join(b.library, "decisions", "b.md")); err == nil {
 							t.Error("搬移涉及的檔案應一起等待")
@@ -139,7 +139,7 @@ func TestReceivingLeavesMaskedFilesAlone(t *testing.T) {
 						t.Errorf("等待使用者處理時沒有可做的工作：%v %v", needed, err)
 					}
 					syncNow(t, exitOK)
-					wantText(t, gitIn(t, remote, "rev-parse", "main"), head) // 這台的舊內容不會被當成修改送出
+					wantTrimmed(t, gitIn(t, remote, "rev-parse", "main"), head) // 這台的舊內容不會被當成修改送出
 
 					put(t, b, map[string]string{name: first + "\n" + second})
 					wantMissing(t, syncNow(t, exitOK), untouched)
@@ -206,12 +206,12 @@ func TestReceivingGuardsMaskedOverviews(t *testing.T) {
 	out := syncNow(t, exitOK)
 	wantContains(t, out, untouched+name, maskedNotice)
 	wantMissing(t, out, masked)
-	wantText(t, b.read(t, name), overview("原文"))
+	wantTrimmed(t, b.read(t, name), overview("原文"))
 	wantContains(t, b.read(t, "topics/open.md"), "甲的新檔")
 
 	remove(t, b, masked)
 	wantMissing(t, syncNow(t, exitOK), untouched)
-	wantText(t, b.read(t, name), overview("新文"))
+	wantTrimmed(t, b.read(t, name), overview("新文"))
 }
 
 // 一個檔案無法寫入時，這次的檔案都不變更，也不留下暫存檔與目錄。排除後重新同步即可。
@@ -253,8 +253,8 @@ func TestReceivingIsAllOrNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantContains(t, syncNow(t, exitOK), "遠端：已同步")
-	wantText(t, b.read(t, "decisions/a.md"), "# 新文\n")
-	wantText(t, b.read(t, "new/deep/n.md"), "# 新檔\n")
+	wantTrimmed(t, b.read(t, "decisions/a.md"), "# 新文\n")
+	wantTrimmed(t, b.read(t, "new/deep/n.md"), "# 新檔\n")
 	if text, exists := b.text("zz/empty.md"); !exists || text != "" {
 		t.Error("空檔也要寫入")
 	}

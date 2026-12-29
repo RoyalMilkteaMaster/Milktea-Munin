@@ -36,7 +36,7 @@ type limitRecord struct {
 }
 
 func readLimits(runtimeRoot string) (list []limitRecord, err error) {
-	data, err := readFile(filepath.Join(runtimeRoot, limitsFile))
+	data, err := readRegular(filepath.Join(runtimeRoot, limitsFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -610,7 +610,7 @@ func (s *syncRun) readFile(name, full string, d fs.DirEntry) (*diskFile, error) 
 	if old := s.disk[name]; old != nil && old.size == info.Size() && old.time.Equal(info.ModTime()) {
 		return old, nil
 	}
-	data, err := readFile(full)
+	data, err := readRegular(full)
 	if err != nil {
 		return nil, err
 	}

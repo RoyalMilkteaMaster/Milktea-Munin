@@ -214,7 +214,7 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 			}
 			p.privateInfo = append(p.privateInfo, info)
 			// shortcut: 每次讀入 private/ 的全部檔案，放入大型檔案而變慢時改為先比對大小。
-			data, err := readFile(full)
+			data, err := readRegular(full)
 			if err != nil {
 				return fail(folder+"/"+rel, err)
 			}
@@ -230,7 +230,7 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 		if !namedPrivate(f.name) && !namedPrivate(f.real) {
 			continue
 		}
-		data, err := readFile(filepath.Join(dataRoot, filepath.FromSlash(f.real)))
+		data, err := readRegular(filepath.Join(dataRoot, filepath.FromSlash(f.real)))
 		if err != nil {
 			return fail(f.name, err)
 		}
@@ -239,14 +239,20 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 		}
 		p.privateData[f.name] = data
 		doc := parseSections(string(data)) // 起始標記之後的內容也是本機限定，只用來擋下，不輸出
-		if strayComments(len(doc.Entries()), string(data)) != nil {
+		entries := 0
+		for _, s := range doc.sections {
+			if s.known() != nil {
+				entries++
+			}
+		}
+		if strayComments(entries, string(data)) != nil {
 			return fail(f.name, errors.New("條目註解無法解析"))
 		}
 		for _, s := range doc.sections {
 			p.privateText[sectionText(s)] = true
 			e := placeOf(f)
-			if s.entry != nil {
-				e = judge(f, *s.entry)
+			if own := s.known(); own != nil {
+				e = judge(f, *own)
 				p.privateIDs[e.ID] = true
 				p.private = append(p.private, plainSource(e.ID))
 			}
@@ -281,8 +287,8 @@ func plainText(text string) string {
 
 // sectionText 是一段內容的正文，只有標題時為標題。
 func sectionText(s section) string {
-	if s.entry != nil {
-		return cmp.Or(plainText(s.entry.Body), s.entry.Title)
+	if own := s.known(); own != nil {
+		return cmp.Or(plainText(own.Body), own.Title)
 	}
 	_, title, body := handwritten(s.raw)
 	return cmp.Or(body, title)
@@ -417,7 +423,7 @@ func (m sectionMemo) piecesOf(name string, data []byte) (list []piece) {
 				s := doc.sections[0]
 				e := sectionOf(name, s)
 				full, _ := e.allText()
-				one = sectionPiece{piece{Entry: e, path: name, text: sectionText(s), full: searchable(name + "\n" + s.raw + "\n" + full)}, s.entry != nil}
+				one = sectionPiece{piece{Entry: e, path: name, text: sectionText(s), full: searchable(name + "\n" + s.raw + "\n" + full)}, s.known() != nil}
 				if m != nil {
 					m[[2]string{name, raw}] = one
 				}
@@ -429,6 +435,11 @@ func (m sectionMemo) piecesOf(name string, data []byte) (list []piece) {
 		}
 		if stray := strayComments(entries, text); stray != nil {
 			list = append(list, piece{Entry: Entry{Scope: mentionedProjects(strings.Join(stray, "\n"))}, path: name})
+			for _, comment := range stray {
+				if e := strayEntry(comment); e.ID != "" {
+					list = append(list, piece{Entry: e, path: name})
+				}
+			}
 		}
 	default:
 		if file, err := decodePortable(data); err == nil { // 識別可能以跳脫字元寫成
@@ -443,6 +454,20 @@ func (m sectionMemo) piecesOf(name string, data []byte) (list []piece) {
 		list[i].whole = whole
 	}
 	return list
+}
+
+// strayEntry 是不成為條目的註解上寫的識別、範圍與來源，例如 scope 寫了兩次；不是 JSON 時為零值。
+// 引用那個識別的內容仍須照註解寫的受限，否則把註解改壞就能解除限制。同一欄位寫了兩次時以最後一個為準，註解提到的專案也算在範圍內。
+func strayEntry(comment string) Entry {
+	_, content, _ := strings.Cut(strings.TrimSuffix(comment, "-->"), "{")
+	var found struct {
+		ID             string
+		Scope, Sources []string
+	}
+	if json.Unmarshal([]byte("{"+content), &found) != nil {
+		return Entry{}
+	}
+	return Entry{ID: found.ID, Scope: append(found.Scope, mentionedProjects(comment)...), Sources: found.Sources}
 }
 
 // restricted 核對授權，任何一段或它的來源受限就算。
@@ -486,8 +511,8 @@ func strayComments(entries int, text string) []string {
 
 // sectionOf 以讀取與寫入共用的判定，說明一段內容是什麼。
 func sectionOf(name string, s section) Entry {
-	if file := (markdown{name: name, real: name}); s.entry != nil {
-		return judge(file, *s.entry)
+	if file, own := (markdown{name: name, real: name}), s.known(); own != nil {
+		return judge(file, *own)
 	} else {
 		return placeOf(file)
 	}
@@ -719,14 +744,14 @@ func (p *syncPolicy) portable(name string, data []byte) *heldReason {
 	return nil
 }
 
-var fieldName = regexp.MustCompile(`^[a-z0-9_-]+$`)
+var portableField = regexp.MustCompile(`^[a-z0-9_-]+$`)
 
 // oddField 找出大小寫不同的欄位名稱。encoding/json 不分大小寫，這種欄位會與正確的欄位互相覆蓋而躲過擁有者的檢查。
 func oddField(value any) (name string, found bool) {
 	switch value := value.(type) {
 	case map[string]any:
 		for name, item := range value {
-			if !fieldName.MatchString(name) {
+			if !portableField.MatchString(name) {
 				return name, true
 			}
 			if name, found = oddField(item); found {
@@ -836,7 +861,7 @@ func readWork(root string, tracked gitTree) (files map[string]workFile, others i
 			files[name] = workFile{held: link}
 			return nil
 		}
-		data, readErr := readFile(full)
+		data, readErr := readRegular(full)
 		if files[name] = (workFile{data: data}); readErr != nil {
 			files[name] = workFile{held: unreadable}
 		}
