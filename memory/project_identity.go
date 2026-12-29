@@ -73,6 +73,7 @@ type Project struct {
 	also                                         []string   // 另外適用限制的專案：它們登記的路徑現在是連結，指到這個目錄或它在本專案內的上層
 	at                                           location   // 目前位置，尚未寫入設定
 	mapped                                       bool       // ID 來自本機對照
+	was                                          string     // 使用者決定歸屬以前的 ID，見 rememberLocation
 
 	settings AccessSettings // 只供決定怎麼說出位置
 	dataRoot string
@@ -577,8 +578,32 @@ func (p *Project) rememberLocation(access *Access) error {
 			return err
 		}
 		locations, err := projectLocations(config)
-		if err != nil || slices.Contains(locations, p.at) {
+		if err != nil {
 			return err
+		}
+		// 先前適用於這個位置的專案，包含歸屬不明時每一個可能的專案。
+		before := slices.Clone(p.owners)
+		for _, id := range append([]string{p.was}, p.also...) {
+			if id != "" {
+				before = append(before, []string{scopeProject + id})
+			}
+		}
+		if err := keepPeriods(config, p.at, func(q LimitPeriod) bool {
+			target := canonicalTag(q.Target)
+			return strings.HasPrefix(target, scopeProject) && target != canonicalTag(scopeProject+p.ID) && q.then().strictest(before) < ReadWrite
+		}); err != nil {
+			return err
+		}
+		for _, l := range locations { // 被取代的登記，它的路徑可能不同
+			if !p.at.matches(l) || l.Project == p.ID && l.Root == p.at.Root {
+				continue
+			}
+			if err := keepPeriods(config, l, func(q LimitPeriod) bool { return canonicalTag(q.Target) == canonicalTag(scopeProject+l.Project) }); err != nil {
+				return err
+			}
+		}
+		if slices.Contains(locations, p.at) {
+			return nil
 		}
 		locations = append(slices.DeleteFunc(locations, p.at.matches), p.at)
 		config[keyProjectLocations], err = json.Marshal(locations)

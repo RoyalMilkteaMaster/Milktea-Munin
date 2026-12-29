@@ -593,6 +593,13 @@ func (r pointResult) wrong(before, whole pointResult, states []pointResult, next
 // 結果與全程使用甲庫相同，切換當時的設定仍是執行前的一份，最後的設定須逐位元組等於一開始就已收緊時的結果。
 var merging = []string{"claude-install", "codex-install", "requirement-backup", "requirement-setup"}
 
+// periodTime 是設定中受限期間的起訖。memory-access 記下執行的時間，兩次執行可能跨秒，比較時不看。
+var periodTime = regexp.MustCompile(`"(from|to)": "[^"]+"`)
+
+func sameConfig(a, b string) bool {
+	return periodTime.ReplaceAllString(a, "") == periodTime.ReplaceAllString(b, "")
+}
+
 // temporary 是改寫記憶以前先寫好的暫存檔。
 var temporary = regexp.MustCompile(`\.md\.\d+$`)
 
@@ -809,7 +816,7 @@ func TestSwitchAtEveryPoint(t *testing.T) {
 					problem, stage := r.wrong(before, whole, states, h.local(f.configB), hidden...)
 					if !slices.Contains(whole.points[:k], config) {
 						problem = ""
-						if d := difference(other.a, r.a) + difference(other.b, r.b); d != "" || r.code != other.code || r.out != other.out || r.config != other.config || r.told != other.told {
+						if d := difference(other.a, r.a) + difference(other.b, r.b); d != "" || r.code != other.code || r.out != other.out || !sameConfig(r.config, other.config) || r.told != other.told {
 							problem = "一開始就接入乙庫，結果卻與全程使用乙庫不同" + d
 						}
 					}
@@ -835,7 +842,7 @@ func TestSwitchAtEveryPoint(t *testing.T) {
 				}
 				for k, point := range whole.points {
 					r := h.run(t, args, f.configA, f.tightA, k+1)
-					same := r.code == tight.code && r.out == tight.out && r.config == tight.config && r.told == tight.told && difference(tight.a, r.a) == ""
+					same := r.code == tight.code && r.out == tight.out && sameConfig(r.config, tight.config) && r.told == tight.told && difference(tight.a, r.a) == ""
 					problem, stage := r.wrong(before, whole, states, tightA)
 					if slices.Contains(merging, args[0]) && r.left == before.config && r.config == tight.config && tight.config != tightA {
 						merged := r

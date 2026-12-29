@@ -84,8 +84,13 @@ func TestEphemeralChatFromCommandLine(t *testing.T) {
 	wantContains(t, memoryAccess(t, exitOK, "--conversation", "chat-5"), "目前授權：read-write")
 	memoryAccess(t, exitNeedsConfirm, "--remove-ephemeral-dir", scratch)
 	memoryAccess(t, exitOK, "--remove-ephemeral-dir", scratch, "--confirm")
-	if out := memoryAccess(t, exitOK, "--list"); strings.Contains(out, scratch) {
-		t.Errorf("隨拋工作目錄未移除：\n%s", out)
+	list := memoryAccess(t, exitOK, "--list")
+	wantContains(t, list, "隨拋工作目錄：無")
+	// 受限過的期間仍列出。隨拋聊天預設唯讀，不知道何時開始。
+	for _, period := range []string{`隨拋聊天：開始時間不明 至 \d{4}-`, `隨拋聊天：\d{4}-\S+ \S+ 至 仍受限`, "隨拋工作目錄 " + regexp.QuoteMeta(scratch) + `：\d{4}-\S+ \S+ 至 \d{4}-`} {
+		if !regexp.MustCompile(period).MatchString(list) {
+			t.Errorf("沒有列出受限期間 %s：\n%s", period, list)
+		}
 	}
 }
 
@@ -148,7 +153,7 @@ func TestEphemeralDirsSurviveMovedLinks(t *testing.T) {
 		t.Skip("無法建立符號連結")
 	}
 	memoryAccess(t, exitOK, "--ephemeral", "isolated", "--ephemeral-dir", alias, "--ephemeral-dir", scratch, "--ephemeral-dir", scratch)
-	if out := memoryAccess(t, exitOK, "--list"); strings.Count(out, scratch) != 1 {
+	if _, out, _ := strings.Cut(memoryAccess(t, exitOK, "--list"), "隨拋工作目錄："); strings.Count(out, scratch) != 1 {
 		t.Errorf("應保留明確指定的路徑，且相同路徑只列一次：\n%s", out)
 	}
 	t.Chdir(scratch)

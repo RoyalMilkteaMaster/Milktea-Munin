@@ -344,9 +344,9 @@ func printIndexNotes(w io.Writer, r *memory.ImportReport) {
 		fmt.Fprintf(w, "有條目的註解無法解析或位置不對、內容含其他專案的正式識別（project:p- 開頭）或明確的憑證、範圍無法辨識、標題前的「## 」已刪除、檔案無法讀取，或在 PEM 起始標記之後，修正以前查不到也不更新：%s\n", shortList(r.Unread))
 	}
 	if len(r.Unsure) > 0 {
-		fmt.Fprintf(w, "舊版索引 %d 筆無法確認標題取自對話還是由你修改。確認以前不改寫標題，檔案照常同步，各設備搜尋時都不顯示這個標題：%s\n", len(r.Unsure), shortList(r.Unsure))
-		fmt.Fprintln(w, `  請開啟 history/ 或 private/history/ 的檔案，找出註解中沒有 "index":2 的條目逐筆決定。結果隨檔案同步，只需在一台設備處理：`)
-		fmt.Fprintln(w, `    保留為自己的標題：在註解加上 "index":2，已有 index 時將值改為 2。標題會同步到其他設備`)
+		fmt.Fprintf(w, "舊版索引 %d 筆無法確認標題取自對話還是由你修改。確認以前不改寫標題，history/ 的檔案照常同步，各設備搜尋時都不顯示這個標題：%s\n", len(r.Unsure), shortList(r.Unsure))
+		fmt.Fprintln(w, `  請開啟 history/ 或 private/history/ 的檔案，找出註解中沒有 "index":2 的條目逐筆決定。history/ 的結果隨檔案同步，只需在一台設備處理；private/history/ 的只留在這台電腦：`)
+		fmt.Fprintln(w, `    保留為自己的標題：在註解加上 "index":2，已有 index 時將值改為 2。在 history/ 的標題會同步到其他設備，在 private/history/ 的不會`)
 		fmt.Fprintln(w, `      修改前：<!-- munin {…,"status":"active"} -->`)
 		fmt.Fprintln(w, `      修改後：<!-- munin {…,"status":"active","index":2} -->，逗號不能省略`)
 		fmt.Fprintln(w, `    換成來源與日期：清空標題，保留「## 」，下次匯入時改寫。例如「## 原本的標題」改為「## 」`)

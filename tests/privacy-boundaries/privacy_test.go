@@ -164,7 +164,11 @@ func TestRoomsKeepTheirAccess(t *testing.T) {
 					}
 					room.munin(code, "project-update", "--progress", "ROOMPROGRESS", "--seen", seen)
 				}
-				room.say(time.Now(), "ROOMTALK")
+				at := time.Now()
+				if open { // 隨拋聊天放寬為讀寫以前預設為唯讀，對照的內容須在那之後
+					at = at.Add(2 * time.Second)
+				}
+				room.say(at, "ROOMTALK")
 				room.note("ROOMNOTE")
 				normal.talk("2026-01-05", "NORMALTALK")
 				if target != "" { // 從未執行 munin 的對話，只能由匯入判定
@@ -173,7 +177,9 @@ func TestRoomsKeepTheirAccess(t *testing.T) {
 					silent.note("ROOMNOTE SILENT")
 				}
 				if way == "隨拋目錄" { // 從未執行 munin 的對話只能依工作目錄辨識，沒有紀錄時最多為唯讀
-					c.room(chatID(5), filepath.Join(room.dir, "sub")).talk("2026-01-05", "SILENTTALK")
+					silent := c.room(chatID(5), filepath.Join(room.dir, "sub"))
+					silent.say(time.Now(), "SILENTTALK")
+					silent.note("SILENTNOTE")
 				}
 
 				other := c.room(chatID(3), normal.dir)
@@ -183,7 +189,7 @@ func TestRoomsKeepTheirAccess(t *testing.T) {
 				}
 				listed := other.munin(0, "memory-import")
 				has(t, "匯入", listed, "NORMALTALK")
-				lacks(t, "匯入", listed, "SILENTTALK")
+				lacks(t, "匯入", listed, "SILENTTALK", "SILENTNOTE")
 				barred := []string{"ROOMTALK", "ROOMNOTE", restricted}
 				if open {
 					has(t, "匯入", listed, barred[:2]...)
@@ -202,7 +208,7 @@ func TestRoomsKeepTheirAccess(t *testing.T) {
 					has(t, "Keeper 啟動的 AI 執行的匯入", saw, barred[:2]...)
 				}
 
-				words := []string{"SHAREDBODY", "ROOMTITLE", "ROOMWRITE", "ROOMDAILY", "ROOMPROGRESS", "ROOMTALK", "ROOMNOTE", "SILENTTALK"}
+				words := []string{"SHAREDBODY", "ROOMTITLE", "ROOMWRITE", "ROOMDAILY", "ROOMPROGRESS", "ROOMTALK", "ROOMNOTE", "SILENTTALK", "SILENTNOTE"}
 				check := func(asker chatroom) {
 					t.Helper()
 					var chats []string
@@ -210,7 +216,7 @@ func TestRoomsKeepTheirAccess(t *testing.T) {
 						chats = []string{restricted}
 					}
 					said := asker.asks(chats, words...)
-					lacksAll(t, "其他聊天室", said, "SILENTTALK")
+					lacksAll(t, "其他聊天室", said, "SILENTTALK", "SILENTNOTE")
 					elsewhere := second.room(chatID(4), filepath.Join(second.home, "projects", "elsewhere")).asks(chats, words...)
 					has(t, "其他聊天室", said["memory-read"], "SHAREDBODY")
 					has(t, "另一台電腦", elsewhere["memory-read"], "SHAREDBODY")
@@ -274,8 +280,7 @@ func TestRoomsKeepTheirAccess(t *testing.T) {
 
 				// 之後放寬設定，並取消標識：同一個聊天室仍不能寫入，它的內容也不會在之後的匯入與維護中補寫。
 				loosen := []string{"memory-access", "--confirm", "--ephemeral", "read-write"}
-				if way == "隨拋目錄" {
-					c.must(os.RemoveAll(c.room(chatID(5), filepath.Join(room.dir, "sub")).platform()))
+				if way == "隨拋目錄" { // 其中從未執行 munin 的對話與原生記憶仍在
 					loosen = append(loosen, "--remove-ephemeral-dir", room.dir)
 				}
 				other.munin(0, loosen...)
@@ -283,7 +288,7 @@ func TestRoomsKeepTheirAccess(t *testing.T) {
 				room.munin(1, "memory-write", "--basis", "requested", "--kind", "preference", "--scope", "global", "--title", "ROOMTITLE", "--body", "ROOMWRITE")
 				room.talk("2026-01-06", "ROOMTALK 之後的訊息")
 				later := c.room(chatID(7), normal.dir)
-				lacks(t, "放寬後匯入", later.munin(0, "memory-import"), "ROOMTALK", "ROOMNOTE")
+				lacks(t, "放寬後匯入", later.munin(0, "memory-import"), "ROOMTALK", "ROOMNOTE", "SILENTTALK", "SILENTNOTE")
 				c.wake()
 				check(later)
 			})
@@ -699,11 +704,9 @@ func TestLooseningSaysWhatStaysOut(t *testing.T) {
 	lacks(t, "處理前段以後", listed, "WHILELIMITED")
 	has(t, "索引", c.read(filepath.Join(c.library(), "history", "2026-01.md")), "2 則訊息")
 
-	// 不能寫入的放寬與隨拋聊天沒有這個影響，不說明。
+	// 放寬之後仍不能寫入時沒有這個影響，不說明。
 	other.munin(0, "memory-access", "--limit", target+"=isolated")
-	for _, args := range [][]string{{"--limit", target + "=read-only"}, {"--ephemeral", "read-write"}} {
-		lacks(t, "放寬的確認", other.munin(3, append([]string{"memory-access"}, args...)...), "仍不會匯入")
-	}
+	lacks(t, "放寬的確認", other.munin(3, "memory-access", "--limit", target+"=read-only"), "仍不會匯入")
 }
 
 // Codex 的對話與原生記憶經過相同的匯入、Keeper 與同步。

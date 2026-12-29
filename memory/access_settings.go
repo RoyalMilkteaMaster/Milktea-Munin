@@ -29,12 +29,35 @@ type AccessSettings struct {
 	Periods       []LimitPeriod    // 各對象受限過的期間，由 UpdateAccessSettings 記下，不能清除
 }
 
+// 隨拋聊天的期間使用的對象，其他對象與 Limits 相同。
+const (
+	targetEphemeral    = "ephemeral"     // 隨拋聊天的等級不能寫入
+	targetEphemeralDir = "ephemeral-dir" // 目錄指定為隨拋工作目錄，位置是 Places 唯一的一項
+)
+
 // LimitPeriod 是一個對象不能寫入的期間。限制放寬之後，這段期間的內容仍不匯入。
 // shortcut: 期間不會清除，每次收緊再放寬多一筆，數量造成負擔時再合併。
 type LimitPeriod struct {
-	Target string    `json:"target"`        // 與 Limits 的對象相同
-	From   time.Time `json:"from,omitzero"` // 零值表示不知道何時開始，例如限制由使用者直接寫入設定檔
-	To     time.Time `json:"to,omitzero"`   // 零值表示還沒有結束
+	Target string     `json:"target"`
+	Places []location `json:"places,omitempty"` // 這段期間另外適用的位置：曾屬於這個專案或帳號，之後換了識別，見 keepPeriods
+	From   time.Time  `json:"from,omitzero"`    // 零值表示不知道何時開始，例如限制由使用者直接寫入設定檔
+	To     time.Time  `json:"to,omitzero"`      // 零值表示還沒有結束
+}
+
+// Name 是供顯示的對象。
+func (p LimitPeriod) Name() string {
+	switch p.Target {
+	case targetEphemeral:
+		return "隨拋聊天"
+	case targetEphemeralDir:
+		return "隨拋工作目錄 " + p.Places[0].Root
+	}
+	return p.Target
+}
+
+// same 表示兩段期間限制的是同一個對象。
+func (p LimitPeriod) same(other LimitPeriod) bool {
+	return canonicalTag(p.Target) == canonicalTag(other.Target) && (p.Target != targetEphemeralDir || p.Places[0].Root == other.Places[0].Root)
 }
 
 // covers 表示 at 在這段期間內。時間不明時視為在內。
@@ -105,7 +128,7 @@ func UpdateAccessSettings(runtimeRoot string, confirmed bool, change func(*Acces
 		}
 		if !confirmed && s.widens(current) {
 			question := "這項變更會放寬記憶的存取範圍，是否由你本人確認？"
-			if s.opens(current) {
+			if limited := s.limited(); slices.ContainsFunc(current.limited(), func(p LimitPeriod) bool { return !slices.ContainsFunc(limited, p.same) }) {
 				question += "\n注意：限制期間的對話與原生記憶，放寬後仍不會匯入，這段期間記下後不能清除。沒有標明來源對話的原生記憶與文件只有檔案的修改時間，限制開始之後修改過的都不匯入。需要的內容請由使用者要求記住"
 			}
 			return &NeedsConfirmation{question}
@@ -122,25 +145,76 @@ func UpdateAccessSettings(runtimeRoot string, confirmed bool, change func(*Acces
 	})
 }
 
-// periodsSince 由 current 的期間加上這次的變更：新的限制從 now 開始，解除的到 now 為止。只記到秒，前後都取較長的一邊，因為平台的時間可能較粗。
-func (s AccessSettings) periodsSince(current AccessSettings, now time.Time) []LimitPeriod {
-	now = now.UTC().Truncate(time.Second)
-	periods := slices.Clone(current.Periods)
-	begin := func(limits map[string]Level, from time.Time) {
-		for _, target := range slices.Sorted(maps.Keys(limits)) {
-			if limits[target] < ReadWrite && !slices.ContainsFunc(periods, func(p LimitPeriod) bool { return p.To.IsZero() && canonicalTag(p.Target) == target }) {
-				periods = append(periods, LimitPeriod{Target: target, From: from})
+// limited 是目前不能寫入的每一個對象。隨拋工作目錄是連結時，另外列出它實際的位置，之後連結移動或移除仍能辨識。
+func (s AccessSettings) limited() (open []LimitPeriod) {
+	for _, target := range slices.Sorted(maps.Keys(s.Limits)) {
+		if s.Limits[target] < ReadWrite {
+			open = append(open, LimitPeriod{Target: target})
+		}
+	}
+	if s.Ephemeral < ReadWrite {
+		open = append(open, LimitPeriod{Target: targetEphemeral})
+	}
+	for _, dir := range s.EphemeralDirs {
+		for _, root := range []string{dir, realPath(dir)} {
+			if p := (LimitPeriod{Target: targetEphemeralDir, Places: []location{{Root: root}}}); !slices.ContainsFunc(open, p.same) {
+				open = append(open, p)
 			}
 		}
 	}
-	begin(current.Limits, time.Time{})
+	return open
+}
+
+// periodsSince 由 current 的期間加上這次的變更：新的限制從 now 開始，解除的到 now 為止。只記到秒，前後都取較長的一邊，因為平台的時間可能較粗。
+func (s AccessSettings) periodsSince(current AccessSettings, now time.Time) []LimitPeriod {
+	now = now.UTC().Truncate(time.Second)
+	periods, after := slices.Clone(current.Periods), s.limited()
+	begin := func(limited []LimitPeriod, from time.Time) {
+		for _, next := range limited {
+			if !slices.ContainsFunc(periods, func(p LimitPeriod) bool { return p.To.IsZero() && p.same(next) }) {
+				next.From = from
+				periods = append(periods, next)
+			}
+		}
+	}
+	begin(current.limited(), time.Time{})
 	for i, p := range periods {
-		if level, limited := s.Limits[canonicalTag(p.Target)]; p.To.IsZero() && (!limited || level == ReadWrite) {
+		if p.To.IsZero() && !slices.ContainsFunc(after, p.same) {
 			periods[i].To = now.Add(time.Second)
 		}
 	}
-	begin(s.Limits, now)
-	return periods
+	begin(after, now)
+	// 隨拋聊天預設就不能寫入，放寬時才需要記下。
+	return slices.DeleteFunc(periods, func(p LimitPeriod) bool { return p.Target == targetEphemeral && p.From.IsZero() && p.To.IsZero() })
+}
+
+// keepPeriods 在位置 at 換成另一個專案或帳號以前，把它記到先前適用的期間（applied），這些期間因此不隨識別改變而失效。
+// 改變對照的程式在寫入設定的同一次呼叫中使用。
+func keepPeriods(config map[string]json.RawMessage, at location, applied func(p LimitPeriod) bool) error {
+	var periods []LimitPeriod
+	if err := decodeKey(config, keyAccessPeriods, &periods); err != nil {
+		return err
+	}
+	at.Project = ""
+	kept := false
+	for i, p := range periods {
+		if p.Target != targetEphemeral && p.Target != targetEphemeralDir && !slices.Contains(p.Places, at) && applied(p) {
+			periods[i].Places, kept = append(p.Places, at), true
+		}
+	}
+	if !kept {
+		return nil
+	}
+	raw, err := json.Marshal(periods)
+	config[keyAccessPeriods] = raw
+	return err
+}
+
+// keepAccount 是 path 不再屬於帳號 account 時的 keepPeriods。空字串表示帳號不明，先前適用所有帳號的期間。
+func keepAccount(config map[string]json.RawMessage, path, account string) error {
+	return keepPeriods(config, location{Root: path}, func(p LimitPeriod) bool {
+		return p.then().scopeLevel([]string{"account:" + account}) < ReadWrite
+	})
 }
 
 // SetLimit 設定或解除一個對象的限制，寫法不同的同一對象視為同一項。
@@ -164,7 +238,12 @@ func (s *AccessSettings) SetEphemeralDir(dir string, ephemeral bool) {
 func (s AccessSettings) validate() error {
 	targets := slices.Collect(maps.Keys(s.Limits))
 	for _, p := range s.Periods {
-		targets = append(targets, p.Target)
+		switch {
+		case slices.ContainsFunc(p.Places, func(at location) bool { return !filepath.IsAbs(at.Root) }) || p.Target == targetEphemeralDir && len(p.Places) != 1:
+			return fmt.Errorf("受限期間 %q 的位置無效", p.Target)
+		case p.Target != targetEphemeral && p.Target != targetEphemeralDir:
+			targets = append(targets, p.Target)
+		}
 	}
 	for _, target := range targets {
 		kind, id := splitTag(target)
@@ -189,16 +268,6 @@ func (s AccessSettings) widens(current AccessSettings) bool {
 	return s.Ephemeral > current.Ephemeral || slices.ContainsFunc(current.EphemeralDirs, func(dir string) bool {
 		return !slices.Contains(s.EphemeralDirs, dir)
 	})
-}
-
-// opens 表示有對象由不可寫入改為可寫入，須說明它在限制期間的內容仍不匯入。
-func (s AccessSettings) opens(current AccessSettings) bool {
-	for target, level := range current.Limits {
-		if next, ok := s.Limits[target]; level < ReadWrite && (!ok || next == ReadWrite) {
-			return true
-		}
-	}
-	return false
 }
 
 // limitOf 回傳某個對象的有效等級。識別為空表示無法辨識，取該類最嚴的限制。

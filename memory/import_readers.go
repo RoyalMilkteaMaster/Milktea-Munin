@@ -52,6 +52,7 @@ type sourceItem struct {
 	previous string // 前一則的說話者與原文，用來略過重複的紀錄
 	turns    int    // 已讀取的訊息數
 	broken   string // 對話沒有完整讀取的原因
+	early    bool   // 標題寫在第一則訊息以前，或是描述其他對話的摘要，不能由訊息的時間得知何時取的
 	cut      bool   // 只有檔尾的一則訊息還沒寫完，其他都已讀取
 }
 
@@ -711,7 +712,10 @@ func readClaudeSessions(r *sourceReader) error {
 		custom, customOK := textOf(line.CustomTitle)
 		generated, generatedOK := textOf(line.AITitle)
 		summary, summaryOK := textOf(line.Summary)
-		item.setTitle(cmp.Or(custom, generated, item.title, summary))
+		if title := cmp.Or(custom, generated, item.title, summary); title != item.title {
+			item.early = item.turns == 0 || custom+generated == ""
+			item.setTitle(title)
+		}
 		return customOK && generatedOK && summaryOK || !slices.Contains([]string{"custom-title", "ai-title", "summary"}, kind)
 	})
 }

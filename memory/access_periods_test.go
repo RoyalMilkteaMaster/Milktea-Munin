@@ -4,7 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"slices"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +21,7 @@ func TestPeriodsFollowTheLimits(t *testing.T) {
 		}
 		next.SetLimit(target, level)
 		next.Periods = next.periodsSince(s, at(second).Add(time.Second/2))
-		if s = next; !slices.Equal(s.Periods, want) {
+		if s = next; !reflect.DeepEqual(s.Periods, want) {
 			t.Errorf("第 %d 秒：%v，預期 %v", second, s.Periods, want)
 		}
 	}
@@ -46,7 +46,8 @@ func TestPeriodsCannotBeCleared(t *testing.T) {
 	if len(s.Limits) != 0 || len(s.Periods) != 1 || s.Periods[0].From.IsZero() || !s.Periods[0].To.After(s.Periods[0].From) {
 		t.Errorf("限制應已解除而期間仍在：%+v", s)
 	}
-	for _, bad := range []string{`[{"target":"projct:p-a"}]`, `[{"target":"project:p-a","from":"昨天"}]`, `{}`} {
+	for _, bad := range []string{`[{"target":"projct:p-a"}]`, `[{"target":"project:p-a","from":"昨天"}]`, `{}`,
+		`[{"target":"ephemeral-dir"}]`, `[{"target":"ephemeral-dir","places":[{"root":"scratch"}]}]`, `[{"target":"project:p-a","places":[{"root":""}]}]`} {
 		c.periods(bad)
 		if _, err := OpenAccess(c.runtimeRoot, Context{}); err == nil {
 			t.Errorf("%s 應停止存取", bad)
@@ -122,6 +123,7 @@ func TestUndatedContentOfALimitedTargetIsNotImported(t *testing.T) {
 	}
 	undated := strings.Replace(c.line("user", "2026-02-25", "UNDATED"), `"2026-02-25`, `"日期不明 `, 1)
 	before, during := chat(1, c.line("user", "2026-02-01", "CHATBEFORE")), chat(2, c.line("user", "2026-02-15", "CHATDURING"))
+	cut := chat(5, c.line("user", "2026-02-25", "CHATBROKEN"), "不是 JSON\n") // 沒有讀到的部分可能更早
 	after, mixed := chat(3, c.line("user", "2026-02-25", "CHATAFTER")), chat(4, undated, c.line("user", "2026-02-26", "CHATMIXED"))
 	note := func(name, conversation, day string) {
 		head := ""
@@ -143,6 +145,7 @@ func TestUndatedContentOfALimitedTargetIsNotImported(t *testing.T) {
 		"FROMBEFORE": {before, "2026-02-09", true}, "FROMBEFOREEDITED": {before, "2026-02-25", false},
 		"FROMDURING": {during, "2026-02-15", false}, "FROMDURINGEDITED": {during, "2026-02-25", false},
 		"FROMAFTER": {after, "2026-02-25", true}, "FROMMIXED": {mixed, "2026-02-26", false},
+		"FROMBROKEN":  {cut, "2026-02-25", false},
 		"FROMMISSING": {"00000000-0000-4000-8000-000000000009", "2026-02-25", false},
 	} {
 		note(name, n.conversation, n.day)

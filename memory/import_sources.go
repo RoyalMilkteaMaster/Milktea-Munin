@@ -174,6 +174,20 @@ func AllowImportSource(runtimeRoot string, s ImportSource, confirmed bool) (err 
 			}
 			return &NeedsConfirmation{question}
 		}
+		account := sourceAccount(runtimeRoot, s)
+		for _, other := range sources { // 同一個位置先前以另一個帳號或帳號不明授權，也可能是另一種來源
+			if was := sourceAccount(runtimeRoot, other); was != account && importFormats[other.Format].ai == importFormats[s.Format].ai {
+				path := s.Path
+				if contains(s.Path, other.Path) {
+					path = other.Path
+				} else if !contains(other.Path, s.Path) {
+					continue
+				}
+				if err := keepAccount(config, path, was); err != nil {
+					return err
+				}
+			}
+		}
 		if i >= 0 {
 			sources[i] = s
 		} else {
@@ -185,16 +199,23 @@ func AllowImportSource(runtimeRoot string, s ImportSource, confirmed bool) (err 
 }
 
 // RemoveImportSource 撤回授權，之後不再讀取。已匯入的記憶與索引不受影響。
-func RemoveImportSource(runtimeRoot, id string) error {
+func RemoveImportSource(runtimeRoot, id string) (err error) {
+	defer conceal(runtimeRoot, &err)
 	return UpdateConfig(runtimeRoot, func(config map[string]json.RawMessage) error {
 		sources, err := importSources(config)
 		if err != nil {
 			return err
 		}
-		rest := slices.DeleteFunc(slices.Clone(sources), func(s ImportSource) bool { return s.ID() == id })
-		if len(rest) == len(sources) {
+		i := slices.IndexFunc(sources, func(s ImportSource) bool { return s.ID() == id })
+		if i < 0 {
 			return InvalidInput("沒有這個已授權的來源，執行 munin memory-import-source 可查看識別")
 		}
+		if importFormats[sources[i].Format].ai != None { // 之後可能以另一個帳號重新授權
+			if err := keepAccount(config, sources[i].Path, sourceAccount(runtimeRoot, sources[i])); err != nil {
+				return err
+			}
+		}
+		rest := slices.Delete(sources, i, i+1)
 		config[keyImportSources], err = json.Marshal(rest)
 		return err
 	})

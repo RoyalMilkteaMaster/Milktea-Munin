@@ -1512,7 +1512,7 @@ func TestOldIndexesAreRecognized(t *testing.T) {
 				t.Errorf("標題應為 %q：%+v", x.want, entry)
 			}
 			if x.unsure {
-				wantContains(t, out, "舊版索引", id, `"index":2`, "清空標題", "照常同步", "只需在一台")
+				wantContains(t, out, "舊版索引", id, `"index":2`, "清空標題", "history/ 的檔案照常同步", "只需在一台", "private/history/ 的只留在這台電腦", "在 private/history/ 的不會")
 				wantLacks(t, readFile(t, c.indexFile()), `"index"`)
 				wantLacks(t, c.search(c.item), "\n"+x.title+"\n")
 				if record := c.path(".munin", "import-record.json"); x.source != "" || x.known != "" {

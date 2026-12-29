@@ -195,6 +195,7 @@ func changeAccess(runtimeRoot string, changes []func(*memory.AccessSettings), co
 	fmt.Fprintln(stdout, "已更新這台電腦的授權設定，之後每次存取都會套用。")
 	fmt.Fprintln(stdout, "已送入既有對話的內容、Git 歷史與其他設備的副本不會因此收回。")
 	fmt.Fprintln(stdout, "受限期間會記下而且不能清除，期間內的對話與原生記憶在放寬之後也不會匯入，以 --list 查看。")
+	fmt.Fprintln(stdout, "只有環境標識而從未執行 munin 的隨拋對話沒有依據可以辨識，不在其內。")
 	return exitOK
 }
 
@@ -204,7 +205,7 @@ func printAccessSettings(w io.Writer, s memory.AccessSettings) {
 		fmt.Fprintf(w, "  %s=%s\n", target, s.Limits[target])
 	}
 	if len(s.Periods) > 0 {
-		fmt.Fprintln(w, "受限期間，其中的對話與原生記憶不會匯入，不能清除：")
+		fmt.Fprintln(w, "受限期間，其中的對話與原生記憶不會匯入，不能清除，專案與帳號之後換了識別仍適用：")
 	}
 	for _, p := range s.Periods {
 		from, to := "開始時間不明", "仍受限"
@@ -214,7 +215,7 @@ func printAccessSettings(w io.Writer, s memory.AccessSettings) {
 		if !p.To.IsZero() {
 			to = p.To.Local().Format(time.DateTime)
 		}
-		fmt.Fprintf(w, "  %s：%s 至 %s\n", p.Target, from, to)
+		fmt.Fprintf(w, "  %s：%s 至 %s\n", p.Name(), from, to)
 	}
 	fmt.Fprintf(w, "隨拋聊天：%s\n", s.Ephemeral)
 	fmt.Fprintf(w, "隨拋工作目錄：%s\n", listOrNone(s.EphemeralDirs))

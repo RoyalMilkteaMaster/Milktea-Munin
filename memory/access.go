@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -63,6 +64,7 @@ type Context struct {
 	Via []Context
 
 	owners [][]string // 工作目錄歸屬不明時，每個可能專案的適用範圍，由 projectOf 填寫
+	past   string     // 見 place.past，只用於匯入的來源
 }
 
 func (c Context) unconnected() bool {
@@ -331,18 +333,58 @@ func (a *Access) contextLevel(c Context, unrecorded Level) Level {
 	return level
 }
 
-// pastLimits 是 r 的來源與範圍受限過的期間。以每段期間的對象當作唯一的限制，用與目前的限制相同的規則核對，
-// 因此無法辨識或歸屬不明時同樣從嚴。隨拋聊天另有紀錄，不在這裡。
-func (a *Access) pastLimits(r Resource) (periods []LimitPeriod) {
-	for _, p := range a.settings.Periods {
-		then := Access{settings: AccessSettings{Limits: map[string]Level{p.Target: ReadOnly}}}
-		if then.scopeLevel(r.Scope) < ReadWrite || slices.ContainsFunc(r.Origins, func(c Context) bool {
-			return slices.ContainsFunc(c.dimensions(), func(d dimension) bool { return then.limitIn(c, d) < ReadWrite })
-		}) {
+// pastLimits 是 r 的來源與範圍受限過的期間，path 是來源的檔案。以每段期間的對象當作唯一的限制，用與目前的限制相同的規則核對，
+// 因此無法辨識或歸屬不明時同樣從嚴。位置先前屬於那個對象時也適用，見 keepPeriods。
+func (a *Access) pastLimits(r Resource, path string) (periods []LimitPeriod) {
+	for i, p := range a.settings.Periods {
+		if p.then().scopeLevel(r.Scope) < ReadWrite || a.accountThen(p, path) || slices.ContainsFunc(r.Origins, func(c Context) bool { return a.limitedThen(i, p, c) }) {
 			periods = append(periods, p)
 		}
 	}
 	return periods
+}
+
+// then 是只有 p 的對象受限時的授權。
+func (p LimitPeriod) then() *Access {
+	return &Access{settings: AccessSettings{Limits: map[string]Level{p.Target: ReadOnly}}}
+}
+
+// accountThen 表示 path 位於先前屬於這個帳號的位置。接入紀錄還在、標記已移除的設定目錄也算。
+func (a *Access) accountThen(p LimitPeriod, path string) bool {
+	if kind, _ := splitTag(p.Target); kind != "account" {
+		return false
+	}
+	var accounts map[string]string
+	_ = decodeKey(a.config, keyConnectedAccounts, &accounts) // 內容無效時沒有任何帳號算接入，由帳號不明的規則從嚴
+	for folder, id := range accounts {
+		if canonicalTag("account:"+id) == canonicalTag(p.Target) && contains(folder, path) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(p.Places, func(at location) bool { return contains(at.Root, path) })
+}
+
+// limitedThen 表示第 i 段期間 p 適用於對話 c。隨拋目錄的期間用於沒有紀錄的對話，有紀錄的依紀錄的等級，另外受隨拋聊天的等級限制。
+func (a *Access) limitedThen(i int, p LimitPeriod, c Context) bool {
+	_, recorded := a.recordedLevel(c.Conversation)
+	switch p.Target {
+	case targetEphemeral:
+		return recorded
+	case targetEphemeralDir:
+		// 其中的目錄之後搬走、在原處留下連結時，實際的位置已不在裡面，因此也看記下來的路徑。
+		dir := p.Places[0].Root
+		then := Access{settings: AccessSettings{EphemeralDirs: []string{dir}}}
+		return !recorded && (then.isEphemeral(c) || within(dir, c.Dir))
+	}
+	then := p.then()
+	return slices.Contains(strings.Fields(c.past), strconv.Itoa(i)) ||
+		slices.ContainsFunc(c.dimensions(), func(d dimension) bool { return then.limitIn(c, d) < ReadWrite })
+}
+
+// within 只比較路徑的文字，不解析連結。
+func within(parent, child string) bool {
+	rel, err := filepath.Rel(strings.ToLower(parent), strings.ToLower(child))
+	return err == nil && filepath.IsLocal(rel)
 }
 
 // limitIn 是 c 的一類識別適用的等級。

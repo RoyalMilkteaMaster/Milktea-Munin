@@ -74,6 +74,7 @@ func UpdateProject(u ProjectUpdate) (p *Project, changed bool, err error) {
 	if err := u.checkMasks(access, p, overviews); err != nil {
 		return p, false, err
 	}
+	p.was = p.ID
 	if err := u.resolveProject(access, p); err != nil {
 		return p, false, err
 	}
