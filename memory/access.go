@@ -850,12 +850,15 @@ var (
 
 // hideNamed 換掉其餘路徑中含隔離專案識別的部分。單獨的識別當成這次的參數，照常顯示，見 conceal。
 func (s AccessSettings) hideNamed(text string) string {
-	shown, last := "", 0
+	var shown strings.Builder
+	last := 0
 	for _, path := range s.namedPaths(text) {
-		shown += text[last:path[0]] + "記憶庫內的檔案"
+		shown.WriteString(text[last:path[0]])
+		shown.WriteString("記憶庫內的檔案")
 		last = path[1]
 	}
-	return shown + text[last:]
+	shown.WriteString(text[last:])
+	return shown.String()
 }
 
 // namedPaths 是 hideNamed 換掉的範圍，依序且不重疊。名稱可以含空白、括號與標點，因此同一句有像路徑的文字，
