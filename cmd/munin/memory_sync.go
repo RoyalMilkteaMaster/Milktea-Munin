@@ -211,7 +211,7 @@ func printSyncResult(w io.Writer, r *memory.SyncResult) int {
 			fmt.Fprintf(w, "未套用其他設備的變更：%s，%s。這台電腦的檔案沒有改變\n", held.Path, held.Reason)
 			continue
 		}
-		fmt.Fprintf(w, "未納入同步：%s，%s。內容只在這台電腦\n", held.Path, held.Reason)
+		fmt.Fprintf(w, "未納入同步：%s，%s。這台目前的內容不會送出，以前送出過的版本不會收回\n", held.Path, held.Reason)
 	}
 	if slices.ContainsFunc(r.Held, func(h memory.Held) bool { return h.Incoming && h.Path != "" }) {
 		// 不通過的原因可能是憑證，因此由使用者本人查看。
