@@ -365,3 +365,114 @@ func TestIdentifiedProjectKeepsItsLimitOnAnotherProjectsIndex(t *testing.T) {
 		check("甲搬進乙之內", w, ask, chat, idA, idB)
 	})
 }
+
+// 索引的歸屬看的是「那一筆登記」，不是專案識別：甲有兩筆登記，A 連到 Root、A2 連到乙實際登記的目錄，
+// Root/child 也連到乙。工作目錄記成 A/child 的對話，文字上經過的是 A 那一筆，而實際通到乙的是 A2 那一筆；
+// A 那一筆並沒有通到這裡，對話屬於乙。沒有 A2 的對照組相同。
+func TestAnotherRegistrationOfTheSameProjectDoesNotCarryTheIndex(t *testing.T) {
+	const topic = "甲的另一筆登記通到乙的合成主題"
+	for _, git := range []bool{false, true} {
+		for _, second := range []bool{true, false} {
+			name := fmt.Sprintf("乙使用 Git：%v，甲另有連到乙的登記：%v", git, second)
+			w := newTierWorld(t)
+			a, a2, b := newProject(t, w.path("A"), "甲"), newProject(t, w.path("A2"), "甲的另一處"), w.path("B")
+			if git {
+				newRepo(t, b, "乙", "https://example.invalid/group/b.git")
+			} else {
+				newProject(t, b, "乙")
+			}
+			idA, idB := w.register(a, "甲"), w.register(b, "乙")
+			if code, out := w.call(a2, "project-update", "--project", idA); code != exitOK {
+				t.Fatal(name, out)
+			}
+			ask := newRepo(t, w.path("ask"), "詢問", "")
+			w.must(os.Rename(a, a+"-former"))
+			w.must(os.Rename(a2, a2+"-former"))
+			w.must(os.MkdirAll(w.path("Root"), 0o700))
+			w.must(os.Symlink(w.path("Root"), a))
+			w.must(os.Symlink(b, w.path("Root", "child")))
+			if second {
+				w.must(os.Symlink(b, a2))
+			}
+			w.chat(filepath.Join(a, "child"), topic)
+			out := w.imported()
+			if got := w.scopes(); !strings.Contains(out, topic) || !slices.Equal(got, []string{`"project:` + idB + `"`}) {
+				t.Errorf("%s：對話應匯入而且索引屬於乙，索引 %v：\n%s", name, got, out)
+			}
+			if !w.finds(ask, idB, topic) || w.finds(ask, idA, topic) {
+				t.Errorf("%s：應只有乙搜得到（乙：%v，甲：%v）", name, w.finds(ask, idB, topic), w.finds(ask, idA, topic))
+			}
+		}
+	}
+}
+
+// 來源只授權乙的內容。對話實際認定為乙、索引又歸給甲時，這份副本不在來源的範圍內，不能匯入或讀取，
+// 但它仍然存在：乙在既有索引上的限制仍有依據，不能因為「授權的來源中沒有這個項目」而移除或改給甲。
+func TestSourceLimitedToTheIdentifiedProjectStillKeepsItsLimit(t *testing.T) {
+	const topic = "來源只授權乙的合成主題"
+	w := newTierWorld(t)
+	a, b := newProject(t, w.path("A"), "甲"), newProject(t, w.path("Root", "B"), "乙")
+	idA, idB := w.register(a, "甲"), w.register(b, "乙")
+	ask := newRepo(t, w.path("ask"), "詢問", "")
+	w.must(os.MkdirAll(filepath.Join(b, "B"), 0o700))
+	w.must(os.Rename(a, a+"-former"))
+	w.must(os.Symlink(w.path("Root"), a))
+	claudeChat(t, w.chats, 1, filepath.Join(a, "B"), said{"user", "2026-02-02", topic})
+	w.Chdir(w.caller)
+	allow(t, "claude-sessions", w.chats, "--only-project", idB)
+	prefer(t, "history_import=full")
+	if out := w.imported(); !slices.Equal(w.scopes(), []string{`"project:` + idB + `"`}) {
+		t.Fatalf("對話一開始應屬於乙，索引 %v：\n%s", w.scopes(), out)
+	}
+	items := map[string]json.RawMessage{}
+	w.must(json.Unmarshal([]byte(readFile(t, w.path(".munin", "import-record.json"))), &items))
+	var chat string
+	for chat = range items {
+	}
+	w.must(os.Remove(a))
+	w.must(os.Symlink(b, a))
+	w.imported()
+	for _, wanted := range []string{"global", "project:" + idA} {
+		if code, out := w.call(w.caller, "memory-import-apply", "--item", chat, "--scope", wanted, "--confirm"); code == exitOK {
+			t.Errorf("改成 %s：乙的限制不應被移除：\n%s", wanted, out)
+		}
+		// 重新匯入時這一份的範圍依據照樣計入，索引只會變窄（加上甲），乙的限制一定還在。
+		if got := w.scopes(); len(got) != 1 || !strings.Contains(got[0], `"project:`+idB+`"`) || strings.Contains(got[0], "global") {
+			t.Errorf("改成 %s 之後，索引應保留乙的限制：%v", wanted, got)
+		}
+		if _, out := w.call(w.caller, "memory-search", "--deep", topic); strings.Contains(out, topic) || w.finds(ask, idA, topic) {
+			t.Errorf("改成 %s 之後，無關的專案與甲都不應搜到（甲：%v）：\n%s", wanted, w.finds(ask, idA, topic), out)
+		}
+	}
+}
+
+// 同一個對話有兩份副本：一份在只授權乙的來源裡（實際認定為乙、索引歸給甲，因此不在來源的範圍內），
+// 另一份在沒有限制的來源裡、工作目錄是未登記的目錄。前一份不能讀取，但它存在，不能只略過它而讓另一份
+// 以全域建立索引：整個對話暫不處理，匯入結果說明原因。
+func TestCopyOutsideTheSourceRangeHoldsTheWholeConversation(t *testing.T) {
+	const topic = "兩個來源都有的合成主題"
+	w := newTierWorld(t)
+	a, b := newProject(t, w.path("work", "a"), "甲"), newProject(t, w.path("work", "b"), "乙")
+	_, idB := w.register(a, "甲"), w.register(b, "乙")
+	ask := newRepo(t, w.path("ask"), "詢問", "")
+	w.must(os.MkdirAll(w.path("free"), 0o700))
+	w.must(os.Rename(a, filepath.Join(b, "inner")))
+	w.must(os.Symlink(filepath.Join(b, "inner"), a))
+	limited, open := w.path("limited"), w.path("open")
+	claudeChat(t, limited, 1, a, said{"user", "2026-02-02", topic})
+	claudeChat(t, open, 1, w.path("free"), said{"user", "2026-02-02", topic})
+	w.Chdir(w.caller)
+	allow(t, "claude-sessions", limited, "--only-project", idB)
+	allow(t, "claude-sessions", open)
+	prefer(t, "history_import=full")
+	out := w.imported()
+	if strings.Contains(out, topic) || len(w.scopes()) > 0 {
+		t.Errorf("整個對話應暫不處理，索引 %v：\n%s", w.scopes(), out)
+	}
+	if !strings.Contains(out, "來源授權的專案") {
+		t.Errorf("匯入結果應說明原因：\n%s", out)
+	}
+	if _, found := w.call(w.caller, "memory-search", "--deep", topic); strings.Contains(found, topic) || w.finds(ask, idB, topic) {
+		t.Errorf("無關的專案與乙都不應搜到：\n%s", found)
+	}
+}

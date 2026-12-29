@@ -185,6 +185,7 @@ type origin struct {
 	owners   []string // 其中與情境的專案不同、只由索引的歸屬決定的，見 place.owner
 	project  string   // 供取用設定與顯示，涉及多個時為第一個
 	pending  bool     // 有工作目錄的歸屬尚未確定，見 errPending
+	outside  bool     // 索引所屬的專案不在來源授權的專案之內，見 errOutside。只在逐一考慮來源的副本時設定
 }
 
 func (o origin) scope() []string {
@@ -975,23 +976,27 @@ func (a *Access) placeOf(dir string) place {
 	at.also = foldTag(strings.Join(slices.Compact(others), "\n"))
 	// 索引的歸屬另外決定，不改變上面的授權依據。工作目錄是經由某個專案登記的連結路徑記下來的，而那裡現在沒有認定為它
 	// （認定為另一個專案，或歸屬不明）：索引仍歸給登記那個路徑的專案，與加上連結的規則以前相同。
-	// 只限那個專案的連結登記確實通到這裡：它在 findRoot 由這個位置往上到實際的邊界為止找到的登記之中，也就是
-	// 授權已經把它算作這裡另外適用的專案。文字上落在它登記的路徑之下，但實際位在更內層的獨立專案，或途中又經過
-	// 另一個連結離開了它所指的目錄時，這裡與它無關。
-	if via := registeredVia(a.config, dir); via != "" && via != p.ID && slices.Contains(p.linked, via) {
-		at.owner = foldTag(via)
+	// 只限「那一筆登記」確實通到這裡：它在 findRoot 由這個位置往上到實際的邊界為止找到的登記之中，也就是授權據以
+	// 把那個專案算作這裡另外適用的同一筆。比的是登記本身，不是專案識別：同一個專案的另一筆登記通到這裡不算。
+	// 文字上落在它登記的路徑之下，但實際位在更內層的獨立專案，或途中又經過另一個連結離開了它所指的目錄時，這裡與它無關。
+	via := registeredVia(a.config, dir)
+	leads := slices.ContainsFunc(p.links, func(l location) bool {
+		return l.Project == via.Project && filepath.Clean(l.Root) == filepath.Clean(via.Root)
+	})
+	if via.Project != "" && via.Project != p.ID && leads {
+		at.owner = foldTag(via.Project)
 		at.pending = p.pending // 沒有實際登記的三種暫不匯入照舊；有實際登記時，經由連結的對話歸給登記那個路徑的專案
 	}
 	return at
 }
 
-// registeredVia 回傳登記的路徑經過連結、而且在文字上包含 dir 的專案：dir 是經由它登記的路徑記下來的。
-// 取最長的一筆；沒有，或同樣長的有不同的專案時為空字串。以實際路徑記下來的目錄不在此列。
-// 它只看文字，那個登記是否真的通到這個位置由呼叫端以 findRoot 的結果核對。
-func registeredVia(config map[string]json.RawMessage, dir string) (id string) {
+// registeredVia 回傳路徑經過連結、而且在文字上包含 dir 的那一筆登記：dir 是經由它記下來的。
+// 取最長的一筆；沒有，或同樣長的有不同的專案時為零值。以實際路徑記下來的目錄不在此列。
+// 它只看文字，這一筆登記是否真的通到這個位置由呼叫端以 findRoot 的結果核對。
+func registeredVia(config map[string]json.RawMessage, dir string) (via location) {
 	locations, err := projectLocations(config)
 	if err != nil {
-		return ""
+		return location{}
 	}
 	dir, longest := filepath.Clean(dir), 0
 	for _, l := range locations {
@@ -999,13 +1004,13 @@ func registeredVia(config map[string]json.RawMessage, dir string) (id string) {
 		if dir != root && !strings.HasPrefix(dir, root+string(filepath.Separator)) || len(root) < longest || linkFree(root) {
 			continue
 		}
-		if len(root) == longest && l.Project != id {
-			id = ""
+		if len(root) == longest && l.Project != via.Project {
+			via = location{}
 			continue
 		}
-		id, longest = l.Project, len(root)
+		via, longest = l, len(root)
 	}
-	return id
+	return via
 }
 
 // in 讓情境 c 套用這個位置的專案，以及另外適用的限制。
@@ -1042,21 +1047,28 @@ func (s *importScan) consider(src ImportSource, item sourceItem, asked bool) err
 	}
 	o := s.originOf(src, item)
 	chat := importFormats[src.Format].chats
+	// 來源只授權某些專案時，工作目錄認定的專案要在其中：不在時這個來源視同沒有這一項，與原本相同。
+	// 索引所屬的專案也要在其中，這一份才能匯入；只有它不在時，這一份仍然存在，只是不能讀取（outside）。
 	covered := s.authorized(src, &item, o)
+	o.outside = covered && !src.coversProjects(o.owners)
 	asked = asked && covered && s.matches(src, item, o)
-	allowed := covered && o.allowed(s.access, Write) == nil
+	allowed := covered && !o.outside && o.allowed(s.access, Write) == nil
 	if chat && item.broken != "" && !s.surelyBarred(src, item, o, Write) {
 		s.fail(&readFailure{src: src, item: item, reason: item.broken, asked: asked || !covered && s.selected(src, importFormats[src.Format])})
 	}
 	// 暫不匯入以對話為單位：這一份仍然留在 copies，considerChat 看到它就不處理整個對話，
 	// 它的遮蔽與範圍依據也照樣計入。只略過這一份的話，同一個對話的其他副本會以較寬的範圍建立索引。
-	held := chat && covered && o.pending
+	// 不在來源範圍內而仍然存在的那一份相同：它不能讀取，但不能當成沒有它。
+	held := chat && covered && (o.pending || o.outside)
 	if !allowed || held {
 		if asked {
 			s.report.Restricted++
 		}
 		if asked && o.pending { // 不說出是哪個目錄，使用者由對話的工作目錄得知
 			s.gap("有來源的工作目錄歸屬尚未確定，暫不處理。在該目錄執行 munin project-show 查看，並以 munin project-update --project <專案識別> 決定後再匯入")
+		}
+		if asked && o.outside {
+			s.gap("有對話的索引所屬的專案不在來源授權的專案之內，暫不處理。需要時請使用者調整來源授權的專案範圍")
 		}
 		if !held {
 			return nil
@@ -1095,7 +1107,7 @@ func (s *importScan) authorized(src ImportSource, item *sourceItem, o origin) bo
 
 // matches 核對這次命令的條件。
 func (s *importScan) matches(src ImportSource, item sourceItem, o origin) bool {
-	if !s.coversProjects(o.scopeProjects()) {
+	if !s.coversProjects(o.scopeProjects()) || !s.coversProjects(o.owners) {
 		return false
 	}
 	if !importFormats[src.Format].chats {
@@ -1106,7 +1118,7 @@ func (s *importScan) matches(src ImportSource, item sourceItem, o origin) bool {
 
 // scopeProjects 供範圍比對，未登記或不明的部分也須列出，才不會被當成限定專案的內容。
 func (o origin) scopeProjects() []string {
-	projects := slices.Clone(o.owners) // 來源只授權某些專案時，情境的專案與索引的歸屬都要在其中
+	var projects []string
 	for _, c := range o.contexts {
 		projects = append(projects, c.Project)
 	}
@@ -1331,7 +1343,7 @@ func (s *importScan) considerChat(id string) error {
 		known.Done = all
 		v.item, s.views[id] = known, v
 	}
-	if slices.ContainsFunc(copies, func(c chatCopy) bool { return c.origin.pending }) {
+	if slices.ContainsFunc(copies, func(c chatCopy) bool { return c.origin.pending || c.origin.outside }) {
 		// 有一份副本的工作目錄歸屬尚未確定，整個對話暫不匯入：不提供原文，不建立索引。紀錄只留下各副本的遮蔽與範圍依據，
 		// 既有的索引因此只會變窄；歸屬確定後工作目錄的狀態改變，下一次匯入照常處理。
 		known.Topic, v.latest = "", nil
@@ -1507,6 +1519,10 @@ func overlap(a, b map[string]bool) float64 {
 	return float64(common) / float64(min(len(a), len(b)))
 }
 
+// errOutside 表示來源中有這個項目，工作目錄認定的專案也在來源授權的專案之內，但索引所屬的專案不在其中：
+// 這一份不能匯入或讀取，卻仍然存在，既有索引上的限制仍有依據。與「來源中已經沒有這個項目」不同，不能據以移除限制。
+var errOutside = InvalidInput("來源中仍有這個項目，但來源授權的專案不含它的索引所屬的專案，無法讀取或核對。需要時請使用者調整來源授權的專案範圍")
+
 var errIncomplete = errors.New("這個對話的來源沒有完整讀取，先前遮蔽的內容暫不提供。執行 munin memory-import 可查看原因與處理方式")
 
 // find 由已授權的來源取得指定項目，並核對目前的範圍與授權。對話一律以所有副本判斷，copies 是全部副本，latest 是最新的一份。
@@ -1519,7 +1535,7 @@ func (s *importScan) find(ids []string, op Operation, use func(copies []chatCopy
 		s.recall(id)
 	}
 	skip := func(item *sourceItem, _ func() string) bool { return !wanted[item.id] }
-	found := map[string][]chatCopy{}
+	found, outside := map[string][]chatCopy{}, map[string]bool{}
 	for _, src := range s.sources {
 		f := importFormats[src.Format]
 		if !slices.ContainsFunc(ids, func(id string) bool {
@@ -1539,6 +1555,10 @@ func (s *importScan) find(ids []string, op Operation, use func(copies []chatCopy
 			if !covered {
 				return nil
 			}
+			if !src.coversProjects(o.owners) { // 這一份存在，只是不能讀取：不能當成來源已經沒有這個項目
+				outside[item.id] = true
+				return nil
+			}
 			if err := o.allowed(s.access, op); err != nil {
 				return err
 			}
@@ -1553,6 +1573,9 @@ func (s *importScan) find(ids []string, op Operation, use func(copies []chatCopy
 		copies := found[id]
 		if isChat(id) && len(s.judge(id, copies)) > 0 {
 			return errIncomplete
+		}
+		if outside[id] {
+			return errOutside
 		}
 		if len(copies) == 0 {
 			return InvalidInput("這台電腦已授權的來源中沒有指定的項目。來源已不存在（例如平台自動清除舊對話）、已改變、已撤回授權，或屬於另一台設備")

@@ -47,7 +47,8 @@ func SetChatScope(d ImportDecision) (err error) {
 	// 沒有副本而相關的來源都完整時，才確定限制已沒有依據。
 	var copies []chatCopy
 	err = s.find([]string{id}, Read, func(found []chatCopy, _ *chatCopy) error { copies = found; return nil })
-	if invalid := InvalidInput(""); err != nil && !errors.As(err, &invalid) {
+	// 只有「來源中已經沒有這個項目」才繼續：這時沒有副本可以核對。來源中仍有、只是不能讀取的（errOutside）不在此列。
+	if invalid := InvalidInput(""); err != nil && (!errors.As(err, &invalid) || errors.Is(err, errOutside)) {
 		return err
 	}
 	origins := []Context{}
