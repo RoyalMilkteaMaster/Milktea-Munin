@@ -131,11 +131,6 @@ func (c *command) hold(runtimeRoot string) bool {
 
 // lockConfig 取得 config.json 的鎖，已由 HoldConfig 持有時沿用。
 func lockConfig(runtimeRoot string) (unlock func(), err error) {
-	return lockConfigBy(Lock, runtimeRoot)
-}
-
-// lockConfigBy 與 lockConfig 相同，以 lock 取得，例如不等待的 TryLock。
-func lockConfigBy(lock func(string) (func(), error), runtimeRoot string) (unlock func(), err error) {
 	if c := current.Load(); c != nil {
 		c.Lock()
 		held := c.held == filepath.Clean(runtimeRoot)
@@ -144,7 +139,7 @@ func lockConfigBy(lock func(string) (func(), error), runtimeRoot string) (unlock
 			return func() {}, nil
 		}
 	}
-	release, err := lock(filepath.Join(runtimeRoot, configFile) + ".lock")
+	release, err := Lock(filepath.Join(runtimeRoot, configFile) + ".lock")
 	if err != nil {
 		return nil, err
 	}

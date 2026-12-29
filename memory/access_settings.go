@@ -90,17 +90,9 @@ func begin(periods, limited []LimitPeriod, from time.Time) []LimitPeriod {
 	return periods
 }
 
-// rememberPlaces 記下 places，依 LimitPeriod.key 分開。lock 決定設定的鎖被占用時等待或放棄。
-func rememberPlaces(runtimeRoot string, places map[string][]string, lock func(string) (func(), error)) error {
-	if len(places) == 0 {
-		return nil
-	}
-	unlock, err := lockConfigBy(lock, runtimeRoot)
-	if err != nil {
-		return err
-	}
-	defer unlock()
-	return editConfig(runtimeRoot, func(config map[string]json.RawMessage) (err error) {
+// rememberPlaces 是記下 places 的設定變更，依 LimitPeriod.key 分開，供 UpdateConfig 或 editConfig 使用。
+func rememberPlaces(places map[string][]string) func(config map[string]json.RawMessage) error {
+	return func(config map[string]json.RawMessage) (err error) {
 		seen := map[string][]string{}
 		if err := decodeKey(config, keyLimitedPlaces, &seen); err != nil {
 			return err
@@ -110,7 +102,7 @@ func rememberPlaces(runtimeRoot string, places map[string][]string, lock func(st
 		}
 		config[keyLimitedPlaces], err = json.Marshal(seen)
 		return err
-	})
+	}
 }
 
 // covers 表示 at 在這段期間內。時間不明時視為在內。

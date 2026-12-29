@@ -228,9 +228,9 @@ func TestEveryCommandGoesThroughAccessContext(t *testing.T) {
 			call("memory-access") // 第一個命令只記下受限的工作目錄，之後的命令都不變更檔案
 			before := libraryState(t, f.home)
 			if chat.name == "隔離的專案" { // 之後的唯讀是同一段期間，其他對象與工作目錄無關
-				wantOnlyPlaces(t, fresh, before, f.a)
+				wantOnlyPlaces(t, fresh, before, chat.target, f.a)
 			} else {
-				wantOnlyPlaces(t, fresh, before)
+				wantSame(t, fresh, before)
 			}
 			for _, name := range slices.Sorted(maps.Keys(points)) {
 				p := points[name]
@@ -297,7 +297,7 @@ func TestCopiesOfAnIsolatedProjectStayIsolated(t *testing.T) {
 				fresh := libraryState(t, home)
 				munin(t, exitFailed, "memory-read") // 第一個命令只記下受限的工作目錄，之後的命令都不變更檔案
 				before := libraryState(t, home)
-				wantOnlyPlaces(t, fresh, before, dir)
+				wantOnlyPlaces(t, fresh, before, "project:"+id, dir)
 				for _, args := range [][]string{
 					{"memory-read"}, {"memory-read", "--project", "none"}, {"memory-search", "--project", other, "甲"},
 					append([]string{"memory-write", "--project", "none"}, preference("例", "正文")...),
@@ -896,7 +896,7 @@ func TestProjectCommandsRespectTheTarget(t *testing.T) {
 	fresh := libraryState(t, f.home)
 	refuse("project-show", points["project-show"].read) // 第一次指定時只記下受限的工作目錄，之後的命令都不變更檔案
 	before := libraryState(t, f.home)
-	wantOnlyPlaces(t, fresh, before, f.a, filepath.Join(f.a, "docs"))
+	wantOnlyPlaces(t, fresh, before, "project:"+f.idA, f.a, filepath.Join(f.a, "docs"))
 	refuse("project-show", points["project-show"].read)
 	refuse("project-update", points["project-update"].write)
 	wantSame(t, before, libraryState(t, f.home))
@@ -1051,54 +1051,42 @@ func TestProjectUpdateChecksAccessAfterWaiting(t *testing.T) {
 	if r := <-done; r.code != exitFailed || !strings.Contains(r.out, "受限") || strings.Contains(r.out, "甲") {
 		t.Errorf("結束碼 %d：%s", r.code, r.out)
 	}
-	wantOnlyPlaces(t, before, libraryState(t, f.home), f.a)
+	wantOnlyPlaces(t, before, libraryState(t, f.home), "project:"+f.idA, f.a)
 }
 
-// wantOnlyPlaces 確認兩份 libraryState 之間只多記下 dirs 為受限的工作目錄，其他設定與檔案都逐位元組相同。
-func wantOnlyPlaces(t *testing.T, before, after map[string]string, dirs ...string) {
+// wantOnlyPlaces 確認兩份 libraryState 之間只有 target 目前的受限期間多記下 dirs，其他期間、設定與檔案都逐位元組相同。
+func wantOnlyPlaces(t *testing.T, before, after map[string]string, target string, dirs ...string) {
 	t.Helper()
-	places := func(files map[string]string) (rest map[string]string, seen map[string][]string) {
-		config := map[string]json.RawMessage{}
-		if err := json.Unmarshal([]byte(files[".munin/config.json"]), &config); err != nil {
-			t.Fatal(err)
-		}
-		if raw := config["limited_places"]; raw != nil {
-			if err := json.Unmarshal(raw, &seen); err != nil {
-				t.Fatal(err)
-			}
-		}
-		delete(config, "limited_places")
-		text, err := json.MarshalIndent(config, "", "  ")
+	must := func(err error) {
+		t.Helper()
 		if err != nil {
 			t.Fatal(err)
 		}
-		rest = maps.Clone(files)
-		rest[".munin/config.json"] = string(text) + "\n"
-		return rest, seen
 	}
-	restBefore, old := places(before)
-	restAfter, now := places(after)
-	wantSame(t, restBefore, restAfter)
-	var added []string
-	for period, list := range now {
-		for _, dir := range list {
-			if !slices.Contains(old[period], dir) {
-				added = append(added, dir)
-			}
-		}
+	const file = ".munin/config.json"
+	config, places := map[string]json.RawMessage{}, map[string][]string{}
+	must(json.Unmarshal([]byte(before[file]), &config))
+	if raw := config["limited_places"]; raw != nil {
+		must(json.Unmarshal(raw, &places))
 	}
-	for period, list := range old {
-		for _, dir := range list {
-			if !slices.Contains(now[period], dir) {
-				t.Errorf("記下的位置 %s 不見了", dir)
-			}
-		}
+	var periods []struct{ Target, From, To string }
+	must(json.Unmarshal(config["access_periods"], &periods))
+	at := slices.IndexFunc(periods, func(p struct{ Target, From, To string }) bool {
+		return p.Target == target && p.From != "" && p.To == ""
+	})
+	if at < 0 {
+		t.Fatalf("%s 目前沒有受限的期間：%s", target, config["access_periods"])
 	}
-	slices.Sort(added)
-	slices.Sort(dirs)
-	if !slices.Equal(added, dirs) {
-		t.Errorf("多記下的位置 %v，應為 %v", added, dirs)
-	}
+	key := target + "@" + periods[at].From
+	places[key] = slices.Sorted(slices.Values(append(places[key], dirs...)))
+	raw, err := json.Marshal(places)
+	must(err)
+	config["limited_places"] = raw
+	text, err := json.MarshalIndent(config, "", "  ")
+	must(err)
+	want := maps.Clone(before)
+	want[file] = string(text) + "\n"
+	wantSame(t, want, after)
 }
 
 // reach 是一個存取情境實際可讀的條目與可寫的範圍。

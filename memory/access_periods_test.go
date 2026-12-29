@@ -2,10 +2,12 @@ package memory
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -254,55 +256,68 @@ func TestOnlyEvidenceIsRemembered(t *testing.T) {
 	}
 }
 
-// 其他程序正在改寫設定時，不為了記下位置而等待。缺口會說明，下一個命令補記。
-func TestRememberingAPlaceDoesNotWait(t *testing.T) {
+// 其他程序正在改寫設定時，等待後記下位置，因為之後不一定還有命令能補記。
+func TestRememberingAPlaceWaits(t *testing.T) {
 	c := newCommitCase(t)
 	dir := t.TempDir()
 	c.must(UpdateAccessSettings(c.runtimeRoot, true, func(s *AccessSettings) { s.EphemeralDirs = []string{dir} }))
-	open := func() (*Access, string) {
+	config := filepath.Join(c.runtimeRoot, configFile)
+	open := func() []string {
 		a, err := OpenAccess(c.runtimeRoot, Context{Dir: dir, AI: None, Account: None, Project: None, Environment: None})
 		c.must(err)
-		return a, c.read(filepath.Join(c.runtimeRoot, configFile))
+		return a.Gaps
 	}
-	unlock, err := Lock(filepath.Join(c.runtimeRoot, configFile) + ".lock")
+	const gap = "無法記下這個工作目錄"
+	unlock, err := Lock(config + ".lock")
 	c.must(err)
-	start := time.Now()
-	a, config := open()
-	if waited := time.Since(start); waited > 5*time.Second {
-		t.Errorf("等了 %v", waited)
+	if gaps := strings.Join(open(), "\n"); !strings.Contains(gaps, gap) || strings.Contains(c.read(config), keyLimitedPlaces) {
+		t.Errorf("一直等不到鎖時應說明而不停止：%s", gaps)
 	}
-	if !strings.Contains(strings.Join(a.Gaps, "\n"), "無法記下這個工作目錄") || strings.Contains(config, keyLimitedPlaces) {
-		t.Errorf("鎖被占用時應略過並說明：%v", a.Gaps)
-	}
-	unlock()
-	if _, config = open(); !strings.Contains(config, keyLimitedPlaces) {
-		t.Errorf("下一個命令應補記：%s", config)
+	time.AfterFunc(250*time.Millisecond, unlock)
+	if gaps := strings.Join(open(), "\n"); strings.Contains(gaps, gap) || !strings.Contains(c.read(config), keyLimitedPlaces) {
+		t.Errorf("鎖釋放後應記下：%s", gaps)
 	}
 }
 
-// 讀取來源的命令需要設定的鎖，被占用時等待後停止（10 秒）。不為了記下位置再等一次。
-func TestRememberingASourceDoesNotWaitAgain(t *testing.T) {
-	c := newCommitCase(t)
-	dir := t.TempDir()
-	c.put(strings.Replace(c.line("user", "2026-02-15", "合成"), `"cwd":""`, `"cwd":"`+dir+`"`, 1))
-	c.must(UpdateAccessSettings(c.runtimeRoot, true, func(s *AccessSettings) { s.EphemeralDirs = []string{dir} }))
-	r, config := c.request(), filepath.Join(c.runtimeRoot, configFile)
-	read := func() error {
-		_, err := ReadHistory(HistoryRequest{RuntimeRoot: r.RuntimeRoot, Context: r.Context, Here: r.Here, Item: c.item})
-		return err
+// 讀取來源的命令在它需要的那一次鎖中記下位置，被占用時最多等一次（10 秒），記不下來就停止。因授權而拒絕時也相同，並說明記不下來。
+func TestRememberingASourceWaitsOnce(t *testing.T) {
+	var both sync.WaitGroup
+	for name, x := range map[string]struct {
+		level  Level
+		inside bool // 命令的工作目錄也是受限的位置
+	}{"提供原文": {ReadOnly, false}, "因授權而拒絕": {Isolated, false}, "在受限的目錄中": {ReadOnly, true}} {
+		c := newCommitCase(t)
+		dir := t.TempDir()
+		c.put(strings.Replace(c.line("user", "2026-02-15", "合成"), `"cwd":""`, `"cwd":"`+dir+`"`, 1))
+		c.must(UpdateAccessSettings(c.runtimeRoot, true, func(s *AccessSettings) { s.Ephemeral, s.EphemeralDirs = x.level, []string{dir} }))
+		r, config, refusing := c.request(), filepath.Join(c.runtimeRoot, configFile), x.level == Isolated
+		from := r.Context
+		if x.inside {
+			from.Dir = dir
+		}
+		read := func() (locked, refused bool, err error) {
+			_, err = ReadHistory(HistoryRequest{RuntimeRoot: r.RuntimeRoot, Context: from, Here: r.Here, Item: c.item})
+			var restricted *Restricted
+			return errors.Is(err, ErrLocked), errors.As(err, &restricted), err
+		}
+		unlock, err := Lock(config + ".lock")
+		c.must(err)
+		both.Go(func() {
+			start := time.Now()
+			locked, refused, err := read()
+			if waited := time.Since(start); !locked || waited > 15*time.Second || refused != refusing {
+				t.Errorf("%s 等了 %v：%v", name, waited, err)
+			}
+			time.AfterFunc(250*time.Millisecond, unlock)
+			if locked, refused, err := read(); locked || refused != refusing {
+				t.Errorf("%s 鎖釋放後：%v", name, err)
+			}
+			if !strings.Contains(c.read(config), keyLimitedPlaces) {
+				t.Errorf("%s 應記下", name)
+			}
+		})
 	}
-	unlock, err := Lock(config + ".lock")
-	c.must(err)
-	start := time.Now()
-	err = read()
-	if waited := time.Since(start); err == nil || waited > 15*time.Second {
-		t.Errorf("等了 %v：%v", waited, err)
-	}
-	unlock()
-	c.must(read())
-	if !strings.Contains(c.read(config), keyLimitedPlaces) {
-		t.Error("下一個命令應補記")
-	}
+	both.Wait()
 }
 
 // 匯入的預檢不寫入任何檔案，也不記下讀到的位置。實際匯入時才記下。
@@ -319,5 +334,25 @@ func TestPreviewRemembersNoPlace(t *testing.T) {
 		if kept := strings.Contains(c.read(filepath.Join(c.runtimeRoot, configFile)), keyLimitedPlaces); kept == preview {
 			t.Errorf("預檢 %v 時記下位置為 %v", preview, kept)
 		}
+	}
+}
+
+// 匯入在取得設定的鎖以前就停止時，例如記憶庫的鎖無法使用，仍記下已經認定的位置。
+func TestStoppedImportRemembersItsPlaces(t *testing.T) {
+	c := newCommitCase(t)
+	dir := t.TempDir()
+	c.put(strings.Replace(c.line("user", "2026-02-15", "合成"), `"cwd":""`, `"cwd":"`+dir+`"`, 1))
+	c.must(UpdateAccessSettings(c.runtimeRoot, true, func(s *AccessSettings) { s.EphemeralDirs = []string{dir} }))
+	c.write(filepath.Join(c.source.Path, "x", "00000000-0000-4000-8000-000000000002.jsonl"), strings.Replace(c.line("user", "2026-02-16", "一般"), `"cwd":""`, `"cwd":"`+t.TempDir()+`"`, 1)) // 有內容要寫入
+	lock := filepath.Join(c.runtimeRoot, "library.lock")
+	if err := os.Remove(lock); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	c.must(os.Mkdir(lock, 0o700))
+	if _, err := Import(c.request()); err == nil {
+		t.Error("記憶庫的鎖無法使用時應停止")
+	}
+	if !strings.Contains(c.read(filepath.Join(c.runtimeRoot, configFile)), keyLimitedPlaces) {
+		t.Error("應記下位置")
 	}
 }

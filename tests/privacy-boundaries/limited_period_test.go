@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"milktea-munin/memory"
 )
 
 // 受限期間的內容，在限制解除之後經過各種途徑都不匯入。每一項都有同時存在而會匯入的對照。
@@ -848,6 +850,72 @@ func TestEveryLookupRemembersTheSource(t *testing.T) {
 			later := c.room(chatID(2), open.dir)
 			later.say(time.Now().Add(2*time.Second), "LATERTALK")
 			listed = other.munin(0, "memory-import")
+			has(t, "移除之後", listed, "LATERTALK")
+			lacks(t, "移除之後", listed, "DURING")
+			c.connect(private)
+			c.sync()
+			lacks(t, "遠端", objects(t, private), "DURING")
+		})
+	}
+}
+
+// busy 在 run 執行期間短暫持有設定的鎖，與另一個 Munin 程序正在改寫設定時相同。
+func (c *computer) busy(run func()) {
+	c.t.Helper()
+	unlock, err := memory.Lock(filepath.Join(c.home, ".munin", "config.json.lock"))
+	c.must(err)
+	freed := make(chan struct{})
+	time.AfterFunc(250*time.Millisecond, func() { unlock(); close(freed) })
+	run()
+	<-freed
+}
+
+// 認定位置的當下另一個程序短暫持有設定的鎖，仍須記下：歸屬的依據之後改變，就不會再有命令認得它。
+func TestPlacesAreKeptWhileSettingsAreBusy(t *testing.T) {
+	config := func(c *computer) string { return c.read(filepath.Join(c.home, ".munin", "config.json")) }
+	t.Run("工作目錄", func(t *testing.T) {
+		t.Parallel()
+		c, private := newComputer(t), newRemote(t)
+		other := c.importer()
+		closed := c.room(chatID(1), filepath.Join(c.home, "projects", "closed"))
+		target := "project:" + closed.project("乙")
+		sub := c.room(chatID(2), filepath.Join(closed.dir, "sub"))
+		other.munin(0, "memory-access", "--limit", target+"=read-only")
+		sub.say(time.Now(), "SUBTALK")
+		c.busy(func() { has(t, "鎖被占用時", sub.munin(0, "memory-access", "--project", "none"), "read-only") })
+		has(t, "記下位置", config(c), "limited_places", sub.dir)
+		sub.run(0, "git", "init", "-q")
+		c.room(chatID(3), other.dir).say(time.Now(), "PLAINTALK")
+		listed := other.munin(0, "memory-import")
+		has(t, "仍受限時", listed, "PLAINTALK")
+		lacks(t, "仍受限時", listed, "SUBTALK")
+		c.connect(private)
+		c.sync()
+		lacks(t, "遠端", objects(t, private), indexOf(t, sub.id))
+	})
+	for _, way := range []string{"略過", "讀取原文", "調整範圍"} {
+		t.Run(way, func(t *testing.T) {
+			t.Parallel()
+			c, private := newComputer(t), newRemote(t)
+			other := c.importer()
+			open, closed := c.room(chatID(1), filepath.Join(c.home, "projects", "open")), c.room(chatID(9), filepath.Join(c.home, "closed"))
+			open.project("甲")
+			alias := filepath.Join(c.home, "alias")
+			c.must(os.Symlink(closed.dir, alias))
+			open.say(time.Now(), "BEFORETALK")
+			chat := itemOf(t, other.munin(0, "memory-import"), "BEFORETALK")
+			id, _, _ := strings.Cut(chat, "@")
+			other.munin(0, "memory-access", "--ephemeral", "isolated", "--ephemeral-dir", closed.dir)
+			open.jsonl(map[string]any{"type": "user", "cwd": alias, "sessionId": open.id, "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "message": map[string]any{"role": "user", "content": "DURINGTALK"}})
+			args := map[string][]string{"略過": {"memory-import-apply", "--item", chat, "--skip"}, "讀取原文": {"memory-history", id},
+				"調整範圍": {"memory-import-apply", "--item", id, "--scope", "global", "--confirm"}}[way]
+			c.busy(func() { has(t, "鎖被占用時", other.munin(1, args...), "受限") })
+			has(t, "記下位置", config(c), "limited_places", alias)
+			open.note("DURINGNOTE")
+			other.munin(0, "memory-access", "--remove-ephemeral-dir", closed.dir, "--confirm")
+			c.must(os.Remove(alias))
+			c.room(chatID(2), open.dir).say(time.Now().Add(2*time.Second), "LATERTALK")
+			listed := other.munin(0, "memory-import")
 			has(t, "移除之後", listed, "LATERTALK")
 			lacks(t, "移除之後", listed, "DURING")
 			c.connect(private)

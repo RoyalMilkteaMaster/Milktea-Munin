@@ -164,6 +164,7 @@ type importScan struct {
 	relied   map[string]*basis     // 各項目已登記的判斷依據，見 rely
 	checked  *checkedBasis         // 最近一次 hold 核對過的依據
 	held     bool                  // 正在 hold 內
+	asked    bool                  // 已在 hold 取得或等過設定的鎖
 	key      []byte
 	keyFresh bool // 金鑰尚未保存
 	keyUsed  bool
@@ -400,6 +401,9 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 	if err := s.access.Check(Read, Resource{}); err != nil {
 		return nil, err
 	}
+	if s.access.timedOut && !r.DryRun { // 之後同樣需要這把鎖，不再等第二次
+		return nil, ErrLocked
+	}
 	if s.sources, err = importSources(config); err != nil {
 		return nil, err
 	}
@@ -449,13 +453,19 @@ func importGuard(config, shared map[string]json.RawMessage) string {
 
 // hold 取得本機設定的鎖，確認接入的記憶庫、來源授權、存取限制、偏好與來源的辨識結果自讀取後都沒有改變。
 // 它是匯入唯一的核對入口，每次寫入、提供原文或列出位置以前都須呼叫，不能只做其中一部分。
-// 通過時記下核對過的項目，之後由 confirm 逐項確認，不在其中的不能寫入或輸出。
+// 取得鎖就先記下認定的位置，核對沒有通過時也相同，記不下來就停止。通過時記下核對過的項目，之後由 confirm 逐項確認，不在其中的不能寫入或輸出。
 // 持有到寫入完成，撤回授權的命令結束後就不會再有依舊授權的寫入。須在記憶庫鎖之後取得。
 func (s *importScan) hold() (release func(), err error) {
-	s.checked = nil
+	s.checked, s.asked = nil, true
 	release, err = lockConfig(s.RuntimeRoot)
 	if err != nil {
 		return nil, err
+	}
+	if places := s.limitedPlaces(); len(places) > 0 {
+		if err := editConfig(s.RuntimeRoot, rememberPlaces(places)); err != nil {
+			release()
+			return nil, err
+		}
 	}
 	config, _, err := loadConfig(s.RuntimeRoot) // 已改接時 readConfig 仍回傳命令開始時的一份，無法發現
 	if err != nil {
@@ -650,6 +660,7 @@ func Import(r ImportRequest) (_ *ImportReport, err error) {
 	if err != nil {
 		return nil, err
 	}
+	defer s.finish(&err)
 	if err := s.access.Check(Write, Resource{Path: LocalState}); err != nil {
 		return nil, err
 	}
@@ -707,9 +718,6 @@ func Import(r ImportRequest) (_ *ImportReport, err error) {
 	s.report.Hidden += len(s.report.HiddenParts)
 	s.report.Pending = s.countPending(s.entries)
 	if err := s.findLocal(s.entries); err != nil {
-		return nil, err
-	}
-	if err := s.keepPlaces(Lock); err != nil {
 		return nil, err
 	}
 	s.planned = s.plan(s.access, s.entries)
@@ -1222,17 +1230,25 @@ func (s *importScan) place(dir string) place {
 	return at
 }
 
-// keepPlaces 記下這次辨識過、認定屬於受限對象的工作目錄。匯入在寫入以前以 Lock 呼叫，記不下來就停止。
-// 其他使用 importScan 的命令在返回時以 TryLock 呼叫，因授權而拒絕時也相同，記不下來不改變命令的結果。預檢不寫入任何檔案。
-func (s *importScan) keepPlaces(lock func(string) (func(), error)) error {
-	if s.DryRun {
-		return nil
-	}
+// limitedPlaces 是這次辨識過、認定屬於受限對象而還沒有記下的工作目錄。預檢不寫入任何檔案，因此沒有。
+func (s *importScan) limitedPlaces() map[string][]string {
 	places := map[string][]string{}
 	for dir, at := range s.projects {
-		s.access.limitedAt(dir, at, places)
+		if !s.DryRun {
+			s.access.limitedAt(dir, at, places)
+		}
 	}
-	return rememberPlaces(s.RuntimeRoot, places, lock)
+	return places
+}
+
+// finish 供每一個使用 importScan 的命令以 defer 呼叫。沒有經過 hold 就結束時，例如因授權而拒絕，在這裡等待設定的鎖並記下位置。
+// 經過 hold 的已在其中記下，或等不到鎖而停止，不再等第二次。
+func (s *importScan) finish(err *error) {
+	if places := s.limitedPlaces(); !s.asked && len(places) > 0 {
+		if failed := UpdateConfig(s.RuntimeRoot, rememberPlaces(places)); failed != nil {
+			*err = errors.Join(*err, failed)
+		}
+	}
 }
 
 func (s *importScan) projectAt(dir string) string { return s.place(dir).project }
@@ -1873,7 +1889,7 @@ func DecideImport(d ImportDecision) (_ *WriteResult, err error) {
 	if i.scan, err = newImportScan(ImportRequest{RuntimeRoot: d.RuntimeRoot, Context: d.Context, Here: d.Here}); err != nil {
 		return nil, err
 	}
-	defer i.scan.keepPlaces(TryLock)
+	defer i.scan.finish(&err)
 	if d.Exclude { // 排除對話不需要內容，因此沒有完整讀取時也能使用
 		for _, id := range ids {
 			if isChat(id) {
@@ -2157,7 +2173,7 @@ func ReadHistory(r HistoryRequest) (_ *HistoryText, err error) {
 	if err != nil {
 		return nil, err
 	}
-	defer s.keepPlaces(TryLock)
+	defer s.finish(&err)
 	result := &HistoryText{}
 	err = s.find([]string{r.Item}, Read, func(copies []chatCopy, latest *chatCopy) error {
 		for _, c := range copies {
