@@ -74,6 +74,11 @@ func (w *writer) hold() (release func(), err error) {
 	return release, nil
 }
 
+// errLimitsUnknown 是無法確認本機限制時的固定說明。封存、遺忘、復原與徹底刪除不能依不完整的授權執行，
+// 因此對匯入的索引與提到匯入對話的復原紀錄一律拒絕，不說出是哪一筆。
+var errLimitsUnknown = &Restricted{"匯入紀錄 " + importRecordFile + " 無法讀取，不能確認匯入的索引在這台電腦的限制，未顯示也未變更任何資料。" +
+	"請先修復本機狀態目錄（預設 ~/.munin）的這個檔案，或由備份放回，再重新執行"}
+
 func (w *writer) canRead(e StoredEntry) bool {
 	return w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil
 }
@@ -85,6 +90,9 @@ func (w *writer) has(id string) bool {
 // visibleByID 是 byID，但拒絕這個對話不能讀取的條目。
 func (w *writer) visibleByID(id string) (*StoredEntry, error) {
 	for _, e := range w.entries {
+		if e.ID == id && e.unsure {
+			return nil, errLimitsUnknown
+		}
 		if e.ID == id && !(w.canRead(e) && w.canHandle(e)) {
 			return nil, &Restricted{"內容所屬範圍的授權不允許這項操作"}
 		}
@@ -97,8 +105,9 @@ func (w *writer) visibleByID(id string) (*StoredEntry, error) {
 }
 
 // canHandle 在設有隔離對象時排除範圍無法辨識的內容，它可能是寫錯的隔離對象，與 SetChatScope 相同。
+// 本機限制讀不到的匯入索引一律排除。
 func (w *writer) canHandle(e StoredEntry) bool {
-	return !w.access.settings.isolates() || !unrecognized(e.Scope) && !slices.ContainsFunc(e.Scope, w.access.settings.names)
+	return !e.unsure && (!w.access.settings.isolates() || !unrecognized(e.Scope) && !slices.ContainsFunc(e.Scope, w.access.settings.names))
 }
 
 // named 是訊息中其他條目的名稱，不能說出時不含識別與位置。

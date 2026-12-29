@@ -351,15 +351,15 @@ func (w *writer) load() (err error) {
 // mark 在載入後標示各筆條目，重複呼叫的結果相同。
 func (w *writer) mark() {
 	if w.local { // 與讀取用同一個判斷。只影響授權與顯示，原文與版本不變；歷史索引不會由欄位重新寫出
-		topics := &indexTopics{runtimeRoot: w.access.runtimeRoot}
-		for i := range w.entries {
-			w.entries[i].Scope = topics.scope(w.entries[i].Entry)
+		topics := &indexTopics{runtimeRoot: w.access.runtimeRoot, strict: true}
+		for i, e := range w.entries {
+			w.entries[i].Scope, w.entries[i].unsure = topics.scope(e.Entry), topics.unsure(e.Entry)
 		}
 	}
 	places := map[string][]string{}
 	for _, e := range w.entries {
 		path := w.access.settings.known(e.Path)
-		if w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) != nil {
+		if e.unsure || w.access.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) != nil {
 			path = elsewhere
 		}
 		places[e.ID] = append(places[e.ID], path)

@@ -119,7 +119,7 @@ func (s setAside) entry() StoredEntry {
 	name := filepath.ToSlash(s.Path)
 	e = judge(markdown{name: name, real: name}, e)
 	if s.local != nil { // 與讀取、現存條目用同一個判斷，放回的仍是原文
-		e.Scope = s.local.scope(e)
+		e.Scope, e.unsure = s.local.scope(e), s.local.unsure(e)
 	}
 	return StoredEntry{e, s.Path}
 }
@@ -286,7 +286,7 @@ func loadForgotten(runtimeRoot string, now time.Time) (list []forgotten, changed
 		return nil, false, err
 	}
 	copies := map[string]int{}
-	topics := &indexTopics{runtimeRoot: runtimeRoot}
+	topics := &indexTopics{runtimeRoot: runtimeRoot, strict: true}
 	for _, batch := range batches {
 		f := readForgotten(batch, key)
 		if f.expired(now) {
@@ -777,18 +777,21 @@ type Unreadable struct {
 	Size   int    // 位元組
 	Reason string
 	Level  Level // 目前對話對這一筆的權限，依仍看得出的範圍，見 scopesIn
+
+	unsure bool // 提到匯入的對話，而這台電腦已知的限制讀不到
 }
 
 // unreadable 供列出、預覽與確認共用。
 func unreadable(list []forgotten, access *Access) (found []Unreadable) {
-	topics := &indexTopics{runtimeRoot: access.runtimeRoot}
+	topics := &indexTopics{runtimeRoot: access.runtimeRoot, strict: true}
 	for i, f := range list {
 		if f.damaged != nil {
-			level := min(access.Level, access.scopeLevel(append(scopesIn(f.damaged), topics.named(string(f.damaged))...)))
-			if access.settings.names(string(f.damaged)) { // 只剩識別的 16 位也算，與讀取相同
+			tags, unsure := topics.named(append(textsIn(f.damaged), string(f.damaged))) // 結構不完整時，原文也比對一次
+			level := min(access.Level, access.scopeLevel(append(scopesIn(f.damaged), tags...)))
+			if unsure || access.settings.names(string(f.damaged)) { // 只剩識別的 16 位也算，與讀取相同
 				level = Isolated
 			}
-			found = append(found, Unreadable{fmt.Sprintf("%d-%s", i+1, shortHash(string(f.damaged))), len(f.damaged), f.why, level})
+			found = append(found, Unreadable{fmt.Sprintf("%d-%s", i+1, shortHash(string(f.damaged))), len(f.damaged), f.why, level, unsure})
 		}
 	}
 	return found
@@ -813,18 +816,25 @@ var (
 	quotedValue = regexp.MustCompile(`^` + unseen + `([^\pZ\pC",\[\]{}]*[^\pZ\pC",\[\]{}\\])` + unseen + `(\\*)"` + unseen + `(?:[,\]}:\\]|$)`)
 )
 
-// scopesIn 是讀不懂的紀錄仍看得出的適用範圍，取聯集，寧可多不可少。它的結構不可靠，因此檢查其中每一段文字，
-// 包含重複與改名的欄位、多層跳脫的內容。
+// scopesIn 是讀不懂的紀錄仍看得出的適用範圍，取聯集，寧可多不可少。
 func scopesIn(record json.RawMessage) (scope []string) {
+	for _, text := range textsIn(record) {
+		scope = append(scope, scopesInText(text)...)
+	}
+	return scope
+}
+
+// textsIn 是讀不懂的紀錄中的每一段文字，以及逐層解開跳脫的結果。它的結構不可靠，因此包含重複與改名的欄位、多層跳脫的內容。
+func textsIn(record json.RawMessage) (texts []string) {
 	d := json.NewDecoder(bytes.NewReader(record))
 	for {
 		token, err := d.Token()
 		if err != nil {
-			return scope
+			return texts
 		}
 		text, _ := token.(string)
 		for before := ""; text != before; {
-			scope = append(scope, scopesInText(text)...)
+			texts = append(texts, text)
 			before, text = text, jsonEscapes.ReplaceAllStringFunc(text, func(escape string) (plain string) {
 				_ = json.Unmarshal([]byte(`"`+escape+`"`), &plain)
 				return plain
@@ -910,6 +920,9 @@ func RemoveRecord(r LifecycleRequest, record, confirm string) (_ *RecordRemoval,
 	}
 	at, _ := strconv.Atoi(record[:strings.Index(record, "-")])
 	raw := list[at-1].damaged
+	if found[i].unsure {
+		return nil, errLimitsUnknown
+	}
 	if found[i].Level < ReadWrite {
 		return nil, &Restricted{"內容所屬範圍的授權不允許這項操作"}
 	}
@@ -981,6 +994,9 @@ func Restore(r LifecycleRequest) (_ *WriteResult, err error) {
 	rest := slices.Delete(slices.Clone(list), i, i+1)
 	e := f.Items[0].entry()
 	for _, item := range f.entries() { // 先確認有權處理，之後的檢查才能說明細節
+		if item.unsure {
+			return nil, errLimitsUnknown
+		}
 		if err := w.checkWrite(item.Path, item.Entry, nil); err != nil {
 			return nil, err
 		}

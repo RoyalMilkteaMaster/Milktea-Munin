@@ -3903,20 +3903,8 @@ func TestLifecycleRereadsConfigUnderItsLock(t *testing.T) {
 				if err := os.CopyFS(other, os.DirFS(f.library)); err != nil {
 					t.Fatal(err)
 				}
-				config := filepath.Join(f.home, ".munin", "config.json")
 				set := func(key string, value any) { // 另一個程序在自己的鎖內完成的改寫
-					t.Helper()
-					now := map[string]json.RawMessage{}
-					data, err := json.Marshal(value)
-					if err := errors.Join(err, json.Unmarshal([]byte(readFile(t, config)), &now)); err != nil {
-						t.Fatal(err)
-					}
-					now[key] = data
-					text, err := json.MarshalIndent(now, "", "  ")
-					if err != nil {
-						t.Fatal(err)
-					}
-					write(t, config, string(text)+"\n")
+					setConfig(t, filepath.Join(f.home, ".munin", "config.json"), key, value)
 				}
 				kept := func() map[string]string {
 					files := snapshot(t, f.home)
@@ -3960,37 +3948,12 @@ func TestLifecycleRereadsConfigUnderItsLock(t *testing.T) {
 // 匯入把對話暫不處理時，這台電腦的匯入紀錄已記下甲、乙兩個限制，Markdown 的索引上仍只有乙（Reviewer B 第 23 輪的 B31）。
 // 讀取會加上這台電腦已知的限制，封存、遺忘、復原與徹底刪除核對授權時也用同一份範圍，否則不受限的專案可以處理甲受限的索引。
 func TestLifecycleUsesTheLocalLimitsOfAnIndex(t *testing.T) {
-	const topic = "來源只授權乙的合成主題"
+	const topic = hereOnlyTopic
 	for _, level := range []string{"isolated", "read-only"} {
 		for _, operation := range []string{"遺忘", "封存", "預覽徹底刪除", "確認徹底刪除", "復原", "確認徹底刪除已遺忘的索引", "移除讀不懂的復原紀錄", "對照：先完成重新匯入再限制甲"} {
 			t.Run(level+"／"+operation, func(t *testing.T) {
-				w := newTierWorld(t)
-				a, b := newProject(t, w.path("A"), "甲"), newProject(t, w.path("Root", "B"), "乙")
-				idA, idB := w.register(a, "甲"), w.register(b, "乙")
-				w.must(os.MkdirAll(filepath.Join(b, "B"), 0o700))
-				w.must(os.Rename(a, a+"-former"))
-				w.must(os.Symlink(w.path("Root"), a))
-				claudeChat(t, w.chats, 1, filepath.Join(a, "B"), said{"user", "2026-02-02", topic})
-				w.Chdir(w.caller)
-				allow(t, "claude-sessions", w.chats, "--only-project", idB)
-				prefer(t, "history_import=full")
-				w.imported()
-				w.must(os.Remove(a))
-				w.must(os.Symlink(b, a))
-				library, record := w.path("agents-memory"), w.path(".munin", "import-record.json")
-				control := strings.HasPrefix(operation, "對照")
-				if control {
-					w.imported() // 沒有限制時，重新匯入會把甲寫進索引
-				}
-				w.limit(idA, level)
-				if !control {
-					w.imported() // 甲受限時這次匯入不能改寫索引，只在這台電腦記下甲
-				}
-				index := only(t, slices.DeleteFunc(stored(t, library, "active"), func(e memory.Entry) bool { return e.Kind != "history" }))
-				if got := w.scopes(); control != strings.Contains(strings.Join(got, ""), idA) || !strings.Contains(readFile(t, record), idA) {
-					t.Fatalf("前提不成立：索引 %v，匯入紀錄：\n%s", got, readFile(t, record))
-				}
-				id := []string{"--id", index.ID, "--seen", index.Version()}
+				h := newHereOnly(t, level, strings.HasPrefix(operation, "對照"), false)
+				w, idA, index, id := h.tierWorld, h.idA, h.index, h.id
 				call := func(args ...string) (int, string) { return w.call(w.caller, args...) }
 				must := func(want int, args ...string) string {
 					t.Helper()
