@@ -88,7 +88,11 @@ func UpdateAccessSettings(runtimeRoot string, confirmed bool, change func(*Acces
 			return err
 		}
 		if !confirmed && s.widens(current) {
-			return &NeedsConfirmation{"這項變更會放寬記憶的存取範圍，是否由你本人確認？"}
+			question := "這項變更會放寬記憶的存取範圍，是否由你本人確認？"
+			if s.opens(current) {
+				question += "\n注意：限制期間的對話與原生記憶，放寬後就可以匯入，只有隨拋聊天會沿用當時的等級。不想匯入時，放寬以前先以 munin memory-import-source --allow <種類> --since <放寬之後的日期> 重新授權各個來源，較早的內容就不再讀取"
+			}
+			return &NeedsConfirmation{question}
 		}
 		for key, value := range map[string]any{
 			keyAccessLimits: s.Limits, keyEphemeralAccess: s.Ephemeral, keyEphemeralDirs: s.EphemeralDirs,
@@ -143,6 +147,16 @@ func (s AccessSettings) widens(current AccessSettings) bool {
 	return s.Ephemeral > current.Ephemeral || slices.ContainsFunc(current.EphemeralDirs, func(dir string) bool {
 		return !slices.Contains(s.EphemeralDirs, dir)
 	})
+}
+
+// opens 表示有對象由不可寫入改為可寫入，它在限制期間的內容因此可以匯入。
+func (s AccessSettings) opens(current AccessSettings) bool {
+	for target, level := range current.Limits {
+		if next, ok := s.Limits[target]; level < ReadWrite && (!ok || next == ReadWrite) {
+			return true
+		}
+	}
+	return false
 }
 
 // limitOf 回傳某個對象的有效等級。識別為空表示無法辨識，取該類最嚴的限制。

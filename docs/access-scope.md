@@ -135,6 +135,8 @@ Munin 只管理經由 Munin 的存取，無法阻止有檔案權限的程式直�
 
 存於 `.munin/config.json`，只對這台電腦有效，用 `munin memory-access` 查看與調整，程式以 `memory.UpdateAccessSettings` 在跨程序鎖內修改。收緊立即生效，放寬須由本人確認。設定無效時停止存取，不退回預設。
 
+帳號、專案等限制以目前的設定為準，只有隨拋聊天會記下當時的等級。因此**放寬為可讀寫後，限制期間的對話與原生記憶就可以匯入**，確認放寬以前會說明。不想匯入時，放寬以前先以 `munin memory-import-source --allow <種類> --since <放寬之後的日期>` 重新授權各個來源。這會讓所有專案較早的對話都不再讀取，已建立的索引不變。原生記憶以檔案的修改時間判斷，之後又更新的檔案會整份匯入。
+
 | 鍵 | 內容 | 預設 |
 |---|---|---|
 | `access_limits` | `account:`、`ai:`、`environment:`、`project:` 加識別值，對應 `isolated`、`read-only` 或 `read-write` | 未列出的對象可讀寫 |

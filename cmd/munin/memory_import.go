@@ -345,7 +345,7 @@ func printIndexNotes(w io.Writer, r *memory.ImportReport) {
 	}
 	if len(r.Unsure) > 0 {
 		fmt.Fprintf(w, "舊版索引 %d 筆無法確認標題取自對話還是由你修改。確認以前不改寫標題，檔案照常同步，各設備搜尋時都不顯示這個標題：%s\n", len(r.Unsure), shortList(r.Unsure))
-		fmt.Fprintln(w, `  請開啟 history/ 的檔案，找出註解中沒有 "index":2 的條目逐筆決定。結果隨檔案同步，只需在一台設備處理：`)
+		fmt.Fprintln(w, `  請開啟 history/ 或 private/history/ 的檔案，找出註解中沒有 "index":2 的條目逐筆決定。結果隨檔案同步，只需在一台設備處理：`)
 		fmt.Fprintln(w, `    保留為自己的標題：在註解加上 "index":2，已有 index 時將值改為 2。標題會同步到其他設備`)
 		fmt.Fprintln(w, `      修改前：<!-- munin {…,"status":"active"} -->`)
 		fmt.Fprintln(w, `      修改後：<!-- munin {…,"status":"active","index":2} -->，逗號不能省略`)

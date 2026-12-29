@@ -183,6 +183,7 @@ type importScan struct {
 	failed    map[string]*readFailure
 	planned   *indexPlan
 	platforms map[string]bool // 這次處理的對話類型，例如 claude-chat
+	local     map[string]bool // 本機限定的專案，例如 project:p-…，見 findLocal
 }
 
 // chatCopy 是同一個對話在一個來源中的一份。
@@ -572,6 +573,9 @@ func Import(r ImportRequest) (_ *ImportReport, err error) {
 	}
 	s.report.Hidden += len(s.report.HiddenParts)
 	s.report.Pending = s.countPending(s.entries)
+	if err := s.findLocal(s.entries); err != nil {
+		return nil, err
+	}
 	s.planned = s.plan(s.access, s.entries)
 	found := s.report
 	found.Unfinished, found.NoKey = s.unfinished(), s.keyFresh

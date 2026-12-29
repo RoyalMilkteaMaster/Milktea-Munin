@@ -1562,11 +1562,33 @@ func (w *life) undo(a, _, _ int) bool {
 	return true
 }
 
+// relocated 先匯入一次。概覽為本機限定的專案，它的對話索引移到 private/ 下的同一路徑，原文與其他條目不變。
+func (w *life) relocated() {
+	moving := map[string]func(e *lifeEntry, s lifeSection){}
+	for _, e := range w.entries {
+		if o := w.overview(e.project); e.kind == "history" && !strings.HasPrefix(e.path, "private/") && o != nil && strings.HasPrefix(o.path, "private/") {
+			moving[e.id] = func(e *lifeEntry, s lifeSection) {
+				if s.path != "private/"+e.path || strings.TrimRight(s.raw, "\r\n") != strings.TrimRight(e.raw, "\r\n") {
+					w.fail("P2", "%s 應移到 private/%s，內容不變：\n前 %s\n%s\n後 %s\n%s", e.name(), e.path, e.path, e.raw, s.path, s.raw)
+				}
+			}
+		}
+	}
+	if len(moving) == 0 {
+		return
+	}
+	w.must(exitOK, "memory-import")
+	w.settle(nil, moving, nil)
+	w.before = w.files()
+	lifeSeen["索引隨概覽移到本機限定"]++
+}
+
 // imports 匯入一份新的文件。內容不是自動的摘要，來源各自分開。
 func (w *life) imports(a, b, _ int) bool {
 	if !w.importable() {
 		return false
 	}
+	w.relocated()
 	body := w.userBody(a, w.line(b))
 	title := fmt.Sprintf("匯入%d", w.serial)
 	w.did("%s %q", title, body)
@@ -1597,6 +1619,7 @@ func (w *life) chat(a, b, c int) bool {
 	if !w.importable() {
 		return false
 	}
+	w.relocated()
 	project, dir := w.project(c)
 	body := w.userBody(a, w.line(b))
 	title, one := fmt.Sprintf("對話決策%d", w.serial), lifeChat{topic: fmt.Sprintf("選用方案%d號", w.serial), day: w.at.Format(time.DateOnly), root: w.root}
@@ -1635,6 +1658,7 @@ func (w *life) merge(a, b, c int) bool {
 	if e == nil || !w.importable() {
 		return false
 	}
+	w.relocated()
 	texts := w.revised(e, b, c)
 	w.did("%s 為 %q", e.name(), texts)
 	w.f.document(w.t, fmt.Sprintf("%d.md", w.serial), w.at.Format(time.DateOnly), fmt.Sprintf("- 匯入更正%d\n", w.serial))
@@ -1664,6 +1688,7 @@ func (w *life) coalesced(a, b, c int) bool {
 	if !w.importable() {
 		return false
 	}
+	w.relocated()
 	out := 1 + a%7 // 各位元表示排除哪幾份
 	body := w.userBody(b, w.line(b))
 	title := fmt.Sprintf("合併%d", w.serial)
@@ -2357,6 +2382,7 @@ func (w *life) reimport(_, _, _ int) bool {
 	if !w.importable() {
 		return false
 	}
+	w.relocated()
 	before, talked := map[string]string{}, 0
 	for _, id := range slices.Sorted(maps.Keys(w.chats)) {
 		one := w.chats[id]

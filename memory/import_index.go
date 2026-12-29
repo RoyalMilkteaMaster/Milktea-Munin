@@ -33,6 +33,7 @@ func (v *chatView) spoken() []message {
 type indexPlan struct {
 	items   map[string]importedItem
 	edits   map[string]map[string][]string // 檔案、條目識別與它描述的對話
+	moved   map[string]map[string][]string // 同 edits，須移到 private/ 下的同一路徑
 	created map[string][]Entry
 	indexed map[string]bool // 新增或更新索引的對話
 	barred  map[string]bool // 授權不允許改寫索引的對話
@@ -73,9 +74,57 @@ func indexesOf(entries []StoredEntry) map[string][]StoredEntry {
 	return indexes
 }
 
+// findLocal 找出概覽為本機限定的專案，它們的對話索引也只留在這台電腦。概覽已刪除時依同步保存的紀錄，與同步的判定相同。
+func (s *importScan) findLocal(entries []StoredEntry) error {
+	local, shared := map[string]bool{}, map[string]bool{}
+	for _, e := range entries {
+		if id := projectOf(e.Entry); e.Kind == "overview" && id != "" {
+			shared[canonicalTag(scopeProject+id)] = true
+		}
+	}
+	files, _, _ := markdownFiles(s.dataRoot)
+	for _, f := range files {
+		if !f.local() {
+			continue
+		}
+		data, err := readRegular(filepath.Join(s.dataRoot, filepath.FromSlash(f.name)))
+		if err != nil {
+			return &unreadableFile{err: err}
+		}
+		found := []Entry{placeOf(f)} // 註解損壞、手寫或在 PEM 起始標記之後的概覽由位置得知
+		for _, p := range pieces(f, data) {
+			found = append(found, p.judged)
+		}
+		for _, e := range found {
+			if id := projectOf(e); e.Kind == "overview" && id != "" {
+				local[canonicalTag(scopeProject+id)] = true
+			}
+		}
+	}
+	limits, err := readLimits(s.RuntimeRoot)
+	if err != nil {
+		return fmt.Errorf("無法確認哪些專案為本機限定，沒有更新索引。請使用者檢查本機狀態目錄的 %s", limitsFile)
+	}
+	for _, l := range limits {
+		if tag := canonicalTag(scopeProject + l.Project); l.Project != "" && !shared[tag] {
+			local[tag] = true
+		}
+	}
+	s.local = local
+	return nil
+}
+
+// indexPath 是索引的位置。涉及本機限定的專案時，在 private/ 下的同一路徑。
+func (s *importScan) indexPath(path string, scope []string) string {
+	if !namedPrivate(path) && slices.ContainsFunc(scopeTags(scope), func(tag string) bool { return s.local[tag] }) {
+		return filepath.Join("private", path)
+	}
+	return path
+}
+
 // plan 只計算，不寫入。範圍只會變窄：索引與紀錄中已有的限制，加上這次辨識到的專案。
 func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
-	p := &indexPlan{items: map[string]importedItem{}, edits: map[string]map[string][]string{}, created: map[string][]Entry{}, indexed: map[string]bool{}, barred: map[string]bool{}}
+	p := &indexPlan{items: map[string]importedItem{}, edits: map[string]map[string][]string{}, moved: map[string]map[string][]string{}, created: map[string][]Entry{}, indexed: map[string]bool{}, barred: map[string]bool{}}
 	indexes := indexesOf(entries)
 	for id, v := range s.views {
 		item := v.item
@@ -106,19 +155,27 @@ func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
 				p.unsure = append(p.unsure, a.settings.id(e.ID))
 			}
 		}
-		if !slices.ContainsFunc(chats, func(id string) bool { return s.views[id] != nil }) {
+		path := s.indexPath(e.Path, next.Scope)
+		if !slices.ContainsFunc(chats, func(id string) bool {
+			_, recorded := s.record[id] // 已排除的對話只移動索引
+			return s.views[id] != nil || recorded && path != e.Path
+		}) {
 			continue // 這台電腦沒有紀錄也沒有來源，內容不變
 		}
 		written := next.Scope // 寫入之後檔案中的限制
-		if !sameIndex(next, e.Entry) {
-			if a.Check(Write, Resource{Path: e.Path, Scope: next.Scope}) != nil {
+		if path != e.Path || !sameIndex(next, e.Entry) {
+			edits := p.edits
+			if path != e.Path {
+				edits = p.moved
+			}
+			if a.Check(Write, Resource{Path: e.Path, Scope: next.Scope}) != nil || a.Check(Write, Resource{Path: path, Scope: next.Scope}) != nil {
 				written = e.Scope
 				p.bar(chats)
 			} else {
-				if p.edits[e.Path] == nil {
-					p.edits[e.Path] = map[string][]string{}
+				if edits[e.Path] == nil {
+					edits[e.Path] = map[string][]string{}
 				}
-				p.edits[e.Path][e.ID] = chats
+				edits[e.Path][e.ID] = chats
 				if next.Title != e.Title && strings.TrimSpace(e.Title) != "" && !isCurrentIndex(e.Entry) && readable {
 					p.retitled = append(p.retitled, a.settings.id(e.ID))
 				}
@@ -174,8 +231,8 @@ func (s *importScan) plan(a *Access, entries []StoredEntry) *indexPlan {
 				if first := v.latest.item.messages[0].time; !first.IsZero() {
 					month = first.Local().Format("2006-01")
 				}
-				path := filepath.Join("history", month+".md")
 				e, _ := s.revise(Entry{ID: NewID("m-"), Kind: "history", Sources: []string{id}, Status: "active"}, p.items)
+				path := s.indexPath(filepath.Join("history", month+".md"), e.Scope)
 				if a.Check(Write, Resource{Path: path, Scope: e.Scope}) == nil {
 					p.created[path] = append(p.created[path], e)
 					p.indexed[id] = true
@@ -339,7 +396,7 @@ func withTags(scope, tags []string) []string {
 
 // changed 表示紀錄或索引需要寫入。
 func (s *importScan) changed(p *indexPlan) bool {
-	return len(s.changes)+len(p.indexed) > 0 || s.keyFresh && s.keyUsed ||
+	return len(s.changes)+len(p.indexed)+len(p.moved) > 0 || s.keyFresh && s.keyUsed ||
 		slices.ContainsFunc(slices.Collect(maps.Keys(p.items)), func(id string) bool { return !p.items[id].same(s.record[id]) })
 }
 
@@ -418,16 +475,21 @@ func (s *importScan) commit() error {
 		}
 	}
 	s.record = before
+	if err := s.findLocal(w.entries); err != nil {
+		return err
+	}
 	p := s.plan(w.access, w.entries)
 	s.planned = p
 	ids := slices.Concat(slices.Collect(maps.Keys(p.items)), slices.Collect(maps.Keys(s.changes)))
 	if err := s.confirm(ids...); err != nil { // 索引由 writeIndexes 逐筆確認，這裡先確認才不會只寫入一部分
 		return err
 	}
-	for _, edits := range p.edits {
-		for _, chats := range edits {
-			if err := s.confirmIndexes(before, chats...); err != nil {
-				return err
+	for _, files := range []map[string]map[string][]string{p.edits, p.moved} {
+		for _, edits := range files {
+			for _, chats := range edits {
+				if err := s.confirmIndexes(before, chats...); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -476,33 +538,42 @@ func (s *importScan) commit() error {
 	return errors.Join(slices.CompactFunc(failed, func(a, b error) bool { return a == b })...)
 }
 
-// writeIndexes 逐檔改寫 history/<月份>.md。一個檔案失敗時其他照常完成，沒有寫入的對話記在 unwritten。
+// writeIndexes 逐檔改寫 history/<月份>.md，並移走須留在本機的索引。一個檔案失敗時其他照常完成，沒有寫入的對話記在 unwritten。
 func (s *importScan) writeIndexes(w *writer, p *indexPlan, unwritten map[string]bool) (failed []error) {
+	lost := func(path string, err error, what string, chats []string) {
+		failed = append(failed, fmt.Errorf("索引 %s 的%s沒有寫入：%w", w.access.settings.place(filepath.ToSlash(path)), what, err))
+		for _, id := range chats {
+			unwritten[id] = true
+		}
+	}
+	// revise 改寫 doc 中列在 edits 的條目，put 決定寫到哪裡。
+	revise := func(path string, doc *Document, edits map[string][]string, put func(Entry) error) {
+		for _, e := range doc.Entries() {
+			chats := edits[e.ID]
+			if chats == nil {
+				continue
+			}
+			next, _ := s.revise(e, p.items)
+			err := s.confirmIndexes(s.record, chatsOf(e)...)
+			if err == nil {
+				err = put(next)
+			}
+			if err != nil {
+				lost(path, err, "條目 "+w.access.settings.id(e.ID)+" ", chats)
+			}
+		}
+	}
+	missed := func(path string, err error, edits map[string][]string) {
+		for _, entry := range slices.Sorted(maps.Keys(edits)) {
+			lost(path, err, "條目 "+w.access.settings.id(entry)+" ", edits[entry])
+		}
+	}
 	paths := slices.Collect(maps.Keys(p.edits))
 	paths = append(paths, slices.Collect(maps.Keys(p.created))...)
 	slices.Sort(paths)
 	for _, path := range slices.Compact(paths) {
-		lost := func(err error, what string, chats []string) {
-			failed = append(failed, fmt.Errorf("索引 %s 的%s沒有寫入：%w", w.access.settings.place(filepath.ToSlash(path)), what, err))
-			for _, id := range chats {
-				unwritten[id] = true
-			}
-		}
 		_, err := w.apply("", w.change(path, func(doc *Document) error {
-			for _, e := range doc.Entries() {
-				chats := p.edits[path][e.ID]
-				if chats == nil {
-					continue
-				}
-				next, _ := s.revise(e, p.items)
-				err := s.confirmIndexes(s.record, chatsOf(e)...)
-				if err == nil {
-					err = doc.Put(next)
-				}
-				if err != nil {
-					lost(err, "條目 "+w.access.settings.id(e.ID)+" ", chats)
-				}
-			}
+			revise(path, doc, p.edits[path], doc.Put)
 			for _, e := range p.created[path] {
 				err := s.confirm(e.Sources...)
 				if err == nil {
@@ -512,18 +583,39 @@ func (s *importScan) writeIndexes(w *writer, p *indexPlan, unwritten map[string]
 					err = doc.Put(e)
 				}
 				if err != nil {
-					lost(err, "新對話 "+e.Sources[0]+" ", e.Sources)
+					lost(path, err, "新對話 "+e.Sources[0]+" ", e.Sources)
 				}
 			}
 			return nil
 		}))
 		if err != nil {
-			for _, entry := range slices.Sorted(maps.Keys(p.edits[path])) {
-				lost(err, "條目 "+w.access.settings.id(entry)+" ", p.edits[path][entry])
-			}
+			missed(path, err, p.edits[path])
 			for _, e := range p.created[path] {
-				lost(err, "新對話 "+e.Sources[0]+" ", e.Sources)
+				lost(path, err, "新對話 "+e.Sources[0]+" ", e.Sources)
 			}
+		}
+	}
+	for _, path := range slices.Sorted(maps.Keys(p.moved)) {
+		var local *Document
+		// 先列出 private/ 的檔案，才會先寫入新的一份，再移除原本的。
+		_, err := w.apply("", w.change(filepath.Join("private", path), func(doc *Document) error {
+			local = doc
+			return nil
+		}), w.change(path, func(doc *Document) error {
+			revise(path, doc, p.moved[path], func(e Entry) error {
+				// 同步可能帶回已移走的一份，這時以 private/ 的為準。
+				if !slices.ContainsFunc(local.Entries(), func(kept Entry) bool { return kept.ID == e.ID }) {
+					if err := local.Put(e); err != nil {
+						return err
+					}
+				}
+				doc.Remove(e.ID)
+				return nil
+			})
+			return nil
+		}))
+		if err != nil {
+			missed(path, err, p.moved[path])
 		}
 	}
 	return failed
