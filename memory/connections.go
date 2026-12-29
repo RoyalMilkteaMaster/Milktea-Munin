@@ -83,8 +83,8 @@ func ConnectAccount(runtimeRoot, guidance, id string) error {
 		if err != nil {
 			return err
 		}
-		for _, src := range sources { // 接入以前由使用者指明的帳號，接入之後不再採用
-			if src.Account != "" && src.Account != id && contains(folder, src.Path) {
+		for _, src := range sources { // 接入以前由使用者指明或不明的帳號，接入之後不再採用。已接入時沒有指明的就是 was，上面已處理
+			if src.Account != id && (src.Account != "" || !connected && importFormats[src.Format].ai != None) && contains(folder, src.Path) {
 				if err := keepAccount(config, src.Path, src.Account); err != nil {
 					return err
 				}

@@ -224,6 +224,7 @@ func TestEveryCommandGoesThroughAccessContext(t *testing.T) {
 			})
 			chat.setup(t)
 			t.Chdir(chat.dir)
+			call("memory-access") // 第一個命令會記下受限的工作目錄，之後的命令都不變更檔案
 			before := libraryState(t, f.home)
 			for _, name := range slices.Sorted(maps.Keys(points)) {
 				p := points[name]
@@ -287,6 +288,7 @@ func TestCopiesOfAnIsolatedProjectStayIsolated(t *testing.T) {
 			check := func(dir string) {
 				t.Helper()
 				t.Chdir(dir)
+				munin(t, exitOK, "memory-access") // 第一個命令會記下受限的工作目錄，之後的命令都不變更檔案
 				before := libraryState(t, home)
 				for _, args := range [][]string{
 					{"memory-read"}, {"memory-read", "--project", "none"}, {"memory-search", "--project", other, "甲"},
@@ -883,6 +885,7 @@ func TestProjectCommandsRespectTheTarget(t *testing.T) {
 	}
 
 	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
+	refuse("project-show", points["project-show"].read) // 第一次指定時會記下受限的工作目錄，之後的命令都不變更檔案
 	before := libraryState(t, f.home)
 	refuse("project-show", points["project-show"].read)
 	refuse("project-update", points["project-update"].write)
@@ -1038,7 +1041,27 @@ func TestProjectUpdateChecksAccessAfterWaiting(t *testing.T) {
 	if r := <-done; r.code != exitFailed || !strings.Contains(r.out, "受限") || strings.Contains(r.out, "甲") {
 		t.Errorf("結束碼 %d：%s", r.code, r.out)
 	}
-	wantSame(t, before, libraryState(t, f.home))
+	// 除了記下受限的工作目錄，沒有其他變更。
+	after, config := libraryState(t, f.home), map[string]json.RawMessage{}
+	if err := json.Unmarshal([]byte(after[".munin/config.json"]), &config); err != nil {
+		t.Fatal(err)
+	}
+	var places map[string][]string
+	if err := json.Unmarshal(config["limited_places"], &places); err != nil || len(places) != 1 {
+		t.Errorf("沒有只記下受限的工作目錄：%s %v", config["limited_places"], err)
+	}
+	for _, dirs := range places {
+		if !slices.Equal(dirs, []string{f.a}) {
+			t.Errorf("記下的位置 %v，應只有 %s", dirs, f.a)
+		}
+	}
+	delete(config, "limited_places")
+	rest, err := json.MarshalIndent(config, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	after[".munin/config.json"] = string(rest) + "\n"
+	wantSame(t, before, after)
 }
 
 // reach 是一個存取情境實際可讀的條目與可寫的範圍。

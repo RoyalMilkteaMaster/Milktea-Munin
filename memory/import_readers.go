@@ -47,13 +47,15 @@ type sourceItem struct {
 	keeper       bool        // 由 Keeper 喚醒的維護對話
 
 	redact   redactor
-	named    bool   // 對話的標題提到標示詞
-	whole    bool   // 遮蔽及於整個對話，不能只比較各則訊息：標題提到標示詞、私鑰標記在所有訊息之前，或有遮蔽而沒有訊息
-	previous string // 前一則的說話者與原文，用來略過重複的紀錄
-	turns    int    // 已讀取的訊息數
-	broken   string // 對話沒有完整讀取的原因
-	early    bool   // 標題寫在第一則訊息以前，或是描述其他對話的摘要，不能由訊息的時間得知何時取的
-	cut      bool   // 只有檔尾的一則訊息還沒寫完，其他都已讀取
+	named    bool      // 對話的標題提到標示詞
+	whole    bool      // 遮蔽及於整個對話，不能只比較各則訊息：標題提到標示詞、私鑰標記在所有訊息之前，或有遮蔽而沒有訊息
+	previous string    // 前一則的說話者與原文，用來略過重複的紀錄
+	turns    int       // 已讀取的訊息數
+	broken   string    // 對話沒有完整讀取的原因
+	carried  bool      // 標題是摘要，可能描述先前的對話，不能由這個對話的時間得知何時取的
+	start    time.Time // 最早的一筆紀錄，包含沒有文字、不讀取的，見 dated
+	undated  bool      // 有紀錄的時間不明，可能早於 start
+	cut      bool      // 只有檔尾的一則訊息還沒寫完，其他都已讀取
 }
 
 // version 是對話以外的項目目前的版本。被遮蔽的部分改變時，情境可能不同，也算新的版本。
@@ -517,6 +519,17 @@ func (r *sourceReader) fileStamp(path string) string {
 	return hex.EncodeToString(sum.Sum(nil))
 }
 
+// dated 記下一筆紀錄的時間，不論它有沒有可以讀取的內容。Codex 沒有標題，它的原生記憶也不標明來源對話，因此不需要。
+// 平台依序寫入，因此沒有時間的紀錄不早於前一筆有時間的。
+// 之前沒有任何時間，或它是訊息時，無法得知何時產生。
+func (i *sourceItem) dated(at time.Time, message bool) {
+	if at.IsZero() {
+		i.undated = i.undated || message || i.start.IsZero()
+	} else if i.start.IsZero() || at.Before(i.start) {
+		i.start = at
+	}
+}
+
 // add 遮蔽並加入一則訊息，略過平台注入的內容。過長時分段，每一段各有位置。
 func (i *sourceItem) add(m message) {
 	i.turns++
@@ -682,7 +695,7 @@ func (i *sourceItem) addDir(dir string) {
 
 func readClaudeSessions(r *sourceReader) error {
 	return r.sessions(claudeSession, strings.TrimPrefix(noSession, "rollout-"), []string{"user", "assistant"}, func(item *sourceItem, data []byte, add func(message)) bool {
-		var line struct{ Type, Timestamp, CWD, Summary, AITitle, CustomTitle, IsMeta, IsSidechain, IsCompactSummary, Message json.RawMessage }
+		var line struct{ Type, Timestamp, CWD, Summary, AITitle, CustomTitle, IsMeta, IsSidechain, IsCompactSummary, Message, Snapshot json.RawMessage }
 		if object, ok := decodeLine(data, &line); !object {
 			return ok
 		}
@@ -692,6 +705,15 @@ func readClaudeSessions(r *sourceReader) error {
 			return false
 		}
 		item.addDir(dir)
+		at, atOK := textOf(line.Timestamp)
+		if kind == "file-history-snapshot" && at == "" { // 時間在快照內
+			var snapshot struct{ Timestamp string }
+			_ = json.Unmarshal(line.Snapshot, &snapshot)
+			at = snapshot.Timestamp
+		}
+		if when := parseTime(at); kind != "permission-mode" || !when.IsZero() { // 權限模式沒有時間，也沒有對話的內容
+			item.dated(when, kind == "user" || kind == "assistant")
+		}
 		if kind == "user" || kind == "assistant" {
 			for _, raw := range []json.RawMessage{line.IsMeta, line.IsSidechain, line.IsCompactSummary} {
 				if skip, ok := flagOf(raw); skip || !ok {
@@ -699,8 +721,7 @@ func readClaudeSessions(r *sourceReader) error {
 				}
 			}
 			var body struct{ Content json.RawMessage }
-			at, ok := textOf(line.Timestamp)
-			if !ok || json.Unmarshal(line.Message, &body) != nil || body.Content == nil {
+			if !atOK || json.Unmarshal(line.Message, &body) != nil || body.Content == nil {
 				return false
 			}
 			text, ok := contentText(body.Content)
@@ -713,7 +734,7 @@ func readClaudeSessions(r *sourceReader) error {
 		generated, generatedOK := textOf(line.AITitle)
 		summary, summaryOK := textOf(line.Summary)
 		if title := cmp.Or(custom, generated, item.title, summary); title != item.title {
-			item.early = item.turns == 0 || custom+generated == ""
+			item.carried = custom+generated == ""
 			item.setTitle(title)
 		}
 		return customOK && generatedOK && summaryOK || !slices.Contains([]string{"custom-title", "ai-title", "summary"}, kind)
@@ -909,6 +930,7 @@ func readClaudeExport(r *sourceReader) error {
 		return func() bool {
 			var chat struct {
 				Name     string
+				Created  string            `json:"created_at"`
 				Messages []json.RawMessage `json:"chat_messages"`
 			}
 			if json.Unmarshal(raw, &chat) != nil || chat.Messages == nil {
@@ -916,6 +938,9 @@ func readClaudeExport(r *sourceReader) error {
 				return false
 			}
 			item.setTitle(chat.Name)
+			if at := parseTime(chat.Created); !at.IsZero() {
+				item.dated(at, false)
+			}
 			ok := true
 			for _, raw := range chat.Messages {
 				var m struct {
@@ -924,6 +949,7 @@ func readClaudeExport(r *sourceReader) error {
 					Created       string `json:"created_at"`
 				}
 				text, textOK := "", json.Unmarshal(raw, &m) == nil
+				item.dated(parseTime(m.Created), true)
 				if textOK && (m.Sender == "human" || m.Sender == "assistant") {
 					if text, textOK = textOf(m.Text); textOK && text == "" {
 						text, textOK = contentText(m.Content)
@@ -943,6 +969,7 @@ func readClaudeExport(r *sourceReader) error {
 
 func readChatGPTExport(r *sourceReader) error {
 	type body struct {
+		Author  struct{ Role string }
 		Created float64 `json:"create_time"`
 		Content struct {
 			Type  string `json:"content_type"`
@@ -966,6 +993,7 @@ func readChatGPTExport(r *sourceReader) error {
 		return func() bool {
 			var chat struct {
 				Title   string
+				Created float64         `json:"create_time"`
 				Current json.RawMessage `json:"current_node"`
 				Mapping map[string]json.RawMessage
 			}
@@ -976,6 +1004,23 @@ func readChatGPTExport(r *sourceReader) error {
 				return false
 			}
 			item.setTitle(chat.Title)
+			created := func(seconds float64) (at time.Time) {
+				if seconds > 0 {
+					at = time.UnixMilli(int64(seconds * 1000))
+				}
+				return at
+			}
+			if at := created(chat.Created); !at.IsZero() {
+				item.dated(at, false)
+			}
+			for _, raw := range chat.Mapping { // 標題也可能取自不在目前分支的訊息。平台的系統訊息沒有時間
+				var node struct{ Message *body }
+				if json.Unmarshal(raw, &node) != nil {
+					item.undated = true
+				} else if m := node.Message; m != nil && (m.Created > 0 || m.Author.Role == "user" || m.Author.Role == "assistant") {
+					item.dated(created(m.Created), true)
+				}
+			}
 			var branch []json.RawMessage // 只取目前的分支，由最後一則往回走
 			for id := current; id != "" && len(branch) <= len(chat.Mapping); {
 				var node struct {
@@ -1020,11 +1065,7 @@ func readChatGPTExport(r *sourceReader) error {
 						parts = append(parts, text)
 					}
 				}
-				at := time.Time{}
-				if m.Created > 0 {
-					at = time.UnixMilli(int64(m.Created * 1000))
-				}
-				item.add(message{user: role == "user", text: strings.Join(parts, "\n"), time: at})
+				item.add(message{user: role == "user", text: strings.Join(parts, "\n"), time: created(m.Created)})
 			}
 			return ok
 		}

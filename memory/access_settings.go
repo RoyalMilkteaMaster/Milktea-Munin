@@ -14,6 +14,7 @@ import (
 const (
 	keyAccessLimits    = "access_limits"
 	keyAccessPeriods   = "access_periods"
+	keyLimitedPlaces   = "limited_places" // 不影響目前的授權，因此不在 accessKeys
 	keyEphemeralAccess = "ephemeral_access"
 	keyEphemeralDirs   = "ephemeral_dirs"
 )
@@ -27,6 +28,10 @@ type AccessSettings struct {
 	Ephemeral     Level            // 隨拋聊天的等級，預設唯讀
 	EphemeralDirs []string         // 使用者指定的隨拋工作目錄，其中的對話都視為隨拋聊天
 	Periods       []LimitPeriod    // 各對象受限過的期間，由 UpdateAccessSettings 記下，不能清除
+
+	// Seen 是曾經認定屬於受限對象的工作目錄，依期間分開，見 LimitPeriod.key。之後不論變成什麼，期間內的內容仍不匯入。
+	// 只有路徑的原文，也只比較原文：連結可能已經移除或改指別處。
+	Seen map[string][]string
 }
 
 // 隨拋聊天的期間使用的對象，其他對象與 Limits 相同。
@@ -60,6 +65,36 @@ func (p LimitPeriod) same(other LimitPeriod) bool {
 	return canonicalTag(p.Target) == canonicalTag(other.Target) && (p.Target != targetEphemeralDir || p.Places[0].Root == other.Places[0].Root)
 }
 
+// key 識別一段期間。限制還沒有結束時相同，解除之後再次受限則是另一段。
+func (p LimitPeriod) key() string {
+	target := canonicalTag(p.Target)
+	if p.Target == targetEphemeralDir {
+		target += p.Places[0].Root
+	}
+	return target + "@" + p.From.UTC().Format(time.RFC3339)
+}
+
+// allPeriods 是 Periods 加上直接寫入設定檔、還沒有記下的限制，後者不知道何時開始。序號與 Periods 相同。
+func (s AccessSettings) allPeriods() []LimitPeriod { return s.periodsSince(s, time.Time{}) }
+
+// rememberPlaces 記下 places，依 LimitPeriod.key 分開。
+func rememberPlaces(runtimeRoot string, places map[string][]string) error {
+	if len(places) == 0 {
+		return nil
+	}
+	return UpdateConfig(runtimeRoot, func(config map[string]json.RawMessage) (err error) {
+		seen := map[string][]string{}
+		if err := decodeKey(config, keyLimitedPlaces, &seen); err != nil {
+			return err
+		}
+		for key, dirs := range places {
+			seen[key] = slices.Compact(slices.Sorted(slices.Values(append(seen[key], dirs...))))
+		}
+		config[keyLimitedPlaces], err = json.Marshal(seen)
+		return err
+	})
+}
+
 // covers 表示 at 在這段期間內。時間不明時視為在內。
 func (p LimitPeriod) covers(at time.Time) bool {
 	return at.IsZero() || !at.Before(p.From) && (p.To.IsZero() || at.Before(p.To))
@@ -78,7 +113,7 @@ func decodeAccessSettings(config map[string]json.RawMessage) (AccessSettings, er
 	s := AccessSettings{Ephemeral: ReadOnly}
 	var limits map[string]Level
 	for key, target := range map[string]any{
-		keyAccessLimits: &limits, keyAccessPeriods: &s.Periods, keyEphemeralAccess: &s.Ephemeral, keyEphemeralDirs: &s.EphemeralDirs,
+		keyAccessLimits: &limits, keyAccessPeriods: &s.Periods, keyEphemeralAccess: &s.Ephemeral, keyEphemeralDirs: &s.EphemeralDirs, keyLimitedPlaces: &s.Seen,
 	} {
 		if err := decodeKey(config, key, target); err != nil {
 			return s, err
@@ -189,8 +224,8 @@ func (s AccessSettings) periodsSince(current AccessSettings, now time.Time) []Li
 }
 
 // keepPeriods 在位置 at 換成另一個專案或帳號以前，把它記到先前適用的期間（applied），這些期間因此不隨識別改變而失效。
-// 改變對照的程式在寫入設定的同一次呼叫中使用。
-func keepPeriods(config map[string]json.RawMessage, at location, applied func(p LimitPeriod) bool) error {
+// until 不是零值時，還沒有結束的期間在這個位置只到 until 為止。改變對照的程式在寫入設定的同一次呼叫中使用。
+func keepPeriods(config map[string]json.RawMessage, at location, until time.Time, applied func(p LimitPeriod) bool) error {
 	var periods []LimitPeriod
 	if err := decodeKey(config, keyAccessPeriods, &periods); err != nil {
 		return err
@@ -198,9 +233,15 @@ func keepPeriods(config map[string]json.RawMessage, at location, applied func(p 
 	at.Project = ""
 	kept := false
 	for i, p := range periods {
-		if p.Target != targetEphemeral && p.Target != targetEphemeralDir && !slices.Contains(p.Places, at) && applied(p) {
-			periods[i].Places, kept = append(p.Places, at), true
+		at.Until = time.Time{}
+		if p.Target == targetEphemeral || p.Target == targetEphemeralDir || slices.Contains(p.Places, at) || !applied(p) {
+			continue
 		}
+		if p.To.IsZero() {
+			at.Until = until
+		}
+		places := slices.DeleteFunc(slices.Clone(p.Places), func(l location) bool { return l.Root == at.Root && l.Git == at.Git })
+		periods[i].Places, kept = append(places, at), true
 	}
 	if !kept {
 		return nil
@@ -210,9 +251,14 @@ func keepPeriods(config map[string]json.RawMessage, at location, applied func(p 
 	return err
 }
 
-// keepAccount 是 path 不再屬於帳號 account 時的 keepPeriods。空字串表示帳號不明，先前適用所有帳號的期間。
+// keepAccount 是 path 不再屬於帳號 account 時的 keepPeriods。空字串表示帳號不明，先前適用所有帳號的期間，
+// 但它不一定是受限的帳號，因此只到現在為止，之後依確定的帳號處理。
 func keepAccount(config map[string]json.RawMessage, path, account string) error {
-	return keepPeriods(config, location{Root: path}, func(p LimitPeriod) bool {
+	var until time.Time
+	if account == "" {
+		until = time.Now().UTC().Truncate(time.Second).Add(time.Second)
+	}
+	return keepPeriods(config, location{Root: path}, until, func(p LimitPeriod) bool {
 		return p.then().scopeLevel([]string{"account:" + account}) < ReadWrite
 	})
 }

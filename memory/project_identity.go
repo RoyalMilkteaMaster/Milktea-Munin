@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -29,6 +30,8 @@ type location struct {
 	Project string `json:"project"`
 	Root    string `json:"root"`
 	Git     string `json:"git,omitempty"` // 各工作樹共用的 Git 目錄
+	// Until 只用於 LimitPeriod.Places：這個位置到何時為止適用這段期間，零值表示與期間相同。
+	Until time.Time `json:"until,omitzero"`
 }
 
 // Overview 是專案概覽條目與它所在的檔案。
@@ -77,6 +80,22 @@ type Project struct {
 
 	settings AccessSettings // 只供決定怎麼說出位置
 	dataRoot string
+}
+
+// known 是認定與這個位置相連的專案：這裡所屬的專案、登記通到這裡的，以及 Git 紀錄相連的。
+// 只有名稱相同或找不到位置的候選不算，它們與大多數資料夾都可能相符。
+func (p *Project) known() string {
+	ids := []string{p.ID}
+	for _, l := range p.links {
+		ids = append(ids, l.Project)
+	}
+	for _, id := range slices.Concat(p.maybe, p.also) {
+		if !slices.Contains(p.alsoNamed, id) {
+			ids = append(ids, id)
+		}
+	}
+	slices.Sort(ids)
+	return strings.Join(slices.Compact(ids), "\n")
 }
 
 // OverviewPlace 是供顯示的概覽位置，見 AccessSettings.known。
@@ -253,7 +272,11 @@ func (a *Access) identify(dir string) (*Project, error) {
 		if a.here != nil && dir == a.context.Dir {
 			return a.here, nil
 		}
-		return identifyIn(a.config, a.dataRoot, dir)
+		p, err := identifyIn(a.config, a.dataRoot, dir)
+		if err == nil {
+			a.markPlace(dir, p)
+		}
+		return p, err
 	})
 }
 
@@ -588,7 +611,7 @@ func (p *Project) rememberLocation(access *Access) error {
 				before = append(before, []string{scopeProject + id})
 			}
 		}
-		if err := keepPeriods(config, p.at, func(q LimitPeriod) bool {
+		if err := keepPeriods(config, p.at, time.Time{}, func(q LimitPeriod) bool {
 			target := canonicalTag(q.Target)
 			return strings.HasPrefix(target, scopeProject) && target != canonicalTag(scopeProject+p.ID) && q.then().strictest(before) < ReadWrite
 		}); err != nil {
@@ -598,7 +621,7 @@ func (p *Project) rememberLocation(access *Access) error {
 			if !p.at.matches(l) || l.Project == p.ID && l.Root == p.at.Root {
 				continue
 			}
-			if err := keepPeriods(config, l, func(q LimitPeriod) bool { return canonicalTag(q.Target) == canonicalTag(scopeProject+l.Project) }); err != nil {
+			if err := keepPeriods(config, l, time.Time{}, func(q LimitPeriod) bool { return canonicalTag(q.Target) == canonicalTag(scopeProject+l.Project) }); err != nil {
 				return err
 			}
 		}

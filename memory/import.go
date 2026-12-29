@@ -259,17 +259,21 @@ func (o itemOrigin) resource() Resource {
 var errPast = &Restricted{"這一項是授權受限期間的內容，放寬之後也不匯入"}
 
 // errUnsourced 表示原生記憶標明的來源對話沒有完整讀到，不能排除它曾在受限的專案或隨拋目錄工作。
-var errUnsourced = &Restricted{"有原生記憶標明的來源對話沒有讀到或沒有完整讀取，不能排除它含有受限的內容，不匯入。來源對話仍在時，授權讀取它的對話來源後再匯入"}
+var errUnsourced = &Restricted{"有原生記憶標明的來源對話沒有讀到、沒有完整讀取或沒有可辨識的內容，不能排除它含有受限的內容，不匯入。來源對話仍在時，授權讀取它的對話來源後再匯入"}
 
 // importable 去除受限期間的內容，沒有剩下時 refused 為原因。對話逐則依訊息的時間判斷，時間不明的不匯入。
 // 其他項目只有整個檔案的修改時間：限制開始以前就沒有再修改的可以匯入。之後修改過的分不出哪些是受限期間寫的，
 // 只有標明來源對話，而且那個對話在受限期間結束以後才開始時，才確定都是之後的內容。
 // 平台把原生記憶存在對話最初的專案，因此標明來源對話時，那個對話涉及的每一個範圍與期間也都要符合。
 func (s *importScan) importable(src ImportSource, item *sourceItem, o itemOrigin) (refused, err error) {
-	chat := importFormats[src.Format].chats
+	chat, settings := importFormats[src.Format].chats, s.access.settings
+	limited := len(settings.Limits)+len(settings.Periods)+len(settings.EphemeralDirs) > 0
+	if chat && limited && len(item.messages) == 0 {
+		item.title = "" // 只剩標題時，無法得知它描述哪裡的內容
+	}
 	periods := s.access.pastLimits(o.resource(), item.path)
 	var from sourceChat
-	if settings := s.access.settings; !chat && item.conversation != "" && len(settings.Limits)+len(settings.Periods)+len(settings.EphemeralDirs) > 0 {
+	if !chat && limited && item.conversation != "" {
 		if from, err = s.sourceChat(importFormats[src.Format].ai, item.conversation); err != nil {
 			return nil, err
 		}
@@ -314,7 +318,7 @@ func (s *importScan) importable(src ImportSource, item *sourceItem, o itemOrigin
 		return errPast, nil
 	}
 	// 平台的標題沒有時間，只有整個對話都在期間結束以後，才確定不是期間內取的。
-	if item.partial || item.early || slices.ContainsFunc(item.messages, func(m message) bool { return !after(m.time) }) {
+	if item.carried || item.undated || !after(item.start) {
 		item.title = ""
 	}
 	return nil, nil
@@ -323,7 +327,7 @@ func (s *importScan) importable(src ImportSource, item *sourceItem, o itemOrigin
 // sourceChat 是一筆原生記憶標明的來源對話，取自已授權的對話來源。
 type sourceChat struct {
 	whole    bool      // 完整讀取，contexts 與 periods 就是全部
-	start    time.Time // 最早的訊息，沒有完整讀取或有時間不明的訊息時為零值
+	start    time.Time // 最早的一筆紀錄，見 sourceItem.dated。沒有完整讀取或有時間不明的紀錄時為零值
 	contexts []Context
 	periods  []LimitPeriod
 }
@@ -354,16 +358,13 @@ func (s *importScan) sourceChat(ai, conversation string) (sourceChat, error) {
 		}
 		r.yield = func(item sourceItem) {
 			copies++
-			unsure = unsure || item.broken != "" || item.cut
+			unsure, undated = unsure || item.broken != "" || item.cut || len(item.messages) == 0, undated || item.undated
+			if found.start.IsZero() || item.start.Before(found.start) {
+				found.start = item.start
+			}
 			o := s.originOf(src, item)
 			found.contexts = append(found.contexts, o.contexts...)
 			found.periods = append(found.periods, s.access.pastLimits(o.resource(), item.path)...)
-			for _, m := range item.messages {
-				undated = undated || m.time.IsZero()
-				if found.start.IsZero() || m.time.Before(found.start) {
-					found.start = m.time
-				}
-			}
 		}
 		if err := f.read(r); err != nil {
 			unsure = true
@@ -441,7 +442,7 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 func importGuard(config, shared map[string]json.RawMessage) string {
 	var parts []string
 	for _, key := range []string{keyDataRoot, keyMemoryEnabled, keyImportSources, keyAccessLimits, keyAccessPeriods, keyEphemeralAccess, keyEphemeralDirs, keyPreferences, keyProjectLocations} {
-		parts = append(parts, string(config[key]))
+		parts = append(parts, plain(config[key])) // 匯入途中會寫入設定檔，見 rememberPlaces
 	}
 	return shortHash(append(parts, string(shared[keyPreferences]), string(shared[keyProjectPreferences]))...)
 }
@@ -707,6 +708,15 @@ func Import(r ImportRequest) (_ *ImportReport, err error) {
 	s.report.Pending = s.countPending(s.entries)
 	if err := s.findLocal(s.entries); err != nil {
 		return nil, err
+	}
+	if !r.DryRun {
+		places := map[string][]string{}
+		for dir, at := range s.projects {
+			s.access.limitedAt(dir, at, places)
+		}
+		if err := rememberPlaces(r.RuntimeRoot, places); err != nil {
+			return nil, err
+		}
 	}
 	s.planned = s.plan(s.access, s.entries)
 	found := s.report
@@ -1107,6 +1117,7 @@ type place struct {
 	// 它只決定索引的範圍；能不能匯入、採用哪些設定，仍看 project 與 also，另外加上它自己。
 	owner string
 	past  string // 因位置而適用的受限期間，是 AccessSettings.Periods 的序號，以空白分隔，見 formerly
+	known string // 認定與這個位置相連的專案，以換行分隔，見 Project.known
 }
 
 // placeOf 使用取得授權時的那一份設定。
@@ -1130,7 +1141,7 @@ func (a *Access) placeOf(dir string) place {
 	}
 	others = slices.Sorted(slices.Values(others))
 	at.also = foldTag(strings.Join(slices.Compact(others), "\n"))
-	at.past = a.formerly(dir)
+	at.past, at.known = a.formerly(dir), p.known()
 	// 索引的歸屬另外決定，不改變上面的授權依據。工作目錄是經由某個專案登記的連結路徑記下來的，而那裡現在沒有認定為它
 	// （認定為另一個專案，或歸屬不明）：索引仍歸給登記那個路徑的專案，與加上連結的規則以前相同。
 	// 只限「那一筆登記」確實通到這裡：它在 findRoot 由這個位置往上到實際的邊界為止找到的登記之中，也就是授權據以

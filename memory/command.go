@@ -174,15 +174,17 @@ func refreshConfig(runtimeRoot string) error {
 	return err
 }
 
-// sameKeys 比較兩份設定的鍵，重新寫入造成的縮排差異不算改變。
-func sameKeys(a, b map[string]json.RawMessage, keys ...string) bool {
-	plain := func(raw json.RawMessage) string {
-		var out bytes.Buffer
-		if json.Compact(&out, raw) != nil {
-			return string(raw)
-		}
-		return out.String()
+// plain 去除縮排，重新寫入造成的縮排差異不算改變。
+func plain(raw json.RawMessage) string {
+	var out bytes.Buffer
+	if json.Compact(&out, raw) != nil {
+		return string(raw)
 	}
+	return out.String()
+}
+
+// sameKeys 比較兩份設定的鍵。
+func sameKeys(a, b map[string]json.RawMessage, keys ...string) bool {
 	for _, key := range keys {
 		if plain(a[key]) != plain(b[key]) {
 			return false

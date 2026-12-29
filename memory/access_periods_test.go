@@ -125,6 +125,9 @@ func TestUndatedContentOfALimitedTargetIsNotImported(t *testing.T) {
 	before, during := chat(1, c.line("user", "2026-02-01", "CHATBEFORE")), chat(2, c.line("user", "2026-02-15", "CHATDURING"))
 	cut := chat(5, c.line("user", "2026-02-25", "CHATBROKEN"), "不是 JSON\n") // 沒有讀到的部分可能更早
 	after, mixed := chat(3, c.line("user", "2026-02-25", "CHATAFTER")), chat(4, undated, c.line("user", "2026-02-26", "CHATMIXED"))
+	snapshot := `{"type":"file-history-snapshot","snapshot":{"timestamp":"2026-02-25T00:00:00Z"}}` + "\n"                                           // 平台寫在開頭，時間在快照內
+	started, unknown := chat(6, snapshot, c.line("user", "2026-02-26", "CHATSTARTED")), chat(7, c.line("user", "2026-02-25", "CHATKNOWN"), undated) // 時間不明的在後面
+	reversed := chat(8, c.line("user", "2026-02-25", "CHATREVERSED"), `{"type":"progress","timestamp":"2026-02-15T00:00:00Z"}`+"\n")                // 較早的寫在後面
 	note := func(name, conversation, day string) {
 		head := ""
 		if conversation != "" {
@@ -136,7 +139,7 @@ func TestUndatedContentOfALimitedTargetIsNotImported(t *testing.T) {
 		c.must(err)
 		c.must(os.Chtimes(path, at, at))
 	}
-	want := map[string]bool{"CHATBEFORE": true, "CHATDURING": false, "CHATAFTER": true, "CHATMIXED": true, "UNDATED": false}
+	want := map[string]bool{"CHATBEFORE": true, "CHATDURING": false, "CHATAFTER": true, "CHATMIXED": true, "UNDATED": false, "CHATSTARTED": true, "CHATKNOWN": true, "CHATREVERSED": true}
 	for name, n := range map[string]struct {
 		conversation, day string
 		want              bool
@@ -145,6 +148,7 @@ func TestUndatedContentOfALimitedTargetIsNotImported(t *testing.T) {
 		"FROMBEFORE": {before, "2026-02-09", true}, "FROMBEFOREEDITED": {before, "2026-02-25", false},
 		"FROMDURING": {during, "2026-02-15", false}, "FROMDURINGEDITED": {during, "2026-02-25", false},
 		"FROMAFTER": {after, "2026-02-25", true}, "FROMMIXED": {mixed, "2026-02-26", false},
+		"FROMSTARTED": {started, "2026-02-26", true}, "FROMKNOWN": {unknown, "2026-02-26", false}, "FROMREVERSED": {reversed, "2026-02-26", false},
 		"FROMBROKEN":  {cut, "2026-02-25", false},
 		"FROMMISSING": {"00000000-0000-4000-8000-000000000009", "2026-02-25", false},
 	} {
@@ -189,5 +193,63 @@ func TestUndatedContentOfALimitedTargetIsNotImported(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "授權受限期間") {
 			t.Errorf("%s：%v", word, err)
 		}
+	}
+}
+
+// 匯出檔的標題沒有時間，由對話與每一則訊息的時間得知是不是期間內取的，不論那一則有沒有匯入。
+func TestExportedTitleOfALimitedPeriodIsNotUsed(t *testing.T) {
+	const during, after = "2026-02-15T00:00:00Z", "2026-02-25T00:00:00Z"
+	seconds := func(at string) int64 { return parseTime(at).Unix() }
+	claude := func(created, blank string) any {
+		return map[string]any{"uuid": "synthetic", "name": "EXPORTTITLE", "created_at": created, "chat_messages": []any{
+			map[string]any{"sender": "human", "created_at": blank, "text": " "}, map[string]any{"sender": "human", "created_at": after, "text": "EXPORTTALK"}}}
+	}
+	chatgpt := func(created, other string) any {
+		node := func(at, text string) any {
+			return map[string]any{"message": map[string]any{"author": map[string]any{"role": "user"}, "create_time": seconds(at), "content": map[string]any{"content_type": "text", "parts": []any{text}}}}
+		}
+		return map[string]any{"conversation_id": "synthetic", "title": "EXPORTTITLE", "create_time": seconds(created), "current_node": "a",
+			"mapping": map[string]any{"a": node(after, "EXPORTTALK"), "b": node(other, "另一個分支")}}
+	}
+	for name, x := range map[string]struct {
+		format string
+		chat   any
+		want   bool
+	}{
+		"Claude 都在期間以後":     {"claude-export", claude(after, after), true},
+		"Claude 對話在期間內建立":   {"claude-export", claude(during, after), false},
+		"Claude 訊息在期間內":     {"claude-export", claude(after, during), false},
+		"ChatGPT 都在期間以後":    {"chatgpt-export", chatgpt(after, after), true},
+		"ChatGPT 對話在期間內建立":  {"chatgpt-export", chatgpt(during, after), false},
+		"ChatGPT 另一個分支在期間內": {"chatgpt-export", chatgpt(after, during), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newCommitCase(t)
+			c.full()
+			root := filepath.Join(t.TempDir(), "export")
+			data, err := json.Marshal([]any{x.chat})
+			c.must(err)
+			c.write(filepath.Join(root, "conversations.json"), string(data))
+			c.must(AllowImportSource(c.runtimeRoot, ImportSource{Format: x.format, Path: root}, true))
+			c.periods(`[{"target":"ai:` + strings.TrimSuffix(x.format, "-export") + `","from":"2026-02-10T00:00:00Z","to":"2026-02-20T00:00:00Z"}]`)
+			_, err = Import(c.request())
+			c.must(err)
+			record := c.read(filepath.Join(c.runtimeRoot, importRecordFile))
+			if !strings.Contains(record, "EXPORT") || strings.Contains(record, "EXPORTTITLE") != x.want {
+				t.Errorf("使用標題應為 %v：\n%s", x.want, record)
+			}
+		})
+	}
+}
+
+// 會留下來的位置只看認定的證據：這裡的專案、登記通到這裡的，以及 Git 紀錄相連的。只有名稱相同的不算，除非另有登記通到這裡。
+func TestOnlyEvidenceIsRemembered(t *testing.T) {
+	p := Project{ID: "here", links: []location{{Project: "linked"}}, also: []string{"git", "linked", "named"}, maybe: []string{"undecided"}, alsoNamed: []string{"linked", "named"}}
+	if got := p.known(); got != "git\nhere\nlinked\nundecided" {
+		t.Errorf("認定的專案 %q", got)
+	}
+	one, two := LimitPeriod{Target: targetEphemeralDir, Places: []location{{Root: "/one"}}}, LimitPeriod{Target: targetEphemeralDir, Places: []location{{Root: "/two"}}}
+	if one.key() == two.key() {
+		t.Error("不同的隨拋目錄應分開")
 	}
 }

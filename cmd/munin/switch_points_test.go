@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"milktea-munin/memory"
 )
@@ -593,11 +594,54 @@ func (r pointResult) wrong(before, whole pointResult, states []pointResult, next
 // 結果與全程使用甲庫相同，切換當時的設定仍是執行前的一份，最後的設定須逐位元組等於一開始就已收緊時的結果。
 var merging = []string{"claude-install", "codex-install", "requirement-backup", "requirement-setup"}
 
-// periodTime 是設定中受限期間的起訖。memory-access 記下執行的時間，兩次執行可能跨秒，比較時不看。
-var periodTime = regexp.MustCompile(`"(from|to)": "[^"]+"`)
+var periodTime = regexp.MustCompile(`("(?:from|to)": )"([^"]*)"`)
 
+// sameConfig 比較兩份設定。memory-access 在 access_periods 記下執行的時間，兩次執行可能跨秒，因此只忽略其中合法的時間值，
+// 欄位名稱、有沒有這個欄位與其他位元組都須相同。
 func sameConfig(a, b string) bool {
-	return periodTime.ReplaceAllString(a, "") == periodTime.ReplaceAllString(b, "")
+	plain := func(text string) string {
+		var config struct {
+			Periods json.RawMessage `json:"access_periods"`
+		}
+		if json.Unmarshal([]byte(text), &config) != nil || len(config.Periods) == 0 {
+			return text
+		}
+		return strings.Replace(text, string(config.Periods), periodTime.ReplaceAllStringFunc(string(config.Periods), func(field string) string {
+			m := periodTime.FindStringSubmatch(field)
+			if _, err := time.Parse(time.RFC3339, m[2]); err != nil {
+				return field
+			}
+			return m[1] + "時間"
+		}), 1)
+	}
+	return plain(a) == plain(b)
+}
+
+func TestSameConfigIgnoresOnlyPeriodTimes(t *testing.T) {
+	const config = `{
+  "access_periods": [
+    {
+      "target": "ai:claude",
+      "from": "2026-01-01T00:00:00Z"
+    }
+  ],
+  "other": {
+    "from": "2026-01-01T00:00:00Z"
+  }
+}`
+	for change, same := range map[[2]string]bool{
+		{"01T00:00:00Z\"\n    }", "02T03:04:05Z\"\n    }"}:                                         true,
+		{`"from": "2026-01-01T00:00:00Z"` + "\n    }", `"to": "2026-01-01T00:00:00Z"` + "\n    }"}: false,
+		{`"from": "2026-01-01T00:00:00Z"` + "\n    }", `"from": "昨天"` + "\n    }"}:                 false,
+		{"\"ai:claude\",\n      \"from\": \"2026-01-01T00:00:00Z\"", `"ai:claude"`}:                false,
+		{"01T00:00:00Z\"\n  }", "02T00:00:00Z\"\n  }"}:                                             false,
+		{"ai:claude", "ai:codex"}: false,
+	} {
+		changed := strings.Replace(config, change[0], change[1], 1)
+		if changed == config || sameConfig(config, changed) != same {
+			t.Errorf("改為 %q 時是否相同應為 %v：\n%s", change[1], same, changed)
+		}
+	}
 }
 
 // temporary 是改寫記憶以前先寫好的暫存檔。

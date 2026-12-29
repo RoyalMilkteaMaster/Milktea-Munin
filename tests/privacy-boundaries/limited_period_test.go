@@ -33,6 +33,23 @@ func (c *computer) importer() chatroom {
 	return r
 }
 
+// forget 移除記下的受限位置，用來核對沒有任何 Munin 命令看過時的規則。
+func (c *computer) forget() {
+	c.t.Helper()
+	c.config(func(config map[string]any) { delete(config, "limited_places") })
+}
+
+// config 直接編輯本機設定，寫成一行。
+func (c *computer) config(edit func(map[string]any)) {
+	c.t.Helper()
+	path, config := filepath.Join(c.home, ".munin", "config.json"), map[string]any{}
+	c.must(json.Unmarshal([]byte(c.read(path)), &config))
+	edit(config)
+	data, err := json.Marshal(config)
+	c.must(err)
+	c.write(path, string(data))
+}
+
 // 對話先在一般專案、後在受限專案工作，平台把原生記憶存在前者的資料夾。
 func TestNoteFollowsItsConversation(t *testing.T) {
 	for _, level := range []string{"read-only", "isolated"} {
@@ -89,18 +106,79 @@ func TestTitleOfALimitedPeriodIsNotUsed(t *testing.T) {
 	room.jsonl(map[string]any{"type": "custom-title", "customTitle": "LIMITEDTITLE", "sessionId": room.id})
 	other.munin(0, "memory-access", "--limit", target+"=read-write", "--confirm")
 	later := c.room(chatID(3), room.dir)
+	later.jsonl(map[string]any{"type": "permission-mode", "permissionMode": "default", "sessionId": later.id}) // 平台寫在開頭，沒有時間
 	later.say(time.Now().Add(2*time.Second), "LATERTALK")
 	later.jsonl(map[string]any{"type": "custom-title", "customTitle": "LATERTITLE", "sessionId": later.id})
+	later.note("LATERNOTE")
 	carried := c.room(chatID(4), room.dir) // 摘要寫在第一則訊息以前，描述的是先前的對話
 	carried.jsonl(map[string]any{"type": "summary", "summary": "CARRIEDTITLE", "leafUuid": "synthetic"})
 	carried.say(time.Now().Add(2*time.Second), "CARRIEDTALK")
+	carried = c.room(chatID(5), room.dir) // 寫在之後也相同
+	carried.say(time.Now().Add(2*time.Second), "CARRIEDTALK")
+	carried.jsonl(map[string]any{"type": "summary", "summary": "CARRIEDTITLE", "leafUuid": "synthetic"})
 
 	listed := other.munin(0, "memory-import")
-	has(t, "匯入", listed, "BEFORETALK", "UNTOUCHEDTITLE", "LATERTITLE", "CARRIEDTALK")
+	has(t, "匯入", listed, "BEFORETALK", "UNTOUCHEDTITLE", "LATERTITLE", "LATERNOTE", "CARRIEDTALK")
 	lacks(t, "匯入", listed, "LIMITEDTITLE", "CARRIEDTITLE")
 	has(t, "搜尋", room.munin(0, "memory-search", "--deep", "BEFORETALK"), "BEFORETALK") // 主題改取自已授權的訊息
 	has(t, "搜尋", room.munin(0, "memory-search", "--deep", "LATERTITLE"), "LATERTITLE")
 	lacksAll(t, "這台電腦", files(t, filepath.Join(c.home, ".munin"), "app"), "LIMITEDTITLE", "CARRIEDTITLE")
+}
+
+// 對話的時間取自每一筆紀錄，不只保留下來的文字訊息。
+func TestConversationStartsAtItsFirstRecord(t *testing.T) {
+	at := func(when time.Time) string { return when.UTC().Format(time.RFC3339Nano) }
+	said := func(content any) func(r chatroom) {
+		return func(r chatroom) {
+			r.jsonl(map[string]any{"type": "user", "cwd": r.dir, "sessionId": r.id, "timestamp": at(time.Now()), "message": map[string]any{"role": "user", "content": content}})
+		}
+	}
+	title := map[string]any{"type": "custom-title", "customTitle": "MARKTITLE"}
+	for name, x := range map[string]struct {
+		during func(r chatroom)
+		talk   bool // 放寬之後還有新的訊息
+	}{
+		"只剩摘要": {func(r chatroom) { r.jsonl(map[string]any{"type": "summary", "summary": "MARKTITLE", "cwd": r.dir}) }, false},
+		"只剩標題": {func(r chatroom) {
+			r.jsonl(map[string]any{"type": "custom-title", "customTitle": "MARKTITLE", "cwd": r.dir})
+		}, false},
+		"期間內只有標題":     {func(r chatroom) { r.jsonl(title) }, true},
+		"期間內只有工具結果":   {said([]any{map[string]any{"type": "tool_result", "tool_use_id": "synthetic", "content": "合成"}}), true},
+		"期間內只有空白文字":   {said("  "), true},
+		"期間內只有其他種類紀錄": {func(r chatroom) { r.jsonl(map[string]any{"type": "progress", "timestamp": at(time.Now())}) }, true},
+		"開頭的紀錄沒有時間":   {func(r chatroom) { r.jsonl(map[string]any{"type": "synthetic-kind"}) }, true},
+		"快照的時間在期間內": {func(r chatroom) {
+			r.jsonl(map[string]any{"type": "file-history-snapshot", "snapshot": map[string]any{"timestamp": at(time.Now())}})
+		}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			c := newComputer(t)
+			other := c.importer()
+			room := c.room(chatID(1), filepath.Join(c.home, "projects", "room"))
+			target := "project:" + room.project("合成專案")
+			if strings.Contains(name, "只剩") { // 原生記憶在一般專案的資料夾，受限的是來源對話可能去過的另一個專案
+				target = "project:" + c.room("", filepath.Join(c.home, "projects", "closed")).project("受限")
+			}
+			other.munin(0, "memory-access", "--limit", target+"=isolated")
+			x.during(room)
+			if !strings.Contains(name, "只剩") {
+				room.jsonl(title)
+			}
+			room.note("MARKNOTE")
+			lacks(t, "限制期間", other.munin(0, "memory-import"), "MARK")
+			other.munin(0, "memory-access", "--limit", target+"=read-write", "--confirm")
+			if x.talk {
+				room.say(time.Now().Add(2*time.Second), "AFTERTALK")
+			}
+			listed := other.munin(0, "memory-import")
+			if x.talk {
+				has(t, "放寬之後", listed, "AFTERTALK")
+			}
+			lacks(t, "放寬之後", listed, "MARK")
+			lacksAll(t, "這台電腦", files(t, filepath.Join(c.home, ".munin"), "app"), "MARK")
+		})
+	}
 }
 
 // 受限的對象之後換了識別，期間仍跟著它原本的位置。同一個時間在其他位置的內容照常匯入。
@@ -163,6 +241,7 @@ func TestPeriodsOutliveTheIdentity(t *testing.T) {
 			change(t, c, room, other)
 			later := c.room(chatID(3), room.dir)
 			later.say(time.Now().Add(2*time.Second), "LATERTALK")
+			c.forget()
 			listed := other.munin(0, "memory-import")
 			has(t, "匯入", listed, "PLAINTALK", "PLAINNOTE", "LATERTALK")
 			lacks(t, "匯入", listed, "ROOMTALK", "ROOMNOTE")
@@ -189,9 +268,14 @@ func TestPeriodsCoverOtherWorktrees(t *testing.T) {
 	other.munin(0, "memory-access", "--limit", target+"=read-write", "--confirm")
 	inTree.munin(0, "project-update", "--new", "--seen", field(t, inTree.munin(0, "project-show"), "版本"))
 	c.room(chatID(3), tree).say(time.Now().Add(2*time.Second), "LATERTALK")
+	c.forget()
 	listed := other.munin(0, "memory-import")
 	has(t, "匯入", listed, "LATERTALK")
 	lacks(t, "匯入", listed, "TREETALK", "ROOMTALK")
+	c.must(os.Remove(filepath.Join(tree, ".git"))) // 先前適用的期間也留下來，之後不再是工作樹時仍適用
+	listed = other.munin(0, "memory-import")
+	has(t, "不再是工作樹", listed, "LATERTALK")
+	lacks(t, "不再是工作樹", listed, "TREETALK", "ROOMTALK")
 }
 
 // 限制期間歸屬不明的位置可能屬於受限的專案，之後由使用者決定為新專案，期間仍適用。
@@ -207,6 +291,7 @@ func TestPeriodsCoverUndecidedPlaces(t *testing.T) {
 	has(t, "決定以前", unclear.munin(3, "project-show"), "可能是")
 	unclear.munin(0, "project-update", "--new")
 	c.room(chatID(3), unclear.dir).say(time.Now().Add(2*time.Second), "LATERTALK")
+	c.forget()
 	listed := other.munin(0, "memory-import")
 	has(t, "匯入", listed, "LATERTALK")
 	lacks(t, "匯入", listed, "UNCLEAR")
@@ -243,6 +328,7 @@ func TestPeriodsCoverUnregisteredClones(t *testing.T) {
 			other.munin(0, "memory-access", "--limit", target+"=read-write", "--confirm")
 			clone.munin(0, "project-update", "--new")
 			c.room(chatID(4), dir).say(time.Now().Add(2*time.Second), "LATERTALK")
+			c.forget()
 			listed := other.munin(0, "memory-import")
 			has(t, "匯入", listed, "LATERTALK")
 			lacks(t, "匯入", listed, "CLONETALK", "CLONENOTE")
@@ -250,45 +336,149 @@ func TestPeriodsCoverUnregisteredClones(t *testing.T) {
 	}
 }
 
-// 已知界線：不經過 Munin 的改變使一個沒有登記的位置不再認得是那個專案時，期間與目前的限制同時不再適用。
-func TestUnregisteredPlaceFollowsTodaysRecognition(t *testing.T) {
-	for name, change := range map[string]func(t *testing.T, dir string){
+// 沒有登記的位置，不經過 Munin 的改變使它不再認得是受限的專案。曾由匯入或命令認定過時，限制期間的內容仍不匯入。
+// 已知界線：改變以前沒有任何 Munin 命令看過的位置沒有依據，依當下的辨識處理。
+func TestUnregisteredPlaceKeepsWhatMuninSaw(t *testing.T) {
+	changes := map[string]func(t *testing.T, dir string){
 		"沒有登記的複本刪除了 Git 紀錄": func(t *testing.T, dir string) {
 			if err := os.RemoveAll(filepath.Join(dir, ".git")); err != nil {
 				t.Fatal(err)
 			}
 		},
 		"沒有另外登記的子目錄自成 Git 專案": func(t *testing.T, dir string) { git(t, dir, "init", "-q") },
-	} {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			c := newComputer(t)
-			other := c.importer()
-			room := c.room(chatID(1), filepath.Join(c.home, "projects", "room"))
-			dir := filepath.Join(room.dir, "sub")
-			if strings.Contains(name, "複本") {
-				dir = filepath.Join(c.home, "projects", "clone")
-				c.write(filepath.Join(room.dir, "README.md"), "# 合成專案\n")
-				git(t, room.dir, "init", "-q")
-				git(t, room.dir, "remote", "add", "origin", "https://example.invalid/synthetic.git")
-				git(t, room.dir, "add", ".")
-				git(t, room.dir, "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-q", "-m", "合成")
-				git(t, room.dir, "clone", "-q", room.dir, dir)
-				git(t, dir, "remote", "set-url", "origin", "https://example.invalid/synthetic.git")
-			}
-			target := "project:" + room.project("合成專案")
-			sub := c.room(chatID(2), dir)
-			other.munin(0, "memory-access", "--limit", target+"=read-only")
-			sub.say(time.Now(), "SUBTALK")
-			has(t, "改變以前", sub.munin(0, "memory-access", "--project", "none"), "目前授權：read-only")
-			lacks(t, "改變以前", other.munin(0, "memory-import"), "SUBTALK")
-			change(t, dir)
-			has(t, "改變以後", sub.munin(0, "memory-access", "--project", "none"), "目前授權：read-write")
-			has(t, "仍受限時的匯入", other.munin(0, "memory-import"), "SUBTALK")
-			other.munin(0, "memory-access", "--limit", target+"=read-write", "--confirm")
-			has(t, "放寬後的匯入", other.munin(0, "memory-import"), "SUBTALK")
-		})
 	}
+	for name, change := range changes {
+		for _, seen := range []string{"匯入", "在那裡執行的命令", "由其他對話指定", "沒有"} {
+			t.Run(name+"/"+seen, func(t *testing.T) {
+				t.Parallel()
+				c := newComputer(t)
+				other := c.importer()
+				room := c.room(chatID(1), filepath.Join(c.home, "projects", "room"))
+				dir := filepath.Join(room.dir, "sub")
+				if strings.Contains(name, "複本") {
+					dir = filepath.Join(c.home, "projects", "clone")
+					c.write(filepath.Join(room.dir, "README.md"), "# 合成專案\n")
+					git(t, room.dir, "init", "-q")
+					git(t, room.dir, "remote", "add", "origin", "https://example.invalid/synthetic.git")
+					git(t, room.dir, "add", ".")
+					git(t, room.dir, "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-q", "-m", "合成")
+					git(t, room.dir, "clone", "-q", room.dir, dir)
+					git(t, dir, "remote", "set-url", "origin", "https://example.invalid/synthetic.git")
+				}
+				target := "project:" + room.project("合成專案")
+				sub := c.room(chatID(2), dir)
+				other.munin(0, "memory-access", "--limit", target+"=read-only")
+				sub.say(time.Now(), "SUBTALK")
+				sub.note("SUBNOTE")
+				switch seen {
+				case "匯入":
+					lacks(t, "改變以前", other.munin(0, "memory-import"), "SUBTALK", "SUBNOTE")
+				case "在那裡執行的命令":
+					has(t, "改變以前", sub.munin(0, "memory-access", "--project", "none"), "目前授權：read-only")
+				case "由其他對話指定":
+					has(t, "改變以前", other.munin(1, "project-update", "--dir", dir, "--summary", "合成"), "受限")
+				}
+				change(t, dir)
+				check := func(when string) {
+					t.Helper()
+					listed := other.munin(0, "memory-import")
+					if seen == "沒有" {
+						has(t, when, listed, "SUBTALK")
+					} else {
+						lacks(t, when, listed, "SUBTALK", "SUBNOTE")
+					}
+				}
+				check("仍受限時的匯入")
+				other.munin(0, "memory-access", "--limit", target+"=read-write", "--confirm")
+				check("放寬後的匯入")
+				later := c.room(chatID(3), dir)
+				later.say(time.Now().Add(2*time.Second), "LATERTALK")
+				has(t, "放寬後的新對話", other.munin(0, "memory-import"), "LATERTALK")
+				config := c.read(filepath.Join(c.home, ".munin", "config.json"))
+				lacks(t, "設定只記路徑", config, "SUBTALK", chatID(2))
+				if seen != "沒有" { // 之後再次限制原本的專案，與這個位置無關
+					time.Sleep(time.Second) // 期間以秒分辨
+					other.munin(0, "memory-access", "--limit", target+"=read-only")
+					later.say(time.Now().Add(2*time.Second), "AGAINTALK")
+					has(t, "再次限制", other.munin(0, "memory-import"), "LATERTALK")
+				}
+			})
+		}
+	}
+}
+
+// 直接寫入設定檔的限制沒有期間的紀錄，匯入同樣記下認定的位置。記下時重新排版設定檔，不當成設定已改變。
+func TestLimitWrittenByHandKeepsItsPlaces(t *testing.T) {
+	c := newComputer(t)
+	other := c.importer()
+	room := c.room(chatID(1), filepath.Join(c.home, "projects", "room"))
+	target, sub := "project:"+room.project("合成專案"), c.room(chatID(2), filepath.Join(room.dir, "sub"))
+	sub.say(time.Now(), "SUBTALK")
+	c.room(chatID(3), other.dir).say(time.Now(), "PLAINTALK")
+	c.config(func(config map[string]any) { config["access_limits"] = map[string]string{target: "read-only"} })
+	for _, when := range []string{"認得時", "不再認得時"} {
+		listed := other.munin(0, "memory-import")
+		has(t, when, listed, "PLAINTALK")
+		lacks(t, when, listed, "SUBTALK")
+		git(t, sub.dir, "init", "-q")
+	}
+	other.munin(0, "memory-access", "--limit", target+"=read-write", "--confirm")
+	lacks(t, "放寬之後", other.munin(0, "memory-import"), "SUBTALK")
+}
+
+// 對話經由指向隨拋目錄或受限專案的其他連結進入，曾由匯入認定過。連結之後移除或改指別處，期間仍適用。
+func TestOtherLinksIntoALimitedPlace(t *testing.T) {
+	for _, kind := range []string{"隨拋目錄", "專案"} {
+		for _, after := range []string{"移除", "改指別處"} {
+			t.Run(kind+"/"+after, func(t *testing.T) {
+				t.Parallel()
+				c, private := newComputer(t), newRemote(t)
+				other := c.importer()
+				open, closed := c.room(chatID(1), filepath.Join(c.home, "projects", "open")), c.room(chatID(9), filepath.Join(c.home, "closed"))
+				alias := filepath.Join(c.home, "alias")
+				c.must(os.Symlink(closed.dir, alias))
+				limit, lift := []string{"--ephemeral-dir", closed.dir}, []string{"--remove-ephemeral-dir", closed.dir}
+				if kind == "專案" {
+					target := "project:" + closed.project("乙")
+					limit, lift = []string{"--limit", target + "=isolated"}, []string{"--limit", target + "=read-write"}
+				}
+				other.munin(0, append([]string{"memory-access"}, limit...)...)
+				open.say(time.Now(), "OPENTALK")
+				open.jsonl(map[string]any{"type": "user", "cwd": alias, "sessionId": open.id, "timestamp": time.Now().UTC().Format(time.RFC3339Nano), "message": map[string]any{"role": "user", "content": "DURINGTALK"}})
+				open.note("DURINGNOTE")
+				marks := []string{"OPENTALK", "DURINGTALK", "DURINGNOTE"}
+				lacks(t, "限制期間", other.munin(0, "memory-import"), marks...)
+				other.munin(0, append([]string{"memory-access", "--confirm"}, lift...)...)
+				c.must(os.Remove(alias))
+				if after == "改指別處" {
+					c.must(os.Symlink(c.room("", filepath.Join(c.home, "elsewhere")).dir, alias))
+				}
+				later := c.room(chatID(2), open.dir)
+				later.say(time.Now().Add(2*time.Second), "LATERTALK")
+				listed := other.munin(0, "memory-import")
+				has(t, "放寬之後", listed, "LATERTALK")
+				lacks(t, "放寬之後", listed, marks...)
+				c.connect(private)
+				c.sync()
+				lacks(t, "遠端", objects(t, private), marks...)
+			})
+		}
+	}
+}
+
+// 目錄暫時不存在時無法辨識，任何專案的限制都適用。這不是認定，目錄恢復之後依實際的專案處理。
+func TestMissingPlaceIsNotRemembered(t *testing.T) {
+	c := newComputer(t)
+	other := c.importer()
+	closed, plain := c.room(chatID(1), filepath.Join(c.home, "projects", "closed")), c.room(chatID(2), filepath.Join(c.home, "projects", "plain"))
+	target := "project:" + closed.project("受限")
+	plain.project("一般")
+	other.munin(0, "memory-access", "--limit", target+"=read-only")
+	plain.say(time.Now(), "PLAINTALK")
+	c.must(os.Rename(plain.dir, plain.dir+"-away"))
+	lacks(t, "目錄不存在", other.munin(0, "memory-import"), "PLAINTALK")
+	c.must(os.Rename(plain.dir+"-away", plain.dir))
+	has(t, "目錄恢復", other.munin(0, "memory-import"), "PLAINTALK")
 }
 
 // 期間只跟著受限的專案。位在它之內、另有自己 Git 與登記的專案不受影響。
@@ -425,6 +615,59 @@ func TestNamedAccountPeriodsOutliveTheIdentity(t *testing.T) {
 	}
 }
 
+// 尚未接入、也沒有指明帳號的來源，帳號不明，所有帳號的期間都適用。之後接入或補上帳號，期間仍適用，之後的內容照常匯入。
+func TestUnnamedAccountPeriodsOutliveTheIdentity(t *testing.T) {
+	for _, lifted := range []bool{true, false} {
+		for _, way := range []string{"首次接入", "補上帳號"} {
+			t.Run(map[bool]string{true: "已放寬", false: "仍受限"}[lifted]+"/"+way, func(t *testing.T) {
+				t.Parallel()
+				c := newComputer(t)
+				other := c.importer()
+				c.write(filepath.Join(c.home, ".second", "settings.json"), "{}\n")
+				room := c.room(chatID(1), other.dir, "CLAUDE_CONFIG_DIR="+filepath.Join(c.home, ".second"))
+				room.say(time.Now(), "ROOMTALK")
+				other.allow(".second")
+				other.munin(0, "memory-access", "--limit", "account:claude/limited=isolated")
+				room.say(time.Now(), "ROOMTALK 二")
+				room.note("ROOMNOTE")
+				lacks(t, "限制期間", other.munin(0, "memory-import"), "ROOM")
+				if lifted {
+					other.munin(0, "memory-access", "--limit", "account:claude/limited=read-write", "--confirm")
+					lacks(t, "放寬之後", other.munin(0, "memory-import"), "ROOMTALK 二", "ROOMNOTE")
+				}
+				if way == "首次接入" {
+					room.munin(0, "claude-install", "--connect", "another")
+				} else {
+					for _, format := range []string{"claude-sessions", "claude-memory"} {
+						other.munin(0, "memory-import-source", "--path", filepath.Join(c.home, ".second", "projects"), "--confirm", "--allow", format, "--source-account", "claude/another")
+					}
+				}
+				later := c.room(chatID(2), other.dir, room.env...)
+				later.say(time.Now().Add(2*time.Second), "LATERTALK")
+				later.note("LATERNOTE")
+				listed := other.munin(0, "memory-import")
+				has(t, "識別改變之後", listed, "LATERTALK", "LATERNOTE")
+				lacks(t, "識別改變之後", listed, "ROOMTALK 二", "ROOMNOTE")
+			})
+		}
+	}
+}
+
+// 已接入的帳號重新執行接入，其他帳號的期間不因此適用於它。
+func TestReconnectingKeepsTheAccountApart(t *testing.T) {
+	c := newComputer(t)
+	other := c.importer()
+	c.write(filepath.Join(c.home, ".second", "settings.json"), "{}\n")
+	room := c.room(chatID(1), other.dir, "CLAUDE_CONFIG_DIR="+filepath.Join(c.home, ".second"))
+	room.munin(0, "claude-install", "--connect", "second")
+	other.munin(0, "memory-access", "--limit", "account:claude/limited=isolated")
+	room.say(time.Now(), "ROOMTALK")
+	other.allow(".second")
+	other.munin(0, "memory-access", "--limit", "account:claude/limited=read-write", "--confirm")
+	room.munin(0, "claude-install", "--connect", "second")
+	has(t, "重新接入之後", other.munin(0, "memory-import"), "ROOMTALK")
+}
+
 // 隨拋目錄與它的連結移出設定之後，從未執行 munin 的對話與原生記憶仍不匯入。
 func TestEphemeralDirKeepsItsPeriod(t *testing.T) {
 	c := newComputer(t)
@@ -451,6 +694,7 @@ func TestEphemeralDirKeepsItsPeriod(t *testing.T) {
 	later := c.room(chatID(4), silent.dir)
 	later.say(time.Now().Add(2*time.Second), "LATERTALK")
 	later.note("LATERNOTE")
+	c.forget()
 	listed := other.munin(0, "memory-import")
 	has(t, "移除之後", listed, "EARLYTALK", "LATERTALK", "LATERNOTE")
 	lacks(t, "移除之後", listed, "SILENT", "MOVEDTALK")
