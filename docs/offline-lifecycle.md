@@ -40,28 +40,33 @@ go test -count=1 ./tests/offline-lifecycle
 
 ## 已知限制：另一台仍可重匯同一來源
 
-防止重匯的排除紀錄只在執行遺忘的那台電腦。以下是目前的行為，由測試固定。
+防止重匯的排除紀錄只在執行遺忘的那個環境，其他環境可能再保存同一份內容。**保存的可以是對話中的 AI，預設不經使用者確認。** 以下是目前的行為，由測試固定。表中的乙機除了另外註明，都設為 `history_import=full`。
 
 | 情形 | 結果 | 測試 |
 |---|---|---|
-| 甲機遺忘或徹底刪除後，乙機第一次匯入同一對話，或對話有新訊息 | 乙機列為待分類。沒有人決定時不保存，兩台都只有索引的來源與日期 | `TestTheOtherDeviceDecidesForItself` |
-| 乙機在取得遺忘以前，已離線建了自己的索引 | 索引留著，仍提供原文，也列為待分類 | 同上 |
+| 甲機遺忘或徹底刪除後，乙機第一次匯入同一對話，或對話有新訊息 | 乙機列為待分類，並建立索引。還沒有保存決定時，兩台都只有索引的來源、日期與對話識別 | `TestTheOtherDeviceDecidesForItself` |
+| 乙機在取得遺忘以前，已離線建了自己的索引，待分類還沒有處理 | 索引留著，仍提供原文。匯入過、對話沒有新訊息，也會再列為待分類 | 同上 |
 | 乙機的索引同步回甲機 | 甲機查得到來源與日期，不匯入，不提供原文 | 同上 |
-| 乙機以 `memory-import-apply --item <代號或對話識別> --exclude` 排除，或遺忘索引 | 之後的新訊息也不再列出，不提供原文。排除時索引保留，遺忘時移除 | 同上 |
+| 乙機照匯入的輸出保存，寫入策略為預設（匯出檔與指定文件，遺忘與徹底刪除） | **直接生效，同步後兩台的日常讀取都再供應。** 待分類清單沒有提到曾被遺忘 | `TestSavingAgainBringsItBack` |
+| 同上，寫入策略為 `manual` | 兩台都只有待確認，日常讀取不供應 | 同上 |
+| 乙機的 `history_import` 為預設的 `index` | 匯入與 Keeper 使用的 `memory.Import` 只建立索引，待分類 0 項，仍提供原文 | `TestIndexOnlyImportListsNothing` |
+| 乙機先同步並匯入過，甲機遺忘後再同步，對話沒有新訊息（`full` 與 `index` 都是） | 沒有待分類，也沒有索引，但 `memory-history` 仍提供原文。以事先記下的對話識別排除有效 | `TestNothingToExcludeStillReadsTheOriginal` |
+| 同一台電腦的兩個環境共用一份記憶庫，其中一個遺忘 | 另一個仍列出、仍提供原文，須另外排除。以兩個家目錄模擬 | `TestEachEnvironmentExcludesForItself` |
+| 乙機以 `memory-import-apply --item <代號或對話識別> --exclude` 排除，或以 `memory-forget --action forget` 遺忘索引 | 之後的新訊息也不再列出，不提供原文。排除時索引保留。遺忘時移除，復原後會再列出 | `TestTheOtherDeviceDecidesForItself` |
 | 兩台遺忘同一筆，其中一台復原 | 內容回到兩台，不衝突。另一台仍不匯入，直到它也復原 | `TestBothForgetAndOneRestores` |
-| 遺忘的內容是本機限定、所屬專案曾隔離而沒有同步，或所在檔案不能同步 | 對話識別不進 Git，乙機列為待分類 | `TestForgettingLeavesNothingNewInGit` |
-| 來源是指定文件或原生記憶 | 識別含檔案位置，乙機視為另一個項目，列為待分類，沒有人決定就不保存 | `TestForgottenNoteIsOnlyOfferedOnTheOtherDevice`（指定文件） |
+| 遺忘的條目是本機限定、所屬專案曾隔離而沒有同步，或所在檔案不能同步 | 條目的正文與原文不進 Git，乙機列為待分類。**對話識別只在 `sync_content=memory-only` 時不進 Git**，預設的同步內容下，匯入時建立的索引已帶著它進入 Git 歷史 | `TestForgettingLeavesNothingNewInGit` |
+| 來源是指定文件或原生記憶 | 識別含檔案位置，乙機視為另一個項目，列為待分類，沒有索引。以代號排除後，同一份文件的其他項目照常列出 | `TestForgottenNoteIsOnlyOfferedOnTheOtherDevice`（指定文件） |
 | 遺忘後、同步前中斷 | Keeper 的核對仍判定需要同步 | `TestInterruptedForgetIsSyncedByKeeper` |
 
-使用者要做的事：**在每一台有同一來源的電腦也排除或遺忘**，命令見[其他設備的同一來源](memory-lifecycle.md#其他設備的同一來源)。
+使用者要做的事：**遺忘以前先記下對話識別，再於每個有同一來源、使用各自本機狀態目錄的執行環境排除或遺忘。** 要先確認才保存時，把寫入策略設為 `manual`。命令見[其他設備的同一來源](memory-lifecycle.md#其他設備的同一來源)。
 
 ## 跨設備時要知道的事
 
-- **復原內容只在執行遺忘的那台電腦。** 另一台的 `munin memory-restore` 列出 0 筆，也不能復原。那台電腦遺失或移除本機狀態目錄後，只能由 Git 歷史自行找回。
+- **復原內容只在執行遺忘的那個環境。** 其他設備，或共用記憶庫的另一個環境，`munin memory-restore` 都列出 0 筆。那個環境遺失或移除本機狀態目錄後，只能由 Git 歷史自行找回。
 - **另一台要同步過才會停止使用。** 執行遺忘的電腦離線、設為手動同步或 `sync_storage=local`，或另一台還沒有取得時，另一台仍提供原本的內容。
 - 遺忘與徹底刪除都不改寫 Git 歷史，舊提交仍含原本的內容。
 - 另一台離線修改時只改了標題，待確認內容就仍含遺忘的正文，查找時也會列出。確定不要時，請捨棄。
-- 另一台的 `import-record.json` 可能仍留有它自己匯入時的對話主題。這份紀錄只在那台電腦。
+- 另一台的 `import-record.json` 可能仍留有它自己匯入時的對話主題。這份紀錄只在那個環境。
 
 ## 尚未驗證
 
