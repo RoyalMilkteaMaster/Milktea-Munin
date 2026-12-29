@@ -178,16 +178,15 @@ func openSyncPolicy(runtimeRoot, root string, access *Access) (*syncPolicy, erro
 // 依連結的名稱與目標逐類處理時，每多一類就可能漏掉一類。dataRoot 須是記憶庫的實體位置。
 func (p *syncPolicy) readPrivate(dataRoot string) error {
 	fail := func(name string, err error) error {
-		return errors.Join(fmt.Errorf("無法讀取本機限定的內容，不能確認其他檔案是否衍生自它，未提交也未推送。請使用者檢查 %s", name), err)
+		return errors.Join(fmt.Errorf("無法讀取本機限定的內容，不能確認其他檔案是否衍生自它，未提交也未推送。請使用者檢查 %s", p.shown(name)), err)
 	}
 	tree, links, err := workLinks(dataRoot)
 	if err != nil {
 		return err
 	}
 	p.root, p.diskTree, p.diskLinks = dataRoot, tree, links
-	if linked := slices.DeleteFunc(slices.Sorted(maps.Keys(links)), func(name string) bool { return !namedPrivate(name) }); len(linked) > 0 {
-		return fmt.Errorf("private/ 只能放實際的檔案與資料夾，其中有符號連結：%s。同步不解開它們，不能確認其他檔案是否衍生自本機限定的內容，未提交也未推送。"+
-			"請使用者把連結換成實際的檔案，或移出 private/", strings.Join(linked, "、"))
+	if err := privateLinks(links, p.shown); err != nil {
+		return err
 	}
 	for _, folder := range slices.Sorted(maps.Keys(tree.kids[""])) {
 		if !namedPrivate(folder) {
@@ -219,6 +218,11 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 				return fail(folder+"/"+rel, err)
 			}
 			p.privateText[plainText(string(data))] = true
+			// 不分名稱與深度，每個文字檔的段落與識別都要比對。一般名稱的 Markdown 在下面連同它的其他名稱一起處理，那裡的註解無法解析時停止；
+			// 其餘的檔案能取出多少算多少，取不出來就只比對整份，不因此停止。
+			if name := folder + "/" + rel; utf8.Valid(data) && (neverRead(name) || !strings.EqualFold(path.Ext(name), ".md")) {
+				p.keep(markdown{name: name, real: name}, parseSections(string(data)))
+			}
 			return nil
 		})
 		if err != nil {
@@ -241,28 +245,65 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 		doc := parseSections(string(data)) // 起始標記之後的內容也是本機限定，只用來擋下，不輸出
 		entries := 0
 		for _, s := range doc.sections {
-			if s.known() != nil {
+			if identityOf(s) != nil {
 				entries++
 			}
 		}
 		if strayComments(entries, string(data)) != nil {
 			return fail(f.name, errors.New("條目註解無法解析"))
 		}
-		for _, s := range doc.sections {
-			p.privateText[sectionText(s)] = true
-			e := placeOf(f)
-			if own := s.known(); own != nil {
-				e = judge(f, *own)
-				p.privateIDs[e.ID] = true
-				p.private = append(p.private, plainSource(e.ID))
-			}
-			if id := projectOf(e); e.Kind == "overview" && id != "" {
-				p.privateProjects[id] = true
-			}
-		}
+		p.keep(f, doc)
 	}
 	p.private = slices.DeleteFunc(p.private, func(ref string) bool { return ref == "" })
 	return p.forgetTemplates()
+}
+
+// keep 記下一個本機限定檔案的每一段正文，以及其中認得出的識別與本機限定的專案概覽。
+func (p *syncPolicy) keep(f markdown, doc *Document) {
+	for _, s := range doc.sections {
+		p.privateText[sectionText(s)] = true
+		e := placeOf(f)
+		if who := identityOf(s); who != nil {
+			e = judge(f, *who)
+			p.privateIDs[e.ID] = true
+			p.private = append(p.private, plainSource(e.ID))
+		}
+		if id := projectOf(e); e.Kind == "overview" && id != "" {
+			p.privateProjects[id] = true
+		}
+	}
+}
+
+// shown 是可以寫進訊息的檔案名稱，見 syncRun.shown。
+func (p *syncPolicy) shown(name string) string {
+	if p.access == nil {
+		return name
+	}
+	return p.access.settings.known(name)
+}
+
+// privateLinks 在 private 本身或它之下有連結時回報錯誤並列出它們。links 是 workLinks 找到的全部連結，shown 見 syncRun.shown：
+// 名稱不能顯示的只說有幾個，不拿分類代替，否則會被看成 private 本身是連結。
+func privateLinks(links map[string][]byte, shown func(string) string) error {
+	var list []string
+	hidden := 0
+	for _, name := range slices.Sorted(maps.Keys(links)) {
+		switch {
+		case !namedPrivate(name):
+		case shown(name) != name:
+			hidden++
+		default:
+			list = append(list, name)
+		}
+	}
+	if hidden > 0 {
+		list = append(list, fmt.Sprintf("另有 %d 個名稱不顯示的連結", hidden))
+	}
+	if len(list) == 0 {
+		return nil
+	}
+	return fmt.Errorf("private/ 只能放實際的檔案與資料夾，其中有符號連結：%s。同步不解開它們，不能確認其他檔案是否衍生自本機限定的內容，未提交也未推送。"+
+		"請使用者把連結換成實際的檔案，或移出 private/。移出之後，連結指向的檔案會照一般內容同步；要讓它留在這台電腦，請把實際的檔案放進 private/", strings.Join(list, "、"))
 }
 
 // forgetTemplates 排除新記憶庫原有的文字。private/ 以相同的標題開頭時，不代表共用檔案衍生自它。
@@ -287,8 +328,8 @@ func plainText(text string) string {
 
 // sectionText 是一段內容的正文，只有標題時為標題。
 func sectionText(s section) string {
-	if own := s.known(); own != nil {
-		return cmp.Or(plainText(own.Body), own.Title)
+	if who := identityOf(s); who != nil {
+		return cmp.Or(plainText(who.Body), who.Title)
 	}
 	_, title, body := handwritten(s.raw)
 	return cmp.Or(body, title)
@@ -423,7 +464,7 @@ func (m sectionMemo) piecesOf(name string, data []byte) (list []piece) {
 				s := doc.sections[0]
 				e := sectionOf(name, s)
 				full, _ := e.allText()
-				one = sectionPiece{piece{Entry: e, path: name, text: sectionText(s), full: searchable(name + "\n" + s.raw + "\n" + full)}, s.known() != nil}
+				one = sectionPiece{piece{Entry: e, path: name, text: sectionText(s), full: searchable(name + "\n" + s.raw + "\n" + full)}, identityOf(s) != nil}
 				if m != nil {
 					m[[2]string{name, raw}] = one
 				}
@@ -435,11 +476,6 @@ func (m sectionMemo) piecesOf(name string, data []byte) (list []piece) {
 		}
 		if stray := strayComments(entries, text); stray != nil {
 			list = append(list, piece{Entry: Entry{Scope: mentionedProjects(strings.Join(stray, "\n"))}, path: name})
-			for _, comment := range stray {
-				if e := strayEntry(comment); e.ID != "" {
-					list = append(list, piece{Entry: e, path: name})
-				}
-			}
 		}
 	default:
 		if file, err := decodePortable(data); err == nil { // 識別可能以跳脫字元寫成
@@ -456,18 +492,26 @@ func (m sectionMemo) piecesOf(name string, data []byte) (list []piece) {
 	return list
 }
 
-// strayEntry 是不成為條目的註解上寫的識別、範圍與來源，例如 scope 寫了兩次；不是 JSON 時為零值。
-// 引用那個識別的內容仍須照註解寫的受限，否則把註解改壞就能解除限制。同一欄位寫了兩次時以最後一個為準，註解提到的專案也算在範圍內。
-func strayEntry(comment string) Entry {
-	_, content, _ := strings.Cut(strings.TrimSuffix(comment, "-->"), "{")
-	var found struct {
-		ID             string
-		Scope, Sources []string
+// identityOf 是一個段落在同步裡的身分：標題下的註解認得出識別時，它的識別、正文、來源與範圍，否則為 nil（手寫內容）。
+// 限制、保護、搬移、接收時的配對與副本提醒都只用它。主線另外判定這一段能不能提供（section.entry）：註解無效或正文另有問題時不提供，
+// 所在的檔案也不送出、不套用，但它仍然是那一筆。身分跟著「能不能提供」走的話，把註解改壞就能解除限制、躲過保護，或讓搬移只送出一半。
+// 註解本身不成為條目時（例如 scope 寫了兩次）照寫的內容取出，同一欄位以最後一個為準，註解提到的專案也算在範圍內。
+func identityOf(s section) *Entry {
+	if e := s.known(); e != nil {
+		return e
 	}
-	if json.Unmarshal([]byte("{"+content), &found) != nil {
-		return Entry{}
+	lines := strings.SplitAfter(s.raw, "\n")
+	at, comment := commentAfter(lines)
+	content, closed := strings.CutSuffix(strings.TrimPrefix(comment, commentStart), commentEnd)
+	e := &Entry{raw: s.raw}
+	if !isHeading(lines[0]) || !strings.HasPrefix(comment, commentStart) || !closed ||
+		json.Unmarshal([]byte(content), e) != nil || e.ID == "" || json.Unmarshal([]byte(content), &e.extra) != nil {
+		return nil
 	}
-	return Entry{ID: found.ID, Scope: append(found.Scope, mentionedProjects(comment)...), Sources: found.Sources}
+	maps.DeleteFunc(e.extra, func(name string, _ json.RawMessage) bool { return slices.Contains(entryFields, fieldName(name)) })
+	e.Title, e.Scope = strings.TrimSpace(lines[0][2:]), append(e.Scope, mentionedProjects(comment)...)
+	e.Body = trimBody(textLines(s.raw[at+len(comment):]))
+	return e
 }
 
 // restricted 核對授權，任何一段或它的來源受限就算。
@@ -511,8 +555,8 @@ func strayComments(entries int, text string) []string {
 
 // sectionOf 以讀取與寫入共用的判定，說明一段內容是什麼。
 func sectionOf(name string, s section) Entry {
-	if file, own := (markdown{name: name, real: name}), s.known(); own != nil {
-		return judge(file, *own)
+	if file, who := (markdown{name: name, real: name}), identityOf(s); who != nil {
+		return judge(file, *who)
 	} else {
 		return placeOf(file)
 	}

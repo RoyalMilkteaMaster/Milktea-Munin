@@ -24,15 +24,17 @@ const (
 
 // merged 是三方合併的結果。files 只列與 theirs 不同的檔案，nil 表示刪除。
 type merged struct {
+	show   func(name string) string // 可以寫進訊息的檔案名稱，見 syncRun.shown
 	files  map[string][]byte
 	joined int        // 兩邊都有新增、已並列保留的手寫內容
 	linked [][]string // 同一筆條目涉及的檔案，不論哪一方搬移，須一起採用
+	stuck  []string   // 有同一筆條目兩方不同、而其中一方不提供內容的檔案，無法合併，見 mergeBlock
 }
 
 // mergeLibrary 以條目為單位合併三份內容，不使用 Git 的文字合併。三者都是「路徑 → 內容」。
 // 同一筆的矛盾修改保留雙方：先到遠端的一方為現值，另一方成為待確認條目，與 05 的版本衝突相同。
-func mergeLibrary(base, ours, theirs map[string][]byte) (*merged, error) {
-	result := &merged{files: map[string][]byte{}}
+func mergeLibrary(base, ours, theirs map[string][]byte, show func(string) string) (*merged, error) {
+	result := &merged{show: show, files: map[string][]byte{}}
 	var documents []string
 	for _, name := range slices.Sorted(maps.Keys(joinKeys(base, ours, theirs))) {
 		b, o, t := base[name], ours[name], theirs[name]
@@ -49,11 +51,11 @@ func mergeLibrary(base, ours, theirs map[string][]byte) (*merged, error) {
 			data = []byte(joinLines(string(b), string(o), string(t)))
 		case classify(name) == classPortable:
 			var err error
-			if data, err = mergeFields(name, b, o, t); err != nil {
+			if data, err = mergeFields(name, show(name), b, o, t); err != nil {
 				return nil, err
 			}
 		default:
-			return nil, &NeedsConfirmation{"兩台設備都改了 " + name + "，Munin 無法合併這種檔案。請使用者以 Git 自行合併後再同步"}
+			return nil, &NeedsConfirmation{"兩台設備都改了 " + show(name) + "，Munin 無法合併這種檔案。請使用者以 Git 自行合併後再同步"}
 		}
 		if !same(data, t) {
 			result.files[name] = data
@@ -81,9 +83,9 @@ func splitMoves(next, old, wanted map[string][]byte, blind bool) (back []string)
 				continue
 			}
 			for _, s := range parseSections(toLF(string(data))).sections {
-				// 正文另有問題而不提供內容的條目仍然在這個檔案裡：不算的話，搬到那裡的條目會被當成已經刪除，移除就單獨送出。
-				if own := s.known(); own != nil && own.ID != "" && !slices.Contains(found[own.ID], name) {
-					found[own.ID] = append(found[own.ID], name)
+				// 不提供內容的條目仍然在這個檔案裡：不算的話，搬到那裡的條目會被當成已經刪除，移除就單獨送出。
+				if who := identityOf(s); who != nil && !slices.Contains(found[who.ID], name) {
+					found[who.ID] = append(found[who.ID], name)
 				}
 			}
 		}
@@ -135,7 +137,8 @@ func same(a, b []byte) bool { return (a == nil) == (b == nil) && bytes.Equal(a, 
 type block struct {
 	key, path string
 	raw       string // 換行為 LF，去除結尾空白
-	entry     *Entry // nil 表示手寫內容
+	id        string // 段落在同步裡的識別，見 identityOf；空字串表示手寫內容
+	entry     *Entry // 可提供的條目，改寫欄位與另存待確認時才用。有識別而為 nil 表示這一筆不提供內容，不能改寫
 	ours      bool   // 這台設備新增或改動，另一方沒有
 	theirs    bool   // 相反
 }
@@ -162,8 +165,9 @@ func readSide(files map[string][]byte, names []string) side {
 			if b.raw == "" {
 				continue
 			}
-			if b.key = "手寫\n" + name + "\n"; section.entry != nil {
-				b.key = section.entry.ID // 條目跟著識別走，搬到其他檔案也認得
+			if b.key = "手寫\n" + name + "\n"; identityOf(section) != nil {
+				b.id = identityOf(section).ID
+				b.key = b.id // 條目跟著識別走，搬到其他檔案也認得；不提供內容的也一樣，否則修正後會與另一台的同一筆並存
 			} else if line, _, _ := strings.Cut(b.raw, "\n"); isHeading(line) {
 				b.key += foldText(line)
 			}
@@ -244,7 +248,7 @@ func (m *merged) mergeDocuments(names []string, base, ours, theirs map[string][]
 			}
 			continue
 		}
-		data, err := render(list, name, ours[name], theirs[name], o, t)
+		data, err := render(list, name, m.show(name), ours[name], theirs[name], o, t)
 		if err != nil {
 			return err
 		}
@@ -270,7 +274,7 @@ func sameTexts(list []*block, name string, s side) bool {
 }
 
 // render 組成檔案。與其中一方的內容相同時，直接採用該方的位元組。
-func render(list []*block, name string, ours, theirs []byte, o, t side) ([]byte, error) {
+func render(list []*block, name, shown string, ours, theirs []byte, o, t side) ([]byte, error) {
 	raws := func(s side) (raws []string) {
 		for _, key := range s.order[name] {
 			raws = append(raws, s.blocks[key].raw)
@@ -293,7 +297,7 @@ func render(list []*block, name string, ours, theirs []byte, o, t side) ([]byte,
 	// 合併後以條目層級核對：重新解析必須得到同樣的段落，否則有內容會被另一段吞掉。
 	check := readSide(map[string][]byte{name: []byte(text)}, []string{name})
 	if !slices.Equal(raws(check), texts) {
-		return nil, &NeedsConfirmation{"兩台設備對 " + name + " 的修改合併後無法正確解析，未變更。請使用者檢查其中未關閉的程式碼區塊"}
+		return nil, &NeedsConfirmation{"兩台設備對 " + shown + " 的修改合併後無法正確解析，未變更。請使用者檢查其中未關閉的程式碼區塊"}
 	}
 	if strings.Contains(cmp.Or(string(theirs), string(ours)), "\r\n") {
 		text = strings.ReplaceAll(text, "\n", "\r\n")
@@ -319,8 +323,11 @@ func (m *merged) mergeBlock(b, o, t *block) ([]*block, error) {
 		return []*block{mark(o, true)}, nil
 	case o == nil || t == nil:
 		return m.keepDeleted(cmp.Or(o, t), o != nil)
-	case o.entry == nil || t.entry == nil:
+	case o.id == "":
 		return m.mergeHandwritten(b, o, t)
+	case o.entry == nil || t.entry == nil: // 同一筆兩方不同，但有一方不提供內容，無法改寫也無法另存：兩方都維持原狀，由呼叫端擋下這些檔案
+		m.stuck = append(m.stuck, o.path, t.path)
+		return []*block{mark(o, true), mark(t, false)}, nil
 	}
 
 	// 一方只搬移、另一方只改內容時，兩者可同時成立。
@@ -340,7 +347,7 @@ func (m *merged) mergeBlock(b, o, t *block) ([]*block, error) {
 		return moved(o, true), nil
 	}
 	if e, ok := joinEntries(b, o, t); ok {
-		c, err := blockOf(e, place, t.key)
+		c, err := m.blockOf(e, place, t.key)
 		return []*block{c}, err
 	}
 	winner, loser := mark(t, false), mark(o, true)
@@ -397,12 +404,12 @@ func joinEntries(b, o, t *block) (Entry, bool) {
 	return e, true
 }
 
-func blockOf(e Entry, path, key string) (*block, error) {
+func (m *merged) blockOf(e Entry, path, key string) (*block, error) {
 	text, err := e.markdown()
 	if err != nil {
-		return nil, &NeedsConfirmation{"兩台設備對 " + path + " 的修改互相矛盾，且無法另存為待確認內容。請使用者檢查這個檔案：" + err.Error()}
+		return nil, &NeedsConfirmation{"兩台設備對 " + m.show(path) + " 的修改互相矛盾，且無法另存為待確認內容。請使用者檢查這個檔案：" + err.Error()}
 	}
-	return &block{key: key, path: path, raw: text, entry: ParseDocument([]byte(text)).sections[0].entry}, nil
+	return &block{key: key, path: path, raw: text, id: e.ID, entry: ParseDocument([]byte(text)).sections[0].entry}, nil
 }
 
 // pendingOf 把沒有成為現值的一方存成待確認條目。winner 為 nil 表示沒有要更新的現值。
@@ -418,7 +425,7 @@ func (m *merged) pendingOf(loser, winner *block) (*block, error) {
 	// 識別由內容決定，中斷後重做不會多出一筆。
 	e.ID = conflictID(loser.raw)
 	e.Sources = mergeSources(e.Sources, syncConflictSource)
-	kept, err := blockOf(e, loser.path, loser.key)
+	kept, err := m.blockOf(e, loser.path, loser.key)
 	return kept, err
 }
 
@@ -431,7 +438,9 @@ func (m *merged) keepDeleted(changed *block, ours bool) ([]*block, error) {
 	c := *changed
 	c.ours, c.theirs = ours, !ours
 	if c.entry == nil {
-		m.joined++
+		if c.id == "" {
+			m.joined++
+		}
 		return []*block{&c}, nil
 	}
 	if judged(&c).Status != "active" {
@@ -503,7 +512,7 @@ func (m *merged) settleTopics(final map[string][]*block) error {
 		mineEntry := *o.entry
 		mineEntry.Replaces, mineEntry.Status, mineEntry.Scope, mineEntry.Kind = t.entry.Replaces, t.entry.Status, t.entry.Scope, t.entry.Kind
 		if e, ok := joinEntries(nil, &block{entry: &mineEntry}, t); ok { // 同樣的內容只留一筆
-			next, err := blockOf(e, t.path, t.key)
+			next, err := m.blockOf(e, t.path, t.key)
 			if err != nil {
 				return err
 			}
@@ -580,7 +589,7 @@ func joinLines(base, ours, theirs string) string {
 // fieldMerge 合併設定與可攜需求。不同欄位各自生效，同一欄位的矛盾記在檔案的 sync_conflicts。
 type fieldMerge struct{ conflicts []*yaml.Node }
 
-func mergeFields(name string, b, o, t []byte) ([]byte, error) {
+func mergeFields(name, shown string, b, o, t []byte) ([]byte, error) {
 	var roots, documents [3]yaml.Node
 	for i, data := range [][]byte{b, o, t} {
 		if data == nil {
@@ -596,7 +605,7 @@ func mergeFields(name string, b, o, t []byte) ([]byte, error) {
 			roots[i] = *documents[i].Content[0]
 		}
 		if err != nil || roots[i].Kind != yaml.MappingNode {
-			return nil, &NeedsConfirmation{"兩台設備都改了 " + name + "，但其中一份的格式無法解析。請使用者修正後再同步"}
+			return nil, &NeedsConfirmation{"兩台設備都改了 " + shown + "，但其中一份的格式無法解析。請使用者修正後再同步"}
 		}
 	}
 	nodeOf := func(i int, data []byte) *yaml.Node {

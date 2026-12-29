@@ -30,6 +30,8 @@ func TestSectionsAreSplitInOnePlace(t *testing.T) {
 		"sync_merge.go：isHeading": 2, "write.go：isHeading": 1,
 		// 匯入處理的是對話文字，related.go 只找出一段之內的註解，都不決定記憶檔案的切點。
 		"import_readers.go：nextFence": 1, "import_redact.go：nextFence": 1, "related.go：commentAfter": 1,
+		// identityOf 只在已經切好的一段之內找標題下的註解，取出它的識別，同樣不決定切點。
+		"sync_content.go：commentAfter": 1, "sync_content.go：isHeading": 1,
 	}
 	if found := secondSplitters(t, ".", known); len(found) > 0 {
 		t.Errorf("entry.go 以外另有切段的程式：\n%s", strings.Join(found, "\n"))

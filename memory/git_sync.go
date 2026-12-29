@@ -262,6 +262,23 @@ func (s *syncRun) conceal() {
 	}
 }
 
+// shown 是可以寫進輸出的檔案名稱：名稱含隔離專案的識別時只說分類。同步的每一則訊息在組成文字以前逐一經過這裡，
+// 不靠事後切分整段文字：名稱可以含空白，事後切不出它在哪裡結束。
+func (s *syncRun) shown(name string) string {
+	config, _ := readConfig(s.RuntimeRoot)
+	return strictSettings(config).known(name)
+}
+
+// shownAll 是 shown 之後的清單，相同的只留一個。
+func (s *syncRun) shownAll(names []string) []string {
+	var list []string
+	for _, name := range names {
+		list = append(list, s.shown(name))
+	}
+	slices.Sort(list)
+	return slices.Compact(list)
+}
+
 const remainingCopies = "舊提交、遠端歷史與其他設備仍可能保有副本，清除歷史須由使用者另外決定"
 
 // updateCopies 在不使用 Git 時仍核對並保存副本的紀錄。先前送出的副本還在，移回共用也要記下，再次移入時才會重新說明。
@@ -327,6 +344,18 @@ func (s *syncRun) prepare(ctx context.Context) (skipped string, err error) {
 	}
 	if s.root, err = filepath.EvalSymlinks(s.dataRoot); err != nil {
 		return "", errors.Join(errors.New("無法確定記憶庫實際的位置，未執行同步"), err)
+	}
+	// private 本身是連結時，授權的檢查會先以「本機限定內容不同步」結束，使用者看不到是哪個連結、該怎麼處理，因此先看。
+	if top, _ := os.ReadDir(s.root); slices.ContainsFunc(top, func(d fs.DirEntry) bool {
+		return namedPrivate(d.Name()) && d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0
+	}) {
+		_, links, err := workLinks(s.root)
+		if err == nil {
+			err = privateLinks(links, s.shown)
+		}
+		if err != nil {
+			return "", err
+		}
 	}
 	if s.Remote != "" {
 		if explicitSecret(s.Remote, "") != nil {
@@ -602,7 +631,8 @@ func (s *syncRun) confirmedRemote() (string, error) {
 		return "", err
 	}
 	if confirmed, _ := s.repo.line("config", remoteKey); confirmed != digest(target) {
-		return "", &NeedsConfirmation{"記憶庫已有遠端 " + shownAddress(target) + "，但尚未確認它是你本人的私人儲存庫，沒有連線或推送。" + remoteMeaning + confirmAddress(target)}
+		shown, confirm := s.addressText(target)
+		return "", &NeedsConfirmation{"記憶庫已有遠端 " + shown + "，但尚未確認它是你本人的私人儲存庫，沒有連線或推送。" + remoteMeaning + confirm}
 	}
 	s.repo.remote, s.address = remotes[0], target
 	return remotes[0], nil
@@ -623,7 +653,8 @@ func (s *syncRun) singleAddress(name string) (string, error) {
 		return "", err
 	}
 	if len(list) != 1 {
-		return "", &NeedsConfirmation{"遠端 " + name + " 對應多個位址：" + shownAddress(strings.Join(list, "、")) +
+		shown, _ := s.addressText(strings.Join(list, "、"))
+		return "", &NeedsConfirmation{"遠端 " + name + " 對應多個位址：" + shown +
 			"。Munin 只使用一個，沒有連線或推送。使用者決定後執行 munin memory-sync --remote <位址> --confirm，其他位址會從這個遠端移除"}
 	}
 	return list[0], nil
@@ -641,6 +672,17 @@ func shownAddress(text string) string {
 
 func confirmAddress(target string) string {
 	return `確認後執行 munin memory-sync --remote "` + shownAddress(target) + `" --confirm`
+}
+
+// addressText 是訊息中的遠端位址與確認的做法。位址含隔離專案的識別時不能顯示，也不能把替代的文字放進要使用者執行的命令：
+// 改請使用者自己查出實際位址，再以它確認。
+func (s *syncRun) addressText(target string) (shown, confirm string) {
+	config, _ := readConfig(s.RuntimeRoot)
+	if !strictSettings(config).names(target) {
+		return shownAddress(target), confirmAddress(target)
+	}
+	return "（位址含受限專案的名稱，不在這裡顯示）", "請使用者在記憶庫的目錄執行 git ls-remote --get-url <輸入的遠端名稱或位址> 查看實際位址，" +
+		"確認後執行 munin memory-sync --remote <實際位址> --confirm"
 }
 
 // askRemote 說明實際會連線的位址。只有使用者以該位址加上 --confirm 時不需再問，名稱與改寫前的位址之後都可能指向別處。
@@ -662,14 +704,16 @@ func (s *syncRun) askRemote(hasRemote bool) (string, error) {
 	if err != nil || target == s.Remote && s.Confirmed {
 		return "", err
 	}
-	text := "將連接遠端 " + shownAddress(target) + "。請確認它是你本人的私人儲存庫。"
+	shown, confirm := s.addressText(target)
+	text := "將連接遠端 " + shown + "。請確認它是你本人的私人儲存庫。"
 	if hasRemote && !known {
 		text = "記憶庫已設定遠端，每人只使用一個。" + text + "原遠端的副本不會移除。"
 	}
 	if target != s.Remote && !known {
-		text = "這台電腦的 Git 設定會改寫 " + shownAddress(s.Remote) + "。" + text
+		typed, _ := s.addressText(s.Remote)
+		text = "這台電腦的 Git 設定會改寫 " + typed + "。" + text
 	}
-	return text + remoteMeaning + confirmAddress(target), nil
+	return text + remoteMeaning + confirm, nil
 }
 
 // digest 辨識位址而不另存一份，位址可能含憑證。
@@ -884,8 +928,14 @@ func (s *syncRun) plan() (*localPlan, error) {
 		if ok {
 			data, err = readRegular(filepath.Join(s.repo.root, filepath.FromSlash(real)))
 		}
-		if outside {
-			away = append(away, name)
+		if outside { // 列出路徑上真正離開記憶庫的那個連結，不是它之下的檔案
+			link := name
+			for at := name; at != "."; at = path.Dir(at) {
+				if _, _, leaves := tree.resolve(at, links); leaves && tree.files[at].link() {
+					link = at
+				}
+			}
+			away = append(away, link)
 		}
 		if blind = blind || err != nil; err == nil && classify(name).markdown() {
 			wanted[name] = data
@@ -893,8 +943,7 @@ func (s *syncRun) plan() (*localPlan, error) {
 	}
 	reason := halfMoved
 	if len(away) > 0 {
-		slices.Sort(away)
-		reason = held("有連結指向記憶庫以外（" + strings.Join(away, "、") + "），移除的條目可能是搬到那裡，而同步不讀記憶庫以外的內容，需一併處理。把連結改成記憶庫內的相對路徑或移走它，再重新同步")
+		reason = held("有連結指向記憶庫以外（" + strings.Join(s.shownAll(away), "、") + "），移除的條目可能是搬到那裡，而同步不讀記憶庫以外的內容，需一併處理。把連結改成記憶庫內的相對路徑或移走它，再重新同步")
 	} else if blind {
 		reason = blindMoved
 	}
@@ -996,10 +1045,10 @@ func (s *syncRun) move(commit, head string, waiting map[string]gitFile) error {
 	}
 	s.copies += len(dropped) + len(exposed)
 	if n := len(dropped); n > 0 {
-		s.note(fmt.Sprintf("%d 個不應同步的檔案原本被 Git 追蹤（%s），已停止追蹤，檔案仍留在這台電腦。%s", n, strings.Join(shorten(dropped), "、"), remainingCopies))
+		s.note(fmt.Sprintf("%d 個不應同步的檔案原本被 Git 追蹤（%s），已停止追蹤，檔案仍留在這台電腦。%s", n, strings.Join(shorten(s.shownAll(dropped)), "、"), remainingCopies))
 	}
 	if len(exposed) > 0 {
-		s.note("先前的提交疑似含憑證（" + strings.Join(shorten(exposed), "、") + "），請更換該憑證。" + remainingCopies)
+		s.note("先前的提交疑似含憑證（" + strings.Join(shorten(s.shownAll(exposed)), "、") + "），請更換該憑證。" + remainingCopies)
 	}
 	return nil
 }
@@ -1176,10 +1225,13 @@ func (s *syncRun) merge(theirs string) error {
 		case t == b:
 			next[name] = file
 		default:
-			return &NeedsConfirmation{"兩台設備都改了 " + name + "，其中一方是連結或子模組，無法合併。請使用者以 Git 自行合併後再同步"}
+			return &NeedsConfirmation{"兩台設備都改了 " + s.shown(name) + "，其中一方是連結或子模組，無法合併。請使用者以 Git 自行合併後再同步"}
 		}
 	}
-	m, err := mergeLibrary(files[0], files[1], files[2])
+	m, err := mergeLibrary(files[0], files[1], files[2], s.shown)
+	if err == nil && len(m.stuck) > 0 {
+		err = &NeedsConfirmation{"兩台設備已提交的內容有同一筆條目，其中一方的註解或正文無法解析，無法合併。請使用者以 Git 查看兩方的版本並修正後再同步"}
+	}
 	if err != nil {
 		return err
 	}
@@ -1344,9 +1396,14 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 			}
 		}
 	}
-	m, err := mergeLibrary(base, ours, theirs)
+	m, err := mergeLibrary(base, ours, theirs, s.shown)
 	if err != nil {
 		return nil, err
+	}
+	for _, name := range m.stuck {
+		if a.refused[name] == nil && !same(base[name], theirs[name]) {
+			a.refused[name] = held("其中一筆條目與這台另一筆識別相同，而兩者之一的註解或正文無法解析，無法合併。修正那一筆之後重新同步")
+		}
 	}
 	for name := range joinKeys(base, ours, theirs) {
 		result, merged := m.files[name]
@@ -1383,7 +1440,7 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 			}
 			reason := a.refused[group[i]]
 			if !reason.restricted && !reason.outside {
-				reason = held("與未套用的 " + group[i] + " 有相同的條目，需一併處理")
+				reason = held("與未套用的 " + s.shown(group[i]) + " 有相同的條目，需一併處理")
 			}
 			for _, name := range group {
 				if _, ready := a.files[name]; a.refused[name] == nil && (ready || !same(base[name], theirs[name]) || !same(base[name], ours[name])) {
@@ -1463,7 +1520,7 @@ func (s *syncRun) edit(name string, current, data []byte) (*fileEdit, *heldReaso
 			return !outside || neverRead(link)
 		})
 		if len(away) > 0 {
-			return nil, held("記憶庫內有指向記憶庫以外的連結（" + strings.Join(away, "、") + "），而同步不讀記憶庫以外的內容，無法確認專案概覽的保護，未變更。把連結改成記憶庫內的相對路徑或移走它，再重新同步")
+			return nil, held("記憶庫內有指向記憶庫以外的連結（" + strings.Join(s.shownAll(away), "、") + "），而同步不讀記憶庫以外的內容，無法確認專案概覽的保護，未變更。把連結改成記憶庫內的相對路徑或移走它，再重新同步")
 		}
 	}
 	checked, err := prepareEdits(s.repo.root, fileChange{e.path, func(doc *Document) error {
@@ -1721,7 +1778,7 @@ func (s *syncRun) unsafe(head, theirs string) (found []string, err error) {
 			continue
 		}
 		s.gone = s.gone || reason.gone
-		text := file.path + "（" + reason.text + "）"
+		text := s.shown(file.path) + "（" + reason.text + "）"
 		if reason.restricted {
 			text = "授權受限的內容"
 		}

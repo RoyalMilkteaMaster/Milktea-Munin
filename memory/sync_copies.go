@@ -137,10 +137,10 @@ func (p *syncPolicy) copies(repo *repository, tips []string, moved map[string]bo
 		data := repo.contents[f.id]
 		if classify(f.path).markdown() {
 			for _, s := range parseSections(string(data)).sections {
-				switch same, own := p.privateText[sectionText(s)], s.known(); {
-				case own != nil && (same || p.privateIDs[own.ID]):
+				switch same, who := p.privateText[sectionText(s)], identityOf(s); {
+				case who != nil && (same || p.privateIDs[who.ID]):
 					entries[f.path] = true
-					add("條目\n"+own.ID, true)
+					add("條目\n"+who.ID, true)
 				case same:
 					add("文字\n"+sectionText(s), !moved[f.path])
 				}

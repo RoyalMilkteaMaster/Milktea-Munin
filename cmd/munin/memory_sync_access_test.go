@@ -3377,31 +3377,33 @@ func TestLinksUnderPrivateStopTheSync(t *testing.T) {
 	}
 }
 
-// private 本身是符號連結時也一樣停止，不論它指向記憶庫內的目錄或記憶庫以外；庫外的目錄裡有什麼、之後怎麼改都不影響。
+// private 本身是符號連結時也一樣停止，並列出它與做法，不論它指向記憶庫內的目錄、記憶庫的根目錄、經庫外的別名指回記憶庫、
+// 記憶庫內的一個檔案，或記憶庫以外；庫外的目錄裡有什麼、之後怎麼改都不影響。
 func TestPrivateFolderLinks(t *testing.T) {
 	secret, plain := syncforms.LinkEntry("m-0c26", "global", "SYNTHETIC_LOCAL"), syncforms.LinkEntry("m-0c21", "global", "SYNTHETIC_PLAIN")
-	for _, inside := range []bool{true, false} {
-		t.Run(fmt.Sprint("指向記憶庫內 ", inside), func(t *testing.T) {
+	for _, to := range []string{"stash", ".", "<別名>", ".gitignore", "<庫外>"} {
+		t.Run("指向 "+to, func(t *testing.T) {
 			device, other, remote := twoDevices(t, nil)
 			device.use(t)
 			outside := filepath.Join(t.TempDir(), "kept")
+			alias := filepath.Join(t.TempDir(), "alias")
 			write(t, filepath.Join(outside, "x.md"), secret)
+			if err := os.Symlink(device.library, alias); err != nil {
+				t.Skip("這個環境不能建立符號連結：", err)
+			}
 			put(t, device, map[string]string{"stash/x.md": secret, "topics/copy.md": secret, "topics/plain.md": plain})
 			if err := os.RemoveAll(filepath.Join(device.library, "private")); err != nil {
 				t.Fatal(err)
 			}
-			target := outside
-			if inside {
-				target = "stash"
-			}
-			linkTo(t, device, target, "private")
+			linkTo(t, device, strings.NewReplacer("<別名>", alias, "<庫外>", outside).Replace(to), "private")
 			before := synced(t, device, other, remote)
 			write(t, filepath.Join(outside, "x.md"), "# 改過的庫外內容\n")
 			if after := synced(t, device, other, remote); before != after {
 				t.Errorf("只改了記憶庫以外的東西，同步的結果不同。\n之前：\n%s\n之後：\n%s", before, after)
 			}
 			device.use(t)
-			wantContains(t, syncNow(t, exitFailed, "--project", "none"), "其中有符號連結：private。", "把連結換成實際的檔案，或移出 private/")
+			wantContains(t, syncNow(t, exitFailed, "--project", "none"), "其中有符號連結：private。", "把連結換成實際的檔案，或移出 private/",
+				"連結指向的檔案會照一般內容同步", "請把實際的檔案放進 private/")
 			wantMissing(t, published(t, remote), "SYNTHETIC_LOCAL", "SYNTHETIC_PLAIN")
 		})
 	}
@@ -3658,36 +3660,53 @@ func TestInvalidCommentsStillLimitTheirIdentifiers(t *testing.T) {
 	}
 }
 
-// 第 30 輪新增的三種訊息會列出連結的名稱。名稱含隔離專案的識別時不照原樣說，規則與其他輸出相同；其他連結照常列出。
+// 同步的訊息會列出檔案與連結的名稱。名稱含隔離專案的識別時不照原樣說，其他名稱照常列出；識別前後是橫線、空白、
+// 全形空白或定位字元都一樣：每個名稱在組成訊息以前各自判斷，不靠事後切分整段文字。
+// 涵蓋搬移與概覽的連結清單、private/ 的連結清單、停止追蹤的檔案，以及推送前列出的提交內容。
 func TestLinkNamesDoNotRevealIsolatedProjects(t *testing.T) {
 	first, second := entryText("m-0001", "decision", "甲題", "原文一", active), entryText("m-0002", "decision", "乙題", "原文二", active)
 	const project = "p-00000000000000bb"
 	overview := func(body string) string {
 		return strings.Replace(entryText("m-0c01", "overview", "合成專案", "- 簡介："+body, active), `["global"]`, `["project:`+project+`"]`, 1)
 	}
-	a, b, _ := twoDevices(t, func(a device) {
-		put(t, a, map[string]string{"topics/alpha.md": first + "\n" + second, "project-overviews/" + project + ".md": overview("原文")})
-	})
-	note := filepath.Join(t.TempDir(), "note.md")
-	write(t, note, "# 庫外\n")
-	a.use(t)
-	put(t, a, map[string]string{"project-overviews/" + project + ".md": overview("新文")})
-	syncNow(t, exitOK)
+	for name, gap := range map[string]string{"橫線": "-", "空白": " ", "全形空白": "\u3000", "定位字元": "\t"} {
+		t.Run(name, func(t *testing.T) {
+			a, b, _ := twoDevices(t, func(a device) {
+				put(t, a, map[string]string{"topics/alpha.md": first + "\n" + second, "project-overviews/" + project + ".md": overview("原文")})
+			})
+			note := filepath.Join(t.TempDir(), "note.md")
+			write(t, note, "# 庫外\n")
+			a.use(t)
+			put(t, a, map[string]string{"project-overviews/" + project + ".md": overview("新文")})
+			syncNow(t, exitOK)
 
-	b.use(t)
-	memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
-	put(t, b, map[string]string{"topics/alpha.md": first})
-	linkTo(t, b, note, "topics/"+isolatedProject+"-out.md")
-	linkTo(t, b, note, "topics/open.md")
-	out := syncNow(t, exitOK, "--project", "none")
-	wantContains(t, out, "有連結指向記憶庫以外（", "記憶庫內有指向記憶庫以外的連結（", "topics/open.md")
-	wantMissing(t, out, isolatedProject)
+			b.use(t)
+			memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+			put(t, b, map[string]string{"topics/alpha.md": first})
+			linkTo(t, b, note, "topics/x"+gap+isolatedProject+gap+"out.md")
+			linkTo(t, b, note, "topics/open.md")
+			out := syncNow(t, exitOK, "--project", "none")
+			wantContains(t, out, "有連結指向記憶庫以外（", "記憶庫內有指向記憶庫以外的連結（", "topics/open.md")
+			wantMissing(t, out, isolatedProject)
 
-	linkTo(t, b, note, "private/"+isolatedProject+"/x.txt")
-	linkTo(t, b, note, "private/open.txt")
-	out = syncNow(t, exitFailed, "--project", "none")
-	wantContains(t, out, "其中有符號連結：", "private/open.txt")
-	wantMissing(t, out, isolatedProject)
+			// 已追蹤、不該同步的檔案：停止追蹤的說明與推送前的確認都會列出名稱
+			logged := "topics/x" + gap + isolatedProject + ".log"
+			put(t, b, map[string]string{logged: "SYNTHETIC_LOG\n", "topics/open.log": "SYNTHETIC_LOG\n"})
+			b.git(t, "add", "-f", logged, "topics/open.log")
+			b.git(t, "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-qm", "synthetic")
+			_, out = runMunin("memory-sync", "--project", "none")
+			wantContains(t, out, "topics/open.log")
+			wantMissing(t, out, isolatedProject)
+			_, out = runMunin("memory-sync", "--project", "none", "--clean-history", "--confirm")
+			wantMissing(t, out, isolatedProject)
+
+			linkTo(t, b, note, "private/x"+gap+isolatedProject+".txt")
+			linkTo(t, b, note, "private/open.txt")
+			out = syncNow(t, exitFailed, "--project", "none")
+			wantContains(t, out, "其中有符號連結：private/open.txt、另有 1 個名稱不顯示的連結。")
+			wantMissing(t, out, isolatedProject)
+		})
+	}
 }
 
 // 記憶庫的位置是符號連結，同步等鎖的期間它被改指到另一個目錄：設定的路徑沒有變，但已經是另一個記憶庫。
@@ -3748,4 +3767,219 @@ func TestMovesIntoEntriesThatAreNotOfferedWaitTogether(t *testing.T) {
 	wantOnce(t, remote)
 	wantContains(t, b.read(t, "topics/beta.md"), "m-0002")
 	wantMissing(t, b.read(t, "topics/alpha.md"), "m-0002")
+}
+
+// ---- 不提供內容的條目在同步裡仍然是同一筆（Codex 的四組重現：guard、moved、receive、pair）----
+
+// rawEntry 讓測試照字面寫出註解的欄位，例如把 scope 寫兩次。
+func rawEntry(id, title, fields, body string) string {
+	return "## " + title + "\n<!-- munin {\"id\":\"" + id + "\",\"kind\":\"decision\"," + fields + ",\"sources\":[\"user:2026-01-05\"],\"status\":\"active\"} -->\n" + body + "\n"
+}
+
+// notOffered 是主線不當成條目、但註解上仍認得出識別的三種寫法。乙類在正文，其餘在註解的欄位。
+var notOffered = map[string]struct{ fields, body string }{
+	"scope 寫了兩次":     {`"scope":["global"],"scope":["global"]`, ""},
+	"自訂欄位寫著另一個專案":    {`"scope":["global"],"note":"project:p-00000000000000cc"`, ""},
+	"正文寫著另一個專案的正式識別": {`"scope":["global"]`, " 見 project:p-00000000000000cc"},
+}
+
+// countIn 是遠端目前的版本中，註解的識別是 id 的段落數。
+func countIn(remote, id string) (count int) {
+	for _, name := range strings.Fields(gitText(remote, "ls-tree", "-r", "--name-only", "main")) {
+		count += strings.Count(gitText(remote, "show", "main:"+name), `"id":"`+id+`"`)
+	}
+	return count
+}
+
+// guard：受保護的 B 改寫了正文，同時註解變成主線不接受的寫法。新的正文在當次同步就記進保護：
+// 之後把它複製成一筆註解正常的新條目，遠端的全部物件與另一台的工作檔都沒有這段文字。
+func TestGuardsFollowEntriesThatAreNotOffered(t *testing.T) {
+	for name, c := range notOffered {
+		t.Run(name, func(t *testing.T) {
+			held, other, remote := guardedLibrary(t, false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01")
+			put(t, held, map[string]string{"decisions/b.md": rawEntry("m-0c01", "乙", c.fields, "SYNTHETIC_NEW_GUARDED"+c.body)})
+			syncNow(t, exitOK, "--project", "none")
+			put(t, held, map[string]string{"topics/copy.md": plainEntry("m-0c99", "副本", "SYNTHETIC_NEW_GUARDED"+c.body, []string{"user:2026-01-05"})})
+			for range 2 {
+				syncNow(t, exitOK, "--project", "none")
+				wantOnlyHere(t, held, other, remote, "SYNTHETIC_NEW_GUARDED")
+			}
+		})
+	}
+}
+
+// moved：乙由 alpha 搬到 beta，搬過去之後主線不把它當成條目。不論什麼時候，遠端與另一台都找得到乙，而且只有一筆；
+// 改回正常的寫法之後，乙在 beta。
+func TestMovedEntriesThatAreNotOfferedNeverDisappear(t *testing.T) {
+	first, second := entryText("m-0001", "decision", "甲題", "原文一", active), rawEntry("m-0002", "乙題", `"scope":["global"]`, "原文二")
+	for name, c := range notOffered {
+		t.Run(name, func(t *testing.T) {
+			a, b, remote := twoDevices(t, func(a device) { put(t, a, map[string]string{"topics/alpha.md": first + "\n" + second}) })
+			check := func(step string) {
+				t.Helper()
+				a.use(t)
+				syncNow(t, exitOK)
+				b.use(t)
+				syncNow(t, exitOK)
+				held := 0
+				for _, text := range b.work(t) {
+					held += strings.Count(text, `"id":"m-0002"`)
+				}
+				if on := countIn(remote, "m-0002"); on != 1 || held != 1 {
+					t.Errorf("%s：遠端有 %d 筆乙，另一台有 %d 筆，都應該恰好一筆", step, on, held)
+				}
+			}
+			a.use(t)
+			put(t, a, map[string]string{"topics/alpha.md": first, "topics/beta.md": rawEntry("m-0002", "乙題", c.fields, "原文二"+c.body)})
+			check("搬移後第一次同步")
+			check("第二次同步")
+			a.use(t)
+			put(t, a, map[string]string{"topics/beta.md": second})
+			check("改回正常的寫法")
+			wantContains(t, gitText(remote, "show", "main:topics/beta.md"), "m-0002")
+		})
+	}
+}
+
+// receive 與 pair：兩台各自在不同的檔案新增同一個識別。甲先送出正常的一筆（現值或已封存），乙的那一筆主線不當成條目。
+// 乙同步兩次，再改回正常的寫法並同步：不論什麼時候，乙的工作檔與遠端都不會有兩筆相同識別的條目；
+// 最後照衝突的規則留下原識別的一筆，另一方以不同的識別保留，兩台一致。
+func TestSameIdentifierAddedTwiceNeverStaysTwice(t *testing.T) {
+	for name, c := range notOffered {
+		for _, status := range []string{"active", "archived"} {
+			t.Run(name+"/甲的那一筆是 "+status, func(t *testing.T) {
+				a, b, remote := twoDevices(t, nil)
+				a.use(t)
+				put(t, a, map[string]string{"topics/from-a.md": strings.Replace(rawEntry("m-0002", "乙題", `"scope":["global"]`, "SYNTHETIC_FROM_A"), `"status":"active"`, `"status":"`+status+`"`, 1)})
+				syncNow(t, exitOK)
+				check := func(step string) {
+					t.Helper()
+					b.use(t)
+					syncNow(t, exitOK)
+					mine := 0
+					for _, text := range b.work(t) {
+						mine += strings.Count(text, `"id":"m-0002"`)
+					}
+					if on := countIn(remote, "m-0002"); on > 1 || mine > 1 {
+						t.Errorf("%s：遠端有 %d 筆 m-0002，乙的工作檔有 %d 筆，都不該超過一筆", step, on, mine)
+					}
+				}
+				b.use(t)
+				put(t, b, map[string]string{"topics/from-b.md": rawEntry("m-0002", "乙題", c.fields, "SYNTHETIC_FROM_B"+c.body)})
+				check("乙第一次同步")
+				check("乙第二次同步")
+				text, _ := b.text("topics/from-b.md") // 就地拿掉造成拒絕的寫法；這一筆已另存為待確認時，那些寫法可能已經不在
+				put(t, b, map[string]string{"topics/from-b.md": strings.NewReplacer(" 見 project:p-00000000000000cc", "", `"scope":["global"],"scope":["global"]`, `"scope":["global"]`,
+					`,"note":"project:p-00000000000000cc"`, "").Replace(text)})
+				check("乙改回正常的寫法")
+				check("再同步一次")
+				a.use(t)
+				syncNow(t, exitOK)
+				if on := countIn(remote, "m-0002"); on != 1 {
+					t.Errorf("最後遠端有 %d 筆 m-0002，應該恰好一筆", on)
+				}
+				all := published(t, remote)
+				wantContains(t, all, "SYNTHETIC_FROM_A", "SYNTHETIC_FROM_B", "sync:conflict")
+				for _, name := range []string{"topics/from-a.md", "topics/from-b.md"} {
+					mine, _ := a.text(name)
+					theirs, _ := b.text(name)
+					if mine != theirs {
+						t.Errorf("兩台的 %s 不同：\n%s\n----\n%s", name, mine, theirs)
+					}
+				}
+			})
+		}
+	}
+}
+
+// 遠端位址含隔離專案的識別時不顯示，也不把替代的文字放進要使用者執行的命令：訊息改請使用者自己查出實際位址再確認。
+// 照訊息做（查出位址，以它加上 --confirm）之後可以接上遠端。
+func TestRemoteAddressesNamingIsolatedProjectsStayConfirmable(t *testing.T) {
+	d := newDevice(t, "agents-memory")
+	memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+	remote := filepath.Join(t.TempDir(), isolatedProject, "private.git")
+	if err := os.MkdirAll(filepath.Dir(remote), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, filepath.Dir(remote), "init", "-q", "--bare", remote)
+	syncNow(t, exitOK, "--project", "none") // 先建立本機 Git
+	d.git(t, "remote", "add", "origin", remote)
+	for _, args := range [][]string{{"--remote", "origin"}, {}, {"--remote", remote}} {
+		out := syncNow(t, exitNeedsConfirm, append([]string{"--project", "none"}, args...)...)
+		wantContains(t, out, "位址含受限專案的名稱，不在這裡顯示", "git ls-remote --get-url", "munin memory-sync --remote <實際位址> --confirm")
+		wantMissing(t, out, isolatedProject, "--remote 記憶庫內的檔案", `--remote "記憶庫內的檔案`)
+	}
+	actual := strings.TrimSpace(d.git(t, "ls-remote", "--get-url", "origin"))
+	wantContains(t, syncNow(t, exitOK, "--project", "none", "--remote", actual, "--confirm"), "遠端：已同步")
+}
+
+// private/ 之下每一個一般檔案，不分名稱與深度，都取出段落與識別來比對：其中一段被複製到共用位置，
+// 或共用的條目以 memory: 引用其中的識別時，都留在這台電腦。不是文字、或註解無法解析的檔案只比對整份，不因此停止同步。
+func TestEveryPrivateFileIsCompared(t *testing.T) {
+	note := "# 筆記\nSYNTHETIC_HEAD\n\n## 段落\nSYNTHETIC_SEGMENT\n\n" + plainEntry("m-0c21", "私事", "SYNTHETIC_ENTRY", []string{"user:2026-01-05"})
+	for _, name := range []string{"n.md", "n.txt", "n.markdown", "note", ".a.md", ".hidden/n.md", "deep/.x/y.txt"} {
+		t.Run(name, func(t *testing.T) {
+			device, other, remote := twoDevices(t, nil)
+			device.use(t)
+			put(t, device, map[string]string{
+				"private/" + name: note, "private/broken.txt": "## 壞掉的註解\n<!-- munin {\n",
+				"topics/seg.md": "# 共用\n\n## 段落\nSYNTHETIC_SEGMENT\n", "topics/same.md": "## 換了標題\n<!-- munin {\"id\":\"m-0c30\",\"kind\":\"decision\",\"scope\":[\"global\"],\"sources\":[\"user:2026-01-05\"],\"status\":\"active\"} -->\nSYNTHETIC_ENTRY\n",
+				"decisions/e.md":  plainEntry("m-0c06", "戊", "SYNTHETIC_E", []string{"memory:m-0c21"}),
+				"topics/plain.md": plainEntry("m-0c22", "一般", "SYNTHETIC_KEEP", []string{"user:2026-01-05"}),
+			})
+			if err := os.WriteFile(filepath.Join(device.library, "private", "blob.bin"), []byte{0xff, 0xfe, 0x00, 0x80}, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				device.use(t)
+				syncNow(t, exitOK)
+				other.use(t)
+				syncNow(t, exitOK)
+			}
+			all := published(t, remote)
+			wantMissing(t, all, "SYNTHETIC_SEGMENT", "SYNTHETIC_ENTRY", "SYNTHETIC_E", "SYNTHETIC_HEAD")
+			wantContains(t, all, "SYNTHETIC_KEEP")
+		})
+	}
+}
+
+// 搬移的說明列出真正離開記憶庫的那個連結，不是它之下的檔案：topics/sub 換成指向庫外目錄的連結後，
+// 原本在其中的兩個檔案都只讓 topics/sub 出現一次。
+func TestMoveNoticesNameTheLinkItself(t *testing.T) {
+	first, second := entryText("m-0001", "decision", "甲題", "原文一", active), entryText("m-0002", "decision", "乙題", "原文二", active)
+	a, _, remote := twoDevices(t, func(a device) {
+		put(t, a, map[string]string{"topics/alpha.md": first + "\n" + second, "topics/sub/x.md": "# 一\n", "topics/sub/y.md": "# 二\n"})
+	})
+	a.use(t)
+	if err := os.RemoveAll(filepath.Join(a.library, "topics", "sub")); err != nil {
+		t.Fatal(err)
+	}
+	linkTo(t, a, t.TempDir(), "topics/sub")
+	put(t, a, map[string]string{"topics/alpha.md": first})
+	out := syncNow(t, exitOK)
+	wantContains(t, out, "有連結指向記憶庫以外（topics/sub），")
+	wantMissing(t, out, "topics/sub/x.md，有連結", "（topics/sub/x.md")
+	wantContains(t, gitText(remote, "show", "main:topics/alpha.md"), "m-0002")
+}
+
+// 其他設備送來的條目與這台不提供內容的一筆識別相同時，兩方無法合併：對方的檔案先不套用並說明原因，這台的檔案不變。
+func TestIncomingEntriesPairedWithOnesNotOfferedWait(t *testing.T) {
+	for name, c := range notOffered {
+		t.Run(name, func(t *testing.T) {
+			a, b, _ := twoDevices(t, nil)
+			a.use(t)
+			put(t, a, map[string]string{"topics/from-a.md": rawEntry("m-0002", "乙題", `"scope":["global"]`, "SYNTHETIC_FROM_A")})
+			syncNow(t, exitOK)
+			b.use(t)
+			mine := rawEntry("m-0002", "乙題", c.fields, "SYNTHETIC_FROM_B"+c.body)
+			put(t, b, map[string]string{"topics/from-b.md": mine})
+			for range 2 {
+				wantContains(t, syncNow(t, exitOK), untouched+"topics/from-a.md，其中一筆條目與這台另一筆識別相同", "修正那一筆之後重新同步")
+				if _, exists := b.text("topics/from-a.md"); exists {
+					t.Error("對方的檔案在無法合併時仍然寫入")
+				}
+				wantTrimmed(t, b.read(t, "topics/from-b.md"), mine)
+			}
+		})
+	}
 }
