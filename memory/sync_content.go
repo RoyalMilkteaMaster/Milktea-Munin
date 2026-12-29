@@ -95,6 +95,7 @@ type syncPolicy struct {
 	privateProjects map[string]bool // 概覽為本機限定的專案
 
 	privateData map[string][]byte // 記憶檔案的內容
+	root        string            // 記憶庫的實體位置，見 readPrivate
 	diskTree    *linkTree         // 讀取當時的工作目錄與其中每個連結的內容，見 workLinks
 	diskLinks   map[string][]byte
 
@@ -112,8 +113,19 @@ func newSyncPolicy(access *Access) *syncPolicy {
 	return &syncPolicy{access: access, privateIDs: map[string]bool{}, privateFiles: map[string]bool{}, privateText: map[string]bool{}, privateProjects: map[string]bool{}, privateData: map[string][]byte{}}
 }
 
-// syncSettings 只取得設定，尚未讀取本機限定的內容。
-func syncSettings(access *Access) (*syncPolicy, error) {
+// syncSettings 只取得設定，尚未讀取本機限定的內容。root 是記憶庫的實體位置。
+// 讀取以前先確認 settings.json 沒有經連結離開記憶庫：同步用的設定也只能來自記憶庫，否則改庫外的檔案就改變送出的內容，
+// 而且要在讀到庫外的設定以前擋下，結果才不隨它的內容改變。
+func syncSettings(root string, access *Access) (*syncPolicy, error) {
+	if viaLink(root, settingsFile) {
+		tree, links, err := workLinks(root)
+		if err != nil {
+			return nil, err
+		}
+		if _, _, outside := tree.resolve(settingsFile, links); outside {
+			return nil, fmt.Errorf("%s 是指向記憶庫以外的連結，同步用的設定不在記憶庫內，未提交也未推送。請使用者把它換成記憶庫內的檔案，或改成記憶庫內的相對路徑", settingsFile)
+		}
+	}
 	p := newSyncPolicy(access)
 	for _, setting := range []struct {
 		key    string
@@ -136,8 +148,9 @@ func syncSettings(access *Access) (*syncPolicy, error) {
 	return p, nil
 }
 
-func openSyncPolicy(runtimeRoot, dataRoot string, access *Access) (*syncPolicy, error) {
-	p, err := syncSettings(access)
+// openSyncPolicy 讀取設定與本機限定的內容。root 是記憶庫的實體位置，與 Git 用的是同一個（見 syncRun.root）。
+func openSyncPolicy(runtimeRoot, root string, access *Access) (*syncPolicy, error) {
+	p, err := syncSettings(root, access)
 	if err != nil {
 		return nil, err
 	}
@@ -153,37 +166,34 @@ func openSyncPolicy(runtimeRoot, dataRoot string, access *Access) (*syncPolicy, 
 		return nil, err
 	}
 	home, _ := os.UserHomeDir()
-	p.local = []string{home, runtimeRoot, dataRoot, realPath(dataRoot), access.context.Dir}
+	p.local = []string{home, runtimeRoot, access.dataRoot, root, access.context.Dir}
 	for _, l := range locations {
 		p.local = append(p.local, l.Root, l.Git)
 	}
-	return p, p.readPrivate(dataRoot)
+	return p, p.readPrivate(root)
 }
 
 // readPrivate 蒐集本機限定的內容。任何一處讀不到，就無法判斷其他檔案是否衍生自它，因此整個同步停止。
-// 連結只在記憶庫之內解開（見 insideMarkdown）：庫內的相對連結是目標的另一個名稱，離開記憶庫的連結與讀不到的相同。
+// private/ 只放實際的檔案與資料夾：private 本身或它之下的任何項目是連結時，不論名稱與指向哪裡都不解開，直接停止。
+// 依連結的名稱與目標逐類處理時，每多一類就可能漏掉一類。dataRoot 須是記憶庫的實體位置。
 func (p *syncPolicy) readPrivate(dataRoot string) error {
 	fail := func(name string, err error) error {
 		return errors.Join(fmt.Errorf("無法讀取本機限定的內容，不能確認其他檔案是否衍生自它，未提交也未推送。請使用者檢查 %s", name), err)
 	}
-	tree, links, denied, err := workLinks(dataRoot)
+	tree, links, err := workLinks(dataRoot)
 	if err != nil {
 		return err
 	}
-	p.diskTree, p.diskLinks = tree, links
-	if _, _, outside := tree.resolve(settingsFile, links); outside { // 同步用的設定也只能來自記憶庫，否則改庫外的檔案就改變送出的內容
-		return fmt.Errorf("%s 是指向記憶庫以外的連結，同步用的設定不在記憶庫內，未提交也未推送。請使用者把它換成記憶庫內的檔案，或改成記憶庫內的相對路徑", settingsFile)
+	p.root, p.diskTree, p.diskLinks = dataRoot, tree, links
+	if linked := slices.DeleteFunc(slices.Sorted(maps.Keys(links)), func(name string) bool { return !namedPrivate(name) }); len(linked) > 0 {
+		return fmt.Errorf("private/ 只能放實際的檔案與資料夾，其中有符號連結：%s。同步不解開它們，不能確認其他檔案是否衍生自本機限定的內容，未提交也未推送。"+
+			"請使用者把連結換成實際的檔案，或移出 private/", strings.Join(linked, "、"))
 	}
-	leaves := errors.New("它讀不到，或是失效、指向記憶庫以外的連結。同步不讀記憶庫以外的內容，請把連結改成記憶庫內的相對路徑，或移走它")
 	for _, folder := range slices.Sorted(maps.Keys(tree.kids[""])) {
 		if !namedPrivate(folder) {
 			continue
 		}
-		real, ok, _ := tree.resolve(folder, links)
-		if !ok {
-			return fail(folder, leaves)
-		}
-		root := filepath.Join(dataRoot, filepath.FromSlash(real))
+		root := filepath.Join(dataRoot, folder)
 		err := filepath.WalkDir(root, func(full string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return fail(folder+"/", err)
@@ -216,13 +226,7 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 		}
 	}
 
-	files, unreadable := insideMarkdown(dataRoot, tree, links, denied)
-	for _, name := range unreadable {
-		if namedPrivate(name) {
-			return fail(name, leaves)
-		}
-	}
-	for _, f := range files {
+	for _, f := range insideMarkdown(dataRoot, tree, links) {
 		if !namedPrivate(f.name) && !namedPrivate(f.real) {
 			continue
 		}
@@ -297,7 +301,7 @@ func (p *syncPolicy) privateLink(name string) bool {
 	if !ok {
 		return false
 	}
-	info, err := os.Lstat(filepath.Join(p.access.dataRoot, filepath.FromSlash(real)))
+	info, err := os.Lstat(filepath.Join(p.root, filepath.FromSlash(real)))
 	return err == nil && slices.ContainsFunc(p.privateInfo, func(private fs.FileInfo) bool { return os.SameFile(info, private) })
 }
 
@@ -577,9 +581,12 @@ func (p *syncPolicy) document(name, text string) *heldReason {
 		}
 		if p.origins.of(e.Sources) != unlimited {
 			text := "來源衍生自本機限定的內容"
-			if outside, stored := p.origins.leaves(e.Sources); stored { // 照「改連結」做沒有用時不這樣建議
+			switch outside, staged, stored := p.origins.leaves(e.Sources); { // 只建議照做之後真的有用的做法
+			case stored:
 				text = leavesLibraryText + "這個連結在 Git 的提交或歷史中也是這樣，舊的版本仍然算數，只改連結沒有用。下一步：把來源改成實際檔案在記憶庫內的路徑"
-			} else if outside {
+			case staged:
+				text = leavesLibraryText + "這個連結也在 Git 的暫存區，那裡的版本同樣算數。下一步：把來源改成實際檔案在記憶庫內的路徑，或把連結改成記憶庫內的相對路徑並以 git add 更新暫存區"
+			case outside:
 				text = leavesLibraryText + "下一步：把來源改成實際檔案在記憶庫內的路徑，或把連結改成記憶庫內的相對路徑"
 			}
 			return &heldReason{text: text, gone: p.present.of(e.Sources) == unlimited}

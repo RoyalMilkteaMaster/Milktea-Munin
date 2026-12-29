@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -43,7 +44,8 @@ func (state SyncState) CopiesID() string {
 // 說明前就移回的項目，以及同步中停止追蹤的檔案，開頭加上 -，仍須說明但不再對應目前的內容。
 func trackCopies(ctx context.Context, dataRoot string, state SyncState) SyncState {
 	p := newSyncPolicy(nil)
-	if !HasRepository(dataRoot) || p.readPrivate(dataRoot) != nil {
+	dataRoot, err := filepath.EvalSymlinks(dataRoot) // 與同步一樣只解開一次，見 syncRun.root
+	if err != nil || !HasRepository(dataRoot) || p.readPrivate(dataRoot) != nil {
 		return state
 	}
 	found, mark := map[string]bool{}, ""
@@ -57,8 +59,14 @@ func trackCopies(ctx context.Context, dataRoot string, state SyncState) SyncStat
 		slices.Sort(tips)
 		moved := map[string]bool{} // 整個檔案移入 private/，共用的位置已經沒有
 		for name := range p.privateFiles {
-			_, err := os.Lstat(filepath.Join(dataRoot, filepath.FromSlash(name)))
-			moved[name] = errors.Is(err, fs.ErrNotExist)
+			// 上層經過連結時只在記憶庫之內解開：離開記憶庫的連結之下有沒有同名的檔案，不由記憶庫決定，一律算已經沒有。
+			dir, base := path.Split(name)
+			if real, ok, _ := p.diskTree.resolve(dir, p.diskLinks); ok {
+				_, err := os.Lstat(filepath.Join(dataRoot, filepath.FromSlash(real), base))
+				moved[name] = errors.Is(err, fs.ErrNotExist)
+			} else {
+				moved[name] = true
+			}
 		}
 		seen := slices.Clone(tips)
 		for _, set := range []map[string]bool{p.privateIDs, p.privateText, moved} {

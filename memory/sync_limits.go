@@ -108,7 +108,7 @@ func (s *syncRun) trace() error {
 	}
 	var states []gitState
 	var history []introducedFile
-	if HasRepository(s.dataRoot) {
+	if HasRepository(s.root) {
 		if states, err = s.repo.states(); err != nil {
 			return err
 		}
@@ -485,18 +485,20 @@ func (s *syncRun) everyFile() (files []*diskFile, seen []origin, err error) {
 }
 
 // workLinks 是工作目錄現在的檔案清單與其中每個連結的內容，交給 resolve 在記憶庫之內解開。只讀連結本身，不跟著它走。
-// denied 是讀不到的目錄。
-func workLinks(root string) (t *linkTree, links map[string][]byte, denied map[string]bool, err error) {
-	t, links, denied = newLinkTree(nil), map[string][]byte{}, map[string]bool{}
+// root 須是已經解開的實體目錄（見 syncRun.root）：它本身是連結時走不進去，會得到空的清單，因此當成錯誤。
+func workLinks(root string) (t *linkTree, links map[string][]byte, err error) {
+	t, links = newLinkTree(nil), map[string][]byte{}
 	err = filepath.WalkDir(root, func(full string, d fs.DirEntry, err error) error {
 		rel, relErr := filepath.Rel(root, full)
 		if relErr != nil || rel == "." {
+			if err == nil && relErr == nil && !d.IsDir() {
+				err = fmt.Errorf("%s 不是實際的目錄", root)
+			}
 			return errors.Join(err, relErr)
 		}
 		name := filepath.ToSlash(rel)
 		switch {
-		case err != nil:
-			denied[name] = true
+		case err != nil: // 讀不到的目錄
 			t.count(name+"/", 1)
 			return fs.SkipDir
 		case d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0:
@@ -512,19 +514,15 @@ func workLinks(root string) (t *linkTree, links map[string][]byte, denied map[st
 		}
 		return nil
 	})
-	return t, links, denied, err
+	return t, links, err
 }
 
 // insideMarkdown 是同步自己的 Markdown 列舉。規則與各命令共用的 markdownFiles 相同，差別只在連結由 resolve 在記憶庫之內解開：
-// 離開記憶庫的連結不算任何檔案的名稱，也不讀它的目標，與失效的連結、讀不到的目錄一起列在 unreadable。
+// 離開記憶庫的連結不算任何檔案的名稱，也不讀它的目標，與失效的連結一樣略過。
 // 跟著作業系統解開時，只把記憶庫以外的別名改指，哪些檔案算本機限定就會跟著改變。
-func insideMarkdown(root string, t *linkTree, links map[string][]byte, denied map[string]bool) (files []markdown, unreadable []string) {
+func insideMarkdown(root string, t *linkTree, links map[string][]byte) (files []markdown) {
 	var walk func(at markdown, parents []string)
 	walk = func(at markdown, parents []string) {
-		if denied[at.real] {
-			unreadable = append(unreadable, at.name)
-			return
-		}
 		parents = append(slices.Clone(parents), at.real)
 		for _, entry := range slices.Sorted(maps.Keys(t.kids[at.real])) {
 			f := markdown{name: path.Join(at.name, entry), real: path.Join(at.real, entry)}
@@ -534,25 +532,17 @@ func insideMarkdown(root string, t *linkTree, links map[string][]byte, denied ma
 			linked := t.files[f.real].link()
 			if linked {
 				real, ok, _ := t.resolve(f.real, links)
-				if f.real = real; !ok {
-					unreadable = append(unreadable, f.name)
+				if f.real = real; !ok || neverRead(real) {
 					continue
 				}
 			}
-			_, file := t.files[f.real]
-			switch isMarkdown := strings.EqualFold(path.Ext(f.name), ".md"); {
-			case file && !isMarkdown:
-			case linked && neverRead(f.real):
-				unreadable = append(unreadable, f.name)
-			case !file:
+			if _, file := t.files[f.real]; !file {
 				if !slices.Contains(parents, f.real) { // 略過繞回上層的連結
 					walk(f, parents)
 				}
-			default:
+			} else if strings.EqualFold(path.Ext(f.name), ".md") {
 				info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(f.real)))
-				if f.info = info; err != nil {
-					unreadable = append(unreadable, f.name)
-				} else if info.Mode().IsRegular() {
+				if f.info = info; err == nil && info.Mode().IsRegular() {
 					files = append(files, f)
 				}
 			}
@@ -567,7 +557,7 @@ func insideMarkdown(root string, t *linkTree, links map[string][]byte, denied ma
 	for i, f := range files {
 		files[i].aliases = sameFile(same[key(f)], f.info)
 	}
-	return files, unreadable
+	return files
 }
 
 // viaLink 表示 name 在工作目錄中是連結，或要經過連結才到得了。只看記憶庫內每一層本身，不跟著連結走：

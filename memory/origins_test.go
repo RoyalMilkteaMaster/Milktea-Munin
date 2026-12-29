@@ -377,8 +377,7 @@ func TestLinkOriginsMatchTheFileSystem(t *testing.T) {
 
 // 同步自己的 Markdown 列舉與各命令共用的 markdownFiles 規則相同，只差在不看記憶庫以外：隨機的目錄、檔案與連結在兩個位置各建一份，
 // 絕對路徑與經別名的連結都寫第一個位置，所以在第二個位置的檔案系統上它們確實指向庫外。只讀連結本身、在第一個位置列出的結果，
-// 必須與第二個位置由檔案系統列出的相同：檔案、實際位置與其他名稱都一樣，檔案系統列為讀不到或指向別處的都在 unreadable；
-// 多出來的只能是離開記憶庫的連結（檔案系統看過目標不是 Markdown 才略過，同步不看目標）。
+// 必須與第二個位置由檔案系統列出的相同：檔案、實際位置與其他名稱都一樣。
 func TestSyncListsMarkdownLikeEveryCommand(t *testing.T) {
 	dirs := []string{"a", "b", "private", ".h", "a/x", "private/y", "empty"}
 	targets := []string{"../a", "../b", "..", ".", "x", "../a/x", "f.md", "../a/f.md", "../b/g.txt", "../a/none.md", "none", "l1", "../a/l1.md", "../b/l2",
@@ -435,24 +434,16 @@ func TestSyncListsMarkdownLikeEveryCommand(t *testing.T) {
 				}
 				both(func(root string) error { return os.Symlink(target, filepath.Join(root, name)) })
 			}
-			tree, links, denied, err := workLinks(root)
+			tree, links, err := workLinks(root)
 			if err != nil {
 				t.Fatal(err)
 			}
-			files, unreadable := insideMarkdown(root, tree, links, denied)
-			want, missing, elsewhere := markdownFiles(moved)
-			if got, want := lines(files), lines(want); !slices.Equal(got, want) {
+			want, _, _ := markdownFiles(moved)
+			if got, want := lines(insideMarkdown(root, tree, links)), lines(want); !slices.Equal(got, want) {
 				t.Errorf("同步列出\n%s\n檔案系統是\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 			}
-			for _, name := range slices.Concat(missing, elsewhere) {
-				if !slices.Contains(unreadable, name) {
-					t.Errorf("檔案系統讀不到或指向別處的 %s 不在 unreadable：%v", name, unreadable)
-				}
-			}
-			for _, name := range unreadable {
-				if _, _, outside := tree.resolve(name, links); !outside && !slices.Contains(slices.Concat(missing, elsewhere), name) {
-					t.Errorf("%s 沒有離開記憶庫，檔案系統也讀得到，卻列在 unreadable", name)
-				}
+			if _, _, err := workLinks(alias); err == nil { // 根目錄本身是連結時走不進去，不能回報成空的記憶庫
+				t.Error("根目錄是連結時 workLinks 沒有回報錯誤")
 			}
 		})
 	}

@@ -130,6 +130,7 @@ func ReadSyncState(runtimeRoot string) (s SyncState, err error) {
 type syncRun struct {
 	SyncRequest
 	dataRoot   string
+	root       string // 記憶庫的實體位置。prepare 只解開一次，Git 與同步的每一種列舉、判定都用它，否則各自解開可能不是同一處
 	repo       *repository
 	policy     *syncPolicy
 	result     *SyncResult
@@ -185,9 +186,9 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (*SyncResult, error) {
 	if err != nil {
 		state = SyncState{} // 可重建
 	}
-	state = trackCopies(ctx, s.dataRoot, state) // 同步可能放回同名的檔案，之前之後各核對一次
+	state = trackCopies(ctx, s.root, state) // 同步可能放回同名的檔案，之前之後各核對一次
 	err = s.execute(state)
-	state = trackCopies(ctx, s.dataRoot, state)
+	state = trackCopies(ctx, s.root, state)
 	outside := 0
 	for _, name := range slices.Sorted(maps.Keys(s.withheld)) {
 		if s.withheld[name].outside {
@@ -241,7 +242,7 @@ const remainingCopies = "舊提交、遠端歷史與其他設備仍可能保有�
 
 // updateCopies 在不使用 Git 時仍核對並保存副本的紀錄。先前送出的副本還在，移回共用也要記下，再次移入時才會重新說明。
 func (s *syncRun) updateCopies(ctx context.Context) error {
-	if _, err := os.Stat(filepath.Join(s.RuntimeRoot, syncStateFile)); err != nil && !HasRepository(s.dataRoot) {
+	if _, err := os.Stat(filepath.Join(s.RuntimeRoot, syncStateFile)); err != nil && !HasRepository(s.root) {
 		return nil // 從未同步
 	}
 	unlock, err := TryLock(filepath.Join(s.RuntimeRoot, "sync.lock"))
@@ -257,7 +258,7 @@ func (s *syncRun) updateCopies(ctx context.Context) error {
 		if s.local { // 不再同步，先前的失敗不需繼續提醒
 			state = SyncState{Copies: state.Copies, Pending: state.Pending, Told: state.Told, Scanned: state.Scanned, Checks: state.Checks}
 		}
-		state = trackCopies(ctx, s.dataRoot, state)
+		state = trackCopies(ctx, s.root, state)
 		if s.Event == SyncManual {
 			state = s.tell(state)
 		}
@@ -300,6 +301,9 @@ func (s *syncRun) prepare(ctx context.Context) (skipped string, err error) {
 	if exists, err := hasContent(s.dataRoot); err != nil || !exists {
 		return "", errors.Join(errors.New("記憶庫目前無法讀取或沒有內容，可能已移動或尚未掛載，未執行同步"), err)
 	}
+	if s.root, err = filepath.EvalSymlinks(s.dataRoot); err != nil {
+		return "", errors.Join(errors.New("無法確定記憶庫實際的位置，未執行同步"), err)
+	}
 	if s.Remote != "" {
 		if explicitSecret(s.Remote, "") != nil {
 			return "", InvalidInput("遠端位址不可包含帳號密碼或 Token，請改用 SSH 或 Git 的憑證管理")
@@ -315,13 +319,13 @@ func (s *syncRun) prepare(ctx context.Context) (skipped string, err error) {
 	if err != nil {
 		return "", err
 	}
-	chosen, err := syncSettings(access)
+	chosen, err := syncSettings(s.root, access)
 	if err != nil {
 		return "", err
 	}
 	hasRemote := false
-	if HasRepository(s.dataRoot) {
-		if hasRemote, err = HasRemote(s.dataRoot); err != nil {
+	if HasRepository(s.root) {
+		if hasRemote, err = HasRemote(s.root); err != nil {
 			s.result.Remote = RemoteUnknown
 		} else if hasRemote {
 			s.result.Remote = RemoteUntouched
@@ -344,7 +348,7 @@ func (s *syncRun) prepare(ctx context.Context) (skipped string, err error) {
 		return "沒有遠端，開始工作時不需同步", nil
 	}
 
-	s.repo = openRepository(ctx, s.dataRoot)
+	s.repo = openRepository(ctx, s.root)
 	s.repo.deadline = time.Now().Add(s.Timeout)
 	if s.Remote != "" {
 		if s.result.Question, err = s.askRemote(hasRemote); err != nil || s.result.Question != "" {
@@ -425,7 +429,7 @@ func (s *syncRun) execute(state SyncState) error {
 	if errors.As(renewed, &stopped) || errors.As(renewed, &restricted) {
 		return renewed
 	}
-	if !HasRepository(s.dataRoot) {
+	if !HasRepository(s.root) {
 		if _, err := s.repo.run(nil, "-c", "init.defaultBranch=main", "init", "-q"); err != nil {
 			return err
 		}
@@ -544,7 +548,7 @@ func (s *syncRun) sameRemote() error {
 func (s *syncRun) reload() error {
 	access, err := s.authorize()
 	if err == nil {
-		s.policy, err = openSyncPolicy(s.RuntimeRoot, s.dataRoot, access)
+		s.policy, err = openSyncPolicy(s.RuntimeRoot, s.root, access)
 	}
 	if err == nil {
 		err = s.trace()
@@ -835,7 +839,7 @@ func (s *syncRun) plan() (*localPlan, error) {
 	}
 	// 讀不到的檔案不知道裡面有什麼。記憶庫內的連結以它實際的檔案得知條目在哪裡。離開記憶庫的連結不讀它的目標，
 	// 否則只改記憶庫以外的內容，移除會不會送出就跟著改變。
-	blind, away := false, false
+	blind, away := false, []string(nil)
 	var tree *linkTree
 	var links map[string][]byte
 	for name, file := range work {
@@ -843,7 +847,7 @@ func (s *syncRun) plan() (*localPlan, error) {
 			continue
 		}
 		if tree == nil {
-			if tree, links, _, err = workLinks(s.repo.root); err != nil {
+			if tree, links, err = workLinks(s.repo.root); err != nil {
 				return nil, err
 			}
 		}
@@ -852,13 +856,17 @@ func (s *syncRun) plan() (*localPlan, error) {
 		if ok {
 			data, err = readFile(filepath.Join(s.repo.root, filepath.FromSlash(real)))
 		}
-		if away, blind = away || outside, blind || err != nil; err == nil && classify(name).markdown() {
+		if outside {
+			away = append(away, name)
+		}
+		if blind = blind || err != nil; err == nil && classify(name).markdown() {
 			wanted[name] = data
 		}
 	}
 	reason := halfMoved
-	if away {
-		reason = awayMoved
+	if len(away) > 0 {
+		slices.Sort(away)
+		reason = held("有連結指向記憶庫以外（" + strings.Join(away, "、") + "），移除的條目可能是搬到那裡，而同步不讀記憶庫以外的內容，需一併處理。把連結改成記憶庫內的相對路徑或移走它，再重新同步")
 	} else if blind {
 		reason = blindMoved
 	}
@@ -893,7 +901,7 @@ func (s *syncRun) note(text string) {
 
 // commitLocal 只提交通過檢查的內容，沒有變更時不提交。須持有記憶庫鎖。
 func (s *syncRun) commitLocal() error {
-	if err := excludePrivate(s.dataRoot, &InitReport{}); err != nil {
+	if err := excludePrivate(s.root, &InitReport{}); err != nil {
 		return err
 	}
 	if err := s.catchUp(); err != nil {
@@ -1416,14 +1424,16 @@ func (s *syncRun) edit(name string, current, data []byte) (*fileEdit, *heldReaso
 		return e, nil
 	}
 	if overviewChanged(name, current, data) {
-		tree, links, _, err := workLinks(s.repo.root)
+		tree, links, err := workLinks(s.repo.root)
 		if err != nil {
 			return nil, held(err.Error())
 		}
-		for _, link := range slices.Sorted(maps.Keys(links)) {
-			if _, _, outside := tree.resolve(link, links); outside && !neverRead(link) {
-				return nil, held("記憶庫內的 " + link + " 是指向記憶庫以外的連結，而同步不讀記憶庫以外的內容，無法確認專案概覽的保護，未變更。把連結改成記憶庫內的相對路徑或移走它，再重新同步")
-			}
+		away := slices.DeleteFunc(slices.Sorted(maps.Keys(links)), func(link string) bool {
+			_, _, outside := tree.resolve(link, links)
+			return !outside || neverRead(link)
+		})
+		if len(away) > 0 {
+			return nil, held("記憶庫內有指向記憶庫以外的連結（" + strings.Join(away, "、") + "），而同步不讀記憶庫以外的內容，無法確認專案概覽的保護，未變更。把連結改成記憶庫內的相對路徑或移走它，再重新同步")
 		}
 	}
 	checked, err := prepareEdits(s.repo.root, fileChange{e.path, func(doc *Document) error {
@@ -1769,7 +1779,7 @@ func SyncNeeded(ctx context.Context, r SyncRequest) (bool, error) {
 		return false, err
 	}
 	state, err := ReadSyncState(r.RuntimeRoot)
-	if err != nil || state.Error != "" || state.Decisions != state.Reported || !HasRepository(s.dataRoot) {
+	if err != nil || state.Error != "" || state.Decisions != state.Reported || !HasRepository(s.root) {
 		return true, nil
 	}
 	unlock, err := s.lock()
