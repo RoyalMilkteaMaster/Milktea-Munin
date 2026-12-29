@@ -192,12 +192,76 @@ func TestHistoryKeepsDistinctVersionsAndPaths(t *testing.T) {
 	}
 }
 
-// Git 中的符號連結作為來源時，與同樣的連結放在工作檔時相同：同一組檔案與連結，一份寫進目錄由 everyFile 讀取，
-// 一份做成 Git 的檔案清單由 linkOrigins 解開，每個連結與經它到達的每個位置，得到的來源或本機限定必須逐筆一致。
+// linkLines 把連結解開的結果寫成一行一筆：到達的名稱與實際位置，或它視為本機限定。
+func linkLines(list []origin) (lines []string) {
+	for _, one := range list {
+		if one.local {
+			lines = append(lines, one.path+" 本機限定")
+		}
+		if !one.local || len(one.sources) > 0 {
+			lines = append(lines, one.path+" ← "+strings.Join(one.sources, ","))
+		}
+	}
+	slices.Sort(lines)
+	return slices.Compact(lines)
+}
+
+// fileSystemLinks 只用 os 與 EvalSymlinks 走一次 root 之下的每個連結，結果的寫法與 linkLines 相同。
+func fileSystemLinks(t *testing.T, root string) (want []string) {
+	t.Helper()
+	local := func(name string) { want = append(want, name+" 本機限定") }
+	var reach func(name string, inside []string)
+	reach = func(name string, inside []string) {
+		full := filepath.Join(root, filepath.FromSlash(name))
+		info, err := os.Lstat(full)
+		if err != nil {
+			t.Fatal(err)
+		}
+		real, err := filepath.EvalSymlinks(full)
+		rel, relErr := filepath.Rel(root, real)
+		if err != nil || relErr != nil || !filepath.IsLocal(rel) {
+			local(name)
+			return
+		}
+		rel = filepath.ToSlash(rel)
+		target, _ := os.Stat(real)
+		if info.Mode()&os.ModeSymlink != 0 || !target.IsDir() {
+			if want = append(want, name+" ← "+rel); !target.IsDir() {
+				return
+			}
+		}
+		if slices.Contains(inside, rel) { // 繞回正在走的目錄：之後的路徑列不完，這個名稱視為本機限定
+			local(name)
+			return
+		}
+		entries, err := os.ReadDir(real)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			reach(name+"/"+entry.Name(), append(slices.Clone(inside), rel))
+		}
+	}
+	filepath.WalkDir(root, func(full string, d os.DirEntry, err error) error {
+		if rel, _ := filepath.Rel(root, full); err == nil && d.Type()&os.ModeSymlink != 0 {
+			reach(filepath.ToSlash(rel), nil)
+		}
+		return err
+	})
+	slices.Sort(want)
+	return slices.Compact(want)
+}
+
+// 連結的每一種寫法在每個位置都依檔案系統實際到達的位置判定。同一組檔案與連結寫進目錄：一份由 everyFile 當成工作檔讀出，
+// 一份做成 Git 的檔案清單由同一段程式解開（索引、分支與歷史都走這裡），另外只用檔案系統走一次，三者必須逐筆相同。
 func TestLinksInGitResolveLikeWorkFiles(t *testing.T) {
 	for _, form := range syncforms.Links() {
 		t.Run(form.Name, func(t *testing.T) {
-			root := t.TempDir()
+			root, alias := realPath(t.TempDir()), filepath.Join(t.TempDir(), "alias")
+			if err := os.Symlink(root, alias); err != nil {
+				t.Skip("這個環境不能建立符號連結：", err)
+			}
+			form := form.At(root, alias)
 			tree, contents := gitTree{}, map[string][]byte{}
 			for file, text := range form.Files {
 				full := filepath.Join(root, filepath.FromSlash(file))
@@ -209,18 +273,11 @@ func TestLinksInGitResolveLikeWorkFiles(t *testing.T) {
 			for file, target := range form.Links {
 				full := filepath.Join(root, filepath.FromSlash(file))
 				if err := errors.Join(os.MkdirAll(filepath.Dir(full), 0o700), os.Symlink(filepath.FromSlash(target), full)); err != nil {
-					t.Skip("這個環境不能建立符號連結：", err)
+					t.Fatal(err)
 				}
 				tree[file], contents["link:"+file] = gitFile{"120000", "link:" + file}, []byte(target)
 			}
-			about := func(list []origin) (lines []string) { // 每一筆來源：位置、它的來源、是不是本機限定
-				for _, one := range list {
-					lines = append(lines, fmt.Sprintf("%s ← %v 本機限定 %t", one.path, one.sources, one.local))
-				}
-				slices.Sort(lines)
-				return slices.Compact(lines)
-			}
-			s := syncRun{policy: newSyncPolicy(&Access{dataRoot: root}), repo: &repository{root: root}}
+			s := syncRun{policy: newSyncPolicy(&Access{dataRoot: root}), repo: &repository{root: root, contents: contents}}
 			if err := s.policy.readPrivate(root); err != nil { // 與實際同步相同：先列出經連結到達的 Markdown
 				t.Fatal(err)
 			}
@@ -228,20 +285,25 @@ func TestLinksInGitResolveLikeWorkFiles(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			var found []origin
-			at := newLinkTree(tree)
-			for link := range form.Links {
-				found = append(found, linkOrigins("", link, at, contents)...)
+			found, err := s.stateLinks([]gitState{{tree: tree}})
+			if err != nil {
+				t.Fatal(err)
 			}
-			if work, git := about(seen), about(found); len(git) == 0 || !slices.Equal(git, work) {
-				t.Errorf("Git 中的連結得到\n%s\n工作檔是\n%s", strings.Join(git, "\n"), strings.Join(work, "\n"))
+			for _, one := range slices.Concat(seen, found) {
+				if !one.link { // 失效的也要標示，否則會限制別的版本中實際位置恰好同名的連結
+					t.Errorf("%s 是經連結到達的位置，沒有標示", one.path)
+				}
+			}
+			want := fileSystemLinks(t, root)
+			if work, git := linkLines(seen), linkLines(found); len(want) == 0 || !slices.Equal(work, want) || !slices.Equal(git, want) {
+				t.Errorf("工作檔\n%s\nGit 的檔案清單\n%s\n檔案系統是\n%s", strings.Join(work, "\n"), strings.Join(git, "\n"), strings.Join(want, "\n"))
 			}
 		})
 	}
 }
 
 // 連結解開的結果以實際的檔案系統為準。隨機建立目錄、各種副檔名的檔案與連結（指向檔案、目錄、另一個連結、
-// 不存在的位置、記憶庫以外、繞回上層，相對或絕對路徑），由 everyFile 列出經連結到達的每個位置；
+// 不存在的位置、記憶庫以外、繞回上層；相對路徑、絕對路徑、經記憶庫的別名、離開記憶庫再繞回），由 everyFile 列出經連結到達的每個位置；
 // 另外只用 os 與 EvalSymlinks 走一次，兩邊必須逐筆相同：到達的名稱、實際位置，以及哪些視為本機限定。
 func TestLinkOriginsMatchTheFileSystem(t *testing.T) {
 	dirs := []string{"a", "b", "c", "a/x", "b/y", "empty"}
@@ -253,7 +315,10 @@ func TestLinkOriginsMatchTheFileSystem(t *testing.T) {
 	}
 	for seed := range 40 {
 		t.Run(fmt.Sprint(seed), func(t *testing.T) {
-			r, root := rand.New(rand.NewSource(int64(seed))), realPath(t.TempDir())
+			r, root, alias := rand.New(rand.NewSource(int64(seed))), realPath(t.TempDir()), filepath.Join(t.TempDir(), "alias")
+			if err := os.Symlink(root, alias); err != nil {
+				t.Skip("這個環境不能建立符號連結：", err)
+			}
 			for _, dir := range dirs {
 				if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(dir)), 0o700); err != nil {
 					t.Fatal(err)
@@ -270,72 +335,27 @@ func TestLinkOriginsMatchTheFileSystem(t *testing.T) {
 				name := filepath.Join(root, filepath.FromSlash(dirs[r.Intn(5)]), fmt.Sprint("l", 1+r.Intn(3), []string{"", ".md", ".txt"}[r.Intn(3)]))
 				target := filepath.FromSlash(targets[r.Intn(len(targets))])
 				switch r.Intn(12) {
-				case 0: // 寫成絕對路徑，仍在記憶庫內
-					target = filepath.Join(root, "a", "f.md")
-				case 1:
+				case 0, 1, 2, 3: // 絕對路徑、經記憶庫的別名、離開記憶庫再繞回，各有經過連結或目錄再往上一層的寫法
+					base := filepath.Base(root)
+					back, _ := filepath.Rel(filepath.Dir(outside), root)
+					target = filepath.FromSlash([]string{root + "/a/f.md", root + "/a/x/../f.md", root + "/a/l1/../g.txt", root + "/b/l2/../f.md", root + "/none/../a/f.md",
+						root + "/a/f.md/../g.txt", root + "/b", root, root + "/../" + base + "/b/g.txt", root + "/../outside.md",
+						alias + "/a/f.md", alias + "/a/l1/../g.txt", alias + "/b/l3/../../a/x", alias, alias + "/../" + base + "/a/f.md",
+						"../../" + base + "/a/f.md", "../../" + base + "/b/l1/../g.txt", "../../" + base + "/c/none.md", "../../" + base,
+						outside + "/../" + back + "/a/f.md"}[r.Intn(20)]) // 最後一種經過記憶庫以外的一般檔案再往上一層，檔案系統不接受
+				case 4:
 					target = outside
 				}
 				if err := os.Symlink(target, name); err != nil && !errors.Is(err, os.ErrExist) {
 					t.Skip("這個環境不能建立符號連結：", err)
 				}
 			}
-			var want []string // 只用檔案系統走一次
-			local := func(name string) { want = append(want, name+" 本機限定") }
-			var reach func(name string, inside []string)
-			reach = func(name string, inside []string) {
-				full := filepath.Join(root, filepath.FromSlash(name))
-				info, err := os.Lstat(full)
-				if err != nil {
-					t.Fatal(err)
-				}
-				real, err := filepath.EvalSymlinks(full)
-				rel, relErr := filepath.Rel(root, real)
-				if err != nil || relErr != nil || !filepath.IsLocal(rel) {
-					local(name)
-					return
-				}
-				rel = filepath.ToSlash(rel)
-				target, _ := os.Stat(real)
-				if info.Mode()&os.ModeSymlink != 0 || !target.IsDir() {
-					if want = append(want, name+" ← "+rel); !target.IsDir() {
-						return
-					}
-				}
-				if slices.Contains(inside, rel) { // 繞回正在走的目錄：之後的路徑列不完，這個名稱視為本機限定
-					local(name)
-					return
-				}
-				entries, err := os.ReadDir(real)
-				if err != nil {
-					t.Fatal(err)
-				}
-				for _, entry := range entries {
-					reach(name+"/"+entry.Name(), append(slices.Clone(inside), rel))
-				}
-			}
-			filepath.WalkDir(root, func(full string, d os.DirEntry, err error) error {
-				if rel, _ := filepath.Rel(root, full); err == nil && d.Type()&os.ModeSymlink != 0 {
-					reach(filepath.ToSlash(rel), nil)
-				}
-				return err
-			})
 			s := syncRun{policy: newSyncPolicy(&Access{dataRoot: root}), repo: &repository{root: root}}
 			_, seen, err := s.everyFile()
 			if err != nil {
 				t.Fatal(err)
 			}
-			var got []string
-			for _, one := range seen {
-				if one.local {
-					got = append(got, one.path+" 本機限定")
-				}
-				if !one.local || len(one.sources) > 0 {
-					got = append(got, one.path+" ← "+strings.Join(one.sources, ","))
-				}
-			}
-			slices.Sort(got)
-			slices.Sort(want)
-			if got, want = slices.Compact(got), slices.Compact(want); len(want) == 0 || !slices.Equal(got, want) {
+			if got, want := linkLines(seen), fileSystemLinks(t, root); len(want) == 0 || !slices.Equal(got, want) {
 				t.Errorf("解開的結果\n%s\n檔案系統是\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 			}
 		})
@@ -354,6 +374,9 @@ func TestLinkTargetsDoNotChainThroughOtherLinks(t *testing.T) {
 		"實際位置在別的版本是指向受限內容的連結": {[]origin{held, {path: "decisions/b.md", sources: []string{"topics/once.md"}, link: true},
 			{path: "topics/once.md", sources: []string{"topics/real.md"}, link: true}},
 			map[string]limit{"topics/real.md": forbidden, "topics/once.md": forbidden}},
+		"實際位置在別的版本是失效或指向記憶庫以外的連結": {[]origin{{path: "decisions/b.md", sources: []string{"topics/once.md"}, link: true},
+			{path: "topics/once.md", local: true, link: true}, {path: "decisions/e.md", sources: []string{"file:topics/once.md"}}},
+			map[string]limit{"topics/once.md": localOnly, "decisions/e.md": localOnly}},
 		"實際位置在別的版本有受限的內容": {[]origin{{path: "decisions/b.md", sources: []string{"topics/once.md"}, link: true},
 			{path: "topics/once.md", owners: []string{"project:p-00000000000000aa"}}},
 			map[string]limit{"topics/once.md": forbidden, "decisions/b.md": forbidden}},
@@ -446,7 +469,7 @@ func TestPastLinksMatchEveryCommit(t *testing.T) {
 				if err != nil || repo.load(tree) != nil {
 					t.Fatal(err)
 				}
-				at := newLinkTree(tree)
+				at := newLinkTree(root, tree)
 				for name := range at.links {
 					each = append(each, linkOrigins(anywhere, name, at, repo.contents)...)
 					count++

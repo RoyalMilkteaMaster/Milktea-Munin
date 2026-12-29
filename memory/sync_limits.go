@@ -440,14 +440,10 @@ func (s *syncRun) everyFile() (files []*diskFile, seen []origin, err error) {
 		name := filepath.ToSlash(rel)
 		switch {
 		case d != nil && d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0:
-			to, err := os.Readlink(full)
-			if inside, relErr := filepath.Rel(s.repo.root, to); err == nil && filepath.IsAbs(to) && relErr == nil && filepath.IsLocal(inside) {
-				to = strings.Repeat("../", strings.Count(name, "/")) + inside // 寫成絕對路徑但仍在記憶庫內
-			}
-			if err != nil { // 無法得知指向哪裡的內容不會同步
-				seen = append(seen, origin{path: name, local: true})
+			if to, err := os.Readlink(full); err != nil { // 無法得知指向哪裡的內容不會同步
+				seen = append(seen, origin{path: name, local: true, link: true})
 			} else {
-				links[name] = []byte(filepath.ToSlash(to))
+				links[name] = []byte(filepath.ToSlash(to)) // 內容原樣交給 resolve，不在這裡整理
 			}
 			return nil
 		case d != nil && d.IsDir() && (namedPrivate(name) || strings.EqualFold(name, ".git")):
@@ -480,7 +476,7 @@ func (s *syncRun) everyFile() (files []*diskFile, seen []origin, err error) {
 		for name := range links {
 			tree[name] = gitFile{"120000", name}
 		}
-		at := newLinkTree(tree)
+		at := newLinkTree(s.repo.root, tree)
 		for _, dir := range dirs { // 空的目錄也是連結可以到達的位置
 			at.count(dir+"/", 1)
 		}
@@ -581,7 +577,7 @@ func (s *syncRun) stateLinks(states []gitState) (links []origin, err error) {
 		if place == receivedRef { // 見 stored
 			place = ""
 		}
-		tree := newLinkTree(at.tree)
+		tree := newLinkTree(s.repo.root, at.tree)
 		for name := range only {
 			links = append(links, linkOrigins(place, name, tree, s.repo.contents)...)
 		}
@@ -591,14 +587,16 @@ func (s *syncRun) stateLinks(states []gitState) (links []origin, err error) {
 
 // linkTree 是一個版本的檔案清單，另記下其中的目錄與連結，用來照檔案系統的規則解開連結。
 type linkTree struct {
+	root  string      // 記憶庫在這台電腦的實際位置，見 resolve
+	info  fs.FileInfo // 見 rootInfo
 	files gitTree
 	dirs  map[string]int            // 每個目錄之下的檔案數
 	kids  map[string]map[string]int // 每個目錄之下的項目，根目錄是空字串
 	links map[string]bool
 }
 
-func newLinkTree(tree gitTree) *linkTree {
-	t := &linkTree{gitTree{}, map[string]int{}, map[string]map[string]int{}, map[string]bool{}}
+func newLinkTree(root string, tree gitTree) *linkTree {
+	t := &linkTree{root: root, files: gitTree{}, dirs: map[string]int{}, kids: map[string]map[string]int{}, links: map[string]bool{}}
 	for name, file := range tree {
 		t.set(name, file)
 	}
@@ -642,47 +640,91 @@ func (t *linkTree) set(name string, file gitFile) (old gitFile) {
 	return old
 }
 
-// resolve 照檔案系統的順序一段一段走到實際的位置：遇到連結就換成它的內容，「..」是實際到達的位置的上一層，
-// 中途的每一段都必須是目錄。走到記憶庫以外、繞不出來，或最後的位置既不是檔案也不是目錄時 ok 為 false。根目錄是空字串。
+// resolve 照檔案系統的順序一段一段走到實際的位置，連結的內容不論怎麼寫都走同一條路，不先整理：
+// 遇到連結就換成它的內容，「..」是實際到達的位置的上一層，中途的每一段都必須是目錄。
+// 在記憶庫之內看這個版本的檔案清單。絕對路徑，或往上離開了記憶庫，就照這台電腦的檔案系統繼續走；
+// 走回記憶庫的根目錄（直接寫出、經過指向它的連結，或離開之後再繞回來）時，再回到這個版本的檔案清單。
+// 最後停在記憶庫以外、繞不出來，或那個位置既不是檔案也不是目錄時 ok 為 false。根目錄是空字串。
 func (t *linkTree) resolve(name string, contents map[string][]byte) (target string, ok bool) {
-	var at []string
+	var at []string // 在記憶庫之內的位置
+	out := ""       // 不是空字串時，已經在記憶庫以外的這個位置
 	rest := strings.Split(name, "/")
 	for hops := 0; len(rest) > 0; {
-		part := rest[0]
-		rest = rest[1:]
-		switch part {
-		case "", ".":
-			continue
-		case "..":
-			if len(at) == 0 {
+		part, to, linked := rest[0], "", false // to 是這一段為連結時它的內容
+		switch rest = rest[1:]; {
+		case part == "" || part == ".":
+		case out != "" && part == "..":
+			out = filepath.Dir(out)
+		case out != "":
+			next := filepath.Join(out, part)
+			info, err := os.Lstat(next)
+			switch {
+			case err != nil:
+				return "", false
+			case info.Mode()&fs.ModeSymlink != 0:
+				if to, err = os.Readlink(next); err != nil {
+					return "", false
+				}
+				to, linked = filepath.ToSlash(to), true
+			case !info.IsDir() && len(rest) > 0:
+				return "", false
+			case t.root != "" && os.SameFile(info, t.rootInfo()):
+				out, at = "", nil
+			default:
+				out = next
+			}
+		case part == ".." && len(at) > 0:
+			at = at[:len(at)-1]
+		case part == "..":
+			if out = filepath.Dir(t.root); t.root == "" {
 				return "", false
 			}
-			at = at[:len(at)-1]
+		default:
+			at = append(at, part)
+			here := strings.Join(at, "/")
+			switch file := t.files[here]; {
+			case file.link():
+				at, to, linked = at[:len(at)-1], string(contents[file.id]), true
+			case len(rest) > 0 && t.dirs[here] == 0:
+				return "", false
+			}
+		}
+		if !linked {
 			continue
 		}
-		at = append(at, part)
-		here := strings.Join(at, "/")
-		switch file := t.files[here]; {
-		case file.link():
-			to := string(contents[file.id])
-			if hops++; hops > 40 || to == "" || strings.HasPrefix(to, "/") {
-				return "", false
-			}
-			at, rest = at[:len(at)-1], append(strings.Split(to, "/"), rest...)
-		case len(rest) > 0 && t.dirs[here] == 0:
+		if hops++; hops > 40 || to == "" {
 			return "", false
 		}
+		if abs := filepath.FromSlash(to); filepath.IsAbs(abs) { // 由這台電腦的根目錄走起
+			if t.root == "" {
+				return "", false
+			}
+			volume := filepath.VolumeName(abs)
+			out, at, to = volume+string(filepath.Separator), nil, filepath.ToSlash(abs[len(volume):])
+		}
+		rest = append(strings.Split(to, "/"), rest...)
 	}
 	target = strings.Join(at, "/")
 	_, file := t.files[target]
-	return target, file || target == "" || t.dirs[target] > 0
+	return target, out == "" && (file || target == "" || t.dirs[target] > 0)
+}
+
+// rootInfo 用來認出走回了記憶庫的根目錄，不靠路徑的寫法。
+func (t *linkTree) rootInfo() fs.FileInfo {
+	if t.info == nil {
+		t.info, _ = os.Stat(t.root)
+	}
+	return t.info
 }
 
 // linkOrigins 是一個符號連結作為來源時的樣子，工作檔與 Git 的每個版本都用它：目標以同一個版本的內容為準。
 // 連結本身以實際位置為來源；目標是目錄時照檔案系統走進去，其下的每個檔案與每個連結各有一筆，不分副檔名，
 // 其中的連結同樣解到底，指向目錄的再走進去。指向記憶庫以外、找不到目標或繞不出來的，視為本機限定。
 // 正在走的目錄不再走第二次。繞回那個目錄之後的路徑可以一直重複、列不完，因此繞回的那個名稱與繞不出來的連結一樣
-// 視為本機限定，以它開頭的來源一併受限，寧可多擋。
+// 視為本機限定，以它開頭的來源一併受限，寧可多擋。失效與繞回的名稱也標為 link：它們限制直接引用這個名稱的內容，
+// 但不限制別的版本中實際位置恰好是同一個路徑的連結。
+// shortcut: 多個目錄兩兩以連結互通時，每一種不重複的走法都會展開一次，數量隨目錄數呈階乘成長。複驗時量到 200 個提交、
+// 5 個互連的目錄約 5 秒、150 MB，6 個時超過讀取的 8 秒額度。遇到這種布局時改為每個實際的目錄只展開一次。
 func linkOrigins(place, name string, t *linkTree, contents map[string][]byte) (list []origin) {
 	var reach func(name, at string, inside []string)
 	reach = func(name, at string, inside []string) { // name 是經連結到達的名稱，at 是它在這個版本的路徑
@@ -690,7 +732,7 @@ func linkOrigins(place, name string, t *linkTree, contents map[string][]byte) (l
 		if linked {
 			var ok bool
 			if real, ok = t.resolve(at, contents); !ok {
-				list = append(list, origin{place: place, path: name, local: true})
+				list = append(list, origin{place: place, path: name, local: true, link: true})
 				return
 			}
 		}
@@ -700,7 +742,7 @@ func linkOrigins(place, name string, t *linkTree, contents map[string][]byte) (l
 			}
 		}
 		if slices.Contains(inside, real) {
-			list = append(list, origin{place: place, path: name, local: true})
+			list = append(list, origin{place: place, path: name, local: true, link: true})
 			return
 		}
 		inside = append(slices.Clone(inside), real)
@@ -745,7 +787,7 @@ func (s *syncRun) pastLinkOrigins(commits []string) ([]origin, error) {
 		path, source string
 		local        bool
 	}
-	at, found := newLinkTree(nil), map[same]origin{}
+	at, found := newLinkTree(s.repo.root, nil), map[same]origin{}
 	var walk func(i int)
 	walk = func(i int) {
 		c := changes[i]

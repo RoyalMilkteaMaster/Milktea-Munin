@@ -1,7 +1,12 @@
 // Package syncforms 讓解析結果與雙設備同步的測試使用完全相同的合成檔案。
 package syncforms
 
-import "strings"
+import (
+	"maps"
+	"path/filepath"
+	"slices"
+	"strings"
+)
 
 const Project = "project:p-00000000000000aa"
 
@@ -21,13 +26,71 @@ type Form struct {
 // Link 是記憶庫中有符號連結的一種情形。Links 是同一個版本中每個連結的路徑與內容，Files 是其中的一般檔案。
 // Cite 是另一筆條目的來源，空字串表示 file:decisions/b.md；Blocked 表示那一筆條目不同步。
 // Isolated 表示其中有隔離專案的檔案，沒有設定隔離時不適用。
+// 連結的內容可以含三個記號，由 At 換成實際的值：<庫> 是記憶庫的絕對路徑，<別名> 是記憶庫以外、指向記憶庫的連結，
+// <庫名> 是記憶庫目錄的名稱。Written 不是空字串時，這一種屬於「寫法 × 目標」的整張表。
 type Link struct {
 	Name     string
 	Links    map[string]string
 	Files    map[string]string
 	Cite     string
+	Written  string
 	Isolated bool
 	Blocked  bool
+}
+
+// At 把連結內容中的記號換成這台的實際位置。
+func (l Link) At(root, alias string) Link {
+	links := map[string]string{}
+	for name, target := range l.Links {
+		links[name] = strings.NewReplacer("<庫>", filepath.ToSlash(root), "<別名>", filepath.ToSlash(alias), "<庫名>", filepath.Base(root)).Replace(target)
+	}
+	l.Links = links
+	return l
+}
+
+// Written 是連結內容的每一種寫法，值是由 decisions/ 或 topics/ 之下的連結到達記憶庫根目錄的開頭。
+var Written = map[string]string{"相對": "../", "絕對": "<庫>/", "經別名": "<別名>/", "離開再繞回": "../../<庫名>/"}
+
+// table 是整張表中一種寫法的每一種目標。連結取名 b.txt，不是 Markdown，讀取記憶庫時不會另外列到它。
+func table(written, to string) []Link {
+	held, free := LinkEntry("m-0c20", Project, "SYNTHETIC_REAL"), LinkEntry("m-0c21", "global", "SYNTHETIC_PLAIN")
+	keep := LinkEntry("m-0c22", "global", "SYNTHETIC_KEEP")
+	one := func(name, target string, files map[string]string, blocked bool) Link {
+		return Link{Name: written + "：" + name, Written: written, Links: map[string]string{"decisions/b.txt": to + target}, Files: files, Cite: "file:decisions/b.txt",
+			Isolated: slices.Contains(slices.Collect(maps.Values(files)), held), Blocked: blocked}
+	}
+	plain := map[string]string{"topics/plain.md": free}
+	both := map[string]string{"topics/real.md": held, "topics/plain.md": free}
+	jumpHeld := map[string]string{"other/nested/keep.md": keep, "other/real.md": held, "topics/real.md": free}
+	jumpFree := map[string]string{"other/nested/keep.md": keep, "other/real.md": free, "topics/real.md": held}
+	list := []Link{
+		one("直接指向受限的檔案", "topics/real.md", both, true),
+		one("直接指向一般的檔案", "topics/plain.md", both, false),
+		one("經過連結再往上一層，到達受限的檔案", "topics/jump/../real.md", jumpHeld, true),
+		one("經過連結再往上一層，到達一般的檔案", "topics/jump/../real.md", jumpFree, false),
+		one("失效", "topics/none.md", plain, true),
+		one("中間目錄不存在", "topics/none/../plain.md", plain, true),
+		one("經過一般檔案再往上一層", "topics/plain.md/../plain.md", plain, true),
+		one("記憶庫以外", "../outside.md", plain, true),
+		one("目錄的連結，引用其中受限的檔案", "topics", both, true),
+		one("目錄的連結，引用其中一般的檔案", "topics", both, false),
+		// Reviewer B 的重現：目錄連結之下的連結以這種寫法經過另一個連結再往上一層
+		one("目錄連結之下的連結，經過連結再往上一層，到達受限的檔案", "topics/jump/../real.md", jumpHeld, true),
+	}
+	for i := range list {
+		switch links := list[i].Links; {
+		case i == 2 || i == 3:
+			links["topics/jump"] = "../other/nested"
+		case i == 8 || i == 9:
+			links["decisions/dir"], list[i].Cite = links["decisions/b.txt"], "file:decisions/dir/"+map[bool]string{true: "real.md", false: "plain.md"}[i == 8]
+			delete(links, "decisions/b.txt")
+		case i == 10:
+			links["topics/jump"], links["decisions/dir"], links["topics/l.txt"] = "../other/nested", "../topics", links["decisions/b.txt"]
+			delete(links, "decisions/b.txt")
+			list[i].Cite = "file:decisions/dir/l.txt"
+		}
+	}
+	return list
 }
 
 func LinkEntry(id, scope, body string) string {
@@ -35,6 +98,14 @@ func LinkEntry(id, scope, body string) string {
 }
 
 func Links() []Link {
+	list := links()
+	for _, written := range slices.Sorted(maps.Keys(Written)) {
+		list = append(list, table(written, Written[written])...)
+	}
+	return list
+}
+
+func links() []Link {
 	held, free := LinkEntry("m-0c20", Project, "SYNTHETIC_REAL"), LinkEntry("m-0c21", "global", "SYNTHETIC_PLAIN")
 	real := map[string]string{"topics/real.md": held}
 	plain := map[string]string{"topics/plain.md": free}

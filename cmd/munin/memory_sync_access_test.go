@@ -2369,6 +2369,11 @@ func TestLinksDoNotDependOnPlace(t *testing.T) {
 				if !plain {
 					memoryAccess(t, exitOK, "--limit", syncforms.Project+"=isolated")
 				}
+				alias := filepath.Join(t.TempDir(), "alias") // 記憶庫以外、指向記憶庫的連結
+				if err := os.Symlink(held.library, alias); err != nil {
+					t.Skip("這個環境不能建立符號連結：", err)
+				}
+				form := form.At(held.library, alias)
 				folder := held.library
 				if place == "分支" || place == "歷史" {
 					folder = filepath.Join(t.TempDir(), "side")
@@ -2416,6 +2421,97 @@ func TestLinksDoNotDependOnPlace(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// 同一個目標不論連結的內容怎麼寫，都依檔案系統實際到達的位置得到相同的限制（Reviewer B 的重現）。
+// decisions/dir 是指向 topics 的連結，topics/l.txt 以各種寫法經過 topics/jump 再往上一層，E 的來源是 file:decisions/dir/l.txt。
+// 目標 × 寫法各一格以一般的同步送出；絕對路徑的寫法另外核對手動提交後推送、完整同步接收與讀取觸發接收。
+func TestWrittenLinksReachTheSamePlace(t *testing.T) {
+	held, free := syncforms.LinkEntry("m-0c20", syncforms.Project, "SYNTHETIC_REAL"), syncforms.LinkEntry("m-0c21", "global", "SYNTHETIC_PLAIN")
+	local := plainEntry("m-0c26", "本機", "SYNTHETIC_LOCAL", []string{"user:2026-01-05"})
+	copied := syncforms.LinkEntry("m-0c23", "global", "SYNTHETIC_WHOLE")
+	keep := "SYNTHETIC_KEEP\n"
+	targets := map[string]struct {
+		files   map[string]string
+		jump    string // topics/jump 指向哪裡；空字串表示沒有這個連結，中間的目錄不存在
+		blocked bool
+	}{
+		"隔離專案的條目":   {map[string]string{"other/nested/keep.txt": keep, "other/real.md": held, "topics/real.md": free}, "../other/nested", true},
+		"本機限定的條目":   {map[string]string{"private/nested/keep.txt": keep, "private/real.md": local, "topics/real.md": free}, "../private/nested", true},
+		"本機限定的整份副本": {map[string]string{"other/nested/keep.txt": keep, "other/real.md": copied, "private/whole.txt": copied, "topics/real.md": free}, "../other/nested", true},
+		"中間的目錄不存在":  {map[string]string{"topics/real.md": free}, "", true},
+		"對照：一般的檔案":  {map[string]string{"other/nested/keep.txt": keep, "other/real.md": free, "topics/real.md": held}, "../other/nested", false},
+	}
+	for name, c := range targets {
+		for written, to := range syncforms.Written {
+			for _, way := range []string{"送出", "手動提交後推送", "完整接收", "讀取觸發接收"} {
+				if way != "送出" && written != "絕對" {
+					continue
+				}
+				t.Run(name+"/"+written+"/"+way, func(t *testing.T) {
+					device, other, remote := twoDevices(t, nil)
+					device.use(t)
+					memoryAccess(t, exitOK, "--limit", syncforms.Project+"=isolated")
+					alias := filepath.Join(t.TempDir(), "alias")
+					link := syncforms.Link{Links: map[string]string{"decisions/dir": "../topics", "topics/l.txt": to + "topics/jump/../real.md"}}
+					if c.jump != "" {
+						link.Links["topics/jump"] = c.jump
+					}
+					put(t, device, c.files)
+					for name, target := range link.At(device.library, alias).Links {
+						full := filepath.Join(device.library, filepath.FromSlash(name))
+						if err := errors.Join(os.MkdirAll(filepath.Dir(full), 0o700), os.Symlink(filepath.FromSlash(target), full)); err != nil {
+							t.Skip("這個環境不能建立符號連結：", err)
+						}
+					}
+					if err := os.Symlink(device.library, alias); err != nil {
+						t.Skip("這個環境不能建立符號連結：", err)
+					}
+					syncNow(t, exitOK, "--project", "none")
+					entry := map[string]string{"decisions/e.md": plainEntry("m-0c06", "戊", "SYNTHETIC_E", []string{"file:decisions/dir/l.txt"})}
+					switch way {
+					case "送出", "手動提交後推送":
+						put(t, device, entry)
+						want := exitOK
+						if way == "手動提交後推送" { // 已經在本機的歷史裡，由推送前的歷史檢查擋下
+							device.git(t, "add", "-f", "decisions/e.md")
+							device.git(t, "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-qm", "synthetic")
+							if c.blocked {
+								want = exitNeedsConfirm
+							}
+						}
+						for range 2 {
+							device.use(t)
+							if code, out := runMunin("memory-sync", "--project", "none"); code != want {
+								t.Errorf("結束碼 %d，預期 %d：\n%s", code, want, out)
+							}
+							sent := strings.Contains(published(t, remote), "SYNTHETIC_E")
+							other.use(t)
+							syncNow(t, exitOK, "--project", "none")
+							if _, exists := other.text("decisions/e.md"); sent == c.blocked || exists == c.blocked {
+								t.Errorf("預期受限 %t，遠端有正文 %t，第二台有檔案 %t", c.blocked, sent, exists)
+							}
+						}
+					default: // 另一台送入引用它的條目，這台不得寫入
+						other.use(t)
+						put(t, other, entry)
+						syncNow(t, exitOK, "--project", "none")
+						device.use(t)
+						command := "memory-sync"
+						if way == "讀取觸發接收" {
+							command = "memory-read"
+						}
+						for range 2 {
+							runMunin(command, "--project", "none")
+						}
+						if _, exists := device.text("decisions/e.md"); exists == c.blocked {
+							t.Errorf("預期受限 %t，這台寫入了另一台送來的條目 %t", c.blocked, exists)
+						}
+					}
+				})
+			}
 		}
 	}
 }
@@ -2487,6 +2583,19 @@ func TestLinkHistoryFollowsEachCommit(t *testing.T) {
 		"對照：連結經過的路徑刪除之後，被重新用來指向一般的檔案": {steps: []linkStep{chain,
 			{files: map[string]string{"topics/once.md": free}, links: map[string]string{mid: "../topics/once.md"}},
 			{remove: []string{b, mid, "topics/once.md"}}, {links: map[string]string{"topics/once.md": "plain.md"}}}, cite: "file:" + b},
+		// Reviewer B 的重現：同一個路徑被重新用來建立失效或指向記憶庫以外的連結，兩者不曾同時存在
+		"對照：連結經過的路徑刪除之後，被重新用來建立失效的連結": {steps: []linkStep{chain,
+			{files: map[string]string{"topics/once.md": free}, links: map[string]string{mid: "../topics/once.md"}},
+			{remove: []string{b, mid, "topics/once.md"}}, {links: map[string]string{"topics/once.md": "missing.md"}}, {remove: []string{"topics/once.md"}}}, cite: "file:" + b},
+		"對照：連結經過的路徑刪除之後，被重新用來建立指向記憶庫以外的連結": {steps: []linkStep{chain,
+			{files: map[string]string{"topics/once.md": free}, links: map[string]string{mid: "../topics/once.md"}},
+			{remove: []string{b, mid, "topics/once.md"}}, {links: map[string]string{"topics/once.md": "../../outside.md"}}, {remove: []string{"topics/once.md"}}}, cite: "file:" + b},
+		"直接引用後來變成失效連結的路徑": {steps: []linkStep{chain,
+			{files: map[string]string{"topics/once.md": free}, links: map[string]string{mid: "../topics/once.md"}},
+			{remove: []string{b, mid, "topics/once.md"}}, {links: map[string]string{"topics/once.md": "missing.md"}}, {remove: []string{"topics/once.md"}}}, cite: "file:topics/once.md", blocked: true},
+		"直接引用後來變成指向記憶庫以外的連結的路徑": {steps: []linkStep{chain,
+			{files: map[string]string{"topics/once.md": free}, links: map[string]string{mid: "../topics/once.md"}},
+			{remove: []string{b, mid, "topics/once.md"}}, {links: map[string]string{"topics/once.md": "../../outside.md"}}, {remove: []string{"topics/once.md"}}}, cite: "file:topics/once.md", blocked: true},
 		"對照：受限的檔案只在另一條分支，連結沒有併過去": {steps: []linkStep{{files: chain.files, links: map[string]string{mid: "../topics/plain.md"}}, {links: map[string]string{b: "mid.md"}}, {remove: []string{b}}}, merged: []linkStep{toReal, toPlain},
 			cite: "file:" + b},
 	} {

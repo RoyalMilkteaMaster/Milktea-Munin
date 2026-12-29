@@ -29,7 +29,7 @@ type origin struct {
 	owners   []string // 授權不允許的範圍，由 owners 取得
 	local    bool     // 只能留在這台電腦
 	project  string   // 它是這個專案的本機限定概覽
-	link     bool     // 它是經連結到達的位置，sources 是在同一個版本解到底的實際位置
+	link     bool     // 它是經連結到達的位置，sources 是在同一個版本解到底的實際位置；失效時沒有 sources，local 為真
 }
 
 func (o origin) own() limit {
