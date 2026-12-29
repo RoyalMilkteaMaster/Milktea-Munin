@@ -504,7 +504,7 @@ func (a *Access) tell(name string, scope, domains []string) (place string, ok bo
 // offers 表示可以對這次對話，或 contexts 中的任一情境，說出一筆既有內容的標題與識別。
 // 設有隔離對象時還須適用其中一個情境，因為寫錯的範圍可能只是看起來屬於別的對象。目前專案不明時當成不屬於任何專案。
 func (a *Access) offers(e StoredEntry, contexts ...Context) bool {
-	return !e.unsure && a.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil && (!a.settings.isolates() ||
+	return a.Check(Read, Resource{Path: e.Path, Scope: e.Scope}) == nil && (!a.settings.isolates() ||
 		slices.ContainsFunc(append(contexts, a.viewer()), func(c Context) bool {
 			c.Project = cmp.Or(c.Project, None)
 			return match(e.Scope, c, nil) >= matchUnknown
