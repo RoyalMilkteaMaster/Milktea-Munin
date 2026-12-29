@@ -40,29 +40,38 @@ go test -count=1 ./tests/offline-lifecycle
 
 ## 已知限制：另一台仍可重匯同一來源
 
-防止重匯的排除紀錄只在執行遺忘的那個環境，其他環境可能再保存同一份內容。**保存的可以是對話中的 AI，預設不經使用者確認。** 以下是目前的行為，由測試固定。表中的乙機除了另外註明，都設為 `history_import=full`。
+防止重匯的排除紀錄只在執行遺忘的那個環境，其他環境可能再保存同一份內容。**保存的可以是對話中的 AI，預設不經使用者確認。** 以下是目前的行為，由測試固定。乙機的 `history_import` 除了另外註明都是 `full`，同步的內容除了另外註明都是預設。
 
 | 情形 | 結果 | 測試 |
 |---|---|---|
-| 甲機遺忘或徹底刪除後，乙機第一次匯入同一對話，或對話有新訊息 | 乙機列為待分類，並建立索引。還沒有保存決定時，兩台都只有索引的來源、日期與對話識別 | `TestTheOtherDeviceDecidesForItself` |
-| 乙機在取得遺忘以前，已離線建了自己的索引，待分類還沒有處理 | 索引留著，仍提供原文。匯入過、對話沒有新訊息，也會再列為待分類 | 同上 |
-| 乙機的索引同步回甲機 | 甲機查得到來源與日期，不匯入，不提供原文 | 同上 |
-| 乙機照匯入的輸出保存，寫入策略為預設（匯出檔與指定文件，遺忘與徹底刪除） | **直接生效，同步後兩台的日常讀取都再供應。** 待分類清單沒有提到曾被遺忘 | `TestSavingAgainBringsItBack` |
-| 同上，寫入策略為 `manual` | 兩台都只有待確認，日常讀取不供應 | 同上 |
+| 甲機遺忘或徹底刪除後，乙機第一次匯入同一對話，或對話有新訊息 | 乙機列為待分類，並建立索引。還沒有保存決定時，兩台的記憶庫都沒有原文與主題，只有索引 | `TestTheOtherDeviceDecidesForItself` |
+| 乙機從未匯入過，直接以對話識別排除 | 結束碼 2，沒有這個對話的匯入紀錄。匯入一次後就能排除 | 同上 |
+| 乙機在取得遺忘以前，已離線建了自己的索引，待分類還沒有處理 | 索引留著，仍提供原文。對話沒有新訊息，也會再列為待分類 | 同上 |
+| 同上，但待分類已略過 | 不再列出，索引留著，仍提供原文，仍可排除或遺忘索引 | `TestSkippingIsNotExcluding` |
+| **乙機離線時已從同一來源保存相同的內容** | **那是另一筆條目，兩台的日常讀取都再供應它，沒有待確認。** 只排除來源時仍供應，遺忘那一筆才停止，並一併排除 | `TestTheOtherDevicesOwnEntryStays` |
+| 乙機的索引同步回甲機 | 甲機查得到來源、期間與訊息數，不匯入，不提供原文，也沒有乙機查找時附上的對話主題 | `TestTheOtherDeviceDecidesForItself` |
+| 乙機照匯入的輸出保存，生效的寫入策略為預設（匯出檔、指定文件與原生記憶，各有遺忘與徹底刪除） | **直接生效，同步後兩台的日常讀取都再供應。** 待分類清單沒有提到曾被遺忘 | `TestSavingAgainBringsItBack` |
+| 同上，乙機生效的寫入策略為 `manual` | 兩台都只有待確認，日常讀取不供應 | 同上 |
+| 甲機設了全域的 `manual`，但還沒同步、`sync_content` 為 `memory-only`，或乙機另有本機或專案設定 | **乙機仍直接生效。** 乙機的 `munin memory-policy` 顯示實際生效的策略與層級 | `TestManualMustBeInEffectWhereItIsSaved` |
 | 乙機的 `history_import` 為預設的 `index` | 匯入與 Keeper 使用的 `memory.Import` 只建立索引，待分類 0 項，仍提供原文 | `TestIndexOnlyImportListsNothing` |
-| 乙機先同步並匯入過，甲機遺忘後再同步，對話沒有新訊息（`full` 與 `index` 都是） | 沒有待分類，也沒有索引，但 `memory-history` 仍提供原文。以事先記下的對話識別排除有效 | `TestNothingToExcludeStillReadsTheOriginal` |
+| 乙機先同步並匯入過，甲機遺忘後再同步，對話沒有新訊息（`full` 與 `index` 都是） | 沒有待分類，也沒有索引，但 `memory-history` 仍提供原文。以對話識別排除有效。識別可由遺忘以前的來源、甲機的徹底刪除預覽或 Git 歷史查得 | `TestNothingToExcludeStillReadsTheOriginal` |
 | 同一台電腦的兩個環境共用一份記憶庫，其中一個遺忘 | 另一個仍列出、仍提供原文，須另外排除。以兩個家目錄模擬 | `TestEachEnvironmentExcludesForItself` |
-| 乙機以 `memory-import-apply --item <代號或對話識別> --exclude` 排除，或以 `memory-forget --action forget` 遺忘索引 | 之後的新訊息也不再列出，不提供原文。排除時索引保留。遺忘時移除，復原後會再列出 | `TestTheOtherDeviceDecidesForItself` |
+| 乙機以 `memory-import-apply --item <代號或對話識別> --exclude` 排除，或以 `memory-forget --action forget` 遺忘索引 | 之後的新訊息也不再列出，不提供原文。排除時索引保留，遺忘時移除 | `TestTheOtherDeviceDecidesForItself` |
+| 乙機復原遺忘的索引 | 原文恢復可讀。`full` 且還有未處理的內容時再列為待分類，`index` 時仍是 0 項 | 同上、`TestIndexOnlyImportListsNothing` |
 | 兩台遺忘同一筆，其中一台復原 | 內容回到兩台，不衝突。另一台仍不匯入，直到它也復原 | `TestBothForgetAndOneRestores` |
-| 遺忘的條目是本機限定、所屬專案曾隔離而沒有同步，或所在檔案不能同步 | 條目的正文與原文不進 Git，乙機列為待分類。**對話識別只在 `sync_content=memory-only` 時不進 Git**，預設的同步內容下，匯入時建立的索引已帶著它進入 Git 歷史 | `TestForgettingLeavesNothingNewInGit` |
-| 來源是指定文件或原生記憶 | 識別含檔案位置，乙機視為另一個項目，列為待分類，沒有索引。以代號排除後，同一份文件的其他項目照常列出 | `TestForgottenNoteIsOnlyOfferedOnTheOtherDevice`（指定文件） |
+| 遺忘的條目是本機限定、所屬專案曾隔離而沒有同步，或所在檔案不能同步 | 條目的正文與原文不進 Git，乙機列為待分類。`sync_content` 為 `memory-only` 時，對話識別也不進 Git。預設的同步內容下，匯入時建立的索引已帶著對話識別進入 Git 歷史 | `TestForgettingLeavesNothingNewInGit` |
+| 來源是指定文件或原生記憶（以 Claude Code 的格式測試） | 乙機視為另一個項目，列為待分類，沒有索引。以代號排除後，同一份檔案的其他項目照常列出 | `TestForgottenNoteIsOnlyOfferedOnTheOtherDevice` |
 | 遺忘後、同步前中斷 | Keeper 的核對仍判定需要同步 | `TestInterruptedForgetIsSyncedByKeeper` |
 
-使用者要做的事：**遺忘以前先記下對話識別，再於每個有同一來源、使用各自本機狀態目錄的執行環境排除或遺忘。** 要先確認才保存時，把寫入策略設為 `manual`。命令見[其他設備的同一來源](memory-lifecycle.md#其他設備的同一來源)。
+使用者要做的事，命令見[其他設備的同一來源](memory-lifecycle.md#其他設備的同一來源)：
+
+1. 遺忘以前先記下對話識別。
+2. 在每個有同一來源、使用各自本機狀態目錄的執行環境排除或遺忘。那裡已自行保存的條目要另外遺忘。
+3. 要先確認才保存時，把寫入策略設為 `manual`，完成同步，並在每個環境與適用的專案以 `munin memory-policy` 確認已生效。
 
 ## 跨設備時要知道的事
 
-- **復原內容只在執行遺忘的那個環境。** 其他設備，或共用記憶庫的另一個環境，`munin memory-restore` 都列出 0 筆。那個環境遺失或移除本機狀態目錄後，只能由 Git 歷史自行找回。
+- **復原內容只在執行遺忘的那個環境。** 其他設備，或共用記憶庫的另一個環境，`munin memory-restore` 都列出 0 筆。那個環境遺失或移除本機狀態目錄後，曾經提交的內容可由 Git 歷史自行找回。
 - **另一台要同步過才會停止使用。** 執行遺忘的電腦離線、設為手動同步或 `sync_storage=local`，或另一台還沒有取得時，另一台仍提供原本的內容。
 - 遺忘與徹底刪除都不改寫 Git 歷史，舊提交仍含原本的內容。
 - 另一台離線修改時只改了標題，待確認內容就仍含遺忘的正文，查找時也會列出。確定不要時，請捨棄。
@@ -74,4 +83,4 @@ go test -count=1 ./tests/offline-lifecycle
 - 真實的對話與匯出檔。來源格式依公開說明合成。
 - 真正的斷電與磁碟已滿。儲存中斷以移除寫入權限模擬，推送中斷以強制結束整組程序模擬。
 - 兩台設備的時鐘不一致。
-- 原生記憶的跨設備重匯，以及由真實 Keeper 或排程觸發的索引重建。
+- Codex 原生記憶的跨設備重匯，以及由真實 Keeper 或排程觸發的索引重建。
