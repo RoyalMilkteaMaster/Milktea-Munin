@@ -484,8 +484,8 @@ func (a *Access) chatFile(conversation string, level Level) string {
 // recordChat 記下對話實際生效的等級，已包含帳號、專案等限制。
 func (a *Access) recordChat(conversation string, level Level) error {
 	path := a.chatFile(conversation, level)
-	if _, err := os.Stat(path); err == nil {
-		return nil
+	if _, found, err := readState(path, os.Stat); found { // 不經由失效的連結建立檔案
+		return err
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
@@ -515,11 +515,17 @@ func (a *Access) chatLevel(hash string) Level {
 }
 
 func (a *Access) recordedAs(hash string) (level Level, found bool) {
+	dir := filepath.Join(a.runtimeRoot, "ephemeral-chats")
+	if _, found, err := readState(dir, os.Stat); err != nil { // 目錄是失效的連結時，其中的每一筆看起來都不存在
+		return Isolated, true
+	} else if !found {
+		return ReadWrite, false
+	}
 	for level := Isolated; level <= ReadWrite; level++ {
-		if _, err := os.Stat(filepath.Join(a.runtimeRoot, "ephemeral-chats", hash+"."+level.String())); err == nil {
-			return level, true
-		} else if !errors.Is(err, fs.ErrNotExist) {
+		if _, found, err := readState(filepath.Join(dir, hash+"."+level.String()), os.Stat); err != nil {
 			return Isolated, true
+		} else if found {
+			return level, true
 		}
 	}
 	return ReadWrite, false

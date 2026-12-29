@@ -65,16 +65,24 @@ func (i importedItem) same(other importedItem) bool { return reflect.DeepEqual(i
 
 type importRecord map[string]importedItem
 
-// loadImportRecord 是唯一決定「沒有紀錄」與「紀錄無法讀取」的地方。名稱還在而目標不見的連結是無法讀取，不是沒有。
-func loadImportRecord(runtimeRoot string) (importRecord, error) {
-	record := importRecord{}
-	path := filepath.Join(runtimeRoot, importRecordFile)
-	data, err := readRegular(path)
+// readState 以 read 讀取記下限制的本機紀錄或目錄，是唯一決定「沒有紀錄」（found 為 false）與「紀錄無法讀取」的地方。
+// 名稱還在而目標不見的連結是無法讀取，不是沒有，因此呼叫端不另外以 fs.ErrNotExist 判斷。
+func readState[T any](path string, read func(string) (T, error)) (data T, found bool, err error) {
+	data, err = read(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		if _, gone := os.Lstat(path); errors.Is(gone, fs.ErrNotExist) {
-			return record, nil
+			return data, false, nil
 		}
-		data, err = readRegular(path) // 剛好在這時建立的可以讀取，失效的連結仍然失敗
+		data, err = read(path) // 剛好在這時建立的可以讀取，失效的連結仍然失敗
+	}
+	return data, true, err
+}
+
+func loadImportRecord(runtimeRoot string) (importRecord, error) {
+	record := importRecord{}
+	data, found, err := readState(filepath.Join(runtimeRoot, importRecordFile), readRegular)
+	if !found {
+		return record, nil
 	}
 	if err == nil {
 		if err = json.Unmarshal(data, &record); err == nil && record == nil {

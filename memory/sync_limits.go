@@ -35,8 +35,8 @@ type limitRecord struct {
 }
 
 func readLimits(runtimeRoot string) (list []limitRecord, err error) {
-	data, err := readRegular(filepath.Join(runtimeRoot, limitsFile))
-	if errors.Is(err, fs.ErrNotExist) {
+	data, found, err := readState(filepath.Join(runtimeRoot, limitsFile), readRegular)
+	if !found {
 		return nil, nil
 	}
 	if err == nil {

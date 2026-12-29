@@ -239,14 +239,14 @@ func itemAI(id string) string {
 // 帳號不明時見 Context.tags。使用者確認移除的限制不再採用。沒有這個項目的紀錄，或排除之後只剩一部分時，另採用同步先前記下的，見 brought。
 func (t *indexTopics) owners(id string, a *Access) (tags []string) {
 	item, recorded := t.record[id]
-	tags = slices.Clone(item.Scope)
+	tags = append(slices.Clone(item.Scope), a.chatTags(id, item.Chat)...)
 	partial := item.Chat != "" && len(item.Basis) == 0
 	if partial { // 讀過這個對話，排除之後沒有留下它屬於哪個帳號
 		tags = append(tags, "account:")
 	}
 	if !recorded || partial {
 		for _, tag := range a.brought(id) {
-			if !slices.Contains(item.Lifted, canonicalTag(tag)) {
+			if !slices.Contains(tags, tag) && !slices.Contains(item.Lifted, canonicalTag(tag)) {
 				tags = append(tags, tag)
 			}
 		}

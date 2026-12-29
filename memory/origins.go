@@ -147,15 +147,19 @@ func (a *Access) noteOverview(path string, e Entry) {
 // 而條目自己的範圍不寫成這樣，因此不會沿著來源傳給別的條目，改寬之後也不再算數。
 const broughtMark = " → "
 
-// brought 是同步記下的、由來源 id 而來的對象，不論現在是否仍受限。
+// brought 是同步記下的、由來源 id 而來的對象，不論現在是否仍受限。id 是空字串時是所有對話的隨拋紀錄，供 restricts 使用。
 func (a *Access) brought(id string) []string {
 	if a.cache().brought == nil {
 		a.cache().brought = map[string][]string{}
 		records, _ := a.syncLimits() // 讀不出來時由 sourceLimits 與 syncRun.trace 停止
 		for _, r := range records {
 			for _, owner := range r.Owners {
-				if from, tag, ok := strings.Cut(owner, broughtMark); ok && !slices.Contains(a.cache().brought[from], tag) {
+				from, tag, ok := strings.Cut(owner, broughtMark)
+				if ok && !slices.Contains(a.cache().brought[from], tag) {
 					a.cache().brought[from] = append(a.cache().brought[from], tag)
+				}
+				if ok && strings.HasPrefix(tag, targetEphemeral+":") && !slices.Contains(a.cache().brought[""], tag) {
+					a.cache().brought[""] = append(a.cache().brought[""], tag)
 				}
 			}
 		}
@@ -200,7 +204,7 @@ func (a *Access) named(op Operation, source string) []string {
 		if found := a.limited(op, scope); unknown || len(found) > 0 {
 			list = append(append(list, ref.id), found...)
 			for _, tag := range found {
-				if tag != ref.id { // 對話自己的隨拋紀錄不在匯入紀錄裡，不會一起不見
+				if tag != ref.id { // 對話自己的隨拋紀錄另有標籤，見 chatTags
 					list = append(list, ref.id+broughtMark+tag)
 				}
 			}
@@ -239,12 +243,19 @@ func needs(op Operation) Level {
 	return ReadOnly
 }
 
-// limited 留下授權不允許的範圍。對話的項目識別也可以是範圍，依隨拋聊天的紀錄與設定判斷。隨拋工作目錄見 ephemeralTags。
+// limited 留下授權不允許的範圍。對話的項目識別也可以是範圍，依隨拋聊天的紀錄與設定判斷。隨拋工作目錄見 ephemeralTags，隨拋對話的紀錄見 chatTags。
 func (a *Access) limited(op Operation, scope []string) (list []string) {
 	for _, tag := range scope {
 		if dir, ok := strings.CutPrefix(tag, targetEphemeralDir+":"); ok {
 			if a.overlapsEphemeral(dir) && min(ReadOnly, a.settings.Ephemeral) < needs(op) {
 				list = append(list, tag) // 路徑保留大小寫
+			}
+			continue
+		}
+		if name, ok := strings.CutPrefix(tag, targetEphemeral+":"); ok {
+			var level Level // 認不得的等級當成隔離
+			if level.UnmarshalText([]byte(name)); min(level, a.settings.Ephemeral) < needs(op) {
+				list = append(list, tag)
 			}
 			continue
 		}
@@ -271,6 +282,30 @@ func (a *Access) ephemeralTags(c Context) (tags []string) {
 		tags = []string{targetEphemeralDir + ":"}
 	}
 	return tags
+}
+
+// chatTags 是對話 id 的隨拋紀錄，寫成範圍標籤 ephemeral:<最嚴等級>，另含同步先前記下的，因此紀錄不見之後仍然算數。
+// 紀錄整個讀不到時不寫：每個對話都暫時視為隔離，不能留下永久的紀錄。
+func (a *Access) chatTags(id, chat string) (tags []string) {
+	if !isChat(id) {
+		return nil
+	}
+	_, hash, _ := strings.Cut(id, ":")
+	for name, levels := range a.ephemeralChats() {
+		if name == "" || !strings.HasPrefix(name, hash) && name != chat {
+			continue
+		}
+		if i := slices.IndexFunc(levelNames, func(level string) bool { return strings.Contains(levels, level) }); i >= 0 {
+			tags = append(tags, targetEphemeral+":"+levelNames[i])
+		}
+	}
+	for _, tag := range a.brought(id) {
+		if strings.HasPrefix(tag, targetEphemeral+":") {
+			tags = append(tags, tag)
+		}
+	}
+	slices.Sort(tags)
+	return slices.Compact(tags)
 }
 
 // overlapsEphemeral 表示 dir 現在仍是隨拋工作目錄。改設為它的上層或下層時也算：不知道對話在其中的哪裡，不能確認已經解除。
@@ -377,9 +412,12 @@ func (a *Access) rest() error {
 	return nil
 }
 
-// restricts 表示有任何對象的授權不允許 op，包含記為隨拋的對話。
+// restricts 表示有任何對象的授權不允許 op，包含記為隨拋的對話，以及紀錄已經不見、只剩同步記得的。
 func (a *Access) restricts(op Operation) bool {
 	if len(a.limited(op, slices.Collect(maps.Keys(a.settings.Limits)))) > 0 || len(a.settings.EphemeralDirs) > 0 && a.settings.Ephemeral < needs(op) {
+		return true
+	}
+	if len(a.limited(op, a.brought(""))) > 0 {
 		return true
 	}
 	for _, levels := range a.ephemeralChats() {

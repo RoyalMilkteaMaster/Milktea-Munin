@@ -944,10 +944,7 @@ func (s *importScan) version(copies, dirs, dates []string) string {
 
 // ephemeralChats 列出記為隨拋的對話與等級。同一個對話有多個等級時全部列出。
 func ephemeralChats(runtimeRoot string) (map[string]string, error) {
-	files, err := os.ReadDir(filepath.Join(runtimeRoot, "ephemeral-chats"))
-	if errors.Is(err, fs.ErrNotExist) {
-		err = nil
-	}
+	files, _, err := readState(filepath.Join(runtimeRoot, "ephemeral-chats"), os.ReadDir)
 	chats := map[string]string{}
 	for _, file := range files {
 		hash, level, _ := strings.Cut(file.Name(), ".")
