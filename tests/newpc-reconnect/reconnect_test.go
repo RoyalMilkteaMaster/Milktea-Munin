@@ -236,6 +236,27 @@ func TestMuninEntriesAreNotRequirements(t *testing.T) {
 	lacks(t, "另一台電腦盤點", pc.munin(3, "requirement-backup"), "munin-")
 }
 
+// A10：一個帳號有 Munin 的入口、另一個帳號有自己寫的同名 Skill 時，確認過自己的那一份，沒有變動就不再詢問。
+func TestOwnSkillBesideMuninEntryIsAskedOnce(t *testing.T) {
+	t.Parallel()
+	for _, own := range []string{"預設帳號", "另一個帳號"} { // 盤點先讀預設帳號，兩種先後都要成立
+		m := newMachine(t)
+		m.installMunin() // 預設帳號
+		if own == "預設帳號" {
+			m.must(os.Rename(m.path(".claude"), m.path("other")))
+		}
+		skill := map[string]string{"預設帳號": ".claude", "另一個帳號": "other"}[own] + "/skills/munin-settings/SKILL.md"
+		m.write(m.path(skill), "我的 Skill\n")
+		m.env = []string{"CLAUDE_CONFIG_DIR=" + m.path("other")}
+
+		has(t, own, m.munin(3, "requirement-backup"), "有 2 項待決", "claude-skill:munin-settings｜類型 skill｜環境 wsl｜來源不明")
+		m.apply(0, "requirement-backup", "items:\n  - {id: \"claude-skill:munin-settings\", purpose: 我的設定, category: required, source: \"https://example.invalid/mine\"}\nignore: [\"command:git\"]\n")
+		for range 2 {
+			m.munin(0, "requirement-backup")
+		}
+	}
+}
+
 // A12：四種組合都只接回原先啟用的功能，不需另外初始化，重跑沒有第二份庫或重複排程。
 func TestRestoresOnlyWhatWasEnabled(t *testing.T) {
 	t.Parallel()

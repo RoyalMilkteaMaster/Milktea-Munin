@@ -690,7 +690,7 @@ func (c *comparison) newBaseline() []Item {
 	}
 	for _, p := range c.pending {
 		for _, item := range p.Items {
-			items = slices.DeleteFunc(items, func(i Item) bool { return i.ID == item.ID && i.Environment == item.Environment })
+			items = slices.DeleteFunc(items, item.same)
 			if old := findItem(c.previous.Items, item); old != nil {
 				items = append(items, *old)
 			}
@@ -757,8 +757,13 @@ func generic(item Item) bool { return slices.Contains(nameOnly, sourceOf(item.ID
 
 var nameOnly = []string{"windows-app", "appx", "command"}
 
+// same 判斷是否為同一個本機項目。不同帳號可以各有 Munin 的入口與使用者自己的同名 Skill，兩者分開記錄。
+func (i Item) same(other Item) bool {
+	return i.ID == other.ID && i.Environment == other.Environment && bundled(i) == bundled(other)
+}
+
 func findItem(items []Item, like Item) *Item {
-	i := slices.IndexFunc(items, func(i Item) bool { return i.ID == like.ID && i.Environment == like.Environment })
+	i := slices.IndexFunc(items, like.same)
 	if i < 0 {
 		return nil
 	}
