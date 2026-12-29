@@ -24,6 +24,8 @@ func (r LifecycleRequest) openLibrary() (w *writer, unlock func(), err error) {
 	}
 	w, unlock, err = openWriter(r.RuntimeRoot, r.Context.outside()) // 沒有指明專案時由工作目錄辨識，與讀取相同
 	if err == nil {
+		w.local = true
+		w.mark()
 		// 帳號尚未接入時仍可寫入本機狀態，但不能查詢任何條目或復原紀錄，否則查無此筆與受限的結果不同，可以用來探測。
 		if err = w.access.Check(Read, Resource{}); err != nil {
 			unlock()
@@ -52,7 +54,10 @@ func (w *writer) hold() (release func(), err error) {
 	if release, err = lockConfig(w.access.runtimeRoot); err != nil {
 		return nil, err
 	}
-	w.access, err = OpenAccess(w.access.runtimeRoot, w.access.context)
+	// 命令沿用的設定在改接記憶庫或停用 Memory 後不會更新，須直接讀取才看得到，否則會以舊的授權寫入原本的記憶庫。
+	if err = refreshConfig(w.access.runtimeRoot); err == nil {
+		w.access, err = OpenAccess(w.access.runtimeRoot, w.access.context)
+	}
 	if err == nil {
 		err = w.access.Check(Write, Resource{Path: LocalState})
 	}

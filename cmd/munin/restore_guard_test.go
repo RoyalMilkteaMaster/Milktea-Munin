@@ -104,7 +104,9 @@ func TestRestoreNeverReplacesDirectly(t *testing.T) {
 		"memory/local_config.go": {
 			"editConfig WriteFileAtomic", // 設定的首次寫入與還原，保證的範圍見 docs/environment-format.md
 			"WriteFileAtomic Remove", "WriteFileAtomic Rename", "writeTemp CreateTemp", "writeTemp Remove",
-			"removeFile Remove", // Ticket 07：只移除這台電腦的復原紀錄與它的金鑰，都是 Munin 自己在 Runtime Root 的紀錄
+			// Ticket 07：只移除 Munin 自己在 Runtime Root 的三種紀錄。復原紀錄與它的金鑰；以及設定來源排除（exclude）之後的步驟失敗、
+			// 要放回原狀時，這次才建立的匯入紀錄 import-record.json。原本就有匯入紀錄時是寫回原本的內容，不移除
+			"removeFile Remove",
 		},
 		"cmd/munin/notices.go": {"tellOnce WriteFileAtomic"},
 	}

@@ -3879,3 +3879,173 @@ func TestRemovingARecordSaysWhatElseExpired(t *testing.T) {
 		t.Error("最後一筆移除時金鑰應一併移除：", err)
 	}
 }
+
+// 命令已取得記憶庫的鎖、還沒有取得本機設定的鎖時，另一個程序收緊授權或改接另一個記憶庫（Reviewer 第 23 輪的 B32／A-4）。
+// 取得設定的鎖以後須重新讀取設定：授權以最新的為準，接入的記憶庫或 Memory 的啟用狀態已改變時停止，原本的記憶庫與復原紀錄都不變。
+func TestLifecycleRereadsConfigUnderItsLock(t *testing.T) {
+	for _, change := range []string{"只收緊", "只改接", "先收緊再改接", "停用 Memory"} {
+		for _, operation := range []string{"封存", "遺忘", "復原", "確認徹底刪除"} {
+			t.Run(change+"／"+operation, func(t *testing.T) {
+				f := newImport(t)
+				t.Chdir(f.b)
+				target := saved(t, "合成標題", "合成正文")
+				args := append([]string{"memory-archive"}, target...)
+				switch operation {
+				case "遺忘":
+					args[0] = "memory-forget"
+				case "復原":
+					lifecycle(t, exitOK, "memory-forget", target)
+					args = []string{"memory-restore", "--id", target[1]}
+				case "確認徹底刪除":
+					args = []string{"memory-purge", "--id", target[1], "--confirm", field(t, munin(t, exitNeedsConfirm, "memory-purge", "--id", target[1]), "範圍代碼：")}
+				}
+				other := f.library + "-other"
+				if err := os.CopyFS(other, os.DirFS(f.library)); err != nil {
+					t.Fatal(err)
+				}
+				config := filepath.Join(f.home, ".munin", "config.json")
+				set := func(key string, value any) { // 另一個程序在自己的鎖內完成的改寫
+					t.Helper()
+					now := map[string]json.RawMessage{}
+					data, err := json.Marshal(value)
+					if err := errors.Join(err, json.Unmarshal([]byte(readFile(t, config)), &now)); err != nil {
+						t.Fatal(err)
+					}
+					now[key] = data
+					text, err := json.MarshalIndent(now, "", "  ")
+					if err != nil {
+						t.Fatal(err)
+					}
+					write(t, config, string(text)+"\n")
+				}
+				kept := func() map[string]string {
+					files := snapshot(t, f.home)
+					maps.DeleteFunc(files, func(name, _ string) bool {
+						return !strings.HasPrefix(name, "agents-memory") && name != ".munin/forgotten.json"
+					})
+					return files
+				}
+				before, old, done := kept(), memory.AfterListing, false
+				defer func() { memory.AfterListing = old }()
+				memory.AfterListing = func(string) {
+					if done || !libraryLocked(f.home) {
+						return
+					}
+					done = true
+					if change != "只改接" && change != "停用 Memory" {
+						set("access_limits", map[string]string{"project:" + f.idB: "isolated"})
+					}
+					if strings.HasSuffix(change, "改接") {
+						set("data_root", other)
+					}
+					if change == "停用 Memory" {
+						set("memory_enabled", false)
+					}
+				}
+				code, out := calm(t, args...)
+				memory.AfterListing = old
+				if !done {
+					t.Fatal("沒有經過預期的時點")
+				}
+				if code != exitFailed {
+					t.Errorf("結束碼 %d，預期 %d：\n%s", code, exitFailed, out)
+				}
+				wantContains(t, out, "受限")
+				wantSame(t, before, kept())
+			})
+		}
+	}
+}
+
+// 匯入把對話暫不處理時，這台電腦的匯入紀錄已記下甲、乙兩個限制，Markdown 的索引上仍只有乙（Reviewer B 第 23 輪的 B31）。
+// 讀取會加上這台電腦已知的限制，封存、遺忘、復原與徹底刪除核對授權時也用同一份範圍，否則不受限的專案可以處理甲受限的索引。
+func TestLifecycleUsesTheLocalLimitsOfAnIndex(t *testing.T) {
+	const topic = "來源只授權乙的合成主題"
+	for _, level := range []string{"isolated", "read-only"} {
+		for _, operation := range []string{"遺忘", "封存", "預覽徹底刪除", "確認徹底刪除", "復原", "確認徹底刪除已遺忘的索引", "移除讀不懂的復原紀錄", "對照：先完成重新匯入再限制甲"} {
+			t.Run(level+"／"+operation, func(t *testing.T) {
+				w := newTierWorld(t)
+				a, b := newProject(t, w.path("A"), "甲"), newProject(t, w.path("Root", "B"), "乙")
+				idA, idB := w.register(a, "甲"), w.register(b, "乙")
+				w.must(os.MkdirAll(filepath.Join(b, "B"), 0o700))
+				w.must(os.Rename(a, a+"-former"))
+				w.must(os.Symlink(w.path("Root"), a))
+				claudeChat(t, w.chats, 1, filepath.Join(a, "B"), said{"user", "2026-02-02", topic})
+				w.Chdir(w.caller)
+				allow(t, "claude-sessions", w.chats, "--only-project", idB)
+				prefer(t, "history_import=full")
+				w.imported()
+				w.must(os.Remove(a))
+				w.must(os.Symlink(b, a))
+				library, record := w.path("agents-memory"), w.path(".munin", "import-record.json")
+				control := strings.HasPrefix(operation, "對照")
+				if control {
+					w.imported() // 沒有限制時，重新匯入會把甲寫進索引
+				}
+				w.limit(idA, level)
+				if !control {
+					w.imported() // 甲受限時這次匯入不能改寫索引，只在這台電腦記下甲
+				}
+				index := only(t, slices.DeleteFunc(stored(t, library, "active"), func(e memory.Entry) bool { return e.Kind != "history" }))
+				if got := w.scopes(); control != strings.Contains(strings.Join(got, ""), idA) || !strings.Contains(readFile(t, record), idA) {
+					t.Fatalf("前提不成立：索引 %v，匯入紀錄：\n%s", got, readFile(t, record))
+				}
+				id := []string{"--id", index.ID, "--seen", index.Version()}
+				call := func(args ...string) (int, string) { return w.call(w.caller, args...) }
+				must := func(want int, args ...string) string {
+					t.Helper()
+					code, out := call(args...)
+					if code != want {
+						t.Fatalf("munin %q 結束碼 %d，預期 %d：\n%s", args, code, want, out)
+					}
+					return out
+				}
+				args := append([]string{"memory-forget"}, id...)
+				switch operation {
+				case "封存":
+					args[0] = "memory-archive"
+				case "預覽徹底刪除":
+					args = []string{"memory-purge", "--id", index.ID}
+				case "確認徹底刪除", "復原", "確認徹底刪除已遺忘的索引", "移除讀不懂的復原紀錄": // 限制解除期間完成遺忘，之後甲再度受限
+					must(exitOK, "memory-access", "--limit", "project:"+idA+"=read-write", "--confirm") // 放寬須本人確認
+					if operation != "確認徹底刪除" {
+						must(exitOK, append([]string{"memory-forget"}, id...)...)
+					}
+					w.limit(idA, level)
+					switch args = []string{"memory-restore", "--id", index.ID}; operation {
+					case "復原":
+					case "移除讀不懂的復原紀錄": // 換過金鑰，紀錄只剩原樣
+						w.must(os.WriteFile(w.path(".munin", "forgotten.key"), []byte(strings.Repeat("0", 64)+"\n"), 0o600))
+						args = []string{"memory-purge", "--record", "1-" + shortSum(batchesOf(t, snapshot(t, w.home))[0])}
+					default: // 預覽不該成功。成功時用它的代碼確認，看得到實際的清除
+						args = []string{"memory-purge", "--id", index.ID, "--confirm", "0000000000000000"}
+						if code, out := call(args[:3]...); code == exitNeedsConfirm {
+							args[4] = field(t, out, "範圍代碼：")
+						}
+					}
+				}
+				kept := func() map[string]string {
+					files := snapshot(t, w.home)
+					maps.DeleteFunc(files, func(name, _ string) bool {
+						return !strings.HasPrefix(name, "agents-memory/") && name != ".munin/forgotten.json" && name != ".munin/import-record.json"
+					})
+					return files
+				}
+				before := kept()
+				code, out := call(args...)
+				if code != exitFailed || !strings.Contains(out, "受限") {
+					t.Errorf("munin %q 結束碼 %d，預期 %d 並說明受限：\n%s", args, code, exitFailed, out)
+				}
+				wantLacks(t, out, topic, index.ID, w.chats, idA)
+				if operation == "復原" || strings.HasSuffix(operation, "已遺忘的索引") { // 清單與讀取相同：隔離時不列出，唯讀時看得到
+					if list := must(exitOK, "memory-restore"); level == "isolated" {
+						wantLacks(t, list, index.ID, idA)
+					} else {
+						wantContains(t, list, index.ID)
+					}
+				}
+				wantSame(t, before, kept())
+			})
+		}
+	}
+}

@@ -145,6 +145,17 @@ func (t *indexTopics) scope(e Entry) []string {
 	return withTags(e.Scope, tags)
 }
 
+// named 是 text 提到的對話在這台電腦已知的限制，供讀不懂的復原紀錄使用，寧可多不可少。
+func (t *indexTopics) named(text string) (tags []string) {
+	t.load()
+	for id, item := range t.record {
+		if strings.Contains(text, id) {
+			tags = append(tags, item.Scope...)
+		}
+	}
+	return tags
+}
+
 // title 是匯入的索引可以顯示與比對的標題，只由 serve 呼叫。使用者的標題可能引用對話，因此對話有未提供的內容時不顯示。
 // 主題須由目前的授權與限制重新核對，與讀取原文使用同一個檢查。
 func (t *indexTopics) title(e Entry, a *Access) string {

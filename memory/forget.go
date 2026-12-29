@@ -56,6 +56,8 @@ type setAside struct {
 	// 以下用來逐位元組放回。Rest 是移出後檔案的摘要，檔案又有改動時不使用。
 	Rest string `json:"rest"`
 	At   int    `json:"at"`
+
+	local *indexTopics // 由 loadForgotten 填入，entry 據此帶上這台電腦已知的限制
 }
 
 // same 表示與 x 是同一次移出的內容，例如中斷後重做。
@@ -115,7 +117,11 @@ func (s setAside) putInto(doc *Document) (bool, error) {
 func (s setAside) entry() StoredEntry {
 	e := ParseDocument([]byte(s.Text)).Entries()[0] // 讀取時已確認
 	name := filepath.ToSlash(s.Path)
-	return StoredEntry{judge(markdown{name: name, real: name}, e), s.Path}
+	e = judge(markdown{name: name, real: name}, e)
+	if s.local != nil { // 與讀取、現存條目用同一個判斷，放回的仍是原文
+		e.Scope = s.local.scope(e)
+	}
+	return StoredEntry{e, s.Path}
 }
 
 // signed 填入訊息鑑別碼，涵蓋整次的內容與各項的順序。沒有金鑰就算不出來，
@@ -280,11 +286,15 @@ func loadForgotten(runtimeRoot string, now time.Time) (list []forgotten, changed
 		return nil, false, err
 	}
 	copies := map[string]int{}
+	topics := &indexTopics{runtimeRoot: runtimeRoot}
 	for _, batch := range batches {
 		f := readForgotten(batch, key)
 		if f.expired(now) {
 			changed = true
 			continue
+		}
+		for i := range f.Items {
+			f.Items[i].local = topics
 		}
 		if f.damaged == nil {
 			copies[f.MAC]++
@@ -771,9 +781,10 @@ type Unreadable struct {
 
 // unreadable 供列出、預覽與確認共用。
 func unreadable(list []forgotten, access *Access) (found []Unreadable) {
+	topics := &indexTopics{runtimeRoot: access.runtimeRoot}
 	for i, f := range list {
 		if f.damaged != nil {
-			level := min(access.Level, access.scopeLevel(scopesIn(f.damaged)))
+			level := min(access.Level, access.scopeLevel(append(scopesIn(f.damaged), topics.named(string(f.damaged))...)))
 			if access.settings.names(string(f.damaged)) { // 只剩識別的 16 位也算，與讀取相同
 				level = Isolated
 			}

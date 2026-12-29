@@ -90,6 +90,7 @@ type writer struct {
 	notSecret bool
 	origins   []Context // 匯入內容原本的存取情境
 	automatic string    // 這次自動加入的日期來源，使用者明確指定時為空字串
+	local     bool      // 封存與遺忘：匯入的索引帶上這台電腦已知的限制再核對授權，見 mark
 }
 
 // Remember 新增或更正一筆記憶。與所見版本不同時不覆蓋，另存為待確認條目以保留雙方。
@@ -343,6 +344,18 @@ func (w *writer) load() (err error) {
 		}
 		return err
 	}
+	w.mark()
+	return nil
+}
+
+// mark 在載入後標示各筆條目，重複呼叫的結果相同。
+func (w *writer) mark() {
+	if w.local { // 與讀取用同一個判斷。只影響授權與顯示，原文與版本不變；歷史索引不會由欄位重新寫出
+		topics := &indexTopics{runtimeRoot: w.access.runtimeRoot}
+		for i := range w.entries {
+			w.entries[i].Scope = topics.scope(w.entries[i].Entry)
+		}
+	}
 	places := map[string][]string{}
 	for _, e := range w.entries {
 		path := w.access.settings.known(e.Path)
@@ -356,7 +369,6 @@ func (w *writer) load() (err error) {
 			w.entries[i].shared = strings.Join(at, "、")
 		}
 	}
-	return nil
 }
 
 // duplicated 說明識別由多筆條目使用（例如硬連結的兩個名稱），沒有時為 nil。只改其中一筆時，其他的仍是有效的舊值。
