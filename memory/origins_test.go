@@ -375,6 +375,89 @@ func TestLinkOriginsMatchTheFileSystem(t *testing.T) {
 	}
 }
 
+// 同步自己的 Markdown 列舉與各命令共用的 markdownFiles 規則相同，只差在不看記憶庫以外：隨機的目錄、檔案與連結在兩個位置各建一份，
+// 絕對路徑與經別名的連結都寫第一個位置，所以在第二個位置的檔案系統上它們確實指向庫外。只讀連結本身、在第一個位置列出的結果，
+// 必須與第二個位置由檔案系統列出的相同：檔案、實際位置與其他名稱都一樣，檔案系統列為讀不到或指向別處的都在 unreadable；
+// 多出來的只能是離開記憶庫的連結（檔案系統看過目標不是 Markdown 才略過，同步不看目標）。
+func TestSyncListsMarkdownLikeEveryCommand(t *testing.T) {
+	dirs := []string{"a", "b", "private", ".h", "a/x", "private/y", "empty"}
+	targets := []string{"../a", "../b", "..", ".", "x", "../a/x", "f.md", "../a/f.md", "../b/g.txt", "../a/none.md", "none", "l1", "../a/l1.md", "../b/l2",
+		"../private", "../private/f.md", "../.h", "../.h/f.md", "../a/x/../../b", "../a/f.md/../g.txt", ".././b//f.md", "../../outside.md", "../empty"}
+	lines := func(files []markdown) (list []string) {
+		for _, f := range files {
+			var names []string
+			for _, a := range f.names() {
+				names = append(names, a.name)
+			}
+			slices.Sort(names)
+			list = append(list, fmt.Sprintf("%s → %s %v", f.name, f.real, names))
+		}
+		slices.Sort(list)
+		return list
+	}
+	for seed := range 60 {
+		t.Run(fmt.Sprint(seed), func(t *testing.T) {
+			r, root, moved, alias := rand.New(rand.NewSource(int64(seed))), realPath(t.TempDir()), realPath(t.TempDir()), filepath.Join(t.TempDir(), "alias")
+			if err := os.Symlink(root, alias); err != nil {
+				t.Skip("這個環境不能建立符號連結：", err)
+			}
+			both := func(make func(root string) error) {
+				for _, root := range []string{root, moved} {
+					if err := make(root); err != nil && !errors.Is(err, os.ErrExist) {
+						t.Skip("無法建立合成的目錄或連結：", err)
+					}
+				}
+			}
+			for _, dir := range dirs {
+				both(func(root string) error { return os.MkdirAll(filepath.Join(root, filepath.FromSlash(dir)), 0o700) })
+			}
+			for n, dir := range dirs[:6] {
+				for _, name := range []string{"f.md", "g.txt"} {
+					if r.Intn(3) > 0 {
+						both(func(root string) error {
+							return os.WriteFile(filepath.Join(root, filepath.FromSlash(dir), name), fmt.Appendf(nil, "SYNTHETIC %d %s\n", n, name), 0o600)
+						})
+					}
+				}
+			}
+			if r.Intn(3) == 0 { // 硬連結也是同一個檔案的另一個名稱
+				both(func(root string) error {
+					os.WriteFile(filepath.Join(root, "private", "hard.md"), []byte("SYNTHETIC HARD\n"), 0o600)
+					return os.Link(filepath.Join(root, "private", "hard.md"), filepath.Join(root, "b", "hard.md"))
+				})
+			}
+			for range 2 + r.Intn(6) {
+				name := filepath.Join(filepath.FromSlash(dirs[r.Intn(6)]), fmt.Sprint("l", 1+r.Intn(3), []string{"", ".md", ".txt"}[r.Intn(3)]))
+				target := filepath.FromSlash(targets[r.Intn(len(targets))])
+				if r.Intn(4) == 0 {
+					target = filepath.FromSlash([]string{root + "/a/f.md", root + "/b", root, alias + "/a/f.md", alias + "/private/f.md", alias + "/a/x", alias,
+						"../../" + filepath.Base(root) + "/a/f.md", "../../" + filepath.Base(root)}[r.Intn(9)])
+				}
+				both(func(root string) error { return os.Symlink(target, filepath.Join(root, name)) })
+			}
+			tree, links, denied, err := workLinks(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			files, unreadable := insideMarkdown(root, tree, links, denied)
+			want, missing, elsewhere := markdownFiles(moved)
+			if got, want := lines(files), lines(want); !slices.Equal(got, want) {
+				t.Errorf("同步列出\n%s\n檔案系統是\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+			}
+			for _, name := range slices.Concat(missing, elsewhere) {
+				if !slices.Contains(unreadable, name) {
+					t.Errorf("檔案系統讀不到或指向別處的 %s 不在 unreadable：%v", name, unreadable)
+				}
+			}
+			for _, name := range unreadable {
+				if _, _, outside := tree.resolve(name, links); !outside && !slices.Contains(slices.Concat(missing, elsewhere), name) {
+					t.Errorf("%s 沒有離開記憶庫，檔案系統也讀得到，卻列在 unreadable", name)
+				}
+			}
+		})
+	}
+}
+
 // 連結的內容是不是絕對路徑，不依執行的作業系統判斷：同一份內容會同步到其他系統，各處必須得到相同的答案。
 // 絕對路徑、往上離開根目錄的相對路徑都視為指向記憶庫以外；留在庫內的相對路徑照常解開。
 func TestLinksLeavingTheLibraryAreOutside(t *testing.T) {

@@ -833,18 +833,34 @@ func (s *syncRun) plan() (*localPlan, error) {
 	for name, data := range p.put {
 		next[name] = data
 	}
-	// 讀不到的檔案不知道裡面有什麼。連結的目標讀得到時，以它的內容得知條目在哪裡。
-	blind, reason := false, halfMoved
+	// 讀不到的檔案不知道裡面有什麼。記憶庫內的連結以它實際的檔案得知條目在哪裡。離開記憶庫的連結不讀它的目標，
+	// 否則只改記憶庫以外的內容，移除會不會送出就跟著改變。
+	blind, away := false, false
+	var tree *linkTree
+	var links map[string][]byte
 	for name, file := range work {
 		if file.held == nil {
 			continue
 		}
-		data, err := readFile(filepath.Join(s.repo.root, filepath.FromSlash(name)))
-		if err != nil {
-			blind, reason = true, blindMoved
-		} else if classify(name).markdown() {
+		if tree == nil {
+			if tree, links, _, err = workLinks(s.repo.root); err != nil {
+				return nil, err
+			}
+		}
+		real, ok, outside := tree.resolve(name, links)
+		data, err := []byte(nil), fs.ErrNotExist
+		if ok {
+			data, err = readFile(filepath.Join(s.repo.root, filepath.FromSlash(real)))
+		}
+		if away, blind = away || outside, blind || err != nil; err == nil && classify(name).markdown() {
 			wanted[name] = data
 		}
+	}
+	reason := halfMoved
+	if away {
+		reason = awayMoved
+	} else if blind {
+		reason = blindMoved
 	}
 	for _, name := range splitMoves(next, kept, wanted, blind) {
 		delete(p.put, name)
@@ -1260,14 +1276,13 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 		before, after := s.repo.content(from, name), s.repo.content(to, name)
 		linked := false
 		if b.id != t.id {
-			full := filepath.Join(s.repo.root, filepath.FromSlash(name))
-			linked = realPath(full) != full
-			if !classify(name).syncable() { // 使用者自己追蹤的其他檔案，只更新沒有改過的，不新增
-				current, err := readOptional(full)
+			// 是連結的位置不讀也不寫：它通到哪裡不由記憶庫決定。
+			if linked = viaLink(s.repo.root, name); !linked && !classify(name).syncable() { // 使用者自己追蹤的其他檔案，只更新沒有改過的，不新增
+				current, err := readOptional(filepath.Join(s.repo.root, filepath.FromSlash(name)))
 				if err != nil {
 					return nil, err
 				}
-				if work[name] = (workFile{data: current}); !linked && before != nil && same(current, before) {
+				if work[name] = (workFile{data: current}); before != nil && same(current, before) {
 					a.files[name] = s.replaceFile(name, current, after)
 				}
 			}
@@ -1400,6 +1415,17 @@ func (s *syncRun) edit(name string, current, data []byte) (*fileEdit, *heldReaso
 	if !classify(name).markdown() {
 		return e, nil
 	}
+	if overviewChanged(name, current, data) {
+		tree, links, _, err := workLinks(s.repo.root)
+		if err != nil {
+			return nil, held(err.Error())
+		}
+		for _, link := range slices.Sorted(maps.Keys(links)) {
+			if _, _, outside := tree.resolve(link, links); outside && !neverRead(link) {
+				return nil, held("記憶庫內的 " + link + " 是指向記憶庫以外的連結，而同步不讀記憶庫以外的內容，無法確認專案概覽的保護，未變更。把連結改成記憶庫內的相對路徑或移走它，再重新同步")
+			}
+		}
+	}
 	checked, err := prepareEdits(s.repo.root, fileChange{e.path, func(doc *Document) error {
 		*doc = *ParseDocument(data)
 		return nil
@@ -1409,6 +1435,24 @@ func (s *syncRun) edit(name string, current, data []byte) (*fileEdit, *heldReaso
 	}
 	e.after = checked[0].after
 	return e, nil
+}
+
+// overviewChanged 表示 from 到 to 有概覽的變動。這時共用的寫入檢查（guardOverviews）會跟著連結列舉每個檔案的其他名稱，
+// 指向記憶庫以外的連結通到哪裡不由記憶庫決定，因此 edit 在有這種連結時先不套用，結果才不會隨記憶庫以外的東西改變。
+// 種類無法辨識的條目也算：它是不是概覽由檔案的每個名稱決定。
+func overviewChanged(name string, from, to []byte) bool {
+	old, next := ParseDocument(from).Entries(), ParseDocument(to).Entries()
+	for i, e := range slices.Concat(old, next) {
+		others := next
+		if i >= len(old) {
+			others = old
+		}
+		unknown := foldTag(e.Kind) == "" || !slices.Contains(lookupOrder, foldTag(e.Kind))
+		if (unknown || judgeAt(markdown{name: name, real: name}, e).Kind == "overview") && !slices.ContainsFunc(others, func(o Entry) bool { return o.Version() == e.Version() }) {
+			return true
+		}
+	}
+	return false
 }
 
 // content 是改寫後的內容，nil 表示刪除。
@@ -1445,9 +1489,16 @@ func (s *syncRun) write(names []string, a *arrival, from, to gitTree) (changed b
 	}
 	unchanged := func() error {
 		for _, e := range edits {
+			name, err := filepath.Rel(s.repo.root, e.path)
+			if err != nil {
+				return err
+			}
+			if viaLink(s.repo.root, filepath.ToSlash(name)) { // 先確認，不經連結讀取
+				return errWorkChanged
+			}
 			if latest, err := readOptional(e.path); err != nil {
 				return err
-			} else if !same(latest, e.before) || realPath(e.path) != e.path {
+			} else if !same(latest, e.before) {
 				return errWorkChanged
 			}
 		}

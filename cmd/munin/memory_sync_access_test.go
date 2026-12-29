@@ -2531,7 +2531,7 @@ func TestWrittenLinksReachTheSamePlace(t *testing.T) {
 					continue
 				}
 				t.Run(name+"/"+written+"/"+way, func(t *testing.T) {
-					c.blocked = c.blocked || written != "相對"
+					blocked := c.blocked || written != "相對" // 不改各格共用的 c：寫法的順序每次不同
 					device, other, remote := twoDevices(t, nil)
 					device.use(t)
 					memoryAccess(t, exitOK, "--limit", syncforms.Project+"=isolated")
@@ -2559,7 +2559,7 @@ func TestWrittenLinksReachTheSamePlace(t *testing.T) {
 						if way == "手動提交後推送" { // 已經在本機的歷史裡，由推送前的歷史檢查擋下
 							device.git(t, "add", "-f", "decisions/e.md")
 							device.git(t, "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "commit", "-qm", "synthetic")
-							if c.blocked {
+							if blocked {
 								want = exitNeedsConfirm
 							}
 						}
@@ -2571,8 +2571,8 @@ func TestWrittenLinksReachTheSamePlace(t *testing.T) {
 							sent := strings.Contains(published(t, remote), "SYNTHETIC_E")
 							other.use(t)
 							syncNow(t, exitOK, "--project", "none")
-							if _, exists := other.text("decisions/e.md"); sent == c.blocked || exists == c.blocked {
-								t.Errorf("預期受限 %t，遠端有正文 %t，第二台有檔案 %t", c.blocked, sent, exists)
+							if _, exists := other.text("decisions/e.md"); sent == blocked || exists == blocked {
+								t.Errorf("預期受限 %t，遠端有正文 %t，第二台有檔案 %t", blocked, sent, exists)
 							}
 						}
 					default: // 另一台送入引用它的條目，這台不得寫入
@@ -2587,8 +2587,8 @@ func TestWrittenLinksReachTheSamePlace(t *testing.T) {
 						for range 2 {
 							runMunin(command, "--project", "none")
 						}
-						if _, exists := device.text("decisions/e.md"); exists == c.blocked {
-							t.Errorf("預期受限 %t，這台寫入了另一台送來的條目 %t", c.blocked, exists)
+						if _, exists := device.text("decisions/e.md"); exists == blocked {
+							t.Errorf("預期受限 %t，這台寫入了另一台送來的條目 %t", blocked, exists)
 						}
 					}
 				})
@@ -3144,4 +3144,324 @@ func aside(t *testing.T, d device, where, name, text string) {
 		d.git(t, "update-ref", "refs/heads/"+strings.TrimPrefix(where, "分支:"), id)
 	}
 	d.git(t, "worktree", "remove", "--force", folder)
+}
+
+// ---- 只改記憶庫以外的東西，同步的結果不變 ----
+
+// outsideChanges 只改變記憶庫以外的東西。alias 是庫外指向記憶庫的連結，spare 是另一個庫內目錄，note 是庫外的檔案。
+var outsideChanges = map[string]func(alias, spare, note string) error{
+	"別名改指到另一個庫內目錄": func(alias, spare, _ string) error { return errors.Join(os.Remove(alias), os.Symlink(spare, alias)) },
+	"別名改指到不存在的位置": func(alias, spare, _ string) error {
+		return errors.Join(os.Remove(alias), os.Symlink(spare+"-none", alias))
+	},
+	"刪除別名":     func(alias, _, _ string) error { return os.Remove(alias) },
+	"改庫外檔案的內容": func(_, _, note string) error { return os.WriteFile(note, []byte("# 改過的庫外內容\n"), 0o600) },
+}
+
+// synced 是一次同步的結果：結束碼、遠端的全部物件，以及第二台同步後的檔案。
+func synced(t *testing.T, device, other device, remote string) (result string) {
+	t.Helper()
+	device.use(t)
+	code, _ := runMunin("memory-sync", "--project", "none")
+	other.use(t)
+	syncNow(t, exitOK, "--project", "none")
+	files := other.work(t)
+	names := slices.Sorted(maps.Keys(files))
+	for _, name := range names {
+		result += name + "\n" + files[name] + "\n"
+	}
+	return fmt.Sprintf("結束碼 %d\n遠端：\n%s第二台：\n%s", code, gitIn(t, remote, "rev-list", "--all", "--objects"), result)
+}
+
+// 性質：以整張表的每一種連結（寫法 × 目標）建立記憶庫，另加 private/ 之下的連結與兩個被排除的連結
+// （topics/via.md 經庫外的別名連回庫內，topics/out.md 指向庫外的檔案），並從 alpha 移除一筆條目，那筆條目的原文就在這一格要改的那個連結的目標裡。
+// 同步一次，只改記憶庫以外的東西，再同步一次：遠端的物件與第二台的檔案完全相同，受限來源的衍生條目兩次都不在其中。
+func TestOnlyOutsideChangesKeepTheSyncResult(t *testing.T) {
+	first, moved := entryText("m-0c40", "decision", "甲題", "SYNTHETIC_ALPHA", active), entryText("m-0c41", "decision", "乙題", "SYNTHETIC_MOVED", active)
+	for _, form := range syncforms.Links() {
+		if form.Written == "" {
+			continue
+		}
+		for change, apply := range outsideChanges {
+			t.Run(form.Name+"/"+change, func(t *testing.T) {
+				device, other, remote := twoDevices(t, func(a device) { put(t, a, map[string]string{"topics/alpha.md": first + "\n" + moved}) })
+				device.use(t)
+				memoryAccess(t, exitOK, "--limit", syncforms.Project+"=isolated")
+				outside := t.TempDir()
+				alias, note, spare := filepath.Join(outside, "alias"), filepath.Join(outside, "note.md"), filepath.Join(device.library, "spare")
+				if err := os.Symlink(device.library, alias); err != nil {
+					t.Skip("這個環境不能建立符號連結：", err)
+				}
+				stash, away := moved, "# 別的內容\n"
+				if change == "改庫外檔案的內容" {
+					stash, away = away, stash
+				}
+				write(t, note, away)
+				form := form.At(device.library, alias)
+				put(t, device, form.Files)
+				put(t, device, map[string]string{
+					"topics/alpha.md": first, ".stash/moved.md": stash, "spare/.stash/moved.md": "# 另一個目錄的內容\n",
+					"notes/twin.md":  syncforms.LinkEntry("m-0c30", "global", "SYNTHETIC_TWIN"),
+					"decisions/f.md": plainEntry("m-0c31", "己", "SYNTHETIC_F", []string{"memory:m-0c30"}),
+					"decisions/e.md": plainEntry("m-0c06", "戊", "SYNTHETIC_E", []string{form.Cite}),
+				})
+				form.Links["private/twin.md"], form.Links["topics/via.md"], form.Links["topics/out.md"] = "../notes/twin.md", filepath.ToSlash(alias)+"/.stash/moved.md", filepath.ToSlash(note)
+				for name, target := range form.Links {
+					linkTo(t, device, filepath.FromSlash(target), name)
+				}
+				before := synced(t, device, other, remote)
+				if err := apply(alias, spare, note); err != nil {
+					t.Fatal(err)
+				}
+				after := synced(t, device, other, remote)
+				if before != after {
+					t.Errorf("只改了記憶庫以外的東西，同步的結果不同。\n之前：\n%s\n之後：\n%s", before, after)
+				}
+				all := published(t, remote)
+				wantMissing(t, all, "SYNTHETIC_F", "SYNTHETIC_TWIN", "SYNTHETIC_REAL")
+				if sent := strings.Contains(all, "SYNTHETIC_E"); sent == form.Blocked {
+					t.Errorf("預期受限 %t，遠端有 E 的正文 %t", form.Blocked, sent)
+				}
+				wantContains(t, gitText(remote, "show", "main:topics/alpha.md"), "m-0c41") // 移除可能是搬到連結的目標，先保留
+			})
+		}
+	}
+}
+
+// Reviewer B 的重現：private/shortcut.md 經記憶庫以外的別名連回 topics/real.md，E 以 memory: 引用其中的條目。
+// 這個連結離開了記憶庫，同步不看它通到哪裡；private/ 有一處無法確認時整個同步停止，別名怎麼改都一樣。
+// 改成記憶庫內的相對連結後，real.md 多了一個本機限定的名稱，它與 E 都留在這台。
+func TestPrivateLinksResolveInsideTheLibrary(t *testing.T) {
+	for change, apply := range outsideChanges {
+		t.Run(change, func(t *testing.T) {
+			device, other, remote := twoDevices(t, nil)
+			device.use(t)
+			outside := t.TempDir()
+			alias, note := filepath.Join(outside, "alias"), filepath.Join(outside, "note.md")
+			if err := os.Symlink(device.library, alias); err != nil {
+				t.Skip("這個環境不能建立符號連結：", err)
+			}
+			write(t, note, "# 庫外\n")
+			put(t, device, map[string]string{
+				"topics/real.md": syncforms.LinkEntry("m-0c21", "global", "SYNTHETIC_PLAIN"), "spare/topics/real.md": syncforms.LinkEntry("m-0c22", "global", "SYNTHETIC_KEEP"),
+				"decisions/e.md": plainEntry("m-0c06", "戊", "SYNTHETIC_E", []string{"memory:m-0c21"}),
+			})
+			target := filepath.Join(alias, "topics", "real.md")
+			if change == "改庫外檔案的內容" {
+				target = note
+			}
+			linkTo(t, device, target, "private/shortcut.md")
+			before := synced(t, device, other, remote)
+			if err := apply(alias, filepath.Join(device.library, "spare"), note); err != nil {
+				t.Fatal(err)
+			}
+			if after := synced(t, device, other, remote); before != after {
+				t.Errorf("只改了記憶庫以外的東西，同步的結果不同。\n之前：\n%s\n之後：\n%s", before, after)
+			}
+			device.use(t)
+			wantContains(t, syncNow(t, exitFailed, "--project", "none"), "private/shortcut.md", "指向記憶庫以外的連結", "記憶庫內的相對路徑")
+			wantMissing(t, published(t, remote), "SYNTHETIC_PLAIN", "SYNTHETIC_E")
+
+			remove(t, device, "private/shortcut.md")
+			linkTo(t, device, "../topics/real.md", "private/shortcut.md")
+			for range 2 {
+				device.use(t)
+				syncNow(t, exitOK, "--project", "none")
+				other.use(t)
+				syncNow(t, exitOK, "--project", "none")
+			}
+			all := published(t, remote)
+			wantMissing(t, all, "SYNTHETIC_PLAIN", "SYNTHETIC_E")
+			wantContains(t, all, "SYNTHETIC_KEEP")
+		})
+	}
+}
+
+// private 本身是連結時也一樣：指向記憶庫內的目錄（相對路徑）時，那個目錄的內容就是本機限定的內容，與它相同的共用檔案不送出；
+// 指向記憶庫以外時同步不讀它，無法確認，整個同步停止，庫外的目錄裡有什麼、之後怎麼改都不影響。
+func TestPrivateFolderLinks(t *testing.T) {
+	secret, plain := syncforms.LinkEntry("m-0c26", "global", "SYNTHETIC_LOCAL"), syncforms.LinkEntry("m-0c21", "global", "SYNTHETIC_PLAIN")
+	for _, inside := range []bool{true, false} {
+		t.Run(fmt.Sprint("指向記憶庫內 ", inside), func(t *testing.T) {
+			device, other, remote := twoDevices(t, nil)
+			device.use(t)
+			outside := filepath.Join(t.TempDir(), "kept")
+			write(t, filepath.Join(outside, "x.md"), secret)
+			put(t, device, map[string]string{"stash/x.md": secret, "topics/copy.md": secret, "topics/plain.md": plain})
+			if err := os.RemoveAll(filepath.Join(device.library, "private")); err != nil {
+				t.Fatal(err)
+			}
+			if inside {
+				linkTo(t, device, "stash", "private")
+				for range 2 {
+					synced(t, device, other, remote)
+				}
+				all := published(t, remote)
+				wantMissing(t, all, "SYNTHETIC_LOCAL")
+				wantContains(t, all, "SYNTHETIC_PLAIN")
+				return
+			}
+			linkTo(t, device, outside, "private")
+			before := synced(t, device, other, remote)
+			write(t, filepath.Join(outside, "x.md"), "# 改過的庫外內容\n")
+			if after := synced(t, device, other, remote); before != after {
+				t.Errorf("只改了記憶庫以外的東西，同步的結果不同。\n之前：\n%s\n之後：\n%s", before, after)
+			}
+			device.use(t)
+			wantContains(t, syncNow(t, exitFailed, "--project", "none"), "請使用者檢查 private", "指向記憶庫以外的連結")
+			wantMissing(t, published(t, remote), "SYNTHETIC_LOCAL", "SYNTHETIC_PLAIN")
+		})
+	}
+}
+
+// settings.json 是指向庫外檔案的連結時，要同步哪些內容會由庫外的檔案決定。同步因此停止，庫外的設定怎麼改都一樣；
+// 換回記憶庫內的檔案後照常同步。
+func TestSyncSettingsComeFromTheLibrary(t *testing.T) {
+	device, other, remote := twoDevices(t, nil)
+	device.use(t)
+	outside := filepath.Join(t.TempDir(), "settings.json")
+	write(t, outside, `{"preferences":{"sync_content":"memory-only"}}`)
+	put(t, device, map[string]string{"daily/2026-01-05.md": entryText("m-0d01", "daily", "2026-01-05", "- SYNTHETIC_DAILY", active)})
+	os.Remove(filepath.Join(device.library, "settings.json"))
+	linkTo(t, device, outside, "settings.json")
+	before := synced(t, device, other, remote)
+	write(t, outside, `{"preferences":{"sync_content":"standard"}}`)
+	if after := synced(t, device, other, remote); before != after {
+		t.Errorf("只改了記憶庫以外的東西，同步的結果不同。\n之前：\n%s\n之後：\n%s", before, after)
+	}
+	device.use(t)
+	wantContains(t, syncNow(t, exitFailed, "--project", "none"), "settings.json 是指向記憶庫以外的連結")
+	wantMissing(t, published(t, remote), "SYNTHETIC_DAILY")
+
+	remove(t, device, "settings.json")
+	put(t, device, map[string]string{"settings.json": `{"preferences":{"sync_content":"standard"}}`})
+	syncNow(t, exitOK, "--project", "none")
+	wantContains(t, published(t, remote), "SYNTHETIC_DAILY")
+}
+
+// Reviewer B 的重現：alpha 移除了乙，topics/out.md 是指向庫外檔案的連結。那個檔案裡有沒有乙、之後怎麼改，
+// 另一台都保留乙，並說明要先處理連結；移走連結後移除才送出。
+func TestMovesNeverReadOutsideLinks(t *testing.T) {
+	first, second := entryText("m-0001", "decision", "甲題", "原文一", active), entryText("m-0002", "decision", "乙題", "原文二", active)
+	for name, texts := range map[string][2]string{"庫外的檔案先有乙，之後沒有": {second, "# 別的內容\n"}, "庫外的檔案先沒有乙，之後有": {"# 別的內容\n", second}} {
+		t.Run(name, func(t *testing.T) {
+			a, b, remote := twoDevices(t, func(a device) { put(t, a, map[string]string{"topics/alpha.md": first + "\n" + second}) })
+			note := filepath.Join(t.TempDir(), "note.md")
+			a.use(t)
+			put(t, a, map[string]string{"topics/alpha.md": first})
+			linkTo(t, a, note, "topics/out.md")
+			for _, text := range texts {
+				write(t, note, text)
+				for range 2 {
+					a.use(t)
+					wantContains(t, syncNow(t, exitOK), "topics/alpha.md，有連結指向記憶庫以外", "把連結改成記憶庫內的相對路徑或移走它")
+					b.use(t)
+					syncNow(t, exitOK)
+					wantContains(t, gitText(remote, "show", "main:topics/alpha.md"), "m-0002")
+					wantContains(t, b.read(t, "topics/alpha.md"), "m-0002")
+				}
+			}
+			remove(t, a, "topics/out.md")
+			a.use(t)
+			wantMissing(t, syncNow(t, exitOK), "topics/alpha.md")
+			b.use(t)
+			syncNow(t, exitOK)
+			wantMissing(t, b.read(t, "topics/alpha.md"), "m-0002")
+		})
+	}
+}
+
+// 接收時，是連結的位置不讀也不寫，原因與它通到哪裡無關：指向庫外的檔案、庫外不存在的位置，或庫內的檔案，輸出與結果都相同。
+// 概覽的整檔保護由共用的寫入檢查沿著連結列舉其他名稱（project-overviews/zz.md 經庫外的別名連到含起始標記的 topics/pem.md 時不套用）；
+// 記憶庫內有指向庫外的連結時，概覽的變更一律先不套用，別名怎麼改都一樣，其他檔案照常。移走連結後才套用。
+func TestReceivingDoesNotFollowOutsideLinks(t *testing.T) {
+	const project = "p-00000000000000bb"
+	overview := func(body string) string {
+		return strings.Replace(entryText("m-0c01", "overview", "合成專案", "- 簡介："+body, active), `["global"]`, `["project:`+project+`"]`, 1)
+	}
+	name := "project-overviews/" + project + ".md"
+	var outputs []string
+	for _, to := range []string{"別名指向記憶庫", "別名指向別處", "別名不存在"} {
+		t.Run(to, func(t *testing.T) {
+			a, b, _ := twoDevices(t, func(a device) {
+				put(t, a, map[string]string{name: overview("原文"), "topics/taken.md": "# 原文\n"})
+			})
+			outside := t.TempDir()
+			alias := filepath.Join(outside, "alias")
+			switch to {
+			case "別名指向記憶庫":
+				if err := os.Symlink(b.library, alias); err != nil {
+					t.Skip("這個環境不能建立符號連結：", err)
+				}
+			case "別名指向別處":
+				write(t, filepath.Join(outside, "else", "topics", "taken.md"), "# 庫外\n")
+				if err := os.Symlink(filepath.Join(outside, "else"), alias); err != nil {
+					t.Skip("這個環境不能建立符號連結：", err)
+				}
+			}
+			put(t, b, map[string]string{"topics/pem.md": "# 私事\n" + maskedKey})
+			linkTo(t, b, filepath.Join(alias, "topics", "pem.md"), "project-overviews/zz.md")
+			remove(t, b, "topics/taken.md")
+			linkTo(t, b, filepath.Join(alias, "topics", "pem.md"), "topics/taken.md")
+			a.use(t)
+			put(t, a, map[string]string{name: overview("新文"), "topics/taken.md": "# 新文\n", "topics/open.md": "# 甲的新檔\n"})
+			syncNow(t, exitOK)
+			b.use(t)
+			out := syncNow(t, exitOK)
+			wantContains(t, out, untouched+name+"，記憶庫內的 project-overviews/zz.md 是指向記憶庫以外的連結", "topics/taken.md，這台電腦的這個位置是連結")
+			wantText(t, b.read(t, name), overview("原文"))
+			wantContains(t, b.read(t, "topics/open.md"), "甲的新檔")
+			outputs = append(outputs, strings.ReplaceAll(out, outside, ""))
+
+			remove(t, b, "project-overviews/zz.md")
+			remove(t, b, "topics/taken.md")
+			syncNow(t, exitOK)
+			wantText(t, b.read(t, name), overview("新文"))
+		})
+	}
+	if len(outputs) == 3 && (outputs[0] != outputs[1] || outputs[0] != outputs[2]) {
+		t.Errorf("輸出隨記憶庫以外的東西改變：\n%s", strings.Join(outputs, "\n----\n"))
+	}
+}
+
+// 來源直接寫到指向記憶庫以外的連結時，訊息的下一步照著做要有用：連結只在工作檔時，改成相對路徑就能同步；
+// 連結也在 Git 的提交裡（這裡是另一個分支）時舊的版本仍然算數，訊息不再建議改連結，只說改來源，照做之後能同步。
+func TestOutsideLinkAdviceWorks(t *testing.T) {
+	plain := syncforms.LinkEntry("m-0c21", "global", "SYNTHETIC_PLAIN")
+	entry := func(source string) map[string]string {
+		return map[string]string{"decisions/e.md": plainEntry("m-0c06", "戊", "SYNTHETIC_E", []string{source})}
+	}
+	for _, committed := range []bool{false, true} {
+		t.Run(fmt.Sprint("連結曾提交 ", committed), func(t *testing.T) {
+			device, _, remote := twoDevices(t, nil)
+			device.use(t)
+			put(t, device, map[string]string{"topics/plain.md": plain})
+			put(t, device, entry("file:decisions/b.txt"))
+			linkTo(t, device, filepath.Join(device.library, "topics", "plain.md"), "decisions/b.txt")
+			if committed { // 在另一個分支，主線的提交仍可推送
+				folder := filepath.Join(t.TempDir(), "side")
+				device.git(t, "worktree", "add", "-q", "--detach", folder, "HEAD")
+				commitLinkStep(t, folder, linkStep{links: map[string]string{"decisions/b.txt": filepath.Join(device.library, "topics", "plain.md")}})
+				device.git(t, "update-ref", "refs/heads/other", strings.TrimSpace(gitIn(t, folder, "rev-parse", "HEAD")))
+				device.git(t, "worktree", "remove", "--force", folder)
+			}
+			out := syncNow(t, exitOK)
+			wantContains(t, out, "decisions/e.md，來源經過指向記憶庫以外的連結", "把來源改成實際檔案在記憶庫內的路徑")
+			if either := strings.Contains(out, "或把連結改成記憶庫內的相對路徑"); either == committed {
+				t.Errorf("連結曾提交 %t，訊息建議改連結 %t：\n%s", committed, either, out)
+			}
+			remove(t, device, "decisions/b.txt")
+			linkTo(t, device, "../topics/plain.md", "decisions/b.txt")
+			out = syncNow(t, exitOK)
+			if sent := strings.Contains(published(t, remote), "SYNTHETIC_E"); sent == committed {
+				t.Fatalf("連結曾提交 %t，改成相對路徑後 E 送出 %t：\n%s", committed, sent, out)
+			}
+			if committed {
+				wantContains(t, out, "舊的版本仍然算數，只改連結沒有用。下一步：把來源改成實際檔案在記憶庫內的路徑")
+				put(t, device, entry("file:topics/plain.md"))
+				syncNow(t, exitOK)
+				wantContains(t, published(t, remote), "SYNTHETIC_E")
+			}
+		})
+	}
 }

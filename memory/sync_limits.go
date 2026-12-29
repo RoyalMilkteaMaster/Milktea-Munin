@@ -484,6 +484,109 @@ func (s *syncRun) everyFile() (files []*diskFile, seen []origin, err error) {
 	return files, seen, err
 }
 
+// workLinks 是工作目錄現在的檔案清單與其中每個連結的內容，交給 resolve 在記憶庫之內解開。只讀連結本身，不跟著它走。
+// denied 是讀不到的目錄。
+func workLinks(root string) (t *linkTree, links map[string][]byte, denied map[string]bool, err error) {
+	t, links, denied = newLinkTree(nil), map[string][]byte{}, map[string]bool{}
+	err = filepath.WalkDir(root, func(full string, d fs.DirEntry, err error) error {
+		rel, relErr := filepath.Rel(root, full)
+		if relErr != nil || rel == "." {
+			return errors.Join(err, relErr)
+		}
+		name := filepath.ToSlash(rel)
+		switch {
+		case err != nil:
+			denied[name] = true
+			t.count(name+"/", 1)
+			return fs.SkipDir
+		case d.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0:
+			to, _ := os.Readlink(full) // 讀不出內容的與失效的連結相同
+			links[name] = []byte(filepath.ToSlash(to))
+			t.set(name, gitFile{"120000", name})
+		case d.IsDir() && strings.EqualFold(name, ".git"):
+			return fs.SkipDir
+		case d.IsDir():
+			t.count(name+"/", 1)
+		default:
+			t.set(name, gitFile{mode: "100644"})
+		}
+		return nil
+	})
+	return t, links, denied, err
+}
+
+// insideMarkdown 是同步自己的 Markdown 列舉。規則與各命令共用的 markdownFiles 相同，差別只在連結由 resolve 在記憶庫之內解開：
+// 離開記憶庫的連結不算任何檔案的名稱，也不讀它的目標，與失效的連結、讀不到的目錄一起列在 unreadable。
+// 跟著作業系統解開時，只把記憶庫以外的別名改指，哪些檔案算本機限定就會跟著改變。
+func insideMarkdown(root string, t *linkTree, links map[string][]byte, denied map[string]bool) (files []markdown, unreadable []string) {
+	var walk func(at markdown, parents []string)
+	walk = func(at markdown, parents []string) {
+		if denied[at.real] {
+			unreadable = append(unreadable, at.name)
+			return
+		}
+		parents = append(slices.Clone(parents), at.real)
+		for _, entry := range slices.Sorted(maps.Keys(t.kids[at.real])) {
+			f := markdown{name: path.Join(at.name, entry), real: path.Join(at.real, entry)}
+			if neverRead(f.name) {
+				continue
+			}
+			linked := t.files[f.real].link()
+			if linked {
+				real, ok, _ := t.resolve(f.real, links)
+				if f.real = real; !ok {
+					unreadable = append(unreadable, f.name)
+					continue
+				}
+			}
+			_, file := t.files[f.real]
+			switch isMarkdown := strings.EqualFold(path.Ext(f.name), ".md"); {
+			case file && !isMarkdown:
+			case linked && neverRead(f.real):
+				unreadable = append(unreadable, f.name)
+			case !file:
+				if !slices.Contains(parents, f.real) { // 略過繞回上層的連結
+					walk(f, parents)
+				}
+			default:
+				info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(f.real)))
+				if f.info = info; err != nil {
+					unreadable = append(unreadable, f.name)
+				} else if info.Mode().IsRegular() {
+					files = append(files, f)
+				}
+			}
+		}
+	}
+	walk(markdown{}, nil)
+	same := map[[2]int64][]markdown{} // 見 markdownFiles
+	key := func(f markdown) [2]int64 { return [2]int64{f.info.ModTime().UnixNano(), f.info.Size()} }
+	for _, f := range files {
+		same[key(f)] = append(same[key(f)], f)
+	}
+	for i, f := range files {
+		files[i].aliases = sameFile(same[key(f)], f.info)
+	}
+	return files, unreadable
+}
+
+// viaLink 表示 name 在工作目錄中是連結，或要經過連結才到得了。只看記憶庫內每一層本身，不跟著連結走：
+// 它通到哪裡、目標還在不在，都不由記憶庫決定。
+func viaLink(root, name string) bool {
+	at := root
+	for _, part := range strings.Split(name, "/") {
+		at = filepath.Join(at, part)
+		info, err := os.Lstat(at)
+		if err != nil {
+			return false
+		}
+		if info.Mode()&(fs.ModeSymlink|fs.ModeIrregular) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // current 解析工作目錄與 private/ 的檔案。硬連結由檔案系統辨識，內容相同的複本一律由 staysLocal 判定。
 func (s *syncRun) current(files []*diskFile, seen *[]origin) (now []piece) {
 	for _, file := range files {

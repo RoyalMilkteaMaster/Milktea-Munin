@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -94,6 +95,8 @@ type syncPolicy struct {
 	privateProjects map[string]bool // 概覽為本機限定的專案
 
 	privateData map[string][]byte // 記憶檔案的內容
+	diskTree    *linkTree         // 讀取當時的工作目錄與其中每個連結的內容，見 workLinks
+	diskLinks   map[string][]byte
 
 	// 由 syncRun.trace 計算。
 	origins      origins         // 受限的來源
@@ -158,22 +161,32 @@ func openSyncPolicy(runtimeRoot, dataRoot string, access *Access) (*syncPolicy, 
 }
 
 // readPrivate 蒐集本機限定的內容。任何一處讀不到，就無法判斷其他檔案是否衍生自它，因此整個同步停止。
+// 連結只在記憶庫之內解開（見 insideMarkdown）：庫內的相對連結是目標的另一個名稱，離開記憶庫的連結與讀不到的相同。
 func (p *syncPolicy) readPrivate(dataRoot string) error {
 	fail := func(name string, err error) error {
 		return errors.Join(fmt.Errorf("無法讀取本機限定的內容，不能確認其他檔案是否衍生自它，未提交也未推送。請使用者檢查 %s", name), err)
 	}
-	top, err := os.ReadDir(dataRoot)
+	tree, links, denied, err := workLinks(dataRoot)
 	if err != nil {
 		return err
 	}
-	for _, folder := range top {
-		if !namedPrivate(folder.Name()) {
+	p.diskTree, p.diskLinks = tree, links
+	if _, _, outside := tree.resolve(settingsFile, links); outside { // 同步用的設定也只能來自記憶庫，否則改庫外的檔案就改變送出的內容
+		return fmt.Errorf("%s 是指向記憶庫以外的連結，同步用的設定不在記憶庫內，未提交也未推送。請使用者把它換成記憶庫內的檔案，或改成記憶庫內的相對路徑", settingsFile)
+	}
+	leaves := errors.New("它讀不到，或是失效、指向記憶庫以外的連結。同步不讀記憶庫以外的內容，請把連結改成記憶庫內的相對路徑，或移走它")
+	for _, folder := range slices.Sorted(maps.Keys(tree.kids[""])) {
+		if !namedPrivate(folder) {
 			continue
 		}
-		root := realPath(filepath.Join(dataRoot, folder.Name()))
+		real, ok, _ := tree.resolve(folder, links)
+		if !ok {
+			return fail(folder, leaves)
+		}
+		root := filepath.Join(dataRoot, filepath.FromSlash(real))
 		err := filepath.WalkDir(root, func(full string, d fs.DirEntry, err error) error {
 			if err != nil {
-				return fail(folder.Name()+"/", err)
+				return fail(folder+"/", err)
 			}
 			rel, err := filepath.Rel(root, full)
 			if err != nil || d.IsDir() {
@@ -187,13 +200,13 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 			}
 			info, err := d.Info()
 			if err != nil {
-				return fail(folder.Name()+"/"+rel, err)
+				return fail(folder+"/"+rel, err)
 			}
 			p.privateInfo = append(p.privateInfo, info)
 			// shortcut: 每次讀入 private/ 的全部檔案，放入大型檔案而變慢時改為先比對大小。
 			data, err := readFile(full)
 			if err != nil {
-				return fail(folder.Name()+"/"+rel, err)
+				return fail(folder+"/"+rel, err)
 			}
 			p.privateText[plainText(string(data))] = true
 			return nil
@@ -203,17 +216,17 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 		}
 	}
 
-	files, unreadable, blocked := markdownFiles(dataRoot)
-	for _, name := range append(unreadable, blocked...) {
+	files, unreadable := insideMarkdown(dataRoot, tree, links, denied)
+	for _, name := range unreadable {
 		if namedPrivate(name) {
-			return fail(name, nil)
+			return fail(name, leaves)
 		}
 	}
 	for _, f := range files {
 		if !namedPrivate(f.name) && !namedPrivate(f.real) {
 			continue
 		}
-		data, err := readFile(filepath.Join(dataRoot, filepath.FromSlash(f.name)))
+		data, err := readFile(filepath.Join(dataRoot, filepath.FromSlash(f.real)))
 		if err != nil {
 			return fail(f.name, err)
 		}
@@ -280,7 +293,11 @@ func (p *syncPolicy) privateLink(name string) bool {
 	if len(p.privateInfo) == 0 {
 		return false
 	}
-	info, err := os.Stat(filepath.Join(p.access.dataRoot, filepath.FromSlash(name)))
+	real, ok, _ := p.diskTree.resolve(name, p.diskLinks) // 只在記憶庫之內解開，見 insideMarkdown
+	if !ok {
+		return false
+	}
+	info, err := os.Lstat(filepath.Join(p.access.dataRoot, filepath.FromSlash(real)))
 	return err == nil && slices.ContainsFunc(p.privateInfo, func(private fs.FileInfo) bool { return os.SameFile(info, private) })
 }
 
@@ -560,15 +577,18 @@ func (p *syncPolicy) document(name, text string) *heldReason {
 		}
 		if p.origins.of(e.Sources) != unlimited {
 			text := "來源衍生自本機限定的內容"
-			if p.origins.leaves(e.Sources) {
-				text = "來源經過指向記憶庫以外的連結（內容是絕對路徑，或往上離開了記憶庫），其他設備無法得到相同的位置。" +
-					"下一步：把來源改成實際檔案在記憶庫內的路徑，或把連結改成記憶庫內的相對路徑"
+			if outside, stored := p.origins.leaves(e.Sources); stored { // 照「改連結」做沒有用時不這樣建議
+				text = leavesLibraryText + "這個連結在 Git 的提交或歷史中也是這樣，舊的版本仍然算數，只改連結沒有用。下一步：把來源改成實際檔案在記憶庫內的路徑"
+			} else if outside {
+				text = leavesLibraryText + "下一步：把來源改成實際檔案在記憶庫內的路徑，或把連結改成記憶庫內的相對路徑"
 			}
 			return &heldReason{text: text, gone: p.present.of(e.Sources) == unlimited}
 		}
 	}
 	return nil
 }
+
+const leavesLibraryText = "來源經過指向記憶庫以外的連結（內容是絕對路徑，或往上離開了記憶庫），其他設備無法得到相同的位置。"
 
 // traceable 表示每個來源都有效，且不只是同步合併時自己加上的標記。
 func traceable(sources []string) bool {

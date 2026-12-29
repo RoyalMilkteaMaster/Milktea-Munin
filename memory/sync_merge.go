@@ -65,6 +65,7 @@ func mergeLibrary(base, ours, theirs map[string][]byte) (*merged, error) {
 var (
 	halfMoved  = held("有條目與未納入的檔案相同，需一併處理")
 	blindMoved = held("有檔案無法讀取，移除的條目可能是搬到那裡，需一併處理。恢復讀取後重新同步")
+	awayMoved  = held("有連結指向記憶庫以外，移除的條目可能是搬到那裡，而同步不讀記憶庫以外的內容，需一併處理。把連結改成記憶庫內的相對路徑或移走它，再重新同步")
 )
 
 // splitMoves 找出只送出一部分就會讓同一筆條目出現在兩個檔案，或從全部檔案消失的變更，須與未納入的檔案一起保留原有的版本。
