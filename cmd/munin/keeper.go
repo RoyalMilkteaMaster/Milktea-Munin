@@ -222,7 +222,7 @@ func finishTidy(k *keeper.Keeper, name string, items []memory.TidyItem, ignored 
 	if err != nil {
 		return err
 	}
-	p := planTidy(items, last)
+	p := handedOver(items, last)
 	if err := hasItems(slices.Concat(p.waiting, p.judge), ignored); err != nil {
 		return err
 	}
@@ -266,11 +266,7 @@ func runKeeperStatus(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(&details, "\n%s 的內容未列出：%v\n", t.Name, err)
 			continue
 		}
-		p := planTidy(items, t.TaskState)
-		if t.Result != keeper.NeedsAI { // 新出現的內容由下次喚醒處理
-			p.judge, p.later = nil, nil
-		}
-		printTidy(&details, t.Name, p, *pending)
+		printTidy(&details, t.Name, handedOver(items, t.TaskState), *pending)
 	}
 	if err := access.CheckUnchanged(); err != nil {
 		fmt.Fprintln(stderr, "未提供 Keeper 狀態：", err)

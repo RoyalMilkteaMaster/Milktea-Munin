@@ -225,6 +225,9 @@ func (h health) notices() (list []notice) {
 				add("done:"+t.Name+":"+t.LastRun.Format(time.RFC3339), routine, "維護：%s 已完成", t.Name)
 			}
 		}
+		if agent := h.keeper.Settings.Agent; h.keeper.Stuck() {
+			add("refused:"+agent, ordinary, "維護：%s 無權處理需要判斷的工作，沒有啟動，執行 munin keeper-status 查看原因", agent)
+		}
 		if h.keeper.Settings.Enabled && !h.keeper.Installed {
 			add("schedule", ordinary, "維護：Keeper 已啟用，但未確認排程存在")
 		}

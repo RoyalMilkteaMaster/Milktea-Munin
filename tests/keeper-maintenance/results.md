@@ -29,7 +29,9 @@ go test -count=1 ./tests/keeper-maintenance
 | 人工新增或移除工具 | 只列為待決。沒有安裝或移除，可攜需求逐檔不變 | 同上 |
 | 只選用一項盤點 | 只執行該項的查詢，替代程式沒有收到另一項的呼叫 | `TestInventoryQueriesOnlyWhatIsSelected` |
 | ORCA 查詢失敗後恢復 | 失敗時標明失敗並保留待決，恢復後不重複通知 | `TestUndecidedItemsSurviveAFailedSource` |
-| 指定的 AI 遭隔離 | 到期三次，AI 0 次。放寬後啟動 1 次 | `TestIsolatedAgentIsNeverStarted` |
+| 移除 ORCA 後完成環境備份 | 備份前沿用待決，備份後清除。備份時仍查詢失敗則保留 | `TestRemovedOrcaIsSettledByABackup` |
+| 查詢者與排程使用不同帳號 | 顯示排程喚醒時核對的結果 | `TestStatusShowsWhatTheWakeFound` |
+| 指定的 AI 沒有權限 | 到期三次，AI 0 次，通知一次。放寬後的下一次喚醒啟動 1 次 | `TestIsolatedAgentIsNeverStarted` |
 | 以正式命令完成與封存專案 | 只有每日摘要時沒有事項。封存後仍有效的規則列為一項 | `TestFinishedProjectsAreTidied` |
 | 未啟用、未授權或沒有來源 | 不執行，或以「無待辦」結束，不建立內容 | `TestUnavailableWorkDoesNotRun` |
 | 日誌、狀態與通知 | 只有時間、工作、結果與類別。不含正文、憑證、家目錄、工具名稱與隔離專案 | `TestRecordsHoldOnlyResults` |

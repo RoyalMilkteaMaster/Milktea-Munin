@@ -262,7 +262,61 @@ func TestUndecidedItemsSurviveAFailedSource(t *testing.T) {
 	}
 }
 
-// 指定的 AI 遭隔離時一次也不啟動，工作留在待判斷，並列為缺口。
+// 移除 ORCA 後，喚醒時沿用先前的待決，完成環境備份才清除。備份時仍無法查詢則保留。
+func TestRemovedOrcaIsSettledByABackup(t *testing.T) {
+	for name, c := range map[string]struct {
+		removed bool
+		want    int
+	}{"已移除": {true, 0}, "查詢失敗": {false, 1}} {
+		t.Run(name, func(t *testing.T) {
+			pc := newComputer(t)
+			pc.write(filepath.Join(pc.state, "automations"), "a1|合成自動化\n")
+			pc.enable("orca-config-check")
+			pc.wake()
+			if got := pc.tasks()["orca-config-check"].Decisions; got != 1 {
+				t.Fatalf("待決 %d 項，預期 1", got)
+			}
+			settings, orca := filepath.Join(pc.home, ".config", "orca"), filepath.Join(pc.path, "orca-ide")
+			if c.removed {
+				pc.must(os.RemoveAll(settings))
+				pc.must(os.Remove(orca))
+			} else {
+				pc.write(orca, "#!/bin/sh\nexit 9\n")
+			}
+			pc.due()
+			pc.munin(map[bool]int{true: 1, false: 0}[c.removed], "keeper-run", "--scheduler", "crontab") // 替代的 Windows 查詢失敗，沒有任何來源可確認
+			if got := pc.tasks()["orca-config-check"].Decisions; got != 1 {
+				t.Errorf("完成備份以前待決 %d 項，預期 1", got)
+			}
+			decided := filepath.Join(pc.home, "decided.yaml")
+			pc.write(decided, "ignore: [\"command:claude\", \"command:git\"]\n")
+			pc.munin(0, "requirement-backup", "--apply", decided)
+			pc.due()
+			pc.munin(map[bool]int{true: 1, false: 0}[c.removed], "keeper-run", "--scheduler", "crontab")
+			if got := pc.tasks()["orca-config-check"].Decisions; got != c.want {
+				t.Errorf("完成備份後待決 %d 項，預期 %d", got, c.want)
+			}
+		})
+	}
+}
+
+// 排程與查詢者使用不同的帳號時，依排程喚醒時核對的結果顯示。
+func TestStatusShowsWhatTheWakeFound(t *testing.T) {
+	c := newComputer(t)
+	c.init()
+	c.set("keeper.manager=this")
+	c.enable("memory-conflicts")
+	c.account = filepath.Join(c.home, ".claude-other") // 還沒有接入
+	c.wake()
+	lacks(t, c.munin(0, "keeper-status"), "無權")
+	c.write(filepath.Join(c.account, "CLAUDE.md"), "")
+	c.munin(0, "claude-install", "--connect", "other")
+	c.munin(0, "memory-access", "--limit", "account:claude/synthetic=isolated")
+	c.wake()
+	has(t, c.munin(0, "keeper-status"), "claude 無權處理維護工作") // 查詢者的帳號有權限，排程使用的沒有
+}
+
+// 指定的 AI 遭隔離時一次也不啟動，工作留在待判斷，列為缺口並告知使用者一次。放寬後的下一次喚醒就啟動，不等重試間隔。
 func TestIsolatedAgentIsNeverStarted(t *testing.T) {
 	c := newComputer(t)
 	c.init()
@@ -270,18 +324,23 @@ func TestIsolatedAgentIsNeverStarted(t *testing.T) {
 	c.add("PREFERENCES.md", entry(1, "preference", "global", "瀏覽器", "Firefox", ""))
 	c.add("PREFERENCES.md", entry(2, "preference", "global", "瀏覽器", "Chromium", ""))
 	c.enable("memory-conflicts")
-	c.munin(0, "memory-access", "--limit", "ai:claude=isolated")
-	for range 3 {
+	c.munin(0, "memory-access", "--limit", "ai:claude=read-only")
+	for i := range 3 {
 		c.due()
 		c.munin(0, "keeper-run", "--scheduler", "crontab")
+		if notices := c.munin(0, "notices"); strings.Contains(notices, "claude 無權處理需要判斷的工作") != (i == 0) || i > 0 && notices != "" {
+			t.Errorf("第 %d 次喚醒後的通知：%q", i+1, notices)
+		}
 	}
 	if calls := c.read(filepath.Join(c.state, "ai")); calls != "" || c.tasks()["memory-conflicts"].Result != "needs-ai" {
 		t.Errorf("啟動了 AI：%q，%+v", calls, c.tasks())
 	}
 	c.munin(0, "memory-access", "--limit", "ai:claude=read-write", "--confirm")
-	if calls, _ := c.wake(); calls != 1 {
+	c.munin(0, "keeper-run", "--scheduler", "crontab") // 沒有讓工作到期
+	if calls := strings.Count(c.read(filepath.Join(c.state, "ai")), "-p "); calls != 1 {
 		t.Errorf("恢復權限後應啟動 1 次，實際 %d", calls)
 	}
+	lacks(t, c.munin(0, "keeper-status")+c.munin(0, "notices"), "無權")
 }
 
 // 以正式命令完成或封存專案。只有每日摘要時不列入，封存後仍有效的規則要列出。

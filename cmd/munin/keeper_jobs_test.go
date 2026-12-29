@@ -201,6 +201,54 @@ func TestTidySettlesOnlyWhatWasHandedOver(t *testing.T) {
 	}
 }
 
+// 失敗的工作不列出尚未交付的一批，使用者處理看得到的舊待決時也不結算它，恢復後仍交給 AI。
+func TestFailedWorkKeepsTheUndeliveredBatch(t *testing.T) {
+	const name = memory.TidyConflicts
+	f := newKeeperFixture(t, name)
+	pair := func(id int, title string) {
+		f.add("PREFERENCES.md", item(id, title, "preference", `"global"`, "active", "", title+"甲"))
+		f.add("PREFERENCES.md", item(id+1, title, "preference", `"global"`, "active", "", title+"乙"))
+	}
+	pair(1, "瀏覽器")
+	f.wake()
+	munin(t, exitOK, "keeper-done", name)
+	old := f.task(name).Items
+	pair(3, "編輯器")
+	setLimits(t, f.home, limitTo("ai:codex", memory.Isolated))
+	if f.wake() {
+		t.Fatal("AI 沒有權限時不應啟動")
+	}
+	batch := f.task(name).Judging
+	record := filepath.Join(f.home, ".munin", "import-record.json")
+	write(t, record, "壞")
+	f.failing = true
+	f.wake()
+	f.failing = false
+	if err := os.Remove(record); err != nil {
+		t.Fatal(err)
+	}
+	if state := f.task(name); state.Result != keeper.Failed || len(batch) != 1 || !slices.Equal(state.Judging, batch) {
+		t.Fatalf("失敗時應保留這一批 %v：%+v", batch, state)
+	}
+
+	me := []string{"--ai", "claude", "--account", "claude/x"}
+	out := munin(t, exitOK, append([]string{"keeper-status", "--pending"}, me...)...)
+	wantContains(t, out, "瀏覽器甲", "另有 1 項由之後的喚醒處理")
+	wantMissing(t, out, "編輯器")
+	munin(t, exitFailed, slices.Concat([]string{"keeper-done", "--ignore", batch[0]}, me, []string{name})...) // 沒有列出的不能忽略
+	munin(t, exitOK, slices.Concat([]string{"keeper-done", "--ignore", old[0]}, me, []string{name})...)
+	if state := f.task(name); state.Result != keeper.Failed || state.Decisions != 0 || !slices.Equal(state.Judging, batch) {
+		t.Errorf("只應處理舊的待決：%+v", state)
+	}
+	setLimits(t, f.home, func(*memory.AccessSettings) {})
+	if !f.wake() {
+		t.Fatal("恢復後應請 AI 判斷")
+	}
+	out = munin(t, exitOK, "keeper-status")
+	wantContains(t, out, "待 AI 判斷：memory-conflicts 1 項", "編輯器甲")
+	wantMissing(t, out, "瀏覽器")
+}
+
 // 隔離的對話看不到狀態也不能回報，唯讀的對話只能查看。Keeper 啟動、偵測不到平台的 AI 以設定中的 AI 核對，宣告的識別照常採用。
 func TestKeeperCommandsFollowAccess(t *testing.T) {
 	const name = memory.TidyConflicts
@@ -280,7 +328,7 @@ func TestKeeperStartsOnlyAnAllowedAgent(t *testing.T) {
 			t.Errorf("工作應維持待判斷：%+v", state)
 		}
 		out := munin(t, exitOK, "keeper-status", "--ai", "claude", "--account", "claude/x")
-		wantContains(t, out, "缺口：codex 無權處理維護工作，不會啟動")
+		wantContains(t, out, "缺口：最近一次喚醒時 codex 無權處理維護工作，沒有啟動")
 		wantMissing(t, out, "已請求 AI")
 	}
 	setLimits(t, f.home, func(s *memory.AccessSettings) {
@@ -445,6 +493,29 @@ func TestInventoryReportsOnlyNewChanges(t *testing.T) {
 	want(1, 0, "待決：tool-inventory 1 項") // 曾確認的工具不見了，需求不變
 	npm, orca, items = environment.Absent, environment.Absent, nil
 	want(1, 0, "") // 來源不見了，無法確認先前的事項
+}
+
+// 完成環境備份後，不存在的來源不再沿用待決，查詢失敗的仍沿用。從 WSL 找不到 Windows 時，屬於 Windows 的都算不存在。
+func TestSettledBackupClearsOnlyAbsentSources(t *testing.T) {
+	last := []string{"aaaa wsl/orca-automation/1", "bbbb windows/orca-bot/2", "cccc windows/orca-automation/3 wsl/orca-bot/4"}
+	source := func(env, name, status string) environment.SourceStatus {
+		return environment.SourceStatus{Environment: env, Source: name, Status: status}
+	}
+	gone := []environment.SourceStatus{source("wsl", "orca-automation", environment.Absent), source("wsl", "orca-bot", environment.Absent)}
+	for name, c := range map[string]struct {
+		windows string
+		settled bool
+		want    []string
+	}{
+		"喚醒時都沿用":     {environment.Absent, false, last},
+		"備份後都清除":     {environment.Absent, true, []string{}},
+		"備份時查詢失敗的沿用": {environment.Failed, true, []string{"bbbb windows/orca-bot/2", "cccc windows/orca-automation/3"}},
+	} {
+		report := &environment.Report{Sources: append(slices.Clone(gone), source("windows", "windows", c.windows))}
+		if got := inventoryItems(report, orcaJob, last, c.settled); !slices.Equal(got, slices.Sorted(slices.Values(c.want))) {
+			t.Errorf("%s：得到 %v，預期 %v", name, got, c.want)
+		}
+	}
 }
 
 // 沒有使用環境備份，也沒有指定盤點時不執行。

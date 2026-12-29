@@ -91,6 +91,7 @@ type computer struct {
 	t           *testing.T
 	home, state string
 	path        string
+	account     string // 對話使用的另一個 Claude 設定目錄，排程沒有
 }
 
 func newComputer(t *testing.T) *computer {
@@ -167,6 +168,9 @@ func (c *computer) run(wantCode int, exe string, args ...string) string {
 	cmd.Env = []string{"HOME=" + c.home, "PATH=" + c.path, "TMPDIR=" + os.TempDir(), "WSL_DISTRO_NAME=Synthetic", "GIT_CONFIG_NOSYSTEM=1"}
 	if args[0] != "keeper-run" { // 排程不在任何對話中
 		cmd.Env = append(cmd.Env, "CLAUDECODE=1", "CLAUDE_CODE_SESSION_ID=synthetic")
+		if c.account != "" {
+			cmd.Env = append(cmd.Env, "CLAUDE_CONFIG_DIR="+c.account)
+		}
 	}
 	out, err := cmd.CombinedOutput()
 	if cmd.ProcessState == nil {

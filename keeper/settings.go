@@ -23,7 +23,7 @@ type Keeper struct {
 	Jobs        map[string]Job // 工作名稱對應的執行模組，沒有的工作不排入
 	Now         func() time.Time
 	Notify      func(Report) error // 有待決事項時每次喚醒最多呼叫一次，可為 nil
-	// Permitted 核對設定中的 AI 能否取得待判斷的內容並回報，不允許時回傳原因。可為 nil。
+	// Permitted 核對設定中的 AI 能否取得待判斷的內容並回報，不允許時回傳原因，會存入狀態檔，不可含對象識別。只由喚醒呼叫，可為 nil。
 	Permitted func(Settings) error
 	// ReadOnly 表示查詢者無權變更，查詢時不建立設備識別，也不整理啟用紀錄。
 	ReadOnly bool

@@ -58,9 +58,9 @@
 ## 待決與忽略
 
 - 整理、盤點與版本檢查的每個事項都有代號，由識別與判斷所用的欄位算出，不含內容。整理使用標題、正文、適用範圍、教訓的等級、原因與例外，這些改變後視為新的事項，只補上來源時不變。盤點的代號不含工具版本，尚未決定的工具更新時不再次通知。
-- AI 一次最多判斷 20 項，其餘維持待判斷，至少隔 24 小時再請求。每次喚醒先決定這一批，`keeper-done` 只結算這一批，AI 沒有標明的一律列為待決。之後才出現或改變的內容不算已判斷，由下次喚醒處理。
+- AI 一次最多判斷 20 項，其餘維持待判斷，至少隔 24 小時再請求。每次喚醒先決定這一批，`keeper-done` 只結算這一批，AI 沒有標明的一律列為待決。之後才出現或改變的內容不算已判斷，由下次喚醒處理。工作失敗時不列出這一批，處理舊的待決也不影響它，恢復後再交給 AI。
 - `munin keeper-status` 只列出這一批待判斷的內容與代號，其餘只有數量，AI 因此不會重複收到。使用者以 `munin keeper-status --pending` 查看整理工作待決的內容、代號與處理方式，處理後執行 `munin keeper-done <工作>`，程式重新計算剩餘的事項。不需處理的加上 `--ignore <代號>`，內容不變就不再詢問。這些工作不採用 `--decisions`。
-- 盤點的來源這次無法確認時（查詢失敗，或程式不見了），沿用它先前的待決，不清除也不重複通知。該工作的來源全部無法確認而且有查詢失敗時，結果為失敗。程式確實已移除時，下次完成環境備份就會清除。
+- 盤點的來源這次無法確認時（查詢失敗，或程式不見了），沿用它先前的待決，不清除也不重複通知。該工作的來源全部無法確認而且有查詢失敗時，結果為失敗。程式確實已移除時，下次完成環境備份就會清除，仍查詢失敗的繼續保留。ORCA 以設定目錄是否存在判斷；從 WSL 找不到 Windows 時，屬於 Windows 的來源都算不存在。來源長期無法查詢而不需要再保留時，以 `munin keeper-done --decisions 0 <工作>` 清除。
 - 盤點的事項以環境備份入口決定，忽略記在 `requirements.yaml`，所有設備共用。`munin requirement-backup --apply` 會立即更新待決數量。
 - `--ignore` 只記在這台電腦的 `state.json`。更換管理電腦後，共用整理會再詢問一次。
 - `keeper-status` 與 `keeper-done` 依[存取範圍](access-scope.md)核對這次對話。不可讀的對話看不到狀態，不可寫的對話不能回報，隔離對象的內容不列出。
@@ -68,8 +68,9 @@
 ## AI 的授權
 
 - `keeper-run` 不屬於任何對話，只受環境的限制。它啟動的 AI 以設定中的 `agent` 與該 AI 接入的帳號核對，偵測不到平台時也一樣，見[存取範圍](access-scope.md)。
-- 啟動以前先核對這個 AI 能否讀取記憶並回報狀態。不允許時不啟動，工作停在「待 AI 判斷」，`keeper-status` 列出缺口，調整授權後由下次到期的喚醒啟動。隔離、唯讀與帳號尚未接入都屬於不允許。
-- 由 ORCA 啟動時，預檢看不到 AI 會使用哪個帳號，視為無法辨識，任何帳號的限制都會套用。只想限制其他帳號時請改用另一種排程。
+- 啟動以前先核對這個 AI 能否讀取記憶並回報狀態。不允許時不啟動，工作停在「待 AI 判斷」，`keeper-status` 列出缺口，`munin notices` 告知一次，調整授權後由下次喚醒啟動。隔離與唯讀屬於不允許。由 ORCA 以外的排程直接啟動時，`agent` 的帳號尚未接入也不啟動。
+- 顯示的是最近一次喚醒時核對的結果。查詢者的環境變數可能指向另一個帳號，因此不重新判斷。調整授權後，到下次喚醒才會更新。
+- 由 ORCA 啟動時，預檢看不到 AI 會使用哪個帳號，視為無法辨識，任何帳號的限制都會套用。只想限制其他帳號時請改用另一種排程。沒有任何帳號限制時預檢會通過，即使該帳號尚未接入也會啟動，之後 AI 自己的命令會被拒絕，工作維持待判斷。
 
 ## 排程方式
 
@@ -88,7 +89,7 @@
 |---|---|
 | `.munin/config.json` 的 `keeper` | `enabled`、`scheduler`、`workspace`、`agent`、`agent_path`、`frequency`、`custom`、`tasks` |
 | `.munin/device.json` | 這個執行環境的 `id`（`d-` 加 16 位隨機十六進位字元）與 `name`。Windows 與 WSL 各算一台 |
-| `.munin/keeper/state.json` | 最近喚醒時間與各工作的結果。`items`、`judging` 與 `ignored` 是待決、交給 AI 的這一批與不再詢問的代號，盤點的代號另含環境與來源的種類 |
+| `.munin/keeper/state.json` | 最近喚醒時間與各工作的結果。`items`、`judging` 與 `ignored` 是待決、交給 AI 的這一批與不再詢問的代號，盤點的代號另含環境與來源的種類。`refused` 是最近一次喚醒時 AI 不獲准啟動的原因 |
 | `.munin/logs/keeper.jsonl` | 執行紀錄，欄位為 `time`、`source`、`event`、`result`、`error`。`error` 只有類別。保留 180 天，上限 256 KB |
 | `agents-memory/keeper.json` | `manager`，管理電腦的 `id`。放在記憶庫才能讓所有設備認定同一台，不含電腦名稱或路徑 |
 | `agents-memory/keeper-devices/<設備識別>.json` | 該設備啟用 Keeper 時的頻率、自訂間隔、工作與 AI，供換機時接回。不含排程方式、工作區與路徑。啟用時建立，停用時移除。當時無法更新時，由下次喚醒、`keeper-status` 或環境備份補做，只能讀取的對話不補做 |
@@ -104,7 +105,7 @@
 - `Outcome.Decisions` 是該工作目前未決的總數，包含先前的事項。`Outcome.Unfinished` 是目前沒有完成的安全核對。使用者決定後以 `Finish` 或 `munin keeper-done --decisions <剩餘數量>` 更新，不影響下次到期時間。
 - 能識別事項的工作以 `Outcome.Items`、`Unchanged.Items` 回報待決事項，數量須與 `Decisions` 相同，沒有待決時給空的 slice，不含內容。交給 AI 的一批放在 `Outcome.Judging`。`Keeper.Task` 取得上次的 `Items` 與 `Ignored` 以分辨新舊，完成後以 `FinishItems` 或 `Settle` 更新。
 - `Job.Blocked` 回報這台設備沒有啟用對應功能或沒有授權的原因，只讀取本機設定。
-- `Keeper.Permitted` 核對設定中的 AI，回傳錯誤時不啟動。查詢者無權變更時設定 `Keeper.ReadOnly`，`Inspect` 不建立設備識別，`Tidy` 不移除啟用紀錄。
+- `Keeper.Permitted` 核對設定中的 AI，回傳錯誤時不啟動。只由喚醒呼叫，結果以 `Status.Refused` 提供，`Status.Stuck` 表示因此有工作停住。查詢者無權變更時設定 `Keeper.ReadOnly`，`Inspect` 不建立設備識別，`Tidy` 不移除啟用紀錄。
 - `Run` 的錯誤只含工作名稱與類別，因為排程平台可能保存輸出。
 - 整理的候選由 `memory.Tidy` 列出，盤點以 `environment.Backup` 的 `CompareOnly` 比對，沒有待決而基準過時時回報 `Report.Stale`。
 - 執行模組在 `cmd/munin` 的 `init()` 將 `keeper.Job` 登記到 `keeperJobs`。錯誤以 `keeper.Failure` 標明類別：`offline`、`auth`、`storage`、`timeout`。

@@ -57,7 +57,14 @@ type TaskState struct {
 
 type state struct {
 	LastWake time.Time            `json:"last_wake,omitzero"`
+	Refused  *refusal             `json:"refused,omitempty"`
 	Tasks    map[string]TaskState `json:"tasks"`
+}
+
+// refusal 是最近一次喚醒時 AI 不獲准啟動的原因，不含對象識別。查詢者的環境可能與排程不同，因此只顯示喚醒時核對的結果。
+type refusal struct {
+	Agent  string `json:"agent"`
+	Reason string `json:"reason"`
 }
 
 func (k *Keeper) statePath(name string) string { return filepath.Join(k.RuntimeRoot, stateDir, name) }

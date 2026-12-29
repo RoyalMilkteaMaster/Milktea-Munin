@@ -83,6 +83,15 @@ func planTidy(items []memory.TidyItem, last keeper.TaskState) (p tidyPlan) {
 	return p
 }
 
+// handedOver 是查詢與結算共用的批次。只有「待 AI 判斷」時這一批才算交付，其他結果（例如喚醒失敗）留待之後的喚醒重試。
+func handedOver(items []memory.TidyItem, last keeper.TaskState) tidyPlan {
+	p := planTidy(items, last)
+	if last.Result != keeper.NeedsAI {
+		p.judge, p.later = nil, append(p.judge, p.later...)
+	}
+	return p
+}
+
 // tidyIDs 沒有項目時也不是 nil，表示數量由程式算出。
 func tidyIDs(items []memory.TidyItem) []string {
 	ids := []string{}
@@ -239,7 +248,11 @@ func inventoryItems(report *environment.Report, name string, last []string, sett
 	}
 	confirmed := func(part string) bool {
 		return slices.ContainsFunc(report.Sources, func(s environment.SourceStatus) bool {
-			return strings.HasPrefix(part, s.Environment+"/"+s.Source+"/") && (s.Status == environment.Scanned || settled && s.Status == environment.Absent)
+			of := s.Environment + "/"
+			if s.Source != s.Environment { // 兩者相同表示整個環境無法盤點，例如從 WSL 找不到 Windows
+				of += s.Source + "/"
+			}
+			return strings.HasPrefix(part, of) && (s.Status == environment.Scanned || settled && s.Status == environment.Absent)
 		})
 	}
 	for _, id := range last {

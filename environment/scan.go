@@ -383,7 +383,7 @@ func brewFormulae() ([]Item, error) {
 	}), nil
 }
 
-// npmPackages 在相依警告時仍會輸出完整 JSON，以能否解析為準。
+// npmPackages 在相依警告時仍會輸出完整 JSON，以能否解析為準。查詢失敗時也會輸出 JSON，但沒有套件清單，不當成沒有套件。
 func npmPackages(out []byte, err error) ([]Item, error) {
 	var list struct {
 		Dependencies map[string]struct{ Version string }
@@ -393,6 +393,9 @@ func npmPackages(out []byte, err error) ([]Item, error) {
 	}
 	if json.Unmarshal(out, &list) != nil {
 		return nil, errors.New("無法解析 npm 的輸出")
+	}
+	if err != nil && list.Dependencies == nil {
+		return nil, err
 	}
 	var items []Item
 	for _, name := range sortedKeys(list.Dependencies) {
@@ -744,8 +747,13 @@ var profileID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
 
 // orca 盤點可攜的 ORCA 設定。自動化與 Bot 只取名稱、排程與 AI，指示內容可能含私人資訊，不複製。
 func (s *scanner) orca(env, folder string, run func(args ...string) ([]byte, error)) {
-	if info, err := os.Stat(folder); err != nil || !info.IsDir() {
-		s.record(env, "orca-setting", nil, errAbsent)
+	if _, err := os.Stat(folder); err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			err = errors.New("無法確認 ORCA 的設定目錄是否存在")
+		}
+		for _, source := range []string{"orca-setting", "orca-automation", "orca-bot"} { // 三種都由這個目錄判斷
+			s.record(env, source, nil, err)
+		}
 		return
 	}
 	items, err := orcaPreferences(folder)
@@ -794,7 +802,9 @@ func (s *scanner) orca(env, folder string, run func(args ...string) ([]byte, err
 
 func orcaPreferences(folder string) ([]Item, error) {
 	var index struct{ ActiveProfileID string }
-	if err := readJSON(filepath.Join(folder, "orca-profile-index.json"), &index); err == nil && profileID.MatchString(index.ActiveProfileID) {
+	if err := readJSON(filepath.Join(folder, "orca-profile-index.json"), &index); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, errors.New("ORCA 的設定檔索引無法讀取或解析")
+	} else if profileID.MatchString(index.ActiveProfileID) {
 		folder = filepath.Join(folder, "profiles", index.ActiveProfileID)
 	}
 	if _, err := os.Stat(filepath.Join(folder, "profile-state.db")); err == nil {
