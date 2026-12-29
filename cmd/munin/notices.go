@@ -351,7 +351,7 @@ func tellOnce(runtimeRoot string, access *memory.Access, h health, w io.Writer) 
 			return err
 		}
 		told, next := map[string]int{}, map[string]int{}
-		data, err := os.ReadFile(path)
+		data, err := memory.ReadRegular(path)
 		if err == nil {
 			err = json.Unmarshal(data, &told)
 		}

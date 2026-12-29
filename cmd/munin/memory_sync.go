@@ -48,15 +48,16 @@ func syncRequest(runtimeRoot string, c memory.Context, event memory.SyncEvent) (
 	if event == memory.SyncStart || event == memory.SyncChange { // 使用者正在等待
 		timeout = 8 * time.Second
 	}
+	// 請求還沒有建立，同步的出口管不到這裡的錯誤：同樣只留固定的說明與原因的分類，不輸出作業系統的訊息與路徑。
 	device, err := keeper.LocalDevice(runtimeRoot)
-	return memory.SyncRequest{RuntimeRoot: runtimeRoot, Context: c, Device: device.ID, Event: event, Timeout: timeout, Now: time.Now()}, err
+	return memory.SyncRequest{RuntimeRoot: runtimeRoot, Context: c, Device: device.ID, Event: event, Timeout: timeout, Now: time.Now()}, memory.SyncSetupError(err)
 }
 
 // keeperSync 是排程喚醒時的情境。偵測不到平台時沒有對話、帳號或專案，環境限制仍然適用。
 func keeperSync() (memory.SyncRequest, error) {
 	_, runtimeRoot, err := localRoots()
 	if err != nil {
-		return memory.SyncRequest{}, err
+		return memory.SyncRequest{}, memory.SyncSetupError(err)
 	}
 	c := *contextFlags(flag.NewFlagSet("git-sync", flag.ContinueOnError))
 	if c.AI == "" {
@@ -81,7 +82,7 @@ func keeperFailure(err error) error {
 func syncLibrary(runtimeRoot string, c memory.Context, event memory.SyncEvent) (*memory.SyncResult, error) {
 	dataRoot, err := memory.ConnectedDataRoot(runtimeRoot)
 	if err != nil || !memory.HasRepository(dataRoot) {
-		return nil, err
+		return nil, memory.SyncSetupError(err)
 	}
 	r, err := syncRequest(runtimeRoot, c, event)
 	if err != nil {
@@ -139,6 +140,7 @@ func runMemorySync(args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 	_, runtimeRoot, err := localRoots()
+	err = memory.SyncSetupError(err)
 	var r memory.SyncRequest
 	if err == nil {
 		if _, statErr := os.Stat(runtimeRoot); statErr != nil { // 尚未使用任何功能，不建立設備識別
@@ -201,31 +203,34 @@ func printSyncResult(w io.Writer, r *memory.SyncResult) int {
 	} else {
 		fmt.Fprintf(w, "遠端：%s\n", r.Remote)
 	}
-	restricted, unverified := 0, 0
+	// 記憶庫有受限的內容時，結果裡沒有檔名：每一項是固定的原因分類與數量，見 memory.Held。
+	restricted, unnamed, incoming := 0, false, false
 	for _, held := range r.Held {
-		if held.Unverified {
-			unverified++
-			continue
-		}
-		if held.Path == "" {
-			restricted++
-			continue
-		}
-		if held.Incoming {
+		switch {
+		case held.Limited:
+			restricted += held.Count
+		case held.Path == "" && held.Incoming:
+			unnamed, incoming = true, true
+			fmt.Fprintf(w, "未套用其他設備的變更：%d 個檔案（不顯示名稱），%s。這台電腦的檔案沒有改變\n", held.Count, held.Reason)
+		case held.Path == "":
+			unnamed = true
+			fmt.Fprintf(w, "未納入同步：%d 個檔案（不顯示名稱），%s。這台目前的內容不會送出，以前送出過的版本不會收回\n", held.Count, held.Reason)
+		case held.Incoming:
+			incoming = true
 			fmt.Fprintf(w, "未套用其他設備的變更：%s，%s。這台電腦的檔案沒有改變\n", held.Path, held.Reason)
-			continue
+		default:
+			fmt.Fprintf(w, "未納入同步：%s，%s。這台目前的內容不會送出，以前送出過的版本不會收回\n", held.Path, held.Reason)
 		}
-		fmt.Fprintf(w, "未納入同步：%s，%s。這台目前的內容不會送出，以前送出過的版本不會收回\n", held.Path, held.Reason)
 	}
-	if slices.ContainsFunc(r.Held, func(h memory.Held) bool { return h.Incoming && h.Path != "" }) {
+	if unnamed {
+		fmt.Fprintf(w, "下一步：%s\n", memory.UnnamedAdvice)
+	}
+	if incoming {
 		// 不通過的原因可能是憑證，因此由使用者本人查看。
 		fmt.Fprintln(w, "下一步：請使用者在記憶庫執行 git show HEAD:<檔案> 查看其他設備的版本，找不到檔案表示對方已刪除。依上列原因修正這台或對方的檔案後，再執行 munin memory-sync")
 	}
 	if restricted > 0 {
 		fmt.Fprintf(w, "未納入同步：另有 %d 個檔案受授權限制\n", restricted)
-	}
-	if unverified > 0 {
-		fmt.Fprintf(w, "未納入同步或未套用：另有 %d 個檔案，內容無法解析、無法讀取，或不是 Munin 核對過授權的記憶，不列出名稱與原因。%s\n", unverified, memory.UnnamedAdvice)
 	}
 	for _, note := range r.Notes {
 		fmt.Fprintf(w, "注意：%s\n", note)

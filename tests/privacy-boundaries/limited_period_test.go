@@ -671,9 +671,12 @@ func TestWithdrawingDoesNotNameTheAccount(t *testing.T) {
 			other := c.importer()
 			c.write(filepath.Join(c.home, ".second", "settings.json"), "{}\n")
 			room := c.room(chatID(1), other.dir, "CLAUDE_CONFIG_DIR="+filepath.Join(c.home, ".second"))
-			room.say(time.Now(), "ROOMTALK")
+			if err := os.MkdirAll(filepath.Join(c.home, ".second", "projects"), 0o700); err != nil {
+				t.Fatal(err)
+			}
 			other.allow(".second")
 			other.munin(0, "memory-access", "--limit", "account:claude/limited=isolated")
+			room.say(time.Now(), "ROOMTALK") // 限制生效之後才說，之前的內容本來就不屬於這段期間
 			for _, m := range regexp.MustCompile(`(\w+)  claude-(?:sessions|memory).*\.second`).FindAllStringSubmatch(other.munin(0, "memory-import-source"), -1) {
 				other.munin(0, "memory-import-source", "--remove", m[1])
 			}

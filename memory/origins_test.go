@@ -6,16 +6,20 @@ import (
 	"fmt"
 	"go/ast"
 	"go/parser"
+	"go/printer"
 	"go/token"
+	"io/fs"
 	"maps"
 	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 
 	"milktea-munin/tests/syncforms"
@@ -870,17 +874,16 @@ func TestSearchTermsFindWhatIsUncertain(t *testing.T) {
 	}
 }
 
-// 同步的訊息能不能說出沒有核對過授權的檔案，只看記憶庫有沒有受限的內容：有隔離的對象、來源追蹤判定任何內容不允許，
-// 或來源還沒有追蹤完而這台已有來源紀錄時，一律不說名稱。
-func TestUnverifiedNamesNeedAnUnrestrictedLibrary(t *testing.T) {
-	const name = "topics/a b.md"
+// restricts 的三個依據：有隔離的對象、來源追蹤判定任何內容不允許，或來源還沒有追蹤完而這台已有來源紀錄。只有唯讀的對象不算。
+// 設定還沒有讀成時，syncRun 以授權設定與保存的來源紀錄判斷。
+func TestRestrictsLooksAtSettingsOriginsAndRecords(t *testing.T) {
 	open := func() *syncPolicy {
 		p := newSyncPolicy(&Access{})
 		p.traced = true
 		return p
 	}
-	if got := open().shown(name); got != name {
-		t.Errorf("沒有任何限制時應說出名稱：%q", got)
+	if open().restricts() {
+		t.Error("沒有任何限制時不應算受限")
 	}
 	for why, change := range map[string]func(p *syncPolicy){
 		"有隔離的對象":       func(p *syncPolicy) { p.access.settings.Limits = map[string]Level{"account:codex/work": Isolated} },
@@ -888,60 +891,477 @@ func TestUnverifiedNamesNeedAnUnrestrictedLibrary(t *testing.T) {
 		"還沒有追蹤，已有來源紀錄": func(p *syncPolicy) { p.traced, p.recorded = false, true },
 	} {
 		p := open()
-		change(p)
-		s := syncRun{policy: p}
-		if p.shown(name) != unnamed || s.shown(name) != unnamed || len(s.shownAll([]string{name, "topics/c.md"})) != 1 {
-			t.Errorf("%s：仍然說出名稱", why)
+		if change(p); !p.restricts() || !(&syncRun{policy: p}).restricts() {
+			t.Errorf("%s：沒有算成受限", why)
 		}
 	}
 	readOnly := open()
 	readOnly.access.settings.Limits = map[string]Level{"project:p-00000000000000ab": ReadOnly}
-	if got := readOnly.shown(name); got != name {
-		t.Errorf("只有唯讀的對象時應說出名稱：%q", got)
+	if readOnly.restricts() {
+		t.Error("只有唯讀的對象時不應算受限")
 	}
-	// 設定還沒有讀成（例如讀取 private/ 就失敗）時，以保存的來源紀錄判斷。
 	root := t.TempDir()
 	early := &syncRun{SyncRequest: SyncRequest{RuntimeRoot: root}}
-	if got := early.shown(name); got != name {
-		t.Errorf("沒有任何設定與紀錄時應說出名稱：%q", got)
+	if early.restricts() {
+		t.Error("沒有任何設定與紀錄時不應算受限")
 	}
 	if err := os.WriteFile(filepath.Join(root, limitsFile), []byte(`[{"id":"m-0001","local":true}]`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := early.shown(name); got != unnamed {
-		t.Errorf("已有來源紀錄、還沒有追蹤時不應說出名稱：%q", got)
+	if !early.restricts() {
+		t.Error("已有來源紀錄、還沒有讀成設定時應算受限")
+	}
+	// 授權不明就是受限：最近一次核對沒有完成時，不論先前的那一份怎麼說。
+	if unknown := (&syncRun{policy: open(), unknown: true}); !unknown.restricts() {
+		t.Error("核對授權沒有完成時應算受限")
+	}
+	broken := &syncRun{SyncRequest: SyncRequest{RuntimeRoot: t.TempDir()}}
+	if err := os.WriteFile(filepath.Join(broken.RuntimeRoot, "config.json"), []byte(`{"access_limits":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !broken.restricts() {
+		t.Error("設定讀不成時應算受限")
+	}
+	// 不經過等鎖的那一次重新載入也一樣：讀設定就失敗時，先前核對過的那一份不能再用。
+	stale := &syncRun{SyncRequest: SyncRequest{RuntimeRoot: broken.RuntimeRoot}, policy: open()}
+	if err := stale.reload(); err == nil || !stale.restricts() {
+		t.Errorf("重新載入在讀設定時失敗（%v），卻仍沿用先前的授權", err)
+	}
+	// 遠端的位址也一樣：設定讀不成就無法確認位址有沒有受限專案的名稱，不顯示。
+	const address = "https://example.invalid/SYNTH_ADDRESS.git"
+	if shown, confirm := broken.addressText(address); strings.Contains(shown+confirm, "SYNTH") {
+		t.Errorf("設定讀不成時仍顯示遠端的位址：%s %s", shown, confirm)
+	}
+	if shown, confirm := early.addressText(address); !strings.Contains(shown, address) || !strings.Contains(confirm, address) {
+		t.Errorf("沒有任何限制時應顯示遠端的位址：%s %s", shown, confirm)
 	}
 }
 
-// 同步把檔名寫進訊息只有三個出口：conceal（結果中核對過授權的檔案）、shown（沒有核對過的，受 restricts 管）與 named（明確核對過的）。
-// 其他地方直接呼叫 known 或 named，就繞過了「沒有核對過授權的不說名稱」。
-func TestSyncNamesFilesThroughTheSameGate(t *testing.T) {
-	want := map[string][]string{"known": {"conceal", "named", "shown"}, "named": {"shown", "unsafe"}}
-	got := map[string][]string{}
-	for _, file := range []string{"git_sync.go", "sync_content.go", "sync_limits.go", "sync_merge.go", "sync_copies.go", "origins.go"} {
-		parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+// 訊息裡來自檔案的文字都包在 either 裡，輸出時才決定說哪一個。受限時只剩固定文字：巢狀的、名稱自己含記號的都一樣；
+// 記號不成對時整段不說。
+func TestSpokenKeepsOnlyFixedTextWhenRestricted(t *testing.T) {
+	name := "topics/SYNTH " + altMid + "偽造" + altClose + " NAME.md"
+	text := "未納入：" + either(name, unnamed) + "，" + listed("位置 "+either("SYNTH_A.md", unnamed)+" 第 3 行", "共 1 處") + either("", "。做法")
+	if got, want := spoken(text, true), "未納入："+unnamed+"，共 1 處。做法"; got != want {
+		t.Errorf("受限時輸出 %q，預期 %q", got, want)
+	}
+	if got, want := spoken(text, false), "未納入：topics/SYNTH 偽造 NAME.md，位置 SYNTH_A.md 第 3 行"; got != want {
+		t.Errorf("不受限時輸出 %q，預期 %q", got, want)
+	}
+	for _, broken := range []string{altOpen + "SYNTH_NAME", "前" + altOpen + "SYNTH_NAME" + altMid + "後", altOpen + altOpen + "SYNTH_NAME" + altMid + "x" + altClose} {
+		if got := spoken(broken, true); strings.Contains(got, "SYNTH") {
+			t.Errorf("記號不成對時仍輸出 %q", got)
+		}
+	}
+}
+
+// 受限時，錯誤只留下同步自己的說明（either 取固定文字）與原因的固定分類：Git 的訊息、作業系統的路徑、其他模組的錯誤文字都不輸出。
+// 不受限時照原樣。錯誤的型別仍可判斷。
+func TestFinalKeepsOnlyFixedTextWhenRestricted(t *testing.T) {
+	denied := &fs.PathError{Op: "open", Path: "/synthetic/SYNTH_PATH/private/SYNTH_NAME.md", Err: syscall.EACCES}
+	push := &gitError{"push", "remote: SYNTH_GIT topics/SYNTH_NAME.md\n! [remote rejected]", errors.New("exit status 1")}
+	locked := &gitError{"update-index", "fatal: Unable to create '/synthetic/SYNTH_PATH/.git/index.lock': File exists.", errors.New("exit status 128")}
+	for name, c := range map[string]struct {
+		err  error
+		want []string
+	}{
+		"同步的說明加上作業系統的錯誤": {told("無法讀取本機限定的內容。請使用者檢查 "+either("private/SYNTH_NAME.md", "private/ 之下的權限"), denied), []string{"無法讀取本機限定的內容。請使用者檢查 private/ 之下的權限", "原因：權限不足"}},
+		"推送失敗":         {&SyncFailure{"storage", push}, []string{"git push 失敗（遠端拒絕、hook 拒絕或其他原因）", "無法確定遠端是否已收到這次的內容", "再執行 git push --dry-run <遠端名稱> HEAD：", "不會送出任何內容", "不要直接執行 git push"}},
+		"推送逾時":         {&SyncFailure{"timeout", &gitError{"push", "SYNTH_GIT", context.DeadlineExceeded}}, []string{"git push 失敗（連線逾時）", "無法確定遠端是否已收到這次的內容，下一次同步會重新核對"}},
+		"推送時驗證失敗":      {&SyncFailure{"auth", &gitError{"push", "fatal: Authentication failed for 'SYNTH_GIT'", errors.New("exit status 128")}}, []string{"git push 失敗（驗證失敗或沒有權限）", "遠端沒有因為這次操作而改變"}},
+		"其他模組的輸入錯誤":    {InvalidInput(`寫入策略 "topics/SYNTH_NAME.md" 無效`), []string{"同步未能完成", "原因：設定或輸入的內容無效"}},
+		"同步自己的輸入錯誤":    {invalid("sync_timing 的設定值" + either(` "topics/SYNTH_NAME.md" `, "") + "無效，請執行 munin settings 修正"), []string{"sync_timing 的設定值無效，請執行 munin settings 修正"}},
+		"索引被鎖住":        {locked, []string{"本機的 git update-index 失敗（Git 的索引或參照被鎖住"}},
+		"其他模組的錯誤":      {fmt.Errorf("SYNTH_WRAP topics/SYNTH_NAME.md：%w", errors.New("SYNTH_PLAIN")), []string{"同步未能完成", "讀寫記憶庫或本機狀態時發生錯誤"}},
+		"需要確認":         {&NeedsConfirmation{"兩台設備都改了 " + either("topics/SYNTH_NAME.md", unnamed) + hintBothChanged}, []string{"兩台設備都改了 " + unnamed, "git diff --name-only HEAD...FETCH_HEAD"}},
+		"磁碟空間不足":       {told("無法寫入記憶庫，遠端的變更尚未套用，重新同步即可續做", &fs.PathError{Op: "write", Path: "/synthetic/SYNTH_PATH/topics/SYNTH_NAME.md", Err: syscall.ENOSPC}), []string{"無法寫入記憶庫", "原因：磁碟空間不足"}},
+		"Git 回報磁碟空間不足": {&gitError{"commit-tree", "fatal: unable to write SYNTH_GIT: No space left on device", errors.New("exit status 128")}, []string{"本機的 git commit-tree 失敗（磁碟空間不足）"}},
+		"Git 回報權限不足":   {&gitError{"hash-object", "error: insufficient permission for adding an object to repository database SYNTH_GIT", errors.New("exit status 128")}, []string{"本機的 git hash-object 失敗（沒有寫入 .git 的權限）"}},
+		"取得遠端內容時驗證失敗":  {&SyncFailure{"auth", &gitError{"fetch", "fatal: Authentication failed for 'SYNTH_GIT'", errors.New("exit status 128")}}, []string{"git fetch 失敗（驗證失敗或沒有權限）", "遠端沒有因為這次操作而改變", "再執行 git ls-remote <遠端名稱>：", "不會送出或取得任何內容"}},
+		"好幾個原因":        {errors.Join(told("整理後仍有不能送出的內容，沒有推送"), push, denied), []string{"整理後仍有不能送出的內容", "git push 失敗", "權限不足"}},
+	} {
+		restricted, open := final(c.err, true).Error(), final(c.err, false).Error()
+		if strings.Contains(restricted, "SYNTH") || strings.Contains(restricted, "synthetic") || strings.ContainsAny(restricted, altOpen+altMid+altClose) {
+			t.Errorf("%s：受限時仍輸出來自檔案或其他程式的文字：%q", name, restricted)
+		}
+		for _, part := range c.want {
+			if !strings.Contains(restricted, part) {
+				t.Errorf("%s：受限時的輸出缺少 %q：%q", name, part, restricted)
+			}
+		}
+		if !strings.Contains(open, "SYNTH") || strings.ContainsAny(open, altOpen+altMid+altClose) {
+			t.Errorf("%s：不受限時應照原樣輸出：%q", name, open)
+		}
+	}
+	// 同步的請求還沒有建立就失敗時問不到授權，一律只留固定分類。
+	setup := SyncSetupError(&fs.PathError{Op: "open", Path: "/synthetic/SYNTH_PATH/.munin/device.json", Err: syscall.EACCES}).Error()
+	if strings.Contains(setup, "SYNTH") || strings.Contains(setup, "denied") || !strings.Contains(setup, "無法準備同步") || !strings.Contains(setup, "munin keeper-status") || !strings.Contains(setup, "原因：權限不足") || SyncSetupError(nil) != nil {
+		t.Errorf("同步的請求建不起來時輸出 %q", setup)
+	}
+	var question *NeedsConfirmation
+	var git *gitError
+	if !errors.As(final(&NeedsConfirmation{either("SYNTH", "x")}, true), &question) || question.Question != "x" || !errors.As(final(push, true), &git) {
+		t.Error("換過文字之後，錯誤的型別不能再判斷")
+	}
+}
+
+// 同步的文字只有一個出口，以原始碼固定沒有第二條路：
+//  1. either 換成實際文字（spoken）只發生在 conceal 與它用的 final、fixedParts；
+//  2. 建立 syncRun 的每一個函式都以 defer 呼叫 conceal；
+//  3. Git 自己的訊息（gitError.detail）只在產生它、判斷失敗種類與固定分類的地方讀取；
+//  4. 會成為輸出的文字（held、told、note、NeedsConfirmation 等）只能由字串常值、either／shown 這幾個函式，
+//     與下面逐一列出的變數組成。新的變數要先確認它不是來自檔案的文字，再加進這張表。
+func TestSyncTextLeavesOnlyThroughOneExit(t *testing.T) {
+	ledger := map[string][]string{
+		"SyncLibrary":     {"CALL s.prepare#0", "limitsFile", "outside", "question.Question", "skipped", "stopped.reason"}, // 其他函式組好的文字與數量
+		"tell":            {"n", "remainingCopies", "state.Copies"},
+		"prepare":         {"CALL s.askRemote", "elsewhere"},
+		"execute":         {"CALL failureKind", "name", "state.Error"},                                                                    // name 是未完成的 Git 操作名稱
+		"confirmedRemote": {"CALL git#0", "CALL s.addressText#0", "CALL s.addressText#1", "confirm", "remoteMeaning", "remotes", "shown"}, // 遠端的名稱與位址，不是記憶檔
+		"askRemote":       {"CALL s.addressText#0", "CALL s.addressText#1", "confirm", "question.Question", "remoteMeaning", "shown", "text", "typed"},
+		"addressText":     {"CALL confirmAddress", "CALL shownAddress"}, // 位址含受限專案的名稱時不經過這兩個
+		"shownAddress":    {"CALL password.ReplaceAllString"},
+		"confirmAddress":  {"CALL shownAddress"},
+		"upstream":        {"CALL strings.TrimPrefix", "branch"}, // 分支名
+		"unsafe":          {"found", "reason.text", "text"},      // 檔名經過 s.shown
+		"singleAddress":   {"CALL s.addressText#0", "name", "shown"},
+		"heldFile":        {"prefix", "reason.text"}, // prefix 在每一個呼叫的地方檢查，reason.text 在建立 heldReason 的地方
+		"hold":            {"prefix"},
+		"plan":            {"CALL readWork#1", "CALL tree.resolve#2", "deleted", "others", "outside"}, // 都是數量
+		"note":            {"text"},
+		"commitLocal":     {"p.notes", "text"}, // 加進 notes 的每一項已在加入的地方檢查
+		"move":            {"hintCommitted", "n", "remainingCopies"},
+		"fetch":           {"CALL s.upstream", "heads[0]", "target"}, // 分支名
+		"merge":           {"hintBothChanged", "m.joined", "remainingCopies", "removed"},
+		"arrive":          {"maskedAdvice", "reason.text"},
+		"publishable":     {"CALL s.unsafe#0", "hintUnpushed", "stopped.reason", "unsafe"},
+		"SyncNeeded":      {"CALL failureKind"},
+		"runWith":         {"CALL urlUser.ReplaceAllString", "args[0]", "detail"}, // gitError：受限時由 gitCause 換成固定文字
+		"syncSettings":    {"setting.key", "settingsFile"},                        // 設定鍵是程式裡固定的兩個
+		"openSyncPolicy":  {"importRecordFile"},
+		"told":            {"text"},
+		"held":            {"text"},
+		"restricted":      {"CALL err.Error"}, // 授權限制的原因，這種項目只計數量，原因不輸出
+		"document":        {"leavesLibraryText", "text"},
+		"portable":        {"keySyncConflicts", "reason.text"},
+		"readLimits":      {"limitsFile"},
+		"mergeLibrary":    {"hintBothChanged"},
+		"render":          {"hintBothChanged", "shown"},
+		"blockOf":         {"hintBothChanged"},
+		"mergeFields":     {"hintBothChanged", "shown"},
+		"invalid":         {"text"},
+		"Unwrap":          {"e.text"},
+		"final":           {"CALL slices.Compact", "causes", "parts", "text", "whyUnnamed"}, // 出口自己
+		"conceal":         {"CALL settings.conceal"},                                        // 出口自己
+	}
+	if found := syncTextProblems(t, ".", []string{"git_sync.go", "git_repository.go", "sync_content.go", "sync_limits.go", "sync_merge.go", "sync_copies.go", "origins.go"}, ledger); len(found) > 0 {
+		t.Errorf("同步的文字有出口以外的路：\n%s", strings.Join(found, "\n"))
+	}
+	// 出口照原樣留下 Restricted 的文字，所以整個套件建立它的每一處都只能用固定的文字。
+	var everywhere []string
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if name := entry.Name(); strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+			everywhere = append(everywhere, name)
+		}
+	}
+	reasons := map[string][]string{
+		"Check": {"CALL a.nextStep"}, "nextStep": {"decideOwner", "maybeRestricted"}, "checkProject": {"decideOwner", "maybeRestricted"},
+		"套件層級的宣告": {"importRecordFile"}, "openSyncPolicy": {"importRecordFile"},
+	}
+	if found := syncTextProblems(t, ".", everywhere, reasons, "Restricted"); len(found) > 0 || len(everywhere) < 40 {
+		t.Errorf("在 %d 個檔案裡，Restricted 的原因有不固定的文字：\n%s", len(everywhere), strings.Join(found, "\n"))
+	}
+	// 注入：各加回一種繞過出口的寫法，守門必須逐一指出。
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "bypass.go"), []byte(`package memory
+
+func a(name string) *heldReason { return held("無法讀取 " + name) }
+func b(err error) error          { return told("失敗：" + err.Error()) }
+func c(r SyncRequest) *syncRun   { return &syncRun{SyncRequest: r} }
+func d(text string) string       { return spoken(text, false) }
+func e(g *gitError) string       { return g.detail }
+func f(value string) error       { return InvalidInput("設定值 " + value + " 無效") }
+func g(value string) error       { return invalid("設定值 " + value + " 無效") }
+func h(name string) Held         { return Held{Reason: "無法讀取 " + name} }
+func i(h *Held, name string)     { h.Reason = "無法讀取 " + name }
+func j(name, other string, r *heldReason) Held { return heldFile(name, other+" 的副本：", r) }
+func k(p *syncPlan, name, other string, r *heldReason) { p.hold(name, "與 "+other+" 相同：", r) }
+func l(names []string) *heldReason {
+	var list []string
+	for _, name := range names {
+		list = append(list, name)
+	}
+	return held("無法讀取：" + strings.Join(list, "、"))
+}
+func m(name string) error {
+	text := "無法讀取 "
+	text += name
+	return told(text)
+}
+func n(name string) (string, error) { return "無法讀取 " + name, nil }
+func o(name string) error {
+	text, err := n(name)
+	return told(text, err)
+}
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"bypass.go 的 c 建立了 syncRun，卻沒有以 defer 呼叫 conceal"}
+	for _, one := range strings.Fields("a:name b:CALL_err.Error f:value g:value h:name i:name j:other k:other l:list l:name l:names m:name m:text n:name") {
+		function, operand, _ := strings.Cut(strings.ReplaceAll(one, "_", " "), ":")
+		want = append(want, fmt.Sprintf("bypass.go 的 %s 把 %s 寫進會輸出的文字，沒有經過 either 或 shown，也不在核對過的清單裡", function, operand))
+	}
+	want = append(want, "使用 detail 的函式是 [e]，預期只有 [Error failureKind gitCause overtaken]", "使用 spoken 的函式是 [d]，預期只有 [conceal final fixedParts]")
+	// o 的兩項當成已經核對過，這樣才看得到它呼叫的 n 回傳了什麼。
+	if found := syncTextProblems(t, dir, []string{"bypass.go"}, map[string][]string{"o": {"CALL n#0", "text"}}); !slices.Equal(found, want) {
+		t.Errorf("注入後指出：\n%s\n預期：\n%s", strings.Join(found, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+// syncTextProblems 找出會輸出的文字裡沒有經過 either、shown，也不在 ledger 裡的運算元。它看的是：
+// held、told、invalid、InvalidInput、s.note 的文字，heldFile 與 hold 接在原因前面的那一段，加進 notes 的項目，
+// 下列型別以常值建立時的文字欄位，事後指定的 .Skipped、.Question、.Reason（其他欄位的事後指定與整個換掉 Notes 看不到），這些文字用到的區域變數在同一個函式裡的每一次指定、append 與 range，
+// 以及 ledger 裡以 CALL 記下的同步函式所回傳的每一個非 error 的值。
+// error 的值不算文字：出口只保留這裡檢查過的幾種型別的文字，其餘換成固定分類（見 fixedParts）。
+// only 有值時只檢查那幾種型別的常值（含套件層級的變數），供整個套件核對用。
+func syncTextProblems(t *testing.T, dir string, files []string, ledger map[string][]string, only ...string) (problems []string) {
+	t.Helper()
+	wrappers := []string{"either", "listed", "s.shown", "p.shown", "m.show", "show", "s.shownAll", "len", "spoken"} // len 是數量；spoken 只有出口能用，見最後的檢查
+	through := []string{"fmt.Sprintf", "strings.Join", "shorten", "cmp.Or", "append", "slices.Clone", "slices.Concat", "string"}
+	// 各型別依宣告順序的欄位；空字串是不當成文字的欄位（error、旗標，以及出口一律拿掉的 Held.Path）。
+	textFields := map[string][]string{
+		"NeedsConfirmation": {"Question"}, "heldReason": {"text"}, "syncStopped": {"reason"}, "Restricted": {"Reason"},
+		"syncError": {"text"}, "syncInvalid": {"text"}, "Held": {"", "Reason"}, "gitError": {"command", "detail"}, "SyncFailure": {"Kind"},
+	}
+	plain := regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	fset := token.NewFileSet()
+	source := func(n ast.Node) string {
+		var b strings.Builder
+		printer.Fprint(&b, fset, n)
+		return b.String()
+	}
+	type function struct {
+		file, name string
+		node       ast.Node
+		results    []string // 各個回傳值的型別
+		found      []string
+	}
+	var all []*function
+	for _, file := range files {
+		parsed, err := parser.ParseFile(fset, filepath.Join(dir, file), nil, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, decl := range parsed.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok {
+				all = append(all, &function{file: file, name: "套件層級的宣告", node: decl})
 				continue
 			}
-			ast.Inspect(fn, func(n ast.Node) bool {
-				if call, ok := n.(*ast.CallExpr); ok {
-					// section.known 沒有參數，不是這裡要找的
-					if sel, ok := call.Fun.(*ast.SelectorExpr); ok && len(call.Args) == 1 && want[sel.Sel.Name] != nil && !slices.Contains(got[sel.Sel.Name], fn.Name.Name) {
-						got[sel.Sel.Name] = append(got[sel.Sel.Name], fn.Name.Name)
+			f := &function{file: file, name: fn.Name.Name, node: fn}
+			if fn.Type.Results != nil {
+				for _, field := range fn.Type.Results.List {
+					f.results = append(f.results, slices.Repeat([]string{source(field.Type)}, max(1, len(field.Names)))...)
+				}
+			}
+			all = append(all, f)
+		}
+	}
+	callers := map[string][]string{}
+	operandsOf := func(f *function) func(e ast.Expr) {
+		var operands func(e ast.Expr)
+		operands = func(e ast.Expr) {
+			switch x := e.(type) {
+			case *ast.BasicLit:
+			case *ast.ParenExpr:
+				operands(x.X)
+			case *ast.UnaryExpr: // &T{…}
+				operands(x.X)
+			case *ast.BinaryExpr:
+				operands(x.X)
+				operands(x.Y)
+			case *ast.CompositeLit:
+				if _, checked := textFields[source(x.Type)]; checked {
+					return // 這種常值的文字欄位由下面逐一檢查
+				}
+				for _, el := range x.Elts { // 例如 []string{…}
+					if kv, ok := el.(*ast.KeyValueExpr); ok {
+						operands(kv.Value)
+					} else {
+						operands(el)
 					}
 				}
+			case *ast.CallExpr:
+				switch name := source(x.Fun); {
+				case slices.Contains(wrappers, name):
+				case slices.Contains(through, name):
+					for _, a := range x.Args {
+						operands(a)
+					}
+				default:
+					f.found = append(f.found, "CALL "+name)
+				}
+			default:
+				if text := source(e); text != "nil" && text != "true" && text != "false" {
+					f.found = append(f.found, text)
+				}
+			}
+		}
+		return operands
+	}
+	// follow：文字用到的區域變數，它在同一個函式裡的每一次指定與 range 也要合乎規則，直到不再有新的變數。
+	follow := func(f *function) {
+		operands := operandsOf(f)
+		seen := map[string]bool{}
+		for again := true; again; {
+			again = false
+			for _, name := range slices.Clone(f.found) {
+				if seen[name] || !plain.MatchString(name) {
+					continue
+				}
+				seen[name], again = true, true
+				ast.Inspect(f.node, func(n ast.Node) bool {
+					switch x := n.(type) {
+					case *ast.AssignStmt:
+						for i, l := range x.Lhs {
+							if source(l) != name {
+								continue
+							}
+							call, isCall := x.Rhs[0].(*ast.CallExpr)
+							if isCall && len(x.Lhs) > len(x.Rhs) && !slices.Contains(wrappers, source(call.Fun)) { // 只取其中一個回傳值
+								f.found = append(f.found, fmt.Sprintf("CALL %s#%d", source(call.Fun), i))
+							} else {
+								operands(x.Rhs[min(i, len(x.Rhs)-1)])
+							}
+						}
+					case *ast.ValueSpec:
+						for i, l := range x.Names {
+							if l.Name == name && len(x.Values) > 0 {
+								operands(x.Values[min(i, len(x.Values)-1)])
+							}
+						}
+					case *ast.RangeStmt:
+						if x.Value != nil && source(x.Value) == name || x.Key != nil && source(x.Key) == name {
+							operands(x.X)
+						}
+					}
+					return true
+				})
+			}
+		}
+	}
+	for _, f := range all {
+		operands := operandsOf(f)
+		makes, exits := false, false
+		ast.Inspect(f.node, func(n ast.Node) bool {
+			if literal, ok := n.(*ast.CompositeLit); ok {
+				kind := source(literal.Type)
+				makes = makes || kind == "syncRun"
+				if fields, checked := textFields[kind]; checked && (len(only) == 0 || slices.Contains(only, kind)) {
+					for i, el := range literal.Elts {
+						if kv, ok := el.(*ast.KeyValueExpr); !ok && i < len(fields) && fields[i] != "" {
+							operands(el)
+						} else if ok && slices.Contains(fields, source(kv.Key)) {
+							operands(kv.Value)
+						}
+					}
+				}
+			}
+			if len(only) > 0 {
 				return true
-			})
+			}
+			switch x := n.(type) {
+			case *ast.SelectorExpr:
+				if x.Sel.Name == "detail" {
+					callers["detail"] = append(callers["detail"], f.name)
+				}
+			case *ast.DeferStmt:
+				exits = exits || strings.Contains(source(x), "s.conceal(&err)")
+			case *ast.CallExpr:
+				switch name := source(x.Fun); {
+				case name == "spoken":
+					callers[name] = append(callers[name], f.name)
+				case name == "held", name == "told", name == "invalid", name == "InvalidInput", name == "s.note":
+					operands(x.Args[0])
+				case name == "heldFile", strings.HasSuffix(name, ".hold") && len(x.Args) == 3: // 第二個參數接在原因前面
+					operands(x.Args[1])
+				case name == "append" && strings.HasSuffix(strings.ToLower(source(x.Args[0])), "notes"):
+					for _, a := range x.Args[1:] {
+						operands(a)
+					}
+				}
+			case *ast.AssignStmt:
+				for i, l := range x.Lhs {
+					if to := source(l); (strings.HasSuffix(to, ".Skipped") || strings.HasSuffix(to, ".Question") || strings.HasSuffix(to, ".Reason")) && i < len(x.Rhs) {
+						operands(x.Rhs[i])
+					}
+				}
+			}
+			return true
+		})
+		if makes && !exits && len(only) == 0 {
+			problems = append(problems, fmt.Sprintf("%s 的 %s 建立了 syncRun，卻沒有以 defer 呼叫 conceal", f.file, f.name))
+		}
+		follow(f)
+	}
+	// 文字用到的若是這幾個檔案裡的函式，那個函式回傳的每一個非 error 的值也是會輸出的文字。
+	// Error 方法不追：那是 error 的文字，用到它的地方要自己列在 ledger 並說明。
+	// 「CALL 名稱#n」只用到第 n 個回傳值（從 0 起算）。
+	returned := map[string]bool{}
+	for again := true; again; {
+		again = false
+		for _, f := range all {
+			for _, one := range f.found {
+				name, called := strings.CutPrefix(one, "CALL ")
+				name, which, single := strings.Cut(name, "#")
+				only, _ := strconv.Atoi(which)
+				if name = name[strings.LastIndex(name, ".")+1:]; !called || name == "Error" || !slices.Contains(ledger[f.name], one) {
+					continue
+				}
+				for _, target := range all {
+					if target.name != name || returned[target.file+one] || target.results == nil {
+						continue
+					}
+					returned[target.file+one], again = true, true
+					operands := operandsOf(target)
+					ast.Inspect(target.node, func(n ast.Node) bool {
+						if _, nested := n.(*ast.FuncLit); nested {
+							return false
+						}
+						if ret, ok := n.(*ast.ReturnStmt); ok {
+							for i, result := range ret.Results {
+								kind := target.results[min(i, len(target.results)-1)]
+								if len(ret.Results) != len(target.results) || kind != "error" && kind != "bool" && kind != "int" && (!single || i == only) {
+									operands(result)
+								}
+							}
+						}
+						return true
+					})
+					follow(target)
+				}
+			}
 		}
 	}
-	for name := range want {
-		if slices.Sort(got[name]); !slices.Equal(got[name], want[name]) {
-			t.Errorf("呼叫 %s 的函式是 %v，預期只有 %v", name, got[name], want[name])
+	for _, f := range all {
+		slices.Sort(f.found)
+		for _, one := range slices.Compact(f.found) {
+			if !slices.Contains(ledger[f.name], one) {
+				problems = append(problems, fmt.Sprintf("%s 的 %s 把 %s 寫進會輸出的文字，沒有經過 either 或 shown，也不在核對過的清單裡", f.file, f.name, one))
+			}
 		}
 	}
+	for _, name := range []string{"detail", "spoken"} {
+		want := map[string][]string{"spoken": {"conceal", "final", "fixedParts"}, "detail": {"Error", "failureKind", "gitCause", "overtaken"}}[name]
+		got := callers[name]
+		slices.Sort(got)
+		if got = slices.Compact(got); !slices.Equal(got, want) && (len(got) > 0 || ledger != nil) && len(only) == 0 {
+			problems = append(problems, fmt.Sprintf("使用 %s 的函式是 %v，預期只有 %v", name, got, want))
+		}
+	}
+	return problems
 }

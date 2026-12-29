@@ -298,7 +298,7 @@ func (s AccessSettings) validate() error {
 	}
 	for _, dir := range s.EphemeralDirs {
 		if !filepath.IsAbs(dir) {
-			return fmt.Errorf("隨拋工作目錄 %q 須為絕對路徑", dir)
+			return fmt.Errorf("隨拋工作目錄 %q 須為絕對路徑", s.entered(dir))
 		}
 	}
 	return nil

@@ -10,7 +10,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 
 	"milktea-munin/memory"
 )
@@ -135,55 +134,57 @@ func TestRestoreKeepsFileAtLinkName(t *testing.T) {
 	}
 }
 
-// 移開檔案以後、放回以前的其他變動。清單是具名管道，讀取移開的那一份時會停住，時機因此固定。
+// 移開檔案以後、放回以前的其他變動，在讀取移開的那一份時發生。
 func TestRestoreAfterMovingAside(t *testing.T) {
-	const old = "原本"
-	kept := map[string]string{"管道": "移開的檔案在 ", old: "這次寫入以前的內容在 "}
+	const old, earlier = "原本", "較早的保存"
+	kept := map[string]string{earlier: "移開的檔案在 ", old: "這次寫入以前的內容在 "}
 	for name, test := range map[string]struct {
-		aside string            // 移開的那一份內容
+		aside string            // 移開的那一份內容，與這次寫入不同時是在第一次核對之後才被替換
 		save  bool              // 其他程式這時又保存了一份
 		close bool              // 這時目錄變成不能寫入
 		want  string            // 之後的清單
-		kept  map[string]string // 留下的副本：內容與回報中的說明，管道的內容讀過就沒有，以「管道」表示
+		kept  map[string]string // 留下的副本：內容與回報中的說明
 	}{
 		"沒有其他變動":      {aside: mineText, want: old},
 		"又保存了一份":      {aside: mineText, save: true, want: otherText},
-		"移開的也是其他內容":   {aside: "較早的保存", save: true, want: otherText, kept: kept},
-		"不能放回":        {aside: mineText, close: true, kept: kept},
-		"不能放回其他程式的檔案": {aside: "較早的保存", close: true, kept: kept},
-		"原樣放回":        {aside: "較早的保存", want: "管道"},
+		"移開的也是其他內容":   {aside: earlier, save: true, want: otherText, kept: kept},
+		"不能放回":        {aside: mineText, close: true, kept: map[string]string{mineText: kept[earlier], old: kept[old]}},
+		"不能放回其他程式的檔案": {aside: earlier, close: true, kept: kept},
+		"原樣放回":        {aside: earlier, want: earlier},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "requirements.yaml")
-			if err := syscall.Mkfifo(path, 0o600); err != nil {
-				t.Fatal(err)
-			}
+			replace(t, path, mineText)
 			defer os.Chmod(dir, 0o700)
-			moved := make(chan struct{})
-			go func() {
-				defer close(moved)
-				feed(t, path, mineText) // 第一次核對
-				for {                   // 移開後才有不是暫存檔的管道
-					for _, name := range listNames(t, dir) {
-						at := filepath.Join(dir, name)
-						if info, err := os.Lstat(at); err != nil || at == path || info.Mode()&fs.ModeNamedPipe == 0 {
-							continue
-						}
-						if test.save {
-							replace(t, path, otherText)
-						}
-						if test.close {
-							os.Chmod(dir, 0o500)
-						}
-						feed(t, at, test.aside)
-						return
-					}
-					time.Sleep(100 * time.Microsecond)
+			first := readFile
+			duringRead(t, func(n int, at string) {
+				if n == 1 {
+					return
 				}
-			}()
+				if at == path {
+					t.Errorf("第 %d 次應讀取移開的那一份", n)
+				}
+				if test.save {
+					replace(t, path, otherText)
+				}
+				if test.close {
+					os.Chmod(dir, 0o500)
+				}
+			})
+			if test.aside != mineText { // 第一次核對讀到這次寫入的內容，之後才被替換
+				counted := readFile
+				readFile = func(at string) ([]byte, error) {
+					if at != path {
+						return counted(at)
+					}
+					data, err := first(at)
+					counted(at)
+					replace(t, path, test.aside)
+					return data, err
+				}
+			}
 			err := (&document{path: path, raw: []byte(old), written: []byte(mineText)}).restore()
-			<-moved
 			os.Chmod(dir, 0o700)
 			if os.Getuid() == 0 && test.close {
 				t.Skip("root 不受目錄權限限制")
@@ -194,14 +195,8 @@ func TestRestoreAfterMovingAside(t *testing.T) {
 			got, left := "", map[string]string{}
 			for _, name := range listNames(t, dir) {
 				at := filepath.Join(dir, name)
-				text := "管道"
-				if info, err := os.Lstat(at); err != nil {
-					t.Fatal(err)
-				} else if info.Mode().IsRegular() {
-					data, _ := os.ReadFile(at)
-					text = string(data)
-				}
-				if at == path {
+				data, _ := os.ReadFile(at)
+				if text := string(data); at == path {
 					got = text
 				} else if left[text] = at; err == nil || !strings.Contains(err.Error(), test.kept[text]+at) || test.kept[text] == "" {
 					t.Errorf("留下 %s（%s），回報為 %v", name, text, err)
@@ -214,7 +209,7 @@ func TestRestoreAfterMovingAside(t *testing.T) {
 	}
 }
 
-// 寫入期間其他程式在 profiles 的位置保存了一般檔案。寫入共用清單時停在讀取管道，時機因此固定。
+// 寫入期間其他程式在 profiles 的位置保存了一般檔案，發生在寫入共用清單以前的核對。
 func TestRestoreKeepsFileInPlaceOfDirectory(t *testing.T) {
 	const old = "version: 1\nitems: []\n"
 	home := t.TempDir()
@@ -233,20 +228,14 @@ func TestRestoreKeepsFileInPlaceOfDirectory(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	os.Remove(common)
-	if err := syscall.Mkfifo(common, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	go func() {
-		pipe, err := os.OpenFile(common, os.O_WRONLY, 0)
-		if err != nil {
-			t.Error(err)
-			return
+	duringRead(t, func(n int, path string) {
+		if n == 1 {
+			if path != common {
+				t.Errorf("應先核對共用清單：%s", path)
+			}
+			replace(t, profiles, otherText)
 		}
-		defer pipe.Close()
-		replace(t, profiles, otherText)
-		pipe.WriteString(old)
-	}()
+	})
 	err = memory.HoldConfig(runtimeRoot, func() error {
 		_, err := saveLists(runtimeRoot, dataRoot, Settings{}, Settings{Mode: Layered, Profile: "synthetic"}, l)
 		return err
@@ -260,16 +249,6 @@ func TestRestoreKeepsFileInPlaceOfDirectory(t *testing.T) {
 	if data, err := os.ReadFile(common); string(data) != old {
 		t.Errorf("共用清單為 %q：%v", data, err)
 	}
-}
-
-func feed(t *testing.T, path, text string) {
-	pipe, err := os.OpenFile(path, os.O_WRONLY, 0)
-	if err != nil {
-		t.Error(err)
-		return
-	}
-	defer pipe.Close()
-	pipe.WriteString(text)
 }
 
 func listNames(t *testing.T, dir string) (names []string) {

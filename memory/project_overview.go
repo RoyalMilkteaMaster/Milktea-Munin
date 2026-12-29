@@ -379,7 +379,7 @@ func (u *ProjectUpdate) validate(p *Project) error {
 	}
 	for _, document := range u.Documents {
 		if !isProjectDocument(p.Root, document) {
-			return InvalidInput("找不到專案內的文件，請提供相對於專案根目錄的路徑：" + document)
+			return InvalidInput("找不到專案內的文件，請提供相對於專案根目錄的路徑：" + p.settings.entered(document))
 		}
 	}
 	return nil
@@ -424,7 +424,7 @@ func (u *ProjectUpdate) resolveProject(access *Access, p *Project) error {
 // Question 說明歸屬不明的原因與可能的專案。
 func (p *Project) Question() string {
 	return fmt.Sprintf("無法確定屬於哪個專案，不按資料夾名稱自行合併：%s\n可能是：\n  - %s\n%s。",
-		p.Root, strings.Join(p.Candidates, "\n  - "), cmp.Or(p.next, "使用者決定後"+updateOwner))
+		p.settings.entered(p.Root), strings.Join(p.Candidates, "\n  - "), cmp.Or(p.next, "使用者決定後"+updateOwner))
 }
 
 const updateOwner = "執行 munin project-update，加上 --project <專案識別>（同一專案）或 --new（另一個專案）"

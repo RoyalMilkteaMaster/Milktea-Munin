@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+
+	"milktea-munin/memory"
 )
 
 // Install 把執行檔所在的發行包複製到 target，之後不再需要下載目錄，回傳安裝後的執行檔。
@@ -23,13 +25,13 @@ func Install(executable, version, target string) (string, error) {
 		versionPattern.MatchString(version) && slices.Compare(numbers(current), numbers(version)) > 0 {
 		return installed, nil
 	}
-	data, err := os.ReadFile(executable)
+	data, err := memory.ReadRegular(executable)
 	if err != nil {
 		return "", err
 	}
 	changes := []change{{name, data, 0o755}}
 	for _, name := range listed(packageFiles) {
-		data, err := os.ReadFile(filepath.Join(source, filepath.FromSlash(name)))
+		data, err := memory.ReadRegular(filepath.Join(source, filepath.FromSlash(name)))
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", fmt.Errorf("%s 缺少 %s，請從完整的發行包或原始碼目錄執行", source, name)
 		}

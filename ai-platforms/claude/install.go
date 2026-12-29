@@ -119,7 +119,7 @@ func Install(o Options) (*Report, error) {
 				return err
 			}
 		}
-		current, err := os.ReadFile(path)
+		current, err := memory.ReadRegular(path)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
@@ -194,7 +194,7 @@ func Install(o Options) (*Report, error) {
 
 // frontmatter 取得共用流程的名稱與說明，並加上只能手動呼叫，以及免確認讀取該流程檔案。
 func frontmatter(flow string) (string, error) {
-	data, err := os.ReadFile(flow)
+	data, err := memory.ReadRegular(flow)
 	if err != nil {
 		return "", fmt.Errorf("已安裝的程式不完整，請從相同或較新版本的發行包重新安裝：%w", err)
 	}

@@ -90,7 +90,7 @@ func LocalDevice(runtimeRoot string) (Device, error) {
 }
 
 func readDevice(path string) (device Device, err error) {
-	data, err := os.ReadFile(path)
+	data, err := memory.ReadRegular(path)
 	if err != nil {
 		return Device{}, err
 	}
@@ -104,7 +104,7 @@ func readDevice(path string) (device Device, err error) {
 // 指定結果放在記憶庫，所有接入同一份庫的設備才會看到同一台。
 func manager(dataRoot string) (string, error) {
 	path := filepath.Join(dataRoot, managerFile)
-	data, err := os.ReadFile(path)
+	data, err := memory.ReadRegular(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return "", nil
 	}
@@ -193,7 +193,7 @@ func (k *Keeper) recordEnabled(id string, s Settings) error {
 		return err
 	}
 	data = append(data, '\n')
-	if current, err := os.ReadFile(path); err == nil && bytes.Equal(current, data) {
+	if current, err := memory.ReadRegular(path); err == nil && bytes.Equal(current, data) {
 		return nil
 	}
 	if err := os.Mkdir(filepath.Dir(path), 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
@@ -212,7 +212,7 @@ func EnabledElsewhere(dataRoot string) (*Settings, error) {
 	if id, err := manager(dataRoot); err == nil && slices.Contains(paths, filepath.Join(dataRoot, enabledDir, id+".json")) {
 		path = filepath.Join(dataRoot, enabledDir, id+".json")
 	}
-	data, err := os.ReadFile(path)
+	data, err := memory.ReadRegular(path)
 	if err != nil {
 		return nil, err
 	}

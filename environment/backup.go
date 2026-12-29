@@ -308,7 +308,7 @@ func saveSettings(runtimeRoot string, saved, settings Settings) error {
 }
 
 func readBaseline(path string) (b baseline, err error) {
-	data, err := os.ReadFile(path)
+	data, err := memory.ReadRegular(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return b, nil
 	}
