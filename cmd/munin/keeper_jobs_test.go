@@ -340,6 +340,80 @@ func TestKeeperStartsOnlyAnAllowedAgent(t *testing.T) {
 	}
 }
 
+// 喚醒途中改變授權時，以啟動 AI 以前重新核對的結果為準，並保存這次的結果。
+func TestAccessIsCheckedAgainBeforeStartingTheAgent(t *testing.T) {
+	const name = memory.TidyConflicts
+	part := scanPart
+	t.Cleanup(func() { scanPart = part })
+	for _, c := range []struct {
+		what         string
+		before, then memory.Level
+	}{{"途中收緊", memory.ReadWrite, memory.Isolated}, {"途中放寬", memory.Isolated, memory.ReadWrite}} {
+		t.Run(c.what, func(t *testing.T) {
+			f := newKeeperFixture(t, name, orcaJob) // 盤點在整理之後執行
+			f.add("PREFERENCES.md", item(1, "瀏覽器", "preference", `"global"`, "active", "", "甲的正文"))
+			f.add("PREFERENCES.md", item(2, "瀏覽器", "preference", `"global"`, "active", "", "乙的正文"))
+			config := filepath.Join(f.home, ".munin", "config.json")
+			setLimits(t, f.home, limitTo("ai:codex", c.then))
+			changed := readFile(t, config)
+			setLimits(t, f.home, limitTo("ai:codex", c.before))
+			scans := 0
+			scanPart = func(bool) environment.Inventory {
+				scans++
+				if f.task(name).Result != keeper.NeedsAI {
+					t.Error("盤點以前應已找到待判斷的內容")
+				}
+				write(t, config, changed) // 由另一個程序改寫，喚醒中的命令沒有直接得知
+				return environment.Inventory{Sources: []environment.SourceStatus{{Environment: "wsl", Source: "orca-setting", Status: environment.Scanned}}}
+			}
+			allowed := c.then == memory.ReadWrite
+			if started := f.wake(); started != allowed || scans != 1 {
+				t.Errorf("允許啟動 %v，預期 %v，盤點 %d 次", started, allowed, scans)
+			}
+			out := munin(t, exitOK, "keeper-status", "--ai", "claude", "--account", "claude/x")
+			if strings.Contains(out, "codex 無權處理維護工作") == allowed {
+				t.Errorf("沒有保存最後核對的結果：%s", out)
+			}
+		})
+	}
+}
+
+// 恢復授權時，只有因授權不足而沒有交付的一批立即補做。已請求過 AI 的仍等重試間隔。
+func TestRestoredAccessDoesNotRepeatARequest(t *testing.T) {
+	const name = memory.TidyConflicts
+	f := newKeeperFixture(t, name)
+	f.add("PREFERENCES.md", item(1, "瀏覽器", "preference", `"global"`, "active", "", "甲的正文"))
+	f.add("PREFERENCES.md", item(2, "瀏覽器", "preference", `"global"`, "active", "", "乙的正文"))
+	settings(t, exitOK, set("keeper.tidy=")...) // 使用預設頻率，重試間隔為 24 小時
+	soon := func(want int, what string) {       // 時間沒有前進的喚醒
+		t.Helper()
+		if code, _ := call("keeper-run", "--scheduler", "orca"); code != want {
+			t.Errorf("%s：結束碼 %d，預期 %d", what, code, want)
+		}
+	}
+	isolate := func() { t.Helper(); setLimits(t, f.home, limitTo("ai:codex", memory.Isolated)) }
+	restore := func() { t.Helper(); setLimits(t, f.home, func(*memory.AccessSettings) {}) }
+	soon(exitOK, "首次")
+	batch := f.task(name).Judging
+	soon(exitFailed, "立即再次喚醒")
+	isolate()
+	soon(exitFailed, "收緊後")
+	restore()
+	soon(exitFailed, "恢復後，已請求過的一批")
+
+	isolate()
+	if f.wake() { // 到期後要重試，但沒有交付
+		t.Error("收緊時不應啟動")
+	}
+	soon(exitFailed, "仍未恢復")
+	restore()
+	soon(exitOK, "恢復後，沒有交付的一批")
+	soon(exitFailed, "補做以後")
+	if state := f.task(name); !slices.Equal(state.Judging, batch) {
+		t.Errorf("應為同一批 %v：%+v", batch, state)
+	}
+}
+
 // 環境不能讀取記憶時，整理工作不排入，不會每次喚醒都失敗並留下紀錄。
 func TestTidyIsNotScheduledWithoutAccess(t *testing.T) {
 	f := newKeeperFixture(t, tidyJobs...)

@@ -130,7 +130,7 @@ func (k *Keeper) Inspect() (*Status, error) {
 	if settings.Enabled && settings.Agent == "" {
 		status.Gaps = append(status.Gaps, "未指定 AI，需要判斷的工作會停在「"+resultText[NeedsAI]+"」")
 	}
-	if settings.Enabled && status.Refused != "" {
+	if status.Stuck() {
 		status.Gaps = append(status.Gaps, fmt.Sprintf("最近一次喚醒時 %s 無權處理維護工作，沒有啟動，需要判斷的工作會停在「%s」。調整後由下次喚醒重新核對：%s", settings.Agent, resultText[NeedsAI], status.Refused))
 	} else if settings.Enabled && settings.Agent != "" && slices.ContainsFunc(status.Tasks, func(t TaskStatus) bool {
 		return t.Blocked == "" && t.Result == NeedsAI
@@ -260,12 +260,8 @@ func (k *Keeper) run(ctx context.Context, scheduler string) (report Report, prob
 
 	// 捨去秒數，排程每次喚醒的秒差不會讓工作延後一輪。
 	now := k.Now().UTC().Truncate(time.Minute)
-	refused, allowedAgain := k.refusal(settings), false
-	if err := k.updateState(func(s *state) error {
-		allowedAgain = s.Refused != nil && refused == nil
-		s.LastWake, s.Refused = now, refused
-		return nil
-	}); err != nil {
+	refused := k.refusal(settings)
+	if err := k.updateState(func(s *state) error { s.LastWake, s.Refused = now, refused; return nil }); err != nil {
 		return report, nil, err
 	}
 	status, err := k.plan(settings)
@@ -276,10 +272,12 @@ func (k *Keeper) run(ctx context.Context, scheduler string) (report Report, prob
 	if err := k.SyncRecord(); err != nil {
 		problems = append(problems, "啟用紀錄："+errorKind(err))
 	}
+	var needsAI []string // 核對授權以後才放入 report，途中停止時不會讓 ORCA 啟動 AI
 	for _, t := range status.Tasks {
 		// 時鐘曾被往回調時，未來的紀錄不能擋住工作。
 		clockMovedBack := t.LastRun.After(now) || t.AIRequested.After(now)
-		due := !t.Due.After(now) || clockMovedBack || allowedAgain && t.Result == NeedsAI // 先前沒有真正請求 AI，不等重試間隔
+		deliver := t.Result == NeedsAI && t.Undelivered && settings.Agent != "" && refused == nil
+		due := !t.Due.After(now) || clockMovedBack || deliver
 		if t.Blocked != "" || !due {
 			continue
 		}
@@ -293,15 +291,32 @@ func (k *Keeper) run(ctx context.Context, scheduler string) (report Report, prob
 		}
 		report.Results[t.Name] = next.Result
 		if next.Result == NeedsAI {
-			report.NeedsAI = append(report.NeedsAI, t.Name)
+			needsAI = append(needsAI, t.Name)
 		}
 		if next.Result == Pending && changed {
 			report.Decisions += next.Decisions
 			report.Unfinished += next.Unfinished
 		}
 	}
-	if len(report.NeedsAI) > 0 && (settings.Agent == "" || refused != nil) {
-		report.NeedsAI = nil // 原因由 Status 列為缺口
+	if len(needsAI) > 0 && settings.Agent != "" {
+		// 工作執行期間授權可能已改變，因此在啟動以前重新讀取並核對，以這次的結果為準。
+		if err := memory.HoldConfig(k.RuntimeRoot, func() error {
+			refused = k.refusal(settings)
+			return k.updateState(func(s *state) error {
+				s.Refused = refused
+				for _, name := range needsAI {
+					t := s.Tasks[name]
+					t.Undelivered = refused != nil
+					s.Tasks[name] = t
+				}
+				return nil
+			})
+		}); err != nil {
+			return report, problems, err
+		}
+		if refused == nil { // 不允許的原因由 Status 列為缺口
+			report.NeedsAI = needsAI
+		}
 	}
 	if len(report.NeedsAI) > 0 && settings.Scheduler != orcaName {
 		if err := k.startAI(ctx, settings); err != nil {
@@ -448,7 +463,7 @@ func (k *Keeper) finish(name string, change func(*TaskState) error) error {
 		}
 		if err == nil {
 			if t.Result == NeedsAI {
-				t.LastRun, t.AIRequested = k.Now().UTC().Truncate(time.Minute), time.Time{}
+				t.LastRun, t.AIRequested, t.Undelivered = k.Now().UTC().Truncate(time.Minute), time.Time{}, false
 			}
 			t.settle()
 		}

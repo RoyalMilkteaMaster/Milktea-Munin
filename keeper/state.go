@@ -50,6 +50,8 @@ type TaskState struct {
 	Items []string `json:"items,omitempty"`
 	// Judging 是交給 AI 判斷的這一批事項，喚醒時決定，回報完成時只結算這一批。
 	Judging []string `json:"judging,omitempty"`
+	// Undelivered 表示這一批因 AI 不獲准啟動而沒有交付，恢復授權後不等重試間隔。真正請求過 AI 時為 false。
+	Undelivered bool `json:"undelivered,omitempty"`
 	// Ignored 是使用者或 AI 決定不再詢問的事項。
 	// shortcut: 只增不減，每項 16 個字元，造成負擔時再移除已不存在的事項。
 	Ignored []string `json:"ignored,omitempty"`

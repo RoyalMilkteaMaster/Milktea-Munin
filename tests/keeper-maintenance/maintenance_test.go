@@ -194,6 +194,7 @@ func TestInventoryWorksAlone(t *testing.T) {
 	c.write(npm, "kept 1.0.0\nnoise 1.0.0\n")
 	calls, notices := c.wake()
 	has(t, notices, "tool-inventory 4 項")
+	lacks(t, c.munin(0, "keeper-status"), "無權") // 帳號沒有接入，但沒有工作需要 AI
 	if _, err := os.Stat(c.library()); err == nil || calls != 0 {
 		t.Errorf("盤點不應建立記憶庫或啟動 AI（%d 次）：%v", calls, err)
 	}
@@ -305,10 +306,15 @@ func TestStatusShowsWhatTheWakeFound(t *testing.T) {
 	c := newComputer(t)
 	c.init()
 	c.set("keeper.manager=this")
+	c.add("PREFERENCES.md", entry(1, "preference", "global", "瀏覽器", "Firefox", ""))
+	c.add("PREFERENCES.md", entry(2, "preference", "global", "瀏覽器", "Chromium", ""))
 	c.enable("memory-conflicts")
-	c.account = filepath.Join(c.home, ".claude-other") // 還沒有接入
+	c.write(filepath.Join(c.path, "claude"), "#!/bin/sh\nexit 0\n") // 啟動後沒有回報，工作維持待判斷
+	c.account = filepath.Join(c.home, ".claude-other")              // 還沒有接入
 	c.wake()
-	lacks(t, c.munin(0, "keeper-status"), "無權")
+	out := c.munin(0, "keeper-status")
+	has(t, out, "已請求 AI")
+	lacks(t, out, "無權")
 	c.write(filepath.Join(c.account, "CLAUDE.md"), "")
 	c.munin(0, "claude-install", "--connect", "other")
 	c.munin(0, "memory-access", "--limit", "account:claude/synthetic=isolated")
