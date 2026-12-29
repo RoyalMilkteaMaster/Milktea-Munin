@@ -810,3 +810,28 @@ func TestBrokenEntriesKeepTheirLimits(t *testing.T) {
 		}
 	}
 }
+
+// 寫入看的是實際要寫進檔案的那一段。檔案結尾沒有換行、條目的正文最後幾個字是註解的開頭時，這一段停在檔案的結尾；
+// 之後只要再接上任何內容它就成為 munin 註解，所以同樣拒絕，檔案結尾有換行時也一樣。
+func TestPutJudgesTheSectionAsWritten(t *testing.T) {
+	e := Entry{ID: "m-0000000000000001", Title: "甲", Kind: "decision", Scope: []string{"global"}, Sources: []string{"user:2026-01-05"}, Status: "active", Body: "正文"}
+	text, err := e.markdown()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, file := range map[string]string{"結尾沒有換行": text, "結尾有換行": text + "\n", "新增在另一筆之後": "## 乙\n手寫\n"} {
+		for _, body := range []string{"正文 <!-- munin", "正文 <!--munin", "正文 <!-- Munin"} {
+			doc := ParseDocument([]byte(file))
+			e.Body = body
+			var invalid InvalidInput
+			if err := doc.Put(e); !errors.As(err, &invalid) || !strings.Contains(err.Error(), "以 munin 開頭的註解") {
+				t.Errorf("%s，正文 %q：%v", name, body, err)
+			}
+		}
+		doc := ParseDocument([]byte(file))
+		e.Body = "正文 <!-- munin: 待辦 --> 與 <!-- munin:"
+		if err := doc.Put(e); err != nil {
+			t.Errorf("%s：不是以 munin 加空白開頭的註解被拒絕：%v", name, err)
+		}
+	}
+}

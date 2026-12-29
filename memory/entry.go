@@ -505,10 +505,6 @@ func (d *Document) Put(e Entry) error {
 	if err != nil {
 		return err
 	}
-	// 同步用的判斷（見 uncertain）：寫得進去卻會讓整個同步停止的內容不寫入。只擋寫入，markdown 另供遺忘與復原核對既有的原文，不在那裡擋。
-	if unsure(ParseDocument([]byte(text)).sections[0]) {
-		return InvalidInput("標題與正文不能有以 munin 開頭的註解，程式碼區塊裡也一樣，否則整個同步會停止。要提到它時請改用一般的 HTML 註解，或把 < 與所有引號改成 HTML 寫法（&lt;、&quot;）")
-	}
 	at := -1
 	for i, s := range d.sections {
 		if s.entry != nil && s.entry.ID == e.ID {
@@ -550,6 +546,11 @@ func (d *Document) Put(e Entry) error {
 	if !slices.EqualFunc(check, d.sections, func(a, b section) bool { return a.raw == b.raw }) || check[at].entry == nil ||
 		check[at].entry.Title != e.Title || check[at].entry.Body != trimBody(strings.Split(e.Body, "\n")) || check[at].entry.meta() != e.meta() {
 		return InvalidInput("寫入後的內容會與預期不同，未變更")
+	}
+	// 同步用的判斷（見 uncertain），看的是實際要寫進檔案的這一段，補上的換行與原有的結尾都在內：寫得進去卻會讓整個同步停止的內容不寫入。
+	// 只擋寫入，markdown 另供遺忘與復原核對既有的原文，不在那裡擋。
+	if unsure(check[at]) {
+		return InvalidInput("標題與正文不能有以 munin 開頭的註解，程式碼區塊裡也一樣，否則整個同步會停止。要提到它時請改用一般的 HTML 註解，或把 < 與所有引號改成 HTML 寫法（&lt;、&quot;）")
 	}
 	d.sections[at].entry.fresh = e.fresh
 	return nil

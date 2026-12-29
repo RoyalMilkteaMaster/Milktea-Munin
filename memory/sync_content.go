@@ -562,24 +562,18 @@ func unsureIn(doc *Document) (list []unsureAt) {
 	return list
 }
 
-// concealed 表示這個檔案對這次的對話不能說出位置，無法確認可以顯示時也算。由 trace 在算完來源之後呼叫，判斷與正常同步相同：
-// 其中任何一段的範圍或來源授權不允許，或它引用的內容（不限層數）授權不允許。寫壞的註解沒有解析成條目，其中的範圍與來源另外核對：
-// 文字先照讀取的方式整理（全形、跳脫與空白），再把引號隔開的每一段都當成範圍與來源。
-func (p *syncPolicy) concealed(file *diskFile) bool {
-	if p.access == nil || len(p.access.settings.Limits) == 0 {
-		return false
-	}
-	text := foldComment(string(file.data))
-	words := strings.Split(text, `"`)
-	if p.access.settings.names(string(file.data)) || len(p.access.owners(Sync, Entry{Scope: words, Sources: words})) > 0 || p.origins.of(words) == forbidden {
+// restricts 表示對這次執行來說，記憶庫有受限的內容或生效的限制：有對象的等級低於同步所需，或來源追蹤判定任何內容的授權不允許
+// （受保護的內容與遺失的紀錄也在其中）。由 trace 在算完來源之後呼叫。
+func (p *syncPolicy) restricts() bool {
+	if p.access != nil && len(p.access.limited(Sync, slices.Collect(maps.Keys(p.access.settings.Limits)))) > 0 {
 		return true
 	}
-	for target, level := range p.access.settings.Limits {
-		if level == Isolated && strings.Contains(text, foldComment(target)) {
+	for _, level := range p.origins.limits {
+		if level == forbidden {
 			return true
 		}
 	}
-	return p.restricted(file.name, file.data) != nil || p.limitedBySource(file.name, file.data) != nil // private/ 之下的不經過前者
+	return false
 }
 
 // unsureListed 是停止的說明最多列出幾處。一個檔案可以有幾千處，全部列出只會讓做法被淹沒。
@@ -587,37 +581,36 @@ const unsureListed = 20
 
 // unsureError 是工作檔有 unsure 的段落時停止同步的說明，沒有時為 nil。做法寫在前面、位置列在最後：
 // 名稱疑似含憑證時輸出會遮掉它之後的文字，做法不能跟著不見。同步可能已經做到一半，因此不說提交或推送了沒有，由結果的其他部分回報。
+//
+// 能不能指出位置，不看無法確定的段落裡寫了什麼：它無法解析，怎麼整理它的文字都會有下一種寫法。記憶庫有任何受限的內容時（見 restricts）
+// 一律只說有幾處；完全沒有時，沒有任何檔名需要隱藏，才逐一指出。
 func (p *syncPolicy) unsureError(files []*diskFile) error {
 	if len(files) == 0 {
 		return nil
 	}
 	slices.SortFunc(files, func(a, b *diskFile) int { return cmp.Compare(a.name, b.name) })
 	var items []string
-	hidden, more := 0, 0
+	total := 0
 	for _, file := range slices.Compact(files) {
-		if p.concealed(file) { // 授權受限的內容只列數量
-			hidden += len(file.uncertain())
-			continue
-		}
 		for _, at := range file.uncertain() {
-			if len(items) == unsureListed {
-				more++
-				continue
+			if total++; len(items) < unsureListed {
+				items = append(items, fmt.Sprintf("%s 第 %d 行起的段落（%s）", p.shown(file.name), at.line, at.why))
 			}
-			items = append(items, fmt.Sprintf("%s 第 %d 行起的段落（%s）", p.shown(file.name), at.line, at.why))
 		}
 	}
-	if more > 0 {
-		items = append(items, fmt.Sprintf("其餘 %d 處未列出，修正後重新同步會繼續指出", more))
-	}
-	if hidden > 0 {
-		items = append(items, fmt.Sprintf("另有 %d 處在授權受限的內容中，不列出位置", hidden))
+	where := strings.Join(items, "、")
+	switch {
+	case p.restricts():
+		where = fmt.Sprintf("共 %d 處，不指出位置。這個記憶庫有授權受限或受保護的內容，無法解析的註解看不出它屬於誰，指出位置可能說出不該顯示的檔案。"+
+			"請使用者在記憶庫的資料夾（含 private/）搜尋 munin 與 <!--，逐一核對每個二級標題下的註解", total)
+	case total > len(items):
+		where += fmt.Sprintf("、其餘 %d 處未列出，修正後重新同步會繼續指出", total-len(items))
 	}
 	return fmt.Errorf("有段落帶著條目註解，卻無法確定它是哪一筆，同步因此停止，尚未完成的步驟不再繼續。"+
 		"請使用者開啟檔案修正後重新執行 munin memory-sync：註解須緊接在二級標題的下一行，寫成一行 <!-- munin {…} -->，內容是合格的 JSON，"+
 		"每個欄位只寫一次、型別正確（id、kind、status 是文字，scope、sources 是文字的清單），一個二級標題只有一個註解；"+
 		"不是條目的說明文字，不要寫成以 munin 開頭的註解，程式碼區塊裡也一樣；要示範條目註解的寫法時，請把 < 與所有引號改成 HTML 寫法（&lt;、&quot;）。"+
-		"有問題的段落：%s", strings.Join(items, "、"))
+		"有問題的段落：%s", where)
 }
 
 // owners 是條目的範圍與來源中，授權不允許同步的。匯入的歷史索引另加只記在這台電腦的限制，與讀取用同一個判斷：
@@ -637,11 +630,6 @@ func (p *syncPolicy) restricted(name string, data []byte) *heldReason {
 	if err := p.access.Check(Sync, Resource{Path: filepath.FromSlash(name)}); err != nil {
 		return &heldReason{text: err.Error(), restricted: true}
 	}
-	return p.limitedBySource(name, data)
-}
-
-// limitedBySource 核對檔案中每一段的範圍、來源與保護，不看檔案的位置。
-func (p *syncPolicy) limitedBySource(name string, data []byte) *heldReason {
 	for _, c := range piecesOf(name, data) {
 		if own := len(p.owners(c.Entry)) > 0; own || p.origins.of(c.Sources) == forbidden {
 			return &heldReason{text: "內容或來源的授權不允許同步", restricted: true, gone: !own && p.present.of(c.Sources) != forbidden}
@@ -657,7 +645,8 @@ func (p *syncPolicy) limitedBySource(name string, data []byte) *heldReason {
 }
 
 var (
-	muninComments = regexp.MustCompile(`(?is)<!--\s*munin\s.*?(-->|$)`)
+	// munin 之後是空白或文字的結尾：正文最後幾個字是註解的開頭時，寫進檔案後補上的換行會讓它成立，所以結尾也算
+	muninComments = regexp.MustCompile(`(?is)<!--\s*munin(\s.*?(-->|$)|$)`)
 	conflictMarks = regexp.MustCompile(`(?m)^(<<<<<<<|>>>>>>>)( |$)`)
 )
 
