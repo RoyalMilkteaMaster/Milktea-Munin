@@ -132,10 +132,23 @@ func (k *Keeper) Inspect() (*Status, error) {
 	}
 	if status.Stuck() {
 		status.Gaps = append(status.Gaps, fmt.Sprintf("最近一次喚醒時 %s 無權處理維護工作，沒有啟動，需要判斷的工作會停在「%s」。調整後由下次喚醒重新核對：%s", settings.Agent, resultText[NeedsAI], status.Refused))
-	} else if settings.Enabled && settings.Agent != "" && slices.ContainsFunc(status.Tasks, func(t TaskStatus) bool {
-		return t.Blocked == "" && t.Result == NeedsAI && !t.Undelivered
-	}) {
-		status.Gaps = append(status.Gaps, "已請求 AI 但尚未回報完成。持續出現時，請確認 "+settings.Agent+" 有執行 munin 及寫入本機狀態目錄的權限")
+	} else if settings.Enabled && settings.Agent != "" {
+		waiting := func(undelivered bool) bool {
+			return slices.ContainsFunc(status.Tasks, func(t TaskStatus) bool {
+				return t.Blocked == "" && t.Result == NeedsAI && t.Undelivered == undelivered
+			})
+		}
+		if waiting(false) {
+			status.Gaps = append(status.Gaps, "已請求 AI 但尚未回報完成。持續出現時，請確認 "+settings.Agent+" 有執行 munin 及寫入本機狀態目錄的權限")
+		}
+		if waiting(true) {
+			status.Gaps = append(status.Gaps, "最近一次喚醒沒有完成啟動 "+settings.Agent+" 以前的核對，需要判斷的工作尚未交付，由下次喚醒重新核對")
+		}
+	}
+	for i, t := range status.Tasks { // 只供顯示：尚未交付的不等正常間隔，見 run 的 deliver
+		if settings.Enabled && settings.Agent != "" && t.Result == NeedsAI && t.Undelivered {
+			status.Tasks[i].Due = time.Time{}
+		}
 	}
 	return status, nil
 }

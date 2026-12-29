@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Level 是允許的讀寫範圍。零值是隔離，漏填時不會放寬。
@@ -660,6 +661,14 @@ func (s AccessSettings) known(name string) string {
 	return name
 }
 
+// entered 是使用者輸入、整個值就是路徑的文字。組成訊息時先經過這裡，conceal 就不必由標點猜測它在哪裡結束。
+func (s AccessSettings) entered(path string) string {
+	if s.names(path) {
+		return "記憶庫以外的位置"
+	}
+	return path
+}
+
 // names 表示文字含隔離專案的識別，不論夾了什麼字元或用什麼寫法。識別已知，因此只看 16 位的部分，
 // 前面的 project:、p 與橫線不在或被隔開時也算，與只憑格式辨識的 identity 不同。
 func (s AccessSettings) names(text string) bool { return len(s.named(text)) > 0 }
@@ -816,8 +825,8 @@ func (s AccessSettings) conceal(dataRoot, text string, paths []string) string {
 			text = strings.ReplaceAll(text, path, s.place(path))
 		case inside >= 0:
 			text = strings.ReplaceAll(text, path, s.file(roots[inside], path))
-		case s.names(path): // 使用者的連結指向記憶庫以外
-			text = strings.ReplaceAll(text, path, "記憶庫以外的位置")
+		default: // 使用者的連結指向記憶庫以外
+			text = strings.ReplaceAll(text, path, s.entered(path))
 		}
 	}
 	// 沒有以 fileError 標明的路徑看不出在哪裡結束，因此到行尾都不顯示。
@@ -835,44 +844,80 @@ func (s AccessSettings) conceal(dataRoot, text string, paths []string) string {
 }
 
 var (
-	pathLike     = regexp.MustCompile(`(?i)[/\\]|\.md\b`)
-	inSentence   = regexp.MustCompile(`\n|[^\n：、；，。]+`)
-	inBrackets   = regexp.MustCompile(`[^（）]+`)
-	noWhitespace = regexp.MustCompile(`\S+`)
+	pathLike  = regexp.MustCompile(`(?i)[/\\]|\.md\b`)
+	endsInHex = regexp.MustCompile(`[0-9a-f][^a-z0-9]*$`)
 )
 
 // hideNamed 換掉其餘路徑中含隔離專案識別的部分。單獨的識別當成這次的參數，照常顯示，見 conceal。
-// 名稱可以含空白、括號與標點，因此同一句有像路徑的文字，或同一行前面已經出現過時，都當成路徑的一部分。
 func (s AccessSettings) hideNamed(text string) string {
-	named := s.names
-	if level, ok := s.Limits["project:"]; ok && level == Isolated { // 不知道是哪些專案，見 strictSettings
-		named = func(text string) bool {
-			return anyProject.MatchString(strings.ToLower(text)) || pathLike.MatchString(text)
+	shown, last := "", 0
+	for _, path := range s.namedPaths(text) {
+		shown += text[last:path[0]] + "記憶庫內的檔案"
+		last = path[1]
+	}
+	return shown + text[last:]
+}
+
+// namedPaths 是 hideNamed 換掉的範圍，依序且不重疊。名稱可以含空白、括號與標點，因此同一句有像路徑的文字，
+// 或同一行前面已經出現過時，都當成路徑的一部分。識別本身也可以含這些字元，因此先找出識別，切開時不切斷它。
+func (s AccessSettings) namedPaths(text string) (found [][2]int) {
+	inID := make([]bool, len(text))
+	for target, level := range s.Limits {
+		kind, id := splitTag(target)
+		if level != Isolated || kind != "project" || id == "" {
+			continue
+		}
+		rule := regexp.MustCompile(`(?i)` + regexp.QuoteMeta(id))
+		for from, at := 0, rule.FindStringIndex(text); at != nil; at = rule.FindStringIndex(text[from:]) {
+			for i := range at[1] - at[0] {
+				inID[from+at[0]+i] = true
+			}
+			_, size := utf8.DecodeRuneInString(text[from+at[0]:])
+			from += at[0] + size // 出現的位置可能重疊
 		}
 	}
-	inPath := false
-	return inSentence.ReplaceAllStringFunc(text, func(part string) string {
-		inPath = part != "\n" && (inPath || pathLike.MatchString(part))
-		if !inPath {
-			return part
-		}
-		return inBrackets.ReplaceAllStringFunc(part, func(found string) string {
-			if !named(found) {
-				return found
+	split := func(in [2]int, marks string) (parts [][2]int) {
+		from := in[0]
+		for i, c := range text[in[0]:in[1]] {
+			if at := in[0] + i; !inID[at] && strings.ContainsRune(marks, c) {
+				parts = append(parts, [2]int{from, at})
+				from = at + utf8.RuneLen(c)
 			}
-			said := "" // 路徑以前的說明
-			for _, at := range noWhitespace.FindAllStringIndex(found, -1) {
-				if word := found[at[0]:at[1]]; pathLike.MatchString(word) || named(word) {
-					said = found[:at[0]]
+		}
+		return append(parts, [2]int{from, in[1]})
+	}
+	like := func(in [2]int) bool { return pathLike.MatchString(text[in[0]:in[1]]) }
+	named := func(in [2]int) bool { return slices.Contains(inID[in[0]:in[1]], true) || s.names(text[in[0]:in[1]]) }
+	if level, ok := s.Limits["project:"]; ok && level == Isolated { // 不知道是哪些專案，見 strictSettings
+		named = func(in [2]int) bool {
+			return anyProject.MatchString(strings.ToLower(text[in[0]:in[1]])) || like(in)
+		}
+	}
+	for _, line := range split([2]int{0, len(text)}, "\n") {
+		inPath := false
+		for _, sentence := range split(line, "：、；，。") {
+			if inPath = inPath || like(sentence); !inPath {
+				continue
+			}
+			for _, part := range split(sentence, "（）") {
+				if !named(part) {
+					continue
+				}
+				for _, word := range split(part, " \t\f\r") {
+					if !like(word) && !named(word) {
+						continue
+					}
+					// 前面是路徑以前的說明，照常顯示。最後一個英數字可能是識別的一位時，識別可能夾了空白而分在兩邊，一起換掉。
+					if said := [2]int{part[0], word[0]}; !named(said) && !endsInHex.MatchString(foldComment(text[said[0]:said[1]])) {
+						part[0] = word[0]
+					}
 					break
 				}
+				found = append(found, part)
 			}
-			if named(said) { // 識別本身夾了空白
-				said = ""
-			}
-			return said + "記憶庫內的檔案"
-		})
-	})
+		}
+	}
+	return found
 }
 
 // pathsIn 列出錯誤與所有原因提到的路徑。

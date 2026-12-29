@@ -3,7 +3,9 @@ package keeper
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 
 	"milktea-munin/memory"
 )
@@ -33,17 +35,23 @@ func TestBatchStaysUndeliveredWhenTheLastCheckTimesOut(t *testing.T) {
 	if task := c.task(name); task.Result != NeedsAI || !task.Undelivered || len(task.Judging) != 1 {
 		t.Errorf("這一批應為尚未交付：%+v", task)
 	}
-	status, err := c.Status()
-	must(t, err)
-	for _, gap := range status.Gaps {
-		if gap == "已請求 AI 但尚未回報完成。持續出現時，請確認 claude 有執行 munin 及寫入本機狀態目錄的權限" {
-			t.Error("沒有交付的一批不應說成已請求")
-		}
+	const requested, undelivered = "已請求 AI 但尚未回報完成。持續出現時，請確認 claude 有執行 munin 及寫入本機狀態目錄的權限",
+		"最近一次喚醒沒有完成啟動 claude 以前的核對，需要判斷的工作尚未交付，由下次喚醒重新核對"
+	shown := func() (due time.Time, gaps []string) {
+		status, err := c.Status()
+		must(t, err)
+		return c.task(name).Due, status.Gaps
+	}
+	if due, gaps := shown(); !due.IsZero() || !slices.Contains(gaps, undelivered) || slices.Contains(gaps, requested) { // 零值顯示為下次喚醒時
+		t.Errorf("尚未交付時應顯示下次喚醒重新核對：%v %q", due, gaps)
 	}
 	if report, _ := c.wake(); len(report.NeedsAI) != 1 || c.aiCallCount() != 1 { // 時間沒有前進
 		t.Errorf("下一次喚醒應交付：%+v", report)
 	}
 	if report, _ := c.wake(); len(report.NeedsAI) != 0 || c.aiCallCount() != 1 || c.task(name).Undelivered {
 		t.Errorf("交付以後應等重試間隔：%+v", report)
+	}
+	if due, gaps := shown(); !due.Equal(c.now.Truncate(time.Minute).Add(aiRetry)) || slices.Contains(gaps, undelivered) || !slices.Contains(gaps, requested) {
+		t.Errorf("交付以後維持正常間隔：%v %q", due, gaps)
 	}
 }

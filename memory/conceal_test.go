@@ -4,8 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -122,5 +124,102 @@ func TestConcealHidesNamesWithSpaces(t *testing.T) {
 		if got := broken.conceal("/庫", text, nil); got != want {
 			t.Errorf("%q\n得到 %q\n預期 %q", text, got, want)
 		}
+	}
+}
+
+// 識別本身可以含分句用的標點、括號與空白，切開句子時不能切斷它。單獨的識別照常顯示。
+func TestConcealKeepsNamesWhole(t *testing.T) {
+	limits := map[string]Level{}
+	for _, id := range []string{"alpha，beta", "alpha（team）", "甲：乙、丙；丁。戊", "my team", "a/b，c"} {
+		limits["project:"+id] = Isolated
+	}
+	settings := AccessSettings{Limits: limits}
+	for text, want := range map[string]string{
+		"壞了：topics/alpha，beta.md":              "壞了：記憶庫內的檔案",
+		"壞了：topics/甲 ALPHA，BETA notes/x y.md":  "壞了：記憶庫內的檔案",
+		"壞了：topics/alpha（team）.md，請修正":         "壞了：記憶庫內的檔案，請修正",
+		"壞了（topics/alpha（team））請修正":            "壞了（記憶庫內的檔案）請修正",
+		"遠端 topics/alpha，beta 對應多個位址：/x、/y":    "遠端 記憶庫內的檔案：/x、/y",
+		"壞了：topics/甲：乙、丙；丁。戊/x.md":             "壞了：記憶庫內的檔案",
+		"壞了：甲：乙、丙；丁。戊 x.md":                    "壞了：記憶庫內的檔案",
+		"壞了：Zmy team/x.md":                     "壞了：記憶庫內的檔案",
+		"壞了：說明 my team/x.md":                   "壞了：說明 記憶庫內的檔案",
+		"找不到專案 a/b，c":                          "找不到專案 記憶庫內的檔案",
+		"找不到專案 alpha，beta、alpha（team）、my team": "找不到專案 alpha，beta、alpha（team）、my team",
+		"壞了：topics/alpha，gamma（team）.md":       "壞了：topics/alpha，gamma（team）.md",
+	} {
+		if got := settings.hideNamed(text); got != want {
+			t.Errorf("%q\n得到 %q\n預期 %q", text, got, want)
+		}
+	}
+	// 夾了空白的寫法不留下前半段。
+	formal := AccessSettings{Limits: map[string]Level{"project:p-00000000000000bb": Isolated}}
+	for _, text := range []string{"壞了：甲 p-0000_0000 0000-00BB/x.md", "壞了：甲 p-0000_0000 0000-00BB/p-00000000000000bb.md"} {
+		if got := formal.hideNamed(text); got != "壞了：記憶庫內的檔案" {
+			t.Errorf("%q\n得到 %q", text, got)
+		}
+	}
+}
+
+// 任何識別與文字，緊接著識別的路徑（到空白或標點為止）都不顯示。識別與文字都含分句用的每一個字元，其他位置的字各不相同，才看得出留下了哪一個。
+func TestConcealHidesEveryPathAroundAName(t *testing.T) {
+	random := rand.New(rand.NewPCG(1, 2))
+	const marks = "：、；，。（）\n \t"
+	pick := func(from string) string { all := []rune(from); return string(all[random.IntN(len(all))]) }
+	hidden := 0
+	for range 20000 {
+		limits, ids := map[string]Level{}, []string{}
+		for range 1 + random.IntN(3) {
+			id := ""
+			for range 1 + random.IntN(5) {
+				id += pick(marks + `abcdefgh/\.`)
+			}
+			if _, id = splitTag("project:" + id); id != "" {
+				limits["project:"+id], ids = Isolated, append(ids, id)
+			}
+		}
+		text, filler := "", rune('一')
+		for range 2 + random.IntN(10) {
+			switch random.IntN(5) {
+			case 0, 1:
+				if len(ids) > 0 {
+					text += ids[random.IntN(len(ids))]
+				}
+			case 2:
+				text += pick(marks)
+			case 3:
+				text += []string{"/", `\`, ".md", ".MD"}[random.IntN(4)]
+			default:
+				text += string(filler)
+				filler++
+			}
+		}
+		if random.IntN(2) == 0 {
+			text = strings.ToUpper(text)
+		}
+		got := AccessSettings{Limits: limits}.hideNamed(text)
+		for _, id := range ids {
+			const part = `[^\s：、；，。（）]*`
+			left := map[string]int{} // 同樣的文字在其他位置可能不是路徑，因此比較出現的次數
+			for _, path := range regexp.MustCompile(`(?i)`+part+regexp.QuoteMeta(id)+part).FindAllString(text, -1) {
+				if !strings.ContainsAny(path, `/\`) && !strings.HasSuffix(strings.ToLower(path), ".md") {
+					continue
+				}
+				hidden++
+				if _, ok := left[path]; !ok {
+					left[path] = strings.Count(text, path)
+				}
+				left[path]--
+				if strings.Count(got, path) > left[path] || strings.ContainsFunc(path, func(c rune) bool { return c >= '一' && c < filler && strings.ContainsRune(got, c) }) {
+					t.Fatalf("識別 %q\n文字 %q\n得到 %q\n留下 %q", ids, text, got, path)
+				}
+			}
+		}
+		if !pathLike.MatchString(text) && got != text {
+			t.Fatalf("識別 %q\n沒有路徑的文字 %q\n得到 %q", ids, text, got)
+		}
+	}
+	if hidden < 1000 {
+		t.Errorf("只比對到 %d 個路徑", hidden)
 	}
 }
