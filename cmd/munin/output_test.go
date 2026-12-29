@@ -189,7 +189,20 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 			check(failure, exitUsage, "輸入不符", "project-update", "--dir", f.a, "--doc", filepath.Join(home, "x.md"))
 			check(flags, exitUsage, badWants, "project-update", bad)
 
+			// 樣本中有兩個檔案的條目註解寫壞，同步因此停止，檔名含憑證時同樣不顯示。暫時移走它們之後，照原本的判準核對一般的結果。
+			check(result, exitFailed, "因此整個同步停止|有問題的段落："+hidden, "memory-sync")
+			broken := []string{filepath.Join(f.library, "project-overviews", secret+".md"), filepath.Join(f.library, "lessons", "red", secret+".md")}
+			for _, name := range broken {
+				if err := os.Rename(name, name+".aside"); err != nil {
+					t.Fatal(err)
+				}
+			}
 			check(result, exitOK, "未納入同步：PREFERENCES.md，疑似含憑證|未納入同步："+hidden, "memory-sync")
+			for _, name := range broken {
+				if err := os.Rename(name+".aside", name); err != nil {
+					t.Fatal(err)
+				}
+			}
 			check(failure, exitUsage, "帳號密碼", "memory-sync", "--remote", "https://user:"+value+"@example.invalid/x.git")
 			check(flags, exitUsage, "未顯示", "memory-sync", bad)
 			check(where, exitOK, "專案："+f.idA+"|位置："+hidden, "settings")

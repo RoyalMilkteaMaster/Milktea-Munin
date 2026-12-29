@@ -1402,7 +1402,12 @@ func (s *syncRun) arrive(from, to gitTree) (*arrival, error) {
 	}
 	for _, name := range m.stuck {
 		if a.refused[name] == nil && !same(base[name], theirs[name]) {
-			a.refused[name] = held("其中一筆條目與這台另一筆識別相同，而兩者之一的註解或正文無法解析，無法合併。修正那一筆之後重新同步")
+			// 授權受限的內容只列數量，先照對方送來的內容判定；不受限的才說明無法合併。
+			reason := s.policy.change(name, theirs[name], base[name], ours[name])
+			if reason == nil || !reason.restricted {
+				reason = held("其中一筆條目與這台另一筆識別相同，而兩者之一的註解或正文無法解析，無法合併。修正那一筆之後重新同步")
+			}
+			a.refused[name] = reason
 		}
 	}
 	for name := range joinKeys(base, ours, theirs) {

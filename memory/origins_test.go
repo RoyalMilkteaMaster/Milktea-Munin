@@ -30,8 +30,6 @@ func TestSectionsAreSplitInOnePlace(t *testing.T) {
 		"sync_merge.go：isHeading": 2, "write.go：isHeading": 1,
 		// 匯入處理的是對話文字，related.go 只找出一段之內的註解，都不決定記憶檔案的切點。
 		"import_readers.go：nextFence": 1, "import_redact.go：nextFence": 1, "related.go：commentAfter": 1,
-		// identityOf 只在已經切好的一段之內找標題下的註解，取出它的識別，同樣不決定切點。
-		"sync_content.go：commentAfter": 1, "sync_content.go：isHeading": 1,
 	}
 	if found := secondSplitters(t, ".", known); len(found) > 0 {
 		t.Errorf("entry.go 以外另有切段的程式：\n%s", strings.Join(found, "\n"))
@@ -376,6 +374,16 @@ func TestLinkOriginsMatchTheFileSystem(t *testing.T) {
 				t.Errorf("解開的結果\n%s\n換了位置之後的檔案系統是\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 			}
 		})
+	}
+}
+
+// 共用的合成版本中，哪些有「帶著條目註解卻無法確定身分」的段落，以主線的判定為準；表上的標示必須與它一致，
+// 兩台設備的測試才會在正確的格子預期同步停止。
+func TestFormsMarkWhatTheMainlineCannotIdentify(t *testing.T) {
+	for _, form := range syncforms.All() {
+		if found := unsureIn("decisions/b.md", form.Version); (len(found) > 0) != form.Unsure {
+			t.Errorf("%s：主線無法確定的段落 %v，表上標示 %t", form.Name, found, form.Unsure)
+		}
 	}
 }
 

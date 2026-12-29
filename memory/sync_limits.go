@@ -106,6 +106,16 @@ func (s *syncRun) trace() error {
 	if err != nil {
 		return err
 	}
+	// 工作檔有段落帶著條目註解卻無法確定身分時，限制、保護與搬移都無從判定，整個同步停止。
+	found := slices.Clone(p.unsure)
+	for _, file := range files {
+		if strings.EqualFold(path.Ext(file.name), ".md") && !namedPrivate(file.name) {
+			found = append(found, unsureIn(file.name, string(file.data))...)
+		}
+	}
+	if err := p.unsureError(found); err != nil {
+		return err
+	}
 	var states []gitState
 	var history []introducedFile
 	if HasRepository(s.root) {
@@ -340,7 +350,7 @@ func anyKey(tree gitTree, check func(string) bool) bool {
 
 // origin 是一段內容作為來源時的樣子。
 func (p *syncPolicy) origin(c piece) origin {
-	one := origin{place: c.place, path: c.path, id: c.ID, sources: c.Sources, owners: p.access.owners(Sync, c.Entry), local: p.staysLocal(c)}
+	one := origin{place: c.place, path: c.path, id: c.ID, sources: c.Sources, owners: p.owners(c.Entry), local: p.staysLocal(c)}
 	if one.local && !namedPrivate(c.path) {
 		for _, name := range slices.Concat(p.private, p.gonePrivate) {
 			if strings.Contains(c.full, name) {
@@ -364,7 +374,7 @@ func (p *syncPolicy) origin(c piece) origin {
 // staysLocal 表示一段內容本身就只能留在這台電腦，尚未加上來源的限制。
 func (p *syncPolicy) staysLocal(c piece) bool {
 	return c.path != "" && classify(c.path) == classNever || p.privateText[c.whole] || p.privateText[c.text] ||
-		p.fromPrivateProject(c.Entry) || p.mentionsPrivate(c.full)
+		p.fromPrivateProject(c.Entry) || p.mentionsPrivate(c.full) || c.unsure
 }
 
 // records 是要保存的限制。找不到的來源一直保留，因為引用它的內容可能只是暫時移走。

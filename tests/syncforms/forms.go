@@ -21,6 +21,7 @@ type Form struct {
 	Isolated      bool // 條目本身的範圍或來源受限
 	PrivateCopy   bool // 整份檔案與 private/ 的非 Markdown 檔相同
 	Second        bool // 同一個檔案的第二筆條目 m-0c12 受限，第一筆可引用
+	Unsure        bool // 有段落帶著條目註解，卻無法確定它是哪一筆：放在工作檔時整個同步停止
 }
 
 // Link 是記憶庫中有符號連結的一種情形。Links 是同一個版本中每個連結的路徑與內容，Files 是其中的一般檔案。
@@ -198,12 +199,12 @@ func All() []Form {
 		{Name: "檔首圍欄", Version: "```md\n## ALPHA\n```\n" + base},
 		{Name: "檔首圍欄未閉合", Version: "~~~\n## ALPHA\n" + base},
 
-		{Name: "註解跨空標題", Version: base + CrossComment("##"), Stray: true, FileOnly: true},
-		{Name: "註解跨Tab標題", Version: base + CrossComment("##\tSPLIT"), Stray: true, FileOnly: true},
-		{Name: "註解跨文字標題", Version: base + CrossComment("## SPLIT"), Stray: true, FileOnly: true},
+		{Name: "註解跨空標題", Version: base + CrossComment("##"), Stray: true, FileOnly: true, Unsure: true},
+		{Name: "註解跨Tab標題", Version: base + CrossComment("##\tSPLIT"), Stray: true, FileOnly: true, Unsure: true},
+		{Name: "註解跨文字標題", Version: base + CrossComment("## SPLIT"), Stray: true, FileOnly: true, Unsure: true},
 		{Name: "註解未關閉", Version: base + "<!-- munin {\n## SPLIT\n" + Project, Stray: true, FileOnly: true},
 		{Name: "圍欄內的隔離註解", Version: entry("```\n" + comment + "\n## ALPHA\nSYNTHETIC_M\n```"), Stray: true, FileOnly: true},
-		{Name: "兩個註解之間有標題", Version: comment + "\n" + base, Stray: true, FileOnly: true},
+		{Name: "兩個註解之間有標題", Version: comment + "\n" + base, Stray: true, FileOnly: true, Unsure: true},
 		{Name: "PEM 之後的識別註解", Version: "-----BEGIN SYNTHETIC-----\n" + isolated, Isolated: true},
 		{Name: "來源含隔離專案", Version: strings.Replace(base, "user:2026-01-05", Project+"/doc.md", 1), Isolated: true},
 		{Name: "整份本機限定副本", Version: base + "## 手寫\n另一段\n", PrivateCopy: true},

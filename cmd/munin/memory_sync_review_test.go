@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -53,6 +54,14 @@ func TestExistingCommitsPassTheSameCheck(t *testing.T) {
 			memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
 			put(t, d, map[string]string{name: text})
 			ownGit(t, d)
+			// 註解寫壞的三種還在工作檔時，整個同步先停止，而且不說出隔離專案的檔案；移走工作檔後只剩提交裡的版本，照原本的判定不推送。
+			unsure := slices.Contains([]string{"decisions/broken.md", "decisions/title.md", "decisions/misplaced.md"}, name)
+			if unsure {
+				stopped := syncNow(t, exitFailed, "--remote", remote, "--confirm")
+				wantContains(t, stopped, stoppedUnsure, "另有 1 處在授權受限的內容中，不列出位置")
+				wantMissing(t, stopped, "隔離標題", name)
+				remove(t, d, name)
+			}
 			out := syncNow(t, exitNeedsConfirm, "--remote", remote, "--confirm")
 			wantContains(t, out, "遠端：尚未同步", "--clean-history")
 			wantMissing(t, out, "已同步", "隔離標題")
@@ -61,18 +70,22 @@ func TestExistingCommitsPassTheSameCheck(t *testing.T) {
 			}
 			wantContains(t, syncNow(t, exitOK, "--clean-history", "--confirm"), "遠端：已同步")
 			wantMissing(t, published(t, remote), "SYNTHETIC")
-			wantContains(t, d.read(t, name), "SYNTHETIC")
+			if !unsure {
+				wantContains(t, d.read(t, name), "SYNTHETIC")
+			}
 		})
 	}
 }
 
-// 註解損壞時仍以其中的專案識別核對授權，隔離的專案不列出檔名。
+// 註解損壞時仍以其中的專案識別核對授權，隔離的專案不列出檔名。工作檔有這種註解時整個同步停止，說明中同樣只列數量。
 func TestDamagedAnnotationsKeepTheirRestriction(t *testing.T) {
 	d := newDevice(t, "agents-memory")
 	memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
 	put(t, d, map[string]string{"decisions/old.md": "# 標題\n" + strings.TrimPrefix(scopedEntry("m-0006", "SYNTHETIC"), "## 隔離標題\n")})
-	wantMissing(t, syncNow(t, exitOK), "old.md")
-	wantMissing(t, d.git(t, "ls-tree", "-r", "--name-only", "HEAD"), "old.md")
+	out := syncNow(t, exitFailed)
+	wantContains(t, out, stoppedUnsure, "另有 1 處在授權受限的內容中，不列出位置")
+	wantMissing(t, out, "old.md")
+	wantMissing(t, gitText(d.library, "log", "--all", "--name-only"), "old.md") // 同步停止，還沒有任何提交
 }
 
 // 其他設備收窄同步內容後，這台尚未送出的內容以合併後的最新設定重新核對。
@@ -129,7 +142,7 @@ func TestDamagedPrivateAnnotationStopsTheSync(t *testing.T) {
 	d, remote := newDevice(t, "agents-memory"), bareRemote(t)
 	put(t, d, map[string]string{"private/RULES.md": "# 私事\n<!-- munin {\"id\":\"m-priv0001\"} -->\n合成。\n",
 		"decisions/derived.md": entryText("m-0001", "decision", "衍生", "SYNTHETIC 見 m-priv0001", active)})
-	wantContains(t, syncNow(t, exitFailed, "--remote", remote, "--confirm"), "無法讀取本機限定的內容", "private/RULES.md", "條目註解無法解析")
+	wantContains(t, syncNow(t, exitFailed, "--remote", remote, "--confirm"), stoppedUnsure, "private/RULES.md 第 1 行起的段落（註解不在二級標題的下一行）")
 	if refs := gitIn(t, remote, "for-each-ref"); refs != "" {
 		t.Errorf("不應推送：%s", refs)
 	}
