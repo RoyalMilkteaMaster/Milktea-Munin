@@ -810,7 +810,7 @@ func TestContentChoiceAppliesToReceiving(t *testing.T) {
 	wantContains(t, remoteFiles(t, remote), "daily/2026-01-05.md")
 }
 
-func wantText(t *testing.T, got, want string) {
+func wantTrimmed(t *testing.T, got, want string) {
 	t.Helper()
 	if strings.TrimSpace(got) != strings.TrimSpace(want) {
 		t.Errorf("內容不同：\n%s\n預期：\n%s", got, want)
@@ -853,16 +853,16 @@ func TestReceivingRefusesAnInvalidCombination(t *testing.T) {
 			munin(t, exitOK, receive...)
 			for range 2 {
 				wantContains(t, syncNow(t, exitOK), "未套用其他設備的變更："+propertyRequirements+"，與這台的修改合併後", "values 的環境必須列在 environments")
-				wantText(t, b.read(t, propertyRequirements), mine)
-				wantText(t, b.git(t, "show", "HEAD:"+propertyRequirements), theirs)
-				wantText(t, gitIn(t, remote, "show", "main:"+propertyRequirements), theirs)
+				wantTrimmed(t, b.read(t, propertyRequirements), mine)
+				wantTrimmed(t, b.git(t, "show", "HEAD:"+propertyRequirements), theirs)
+				wantTrimmed(t, gitIn(t, remote, "show", "main:"+propertyRequirements), theirs)
 			}
 			put(t, b, map[string]string{propertyRequirements: list + "    values: {linux: demo}\n"})
 			wantMissing(t, syncNow(t, exitOK), "未套用", "未納入")
 			got := b.read(t, propertyRequirements)
 			wantContains(t, got, "linux: demo")
 			wantMissing(t, got, "windows")
-			wantText(t, gitIn(t, remote, "show", "main:"+propertyRequirements), got)
+			wantTrimmed(t, gitIn(t, remote, "show", "main:"+propertyRequirements), got)
 		})
 	}
 }
@@ -907,7 +907,7 @@ func TestReceivingKeepsTheLocalOrder(t *testing.T) {
 	b.use(t)
 	munin(t, exitOK, "memory-read")
 	wantContains(t, b.read(t, "topics/b.md"), "甲的修改")
-	wantText(t, b.read(t, "topics/a.md"), reordered)
+	wantTrimmed(t, b.read(t, "topics/a.md"), reordered)
 }
 
 // 刪除因同步內容選擇而延後套用，期間移入 private/ 的舊副本仍要說明。
@@ -977,7 +977,7 @@ func TestCleaningWithoutPushKeepsThePushTime(t *testing.T) {
 	before, tip := state(), gitIn(t, remote, "rev-parse", "main")
 	syncNow(t, exitOK, "--clean-history", "--confirm")
 	after := state()
-	wantText(t, gitIn(t, remote, "rev-parse", "main"), tip)
+	wantTrimmed(t, gitIn(t, remote, "rev-parse", "main"), tip)
 	if !after.Pushed.Equal(before.Pushed) || !after.Committed.Equal(before.Committed) || !after.Success.After(before.Success) || !after.Fetched.After(before.Fetched) {
 		t.Errorf("整理前 %+v\n整理後 %+v", before, after)
 	}
@@ -1096,7 +1096,7 @@ func TestNoticesDistinguishCopiesWithTheSameCount(t *testing.T) {
 	}
 	hide("topics/a.md", "# 甲\n合成一\n")
 	wantContains(t, munin(t, exitOK, "notices"), "隱私：1 項內容已停止同步")
-	wantText(t, munin(t, exitOK, "notices"), "")
+	wantTrimmed(t, munin(t, exitOK, "notices"), "")
 	put(t, b, map[string]string{"topics/a.md": "# 甲\n合成一\n"}) // 還沒同步就換成另一項
 	remove(t, b, "private/topics/a.md")
 	hide("topics/b.md", "# 乙\n合成二\n")
@@ -1107,11 +1107,11 @@ func TestNoticesDistinguishCopiesWithTheSameCount(t *testing.T) {
 	syncNow(t, exitOK)
 	hide("topics/a.md", "# 甲\n合成一\n")
 	wantContains(t, munin(t, exitOK, "notices"), "隱私：1 項內容已停止同步")
-	wantText(t, munin(t, exitOK, "notices"), "")
+	wantTrimmed(t, munin(t, exitOK, "notices"), "")
 	wantContains(t, syncNow(t, exitOK), "1 項已改為本機限定")
 	hide("topics/b.md", "# 乙\n合成二\n")
 	wantContains(t, munin(t, exitOK, "notices"), "隱私：1 項內容已停止同步")
-	wantText(t, munin(t, exitOK, "notices"), "")
+	wantTrimmed(t, munin(t, exitOK, "notices"), "")
 	wantMissing(t, readFile(t, filepath.Join(b.home, ".munin", "notices.json")), "topics", "a.md", "b.md", "合成")
 }
 
@@ -1128,7 +1128,7 @@ func TestNoticesRepeatAfterMovingBack(t *testing.T) {
 					put(t, b, map[string]string{"private/topics/a.md": text})
 					remove(t, b, "topics/a.md")
 					wantContains(t, munin(t, exitOK, "notices"), "隱私：1 項內容已停止同步")
-					wantText(t, munin(t, exitOK, "notices"), "")
+					wantTrimmed(t, munin(t, exitOK, "notices"), "")
 					put(t, b, map[string]string{"topics/a.md": text})
 					remove(t, b, "private/topics/a.md")
 					munin(t, exitOK, between...)
@@ -1137,7 +1137,7 @@ func TestNoticesRepeatAfterMovingBack(t *testing.T) {
 				remove(t, b, "topics/a.md")
 				munin(t, exitOK, "notices")
 				munin(t, exitOK, "memory-read") // 存檔不改變項目的身分，不重複通知
-				wantText(t, munin(t, exitOK, "notices"), "")
+				wantTrimmed(t, munin(t, exitOK, "notices"), "")
 			})
 		}
 	}
@@ -1156,7 +1156,7 @@ func TestSwitchingToLocalWaitsForARunningSync(t *testing.T) {
 	}
 	syncNow(t, exitOK)
 	unlock()
-	wantText(t, readFile(t, name), before)
+	wantTrimmed(t, readFile(t, name), before)
 	syncNow(t, exitOK)
 	wantMissing(t, readFile(t, name), "success", "fetched")
 }
@@ -1173,7 +1173,7 @@ func TestMovingBackDoesNotRepeatTheNotice(t *testing.T) {
 	put(t, b, map[string]string{"topics/a.md": text})
 	remove(t, b, "private/topics/a.md")
 	munin(t, exitOK, "memory-read")
-	wantText(t, munin(t, exitOK, "notices"), "")
+	wantTrimmed(t, munin(t, exitOK, "notices"), "")
 	wantContains(t, syncNow(t, exitOK), "仍可能保有副本")
 }
 
@@ -1199,5 +1199,5 @@ func TestCopiesAreDisclosedWithAQuestion(t *testing.T) {
 	put(t, b, map[string]string{".git/munin-executor": "d-0000000000000000\n", "private/topics/a.md": text})
 	remove(t, b, "topics/a.md")
 	wantContains(t, syncNow(t, exitNeedsConfirm), "--take-over", "1 項已改為本機限定")
-	wantText(t, munin(t, exitOK, "notices"), "")
+	wantTrimmed(t, munin(t, exitOK, "notices"), "")
 }

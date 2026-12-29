@@ -94,7 +94,7 @@ func syncLibrary(runtimeRoot string, c memory.Context, event memory.SyncEvent) (
 // syncChange 由寫入命令在成功後呼叫，結果只影響同步，不改變寫入命令的結束碼。c 是該命令實際採用的情境。
 func syncChange(stdout io.Writer, runtimeRoot string, c memory.Context) {
 	var out maskedOutput // requirement-backup 的輸出不經過遮蔽
-	defer out.flush()
+	defer out.flush(nil)
 	stdout = out.stream(stdout)
 	result, err := syncLibrary(runtimeRoot, c, memory.SyncChange)
 	var restricted *memory.Restricted

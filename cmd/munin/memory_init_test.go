@@ -18,6 +18,13 @@ var rootFiles = []string{".gitignore", "MEMORY.md", "PREFERENCES.md", "RULES.md"
 func newUser(t *testing.T) string {
 	t.Helper()
 	home := t.TempDir()
+	// 有些識別由路徑計算，重播時須使用失敗當時的家目錄。已存在時不使用，不會動到既有內容。
+	if replay := os.Getenv("MUNIN_TEST_HOME"); replay != "" {
+		if _, err := os.Lstat(replay); os.IsNotExist(err) && os.MkdirAll(replay, 0o700) == nil {
+			t.Cleanup(func() { os.RemoveAll(replay) })
+			home = replay
+		}
+	}
 	useHome(t, home)
 	return home
 }

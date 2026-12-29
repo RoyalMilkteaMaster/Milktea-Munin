@@ -13,7 +13,8 @@ import (
 )
 
 // CurrentSyncState 是最近一次同步的結果，另加上之後才改為本機限定的項目。只讀取，供通知使用。
-func CurrentSyncState(ctx context.Context, runtimeRoot string) (SyncState, error) {
+func CurrentSyncState(ctx context.Context, runtimeRoot string) (_ SyncState, err error) {
+	defer conceal(runtimeRoot, &err)
 	state, err := ReadSyncState(runtimeRoot)
 	if err != nil {
 		return state, err
@@ -128,10 +129,10 @@ func (p *syncPolicy) copies(repo *repository, tips []string, moved map[string]bo
 		data := repo.contents[f.id]
 		if classify(f.path).markdown() {
 			for _, s := range parseSections(string(data)).sections {
-				switch same := p.privateText[sectionText(s)]; {
-				case s.entry != nil && (same || p.privateIDs[s.entry.ID]):
+				switch same, own := p.privateText[sectionText(s)], s.known(); {
+				case own != nil && (same || p.privateIDs[own.ID]):
 					entries[f.path] = true
-					add("條目\n"+s.entry.ID, true)
+					add("條目\n"+own.ID, true)
 				case same:
 					add("文字\n"+sectionText(s), !moved[f.path])
 				}

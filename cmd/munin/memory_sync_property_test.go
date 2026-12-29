@@ -407,7 +407,7 @@ func TestSameTopicWaitsTogether(t *testing.T) {
 		out := syncNow(t, exitOK)
 		wantContains(t, out, "未納入同步：RULES.md", "未套用其他設備的變更：topics/b.md")
 		wantUnsent(t, remote, out, theirs, b.work(t), base, before)
-		wantText(t, b.read(t, "RULES.md"), before["RULES.md"])
+		wantTrimmed(t, b.read(t, "RULES.md"), before["RULES.md"])
 	}
 }
 

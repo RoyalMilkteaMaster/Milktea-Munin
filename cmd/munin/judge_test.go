@@ -275,6 +275,9 @@ func TestProjectCommandsJudgeEntriesLikeReading(t *testing.T) {
 	}
 	wantContains(t, munin(t, exitOK, "memory-read"), "新簡介")
 
+	// 測試固定了識別，原本的摘要因此算是使用者改過的，換成由 project-update 重新寫入的一筆。
+	os.Remove(filepath.Join(f.library, "daily", now().Format("2006-01-02")+".md"))
+	munin(t, exitOK, "project-update", "--dir", f.a, "--seen", seen(t, f.a), "--progress", "這一步")
 	daily := edit("daily/"+now().Format("2006-01-02")+".md", `"daily"`, `"Daily"`)
 	edit("daily/"+now().Format("2006-01-02")+".md", `"active"`, `"Active"`)
 	total := count(daily)
@@ -374,6 +377,7 @@ func TestProjectUpdateNeverDuplicatesAnOverviewReadingCanSee(t *testing.T) {
 		"手寫":       {"private/project-overviews/@.md", byHand, "甲簡介"},
 		"手寫且副檔名大寫": {"private/project-overviews/@.MD", byHand, "甲簡介"},
 		"註解損壞":     {"private/project-overviews/@.MD", func(text string) string { return strings.Replace(text, `"kind"`, `kind`, 1) }, "條目註解無法解析"},
+		"註解位置不對":   {"private/project-overviews/@.md", func(text string) string { return strings.Replace(text, "## ", "# ", 1) }, "條目註解不在二級標題的下一行"},
 		"編碼錯誤":     {"private/project-overviews/@.MD", func(text string) string { return text + "\xff\n" }, "無法讀取"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -453,7 +457,10 @@ func TestProjectUpdateStopsWhenSyncedAndLocalOverviewsCoexist(t *testing.T) {
 			} else {
 				write(t, at(c.other), string(data))
 			}
-			wantContains(t, munin(t, exitOK, "memory-search", "--deep", "--budget", "2000", "--project", id, "丁"), "本機限定")
+			t.Chdir(gone) // 專案由工作目錄決定，在甲宣告丁不會讀到丁的內容
+			wantContains(t, munin(t, exitOK, "memory-search", "--deep", "--budget", "2000", "丁"), "本機限定")
+			t.Chdir(f.a)
+			wantLacks(t, munin(t, exitOK, "memory-search", "--deep", "--budget", "2000", "--project", id, "丁"), "本機限定")
 
 			version := seen(t, gone)
 			before := snapshot(t, f.home)
@@ -608,8 +615,15 @@ func TestProjectUpdateWritesNothingWhenAnyCheckFails(t *testing.T) {
 			}
 			wantLacks(t, munin(t, exitOK, "memory-search", "--project", f.idA, "next"), "- next")
 			if name == "概覽編碼錯誤" { // 與 memory-read 相同，不提供其中的內容
-				wantContains(t, munin(t, exitOK, "memory-read", "--project", f.idA), f.idA+".md：無法讀取")
+				unknown := munin(t, exitOK, "memory-read", "--project", f.idA)
+				wantLacks(t, unknown, f.idA) // 專案不明時不採用宣告，也不提其他專案的檔案
+				wantContains(t, unknown, "未提供")
 				wantLacks(t, munin(t, exitUsage, "project-show", "--project", f.idA), "甲簡介", "甲進度")
+				if err := os.Rename(moved, f.a); err != nil { // 移回登記的位置
+					t.Fatal(err)
+				}
+				t.Chdir(f.a)
+				wantContains(t, munin(t, exitOK, "memory-read", "--project", f.idA), f.idA+".md：無法讀取")
 			}
 		})
 	}

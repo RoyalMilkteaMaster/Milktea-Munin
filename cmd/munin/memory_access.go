@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 
+	"milktea-munin/environment"
 	"milktea-munin/memory"
 )
 
@@ -30,11 +31,15 @@ func detectPlatforms() (found []memory.Context) {
 	return found
 }
 
-// contextFlags 登記平台提供的存取情境，讀寫記憶的命令共用同一組參數。
-// 工作目錄與隨拋標識直接取自環境，不接受參數，避免對話自行宣告。
+// contextFlags 登記平台提供的存取情境，讀寫記憶與專案資料的命令共用同一組參數。
+// 宣告的值只在環境判斷不出來時採用，不能比偵測到的更寬。工作目錄、環境與隨拋標識直接取自環境。
+// 命令已自行登記同名參數時不重複登記，例如 project-show 的 --project 是查詢的對象。
 func contextFlags(flags *flag.FlagSet) *memory.Context {
-	c := &memory.Context{Ephemeral: os.Getenv(memory.EphemeralEnv)}
-	c.Dir, _ = os.Getwd() // 取不到時留空，由核心從嚴處理
+	c := &memory.Context{Environment: environment.Current(), Ephemeral: os.Getenv(memory.EphemeralEnv)}
+	var err error
+	if c.Dir, err = os.Getwd(); err != nil {
+		c.Dir = "." // 不是完整路徑，核心會視為無法辨識並從嚴處理。留空則表示沒有工作目錄
+	}
 	said, detected := *c, detectPlatforms()
 	// 參數順序不固定，每讀到一項就重新合併。偵測到的識別優先，自稱其他平台時仍受 Via 限制。
 	merge := func() {
@@ -49,7 +54,7 @@ func contextFlags(flags *flag.FlagSet) *memory.Context {
 			c.AI, c.Account = detected[i].AI, detected[i].Account
 			c.Conversation = cmp.Or(detected[i].Conversation, said.Conversation)
 		}
-		c.Environment, c.Via = detected[0].Environment, detected
+		c.Via = detected
 	}
 	merge()
 	const ignored = "。能由環境判斷時不採用這個值"
@@ -59,10 +64,13 @@ func contextFlags(flags *flag.FlagSet) *memory.Context {
 	}{
 		{"ai", "`平台`，例如 codex、claude", &said.AI},
 		{"account", "平台接入時設定的`帳號識別`" + ignored, &said.Account},
-		{"project", "`專案識別`，確認不屬於任何專案時為 none", &said.Project},
-		{"environment", "`環境識別`，例如 wsl" + ignored, &said.Environment},
+		{"project", "`專案識別`，確認不屬於任何專案時為 none。工作目錄屬於已登記的專案或歸屬不明時不採用這個值", &said.Project},
+		{"environment", "`環境識別`，例如 wsl" + ignored, new(string)},
 		{"conversation", "平台提供的`對話識別`" + ignored, &said.Conversation},
 	} {
+		if flags.Lookup(f.name) != nil {
+			continue
+		}
 		flags.Func(f.name, f.usage, func(value string) error {
 			*f.target = value
 			merge()
@@ -156,7 +164,7 @@ func runMemoryAccess(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "失敗：", err)
 		return exitFailed
 	}
-	fmt.Fprintf(stdout, "目前授權：%s\n", access.Level)
+	fmt.Fprintf(stdout, "%s\n目前授權：%s\n", access.ProjectNote(), access.Level)
 	for _, gap := range access.Gaps {
 		fmt.Fprintf(stdout, "  - %s\n", gap)
 	}

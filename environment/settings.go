@@ -33,10 +33,8 @@ func ChangeSettings(location memory.InitOptions, mode, profile string) error {
 	if err != nil {
 		return err
 	}
-	for _, d := range []*document{l.common, l.profile} {
-		if err := d.save(); err != nil {
-			return err
-		}
-	}
-	return saveSettings(location.RuntimeRoot, saved, settings)
+	return memory.HoldConfig(location.RuntimeRoot, func() error {
+		_, err := saveLists(location.RuntimeRoot, dataRoot, saved, settings, l)
+		return err
+	})
 }

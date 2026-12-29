@@ -543,7 +543,9 @@ func TestNoInputIsDerivedOrSavedUnchecked(t *testing.T) {
 	base := map[string][]string{ // 讓命令走到保存的最少參數，受檢的參數加在後面
 		"memory-init": {"--confirm"}, "memory-access": {"--confirm"}, "memory-read": nil, "memory-check": nil, "memory-search": {"例"},
 		"memory-write": preference("例", "正文"), "memory-pending": nil, "memory-policy": {"--strategy", "auto", "--layer", "project"},
-		"project-show": nil, "project-update": nil, "memory-sync": {"--confirm"},
+		"project-show": nil, "project-update": nil, "settings": nil, "claude-session-start": nil, "memory-sync": {"--confirm"},
+		"memory-archive": nil, "memory-forget": nil, "memory-restore": nil, "memory-purge": nil, // 只接受識別、版本與代碼，不保存任何輸入
+		"memory-import": nil, "memory-import-source": nil, "memory-import-apply": nil, "memory-history": nil, // 前三者的來源與代號在下面準備
 	}
 	option := regexp.MustCompile(`(?m)^  -([a-z-]+) \S`) // 沒有值的開關不列入
 	for kind, secret := range map[string]string{
@@ -561,19 +563,31 @@ func TestNoInputIsDerivedOrSavedUnchecked(t *testing.T) {
 					t.Errorf("%s 沒有列入檢查", name)
 				}
 				options := option.FindAllStringSubmatch(munin(t, exitUsage, name, "-h"), -1)
-				if len(options) == 0 && name != "memory-read" {
+				if len(options) == 0 && name != "memory-read" && name != "claude-session-start" { // 啟動 Hook 沒有帶值的參數
 					t.Errorf("%s 沒有列出參數", name)
+				}
+				home := newUser(t)
+				t.Setenv("MUNIN_EPHEMERAL", "0")
+				if name != "memory-init" {
+					memoryInit(t, exitOK)
+				}
+				if strings.HasPrefix(name, "memory-import") {
+					note := filepath.Join(t.TempDir(), "note.md")
+					write(t, note, "- 合成的筆記\n")
+					allow(t, "document", note)
+					switch name {
+					case "memory-import-source":
+						args = []string{"--allow", "document", "--path", note, "--confirm"}
+					case "memory-import-apply":
+						_, items := wantWaiting(t, 1)
+						args = append([]string{"--item", items[0][0]}, asPreference("global", "例", "正文")...)
+					}
 				}
 				var tries [][]string
 				for _, m := range options {
 					for _, form := range []string{"%s", "project:%s", "account:%s=read-only"} {
 						tries = append(tries, append(slices.Clone(args), "--"+m[1], fmt.Sprintf(form, secret)))
 					}
-				}
-				home := newUser(t)
-				t.Setenv("MUNIN_EPHEMERAL", "0")
-				if name != "memory-init" {
-					memoryInit(t, exitOK)
 				}
 				work := t.TempDir()
 				if os.MkdirAll(filepath.Join(work, secret), 0o700) != nil {
@@ -697,6 +711,7 @@ func TestPathsAreCheckedAsEntered(t *testing.T) {
 				refused(exitUsage, "project-show", "--dir", dir)
 				refused(exitUsage, "project-update", "--dir", dir)
 				refused(exitUsage, "memory-access", "--ephemeral-dir", dir, "--confirm")
+				refused(exitUsage, "memory-import-source", "--allow", "document", "--path", dir, "--confirm")
 			}
 			t.Chdir(filepath.Join(work, "docs"))
 			refused(exitUsage, "project-update", "--doc", secret)
@@ -755,7 +770,8 @@ func TestEveryPathInputIsFullyChecked(t *testing.T) {
 				refused(exitUsage, "memory-access", "--ephemeral-dir", path, "--ephemeral-dir", "plain", "--confirm")
 				refused(exitUsage, "project-update", "--doc", path)
 			}
-			t.Chdir(t.TempDir()) // 文件以專案根目錄為準，與目前的工作目錄無關
+			refused(exitUsage, "memory-import-source", "--allow", "document", "--path", work+"/"+path, "--confirm") // 只接受完整路徑
+			t.Chdir(t.TempDir())                                                                                    // 文件以專案根目錄為準，與目前的工作目錄無關
 			refused(exitUsage, "project-update", "--dir", work, "--doc", path)
 			t.Chdir(work)
 
@@ -763,7 +779,9 @@ func TestEveryPathInputIsFullyChecked(t *testing.T) {
 			munin(t, exitOK, "memory-access", "--ephemeral-dir", "benign", "--ephemeral-dir", "my-token/new", "--ephemeral-dir", "my-token/..", "--ephemeral-dir", "later/new")
 			wantContains(t, munin(t, exitOK, "memory-access", "--list"), filepath.Join(work, "benign"), filepath.Join(work, "my-token", "new"))
 			write(t, filepath.Join(work, "plain", "a.md"), "文件\n")
-			wantContains(t, munin(t, exitOK, "project-update", "--doc", "benign/a.md"), filepath.Join("benign", "a.md"))
+			munin(t, exitFailed, "project-update", "--doc", "benign/a.md") // 目前的目錄已是隨拋工作目錄，只能讀取
+			t.Chdir(t.TempDir())
+			wantContains(t, munin(t, exitOK, "project-update", "--dir", work, "--doc", "benign/a.md"), filepath.Join("benign", "a.md"))
 		})
 	}
 
@@ -970,6 +988,11 @@ func TestMaskedContentIsNeverReused(t *testing.T) {
 			return args
 		}
 	}
+	stop := func(command string, more ...string) func(f fixture) []string {
+		return func(f fixture) []string {
+			return append([]string{command, "--confirm", "--id", masked, "--seen", f.version(masked)}, more...)
+		}
+	}
 	paths := []path{
 		{"採用後更新現值", in("PREFERENCES.md", current, fill(0x41, "pending", "", replaces)), accept(masked, visible), exitFailed},
 		{"採用成為新條目", in("PREFERENCES.md", "", fill(0x41, "pending", "", "")), accept(masked, ""), exitFailed},
@@ -1011,10 +1034,28 @@ func TestMaskedContentIsNeverReused(t *testing.T) {
 			data, _ := os.ReadFile(path)
 			write(t, path, mask(strings.Replace(string(data), "- 甲進度", "- "+secret, 1)))
 		}, project("--progress", "新進度"), exitFailed},
+		{"封存", in("PREFERENCES.md", "", fill(0x41, "active", "", "")), stop("memory-archive"), exitFailed},
+		{"恢復使用", in("archive/PREFERENCES.md", "", fill(0x41, "archived", "", "")), stop("memory-archive", "--undo"), exitFailed},
+		{"封存時目的檔案被遮蔽", func(t *testing.T, f fixture, mask func(string) string) {
+			f.add(t, "PREFERENCES.md", current)
+			f.add(t, "archive/PREFERENCES.md", mask(fill(0x41, "archived", "", "")))
+		}, func(f fixture) []string {
+			return []string{"memory-archive", "--id", visible, "--seen", f.version(visible)}
+		}, exitFailed},
+		{"遺忘", in("PREFERENCES.md", "", fill(0x41, "active", "", "")), stop("memory-forget"), exitFailed},
+		{"徹底刪除", in("PREFERENCES.md", "", fill(0x41, "active", "", "")), func(fixture) []string { return []string{"memory-purge", "--id", masked} }, exitFailed},
+		{"復原時原本的檔案被遮蔽", func(t *testing.T, f fixture, mask func(string) string) {
+			f.add(t, "PREFERENCES.md", current)
+			munin(t, exitOK, "memory-forget", "--id", visible, "--seen", f.version(visible))
+			f.add(t, "PREFERENCES.md", mask(fill(0x41, "active", "", "")))
+		}, func(fixture) []string { return []string{"memory-restore", "--id", visible} }, exitFailed},
 	}
 
 	covered := map[string]bool{ // 不寫入條目的命令。memory-sync 的接收見 TestReceivingLeavesMaskedFilesAlone
 		"memory-init": true, "memory-access": true, "memory-read": true, "memory-check": true, "memory-search": true, "memory-policy": true, "project-show": true, "memory-sync": true,
+		"settings": true, "claude-session-start": true,
+		"memory-import-source": true, "memory-history": true,
+		"memory-import": true, "memory-import-apply": true, // 會寫入，見 TestImportNeverReusesMaskedContent
 	}
 	start := func(t *testing.T) fixture {
 		f := fixture{readFixture: newReadFixture(t)}
@@ -1285,6 +1326,9 @@ func TestMaskedContentNeverAffectsTheResult(t *testing.T) {
 	fixed := func(text string) func(readFixture) string { return func(readFixture) string { return text } }
 	same := pref(0x41, "登入", `"global"`, "active", "", "新值")
 	sameVersion := memory.ParseDocument([]byte(same)).Entries()[0].Version()
+	currentVersion := memory.ParseDocument([]byte(current)).Entries()[0].Version()
+	archived := pref(0x40, "登入", `"global"`, "archived", "", "舊值")
+	archivedVersion := memory.ParseDocument([]byte(archived)).Entries()[0].Version()
 	proposal := pref(0x42, "登入", `"global"`, "pending", "", "候選")
 	replacing := pref(0x42, "登入", `"global"`, "pending", `,"replaces":"`+masked+`"`, "候選")
 
@@ -1316,6 +1360,15 @@ func TestMaskedContentNeverAffectsTheResult(t *testing.T) {
 		{"候選：捨棄", map[string]string{"PREFERENCES.md": replacing}, "preferences/old.md", fixed(same), decide(replacing, "--discard"), exitOK},
 		{"候選：指定識別", nil, "preferences/old.md", fixed(pref(0x41, "登入", `"global"`, "pending", "", "新值")),
 			decide(pref(0x41, "登入", `"global"`, "pending", "", "新值"), "--discard"), exitFailed},
+		{"封存：其他檔案的相同內容", map[string]string{"PREFERENCES.md": current}, "preferences/old.md", fixed(same), args("memory-archive", "--id", visible, "--seen", currentVersion), exitOK},
+		{"恢復使用：同主題的現值", map[string]string{"archive/PREFERENCES.md": archived}, "preferences/old.md", fixed(same), args("memory-archive", "--undo", "--id", visible, "--seen", archivedVersion), exitOK},
+		{"遺忘：其他檔案的相同內容", map[string]string{"PREFERENCES.md": current}, "preferences/old.md", fixed(pref(0x41, "登入", `"global"`, "active", "", "舊值")), args("memory-forget", "--id", visible, "--seen", currentVersion), exitOK},
+		{"遺忘：同一檔案的候選", map[string]string{"PREFERENCES.md": current}, "PREFERENCES.md", fixed(pref(0x41, "登入", `"global"`, "pending", replaces, "新值")), args("memory-forget", "--id", visible, "--seen", currentVersion), exitOK},
+		{"徹底刪除：封存的相同內容", map[string]string{"PREFERENCES.md": current}, "archive/old.md", fixed(pref(0x41, "登入", `"global"`, "archived", "", "舊值")), args("memory-purge", "--id", visible), exitNeedsConfirm},
+		{"復原：同主題的現值", map[string]string{"PREFERENCES.md": current}, "preferences/old.md", fixed(same), func(readFixture) []string {
+			munin(t, exitOK, "memory-forget", "--id", visible, "--seen", currentVersion)
+			return []string{"memory-restore", "--id", visible}
+		}, exitOK},
 		{"專案：當日摘要的條目", nil, "daily/2026-01-06.md", func(f readFixture) string {
 			return item(0x41, "甲", "daily", inA(f), "active", "", "- 新進度")
 		}, func(f readFixture) []string {
@@ -1405,16 +1458,28 @@ func outcome(t *testing.T, home, masked string, code int, args []string) string 
 	t.Helper()
 	out := munin(t, code, args...)
 	files := snapshot(t, home)
+	// 摘要與鑑別碼只在各自的檔案與欄位中換掉，一般文字中相同的寫法仍須比較。
+	sums := map[string]*regexp.Regexp{
+		".md":             regexp.MustCompile(`(?m)^(<!-- munin \{.*"progress_sum":")[0-9a-f]+"`),
+		"/forgotten.json": regexp.MustCompile(`([,{]"(?:rest|mac)":")[0-9a-f]+"`), // 條目的文字在這裡是跳脫過的字串，不會符合
+	}
 	var lines []string
 	for _, name := range names(files) {
-		lines = append(lines, name+"\n"+strings.TrimSpace(strings.ReplaceAll(files[name], strings.TrimSpace(masked), "<遮蔽>")))
+		text := files[name]
+		for suffix, sum := range sums {
+			if strings.HasSuffix(name, suffix) {
+				text = sum.ReplaceAllString(text, `$1*"`)
+			}
+		}
+		lines = append(lines, name+"\n"+strings.TrimSpace(strings.ReplaceAll(text, strings.TrimSpace(masked), "<遮蔽>")))
 	}
 	normalize := regexp.MustCompile(`\b([mp]-)[0-9a-f]{16}\b|\b[0-9a-f]{64}\b|版本 [0-9a-f]{8}`)
+	codes := regexp.MustCompile(`(範圍代碼：|--confirm )[0-9a-f]{16}`) // 只出現在命令的輸出
 	for i := range lines {
 		lines[i] = normalize.ReplaceAllString(strings.ReplaceAll(lines[i], home, "<家目錄>"), "$1*")
 	}
 	slices.Sort(lines)
-	return normalize.ReplaceAllString(strings.ReplaceAll(out, home, "<家目錄>"), "$1*") + "\n" + strings.Join(lines, "\n")
+	return normalize.ReplaceAllString(codes.ReplaceAllString(strings.ReplaceAll(out, home, "<家目錄>"), "$1*"), "$1*") + "\n" + strings.Join(lines, "\n")
 }
 
 // 手動寫進概覽或當日摘要的憑證，project-show 不顯示，project-update 不沿用也不留下部分變更。

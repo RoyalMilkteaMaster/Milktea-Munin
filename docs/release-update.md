@@ -14,6 +14,35 @@ go run ./cmd/munin release-check-source --marker "<不得公開的文字>" .
 - 內容檢查涵蓋常見憑證格式、這台電腦的家目錄路徑與 `--marker` 指定的文字，後者也比對檔名。報告只列檔名與原因。程式無法判斷一般文字是否屬於個人資料，發布前仍須由本人查看差異。
 - 不檢查過去的 Git 歷史。
 
+## 發行前的測試
+
+`cmd/munin` 的測試含大型的列舉、生成與變異測試，單獨執行約 17 分鐘，超過 `go test` 預設的 10 分鐘上限。整套執行時一律加上 `-timeout 30m`：
+
+```bash
+go vet ./... && go build ./... && go test -count=1 -timeout 30m ./...
+```
+
+需要較快得到結果時，照下列固定的分批執行。八批合起來就是全部測試，沒有任何一批縮小範圍。最多同時執行四批，不要同時執行兩份整套測試，否則會因互相爭用而逾時。每一批都須列出 `結束碼 0`：
+
+```bash
+go test -count=1 -timeout 30m $(go list ./... | grep -v '/cmd/munin$'); echo "其他套件：結束碼 $?"
+
+out=$(mktemp -d); go test -c -o "$out/munin.test" ./cmd/munin; cd cmd/munin
+big='TestLifecycleKeepsItsPromises|TestLifecycleKeepsItsPromisesForEveryPair|TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame'
+"$out/munin.test" -test.list . | grep '^Test' | grep -vxE "$big" > "$out/list"
+batch() { "$out/munin.test" -test.v -test.timeout 30m -test.run "$2" > "$out/$1.log" 2>&1; echo "$1：結束碼 $?"; }
+
+for k in 0 1 2 3; do
+  batch "一般-$k" "^($(awk "NR%4==$k" "$out/list" | paste -sd'|' -))\$" &
+done; wait
+batch 生成 '^TestLifecycleKeepsItsPromises$' &
+batch 相鄰組合 '^TestLifecycleKeepsItsPromisesForEveryPair$' &
+batch 變異 '^TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame$' &
+wait
+```
+
+`一般` 的四批由編譯後的測試清單平均分配，新增的測試會自動納入。生成測試預設 80 個種子，`MUNIN_LIFE_SEEDS=2000` 可增加。失敗的訊息會附上重播這一個種子的指令。
+
 ## 建立與檢查發行包
 
 ```bash

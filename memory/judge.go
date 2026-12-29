@@ -2,7 +2,6 @@ package memory
 
 import (
 	"cmp"
-	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -78,6 +77,39 @@ func placeOf(file markdown) Entry {
 	return place
 }
 
+// judgedPiece 是讀取列舉的一段內容。hidden 或 broken 時沒有判定結果。
+type judgedPiece struct {
+	section
+	judged Entry // 判定後的內容，見 judge
+	own    Entry // 只依這個名稱判定，供說明缺口
+}
+
+// pieces 列出檔案中讀取會提供或列為缺口的每一段，包含沒有條目註解的手寫內容，略過沒有內容的段落。
+// 讀取與匯入判斷「有沒有缺口」時都用它，只看 Document.Entries 會漏掉手寫內容。
+func pieces(file markdown, data []byte) (list []judgedPiece) {
+	sections, place := ParseDocument(data).sections, placeOf(file)
+	for _, s := range sections {
+		p := judgedPiece{section: s}
+		switch {
+		case s.hidden || s.broken != intact:
+		case s.entry != nil:
+			p.judged, p.own = judge(file, *s.entry), judgeAt(file, *s.entry)
+		default:
+			e := Entry{raw: s.raw, Status: place.Status, Level: place.Level, Scope: place.Scope}
+			depth := 0
+			depth, e.Title, e.Body = handwritten(s.raw)
+			// 只有檔案標題時沒有內容，但整個教訓檔只有一行標題時，標題就是教訓。
+			if e.Body == "" && (e.Title == "" || depth == 1 && (place.Kind != "lesson" || len(sections) > 1)) {
+				continue
+			}
+			p.own = judgeAt(file, e) // 由呼叫端對每個名稱各列舉一次
+			p.judged = p.own
+		}
+		list = append(list, p)
+	}
+	return list
+}
+
 // maskedOwners 是標記所在與之後各筆的範圍，以及由位置決定的種類與狀態。內容沒有讀取，只供核對授權。
 func maskedOwners(file markdown, hidden section) []Entry {
 	var owners []Entry
@@ -85,6 +117,14 @@ func maskedOwners(file markdown, hidden section) []Entry {
 		owners = append(owners, judgeAt(file, Entry{Scope: scope, Status: "active"}))
 	}
 	return owners
+}
+
+// ownScope 是 broken 的段落已知的範圍，沒有可讀的條目註解時由位置決定。
+func (s section) ownScope(file markdown) []string {
+	if s.scope == nil {
+		return placeOf(file).Scope
+	}
+	return judgeAt(file, Entry{Scope: s.scope}).Scope
 }
 
 // overview 表示檔案的任何一個名稱或實際位置在概覽目錄。
@@ -136,7 +176,7 @@ func fileAt(dataRoot, path string) (file markdown, err error) {
 		file.name = file.real
 	}
 	if !readable {
-		return file, fmt.Errorf("實際位置在記憶庫以外或不供讀取，保存後讀不到，未變更。請使用者檢查連結：%s", file.name)
+		return file, &fileError{file.name, "實際位置在記憶庫以外或不供讀取，保存後讀不到，未變更。請使用者檢查連結：" + file.name}
 	}
 	if file.info, err = os.Stat(path); err == nil {
 		files, _, _ := markdownFiles(dataRoot)
@@ -160,7 +200,7 @@ func checkPlace(dataRoot, path string, e Entry) error {
 		return InvalidInput(reason)
 	}
 	if got.Status != want.Status || got.past != want.past || !slices.Equal(got.Scope, want.Scope) {
-		return fmt.Errorf("這個位置連結到封存、歷史或專案概覽，保存後會變成另一種內容，未變更。請使用者檢查連結：%s", file.name)
+		return &fileError{file.name, "這個位置連結到封存、歷史或專案概覽，保存後會變成另一種內容，未變更。請使用者檢查連結：" + file.name}
 	}
 	return nil
 }
@@ -168,7 +208,7 @@ func checkPlace(dataRoot, path string, e Entry) error {
 // parseText 解析記憶檔案。讀取不提供編碼錯誤的檔案，因此也不能寫入。
 func parseText(path string, data []byte) (*Document, error) {
 	if !utf8.Valid(data) {
-		return nil, fmt.Errorf("檔案不是有效的 UTF-8 文字，讀取不提供其中的內容，未變更。請使用者先修正：%s", path)
+		return nil, &fileError{path, "檔案不是有效的 UTF-8 文字，讀取不提供其中的內容，未變更。請使用者先修正：" + path}
 	}
 	return ParseDocument(data), nil
 }

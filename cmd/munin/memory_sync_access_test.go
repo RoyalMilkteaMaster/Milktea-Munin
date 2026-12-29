@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"milktea-munin/environment"
 	"milktea-munin/memory"
 	"milktea-munin/tests/syncforms"
 )
@@ -30,8 +31,11 @@ import (
 // limited 是可以設限的對象，near 是寫法相近的另一個對象。
 type limited struct{ kind, id, near string }
 
+// elsewhere 不是執行測試的環境。環境以作業系統為準，宣告不採用，限制自己的環境時連同步都不能執行。
+var elsewhere = map[bool]string{true: "windows", false: "wsl"}[environment.Current() == "wsl"]
+
 var limitable = []limited{
-	{"project", isolatedProject, "p-00000000000000ab"}, {"account", "codex/work", "codex/work-2"}, {"ai", "codex", "codex-lite"}, {"environment", "wsl", "wsl-2"},
+	{"project", isolatedProject, "p-00000000000000ab"}, {"account", "codex/work", "codex/work-2"}, {"ai", "codex", "codex-lite"}, {"environment", elsewhere, elsewhere + "-2"},
 }
 
 // sourceForms 是來源提到一個對象的各種寫法。
@@ -1301,6 +1305,29 @@ func TestReceivedSettingsAreCheckedAfterTheLock(t *testing.T) {
 	}
 }
 
+// 沒有同步的檔案照原因列出，但名稱含隔離專案的識別時只說分類，與其他命令相同。
+func TestHeldNamesDoNotRevealIsolatedProjects(t *testing.T) {
+	d := newDevice(t, "agents-memory")
+	const marks = "# 標題\n<<<<<<< a\n一\n=======\n二\n>>>>>>> b\n"
+	put(t, d, map[string]string{"decisions/" + isolatedProject + "-n.md": marks, "decisions/open.md": marks})
+	memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+	out := syncNow(t, exitOK, "--project", "none")
+	wantContains(t, out, "未納入同步：decisions，含未處理的 Git 衝突標記", "decisions/open.md")
+	wantMissing(t, out, isolatedProject)
+}
+
+// 本機限定的條目在正文提到其他專案的識別時，讀取不提供它，但同步照常執行，複製到共用位置的同一段內容仍然擋下。
+func TestPrivateEntriesNamingProjectsDoNotStopSync(t *testing.T) {
+	d := newDevice(t, "agents-memory")
+	text := func(id string) string {
+		return plainEntry(id, "私事", "SYNTHETIC_PRIVATE 見 "+isolatedProject, []string{"user:2026-01-05"})
+	}
+	put(t, d, map[string]string{"private/decisions/a.md": text("m-0c01"), "decisions/copy.md": text("m-0c02"), "decisions/open.md": plainEntry("m-0c03", "公開", "SYNTHETIC_OPEN", []string{"user:2026-01-05"})})
+	syncNow(t, exitOK, "--project", "none")
+	wantContains(t, d.git(t, "log", "-p"), "SYNTHETIC_OPEN")
+	wantMissing(t, d.git(t, "log", "-p"), "SYNTHETIC_PRIVATE")
+}
+
 // 等待記憶庫的鎖時改為純本機，或改由另一個環境負責 Git，就不再提交。
 func TestWaitingSyncFollowsTheLatestChoice(t *testing.T) {
 	for name, change := range map[string]func(t *testing.T, d device){
@@ -1366,6 +1393,10 @@ func TestEveryWaitFollowsTheLatestState(t *testing.T) {
 		},
 		"隔離帳號": func(t *testing.T, d device, _ string) {
 			d.editConfig(t, "access_limits", map[string]string{"account:claude/self": "isolated"})
+		},
+		"改接記憶庫": func(t *testing.T, d device, _ string) {
+			write(t, filepath.Join(d.home, "另一個記憶庫", "MEMORY.md"), "# 另一個記憶庫\n")
+			d.editConfig(t, "data_root", filepath.Join(d.home, "另一個記憶庫"))
 		},
 	}
 	for point, at := range waitPoints {
@@ -1444,6 +1475,11 @@ func TestEveryWaitFollowsTheLatestState(t *testing.T) {
 					if refs := gitIn(t, other, "for-each-ref"); refs != "" {
 						t.Errorf("送到沒有確認的遠端：%s", refs)
 					}
+					if change == "改接記憶庫" {
+						if files := snapshot(t, filepath.Join(b.home, "另一個記憶庫")); len(files) != 1 {
+							t.Errorf("寫入了改接後的記憶庫：%v", files)
+						}
+					}
 					moved, pushed := b.git(t, "rev-parse", "HEAD") != head, gitIn(t, remote, "for-each-ref") != sent
 					text := fmt.Sprint(b.work(t))
 					switch goesOn := change == "隔離專案" || change == "改為手動" && command == "memory-sync"; {
@@ -1466,7 +1502,7 @@ func TestEveryWaitFollowsTheLatestState(t *testing.T) {
 
 // 之後新增的等鎖點也要經過 hold，否則這裡失敗。例外須寫明理由。
 func TestEverySyncLockIsRechecked(t *testing.T) {
-	locks := map[string]bool{"Lock": true, "TryLock": true, "lock": true, "lockLibrary": true, "lockShared": true, "openWriter": true, "UpdateConfig": true}
+	locks := map[string]bool{"Lock": true, "TryLock": true, "lock": true, "lockLibrary": true, "lockShared": true, "openWriter": true, "UpdateConfig": true, "lockConfig": true, "HoldConfig": true}
 	allowed := map[string]string{
 		"SyncLibrary":  "sync.lock，由 execute 開頭的 renew 確認",
 		"updateCopies": "不等待，只記錄副本，不變更記憶庫",
@@ -1633,7 +1669,7 @@ func TestUnappliedChangesExplainTheNextStep(t *testing.T) {
 	if strings.Count(out, next) != 1 {
 		t.Errorf("下一步應只列一次：%s", out)
 	}
-	wantText(t, b.git(t, "show", "HEAD:"+name), need("linux", "")) // 照著做看得到對方的版本
+	wantTrimmed(t, b.git(t, "show", "HEAD:"+name), need("linux", "")) // 照著做看得到對方的版本
 
 	put(t, b, map[string]string{name: need("linux", "")})
 	wantMissing(t, syncNow(t, exitOK), next)
@@ -3409,14 +3445,14 @@ func TestReceivingDoesNotFollowOutsideLinks(t *testing.T) {
 			b.use(t)
 			out := syncNow(t, exitOK)
 			wantContains(t, out, untouched+name+"，記憶庫內的 project-overviews/zz.md 是指向記憶庫以外的連結", "topics/taken.md，這台電腦的這個位置是連結")
-			wantText(t, b.read(t, name), overview("原文"))
+			wantTrimmed(t, b.read(t, name), overview("原文"))
 			wantContains(t, b.read(t, "topics/open.md"), "甲的新檔")
 			outputs = append(outputs, strings.ReplaceAll(out, outside, ""))
 
 			remove(t, b, "project-overviews/zz.md")
 			remove(t, b, "topics/taken.md")
 			syncNow(t, exitOK)
-			wantText(t, b.read(t, name), overview("新文"))
+			wantTrimmed(t, b.read(t, name), overview("新文"))
 		})
 	}
 	if len(outputs) == 3 && (outputs[0] != outputs[1] || outputs[0] != outputs[2]) {

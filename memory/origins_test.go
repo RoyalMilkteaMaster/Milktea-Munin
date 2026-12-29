@@ -22,11 +22,15 @@ import (
 )
 
 // 輔助守門只查 memory 套件中 entry.go 與測試以外的檔案：含 ## 的字串常值、
-// nextFence、commentAfter，以及每個檔案的 isHeading 識別字數量。
+// 以及每個檔案的 nextFence、commentAfter 與 isHeading 識別字數量。
 // 看不出正規式等價寫法、字串串接、數字位元組、白名單內等量改寫，也不查 entry.go 或 cmd/munin。
 // 是否真的得到相同結果，由各位置的解析與同步行為測試核對。
 func TestSectionsAreSplitInOnePlace(t *testing.T) {
-	known := map[string]int{"sync_merge.go": 2, "write.go": 1}
+	known := map[string]int{
+		"sync_merge.go：isHeading": 2, "write.go：isHeading": 1,
+		// 匯入處理的是對話文字，related.go 只找出一段之內的註解，都不決定記憶檔案的切點。
+		"import_readers.go：nextFence": 1, "import_redact.go：nextFence": 1, "related.go：commentAfter": 1,
+	}
 	if found := secondSplitters(t, ".", known); len(found) > 0 {
 		t.Errorf("entry.go 以外另有切段的程式：\n%s", strings.Join(found, "\n"))
 	}
@@ -42,11 +46,11 @@ func TestSectionsAreSplitInOnePlace(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// 樣本沒有任何獲准使用 isHeading 的檔案。
+	// 樣本沒有任何獲准使用這些識別字的檔案。
 	want := []string{
-		"after.go：使用 commentAfter",
-		"fence.go：使用 nextFence",
 		`literal.go：字串 "\n## "`,
+		"after.go：commentAfter 出現 1 次，預期 0 次",
+		"fence.go：nextFence 出現 1 次，預期 0 次",
 		"heading.go：isHeading 出現 1 次，預期 0 次",
 	}
 	if found := secondSplitters(t, dir, nil); !slices.Equal(found, want) {
@@ -60,9 +64,9 @@ func secondSplitters(t *testing.T, dir string, known map[string]int) (found []st
 	if err != nil || len(names) == 0 {
 		t.Fatalf("讀不到原始碼：%v", err)
 	}
-	headings := map[string]int{}
+	uses := map[string]int{}
 	for name := range known {
-		headings[name] = 0 // 白名單中的檔案若消失也要檢查
+		uses[name] = 0 // 白名單中的檔案若消失也要檢查
 	}
 	for _, name := range names {
 		base := filepath.Base(name)
@@ -82,18 +86,16 @@ func secondSplitters(t *testing.T, dir string, known map[string]int) (found []st
 				}
 			case *ast.Ident:
 				switch node.Name {
-				case "nextFence", "commentAfter":
-					found = append(found, fmt.Sprintf("%s：使用 %s", base, node.Name))
-				case "isHeading":
-					headings[base]++
+				case "nextFence", "commentAfter", "isHeading":
+					uses[base+"："+node.Name]++
 				}
 			}
 			return true
 		})
 	}
-	for _, name := range slices.Sorted(maps.Keys(headings)) {
-		if headings[name] != known[name] {
-			found = append(found, fmt.Sprintf("%s：isHeading 出現 %d 次，預期 %d 次", name, headings[name], known[name]))
+	for _, name := range slices.Sorted(maps.Keys(uses)) {
+		if uses[name] != known[name] {
+			found = append(found, fmt.Sprintf("%s 出現 %d 次，預期 %d 次", name, uses[name], known[name]))
 		}
 	}
 	return found
@@ -796,6 +798,22 @@ func TestOriginsNeedNoRepository(t *testing.T) {
 			if got := max(seen[i].own(), found.of(e.Sources)); got != want[e.ID] {
 				t.Errorf("操作 %v 的 %s：%v，應為 %v", op, e.ID, got, want[e.ID])
 			}
+		}
+	}
+}
+
+// 自己的註解正確、正文卻另有註解或其他專案的識別時，讀取不提供內容，但它的識別與來源仍然是限制的依據。
+func TestBrokenEntriesKeepTheirLimits(t *testing.T) {
+	const head = "## 甲\n<!-- munin {\"id\":\"m-0a01\",\"kind\":\"decision\",\"scope\":[\"global\"],\"sources\":[\"memory:m-0a00\"],\"status\":\"active\"} -->\n正文\n"
+	for name, more := range map[string]string{
+		"另一個註解":   "<!-- munin {\"id\":\"m-0a02\"} -->\n",
+		"其他專案的識別": "見 " + syncforms.Project + "\n",
+	} {
+		if !ParseDocument([]byte(head + more)).Broken() {
+			t.Fatalf("%s：應屬於不提供內容的段落", name)
+		}
+		if p := piecesOf("decisions/a.md", []byte(head+more))[0]; p.ID != "m-0a01" || !slices.Equal(p.Sources, []string{"memory:m-0a00"}) {
+			t.Errorf("%s：識別 %q，來源 %q", name, p.ID, p.Sources)
 		}
 	}
 }

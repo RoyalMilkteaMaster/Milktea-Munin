@@ -230,7 +230,11 @@ func (f *feature) apply(o environment.SetupOptions, dataRoot string) {
 		f.settings.Agent = cmp.Or(chosen.Agent, f.settings.Agent)
 		f.settings.Scheduler = cmp.Or(chosen.Scheduler, f.settings.Scheduler)
 		f.settings.Workspace = cmp.Or(chosen.Workspace, f.settings.Workspace)
-		if notes, err = k.Apply(f.settings); err != nil {
+		// 與設定中心相同，在設定的鎖內核對記憶庫後套用，兩者取得鎖的順序因此一致。
+		if err = memory.HoldConfig(o.Location.RuntimeRoot, func() (err error) {
+			notes, err = k.Apply(f.settings)
+			return err
+		}); err != nil {
 			return err
 		}
 		status, err := k.Status()

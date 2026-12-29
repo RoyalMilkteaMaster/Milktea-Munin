@@ -180,7 +180,7 @@ func runMemoryPolicy(args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return writeFailure(err, stdout, stderr)
 	}
-	fmt.Fprintf(stdout, "目前生效的寫入策略：%s（%s）\n目前生效的保存密度：%s（%s）\n", policy.Strategy, policy.StrategyLayer, policy.Density, policy.DensityLayer)
+	fmt.Fprintf(stdout, "%s\n目前生效的寫入策略：%s（%s）\n目前生效的保存密度：%s（%s）\n", access.ProjectNote(), policy.Strategy, policy.StrategyLayer, policy.Density, policy.DensityLayer)
 	return exitOK
 }
 
@@ -291,7 +291,7 @@ func printBothSides(w io.Writer, current, proposal *memory.StoredEntry, currentO
 // printEntry 以整筆內容判斷是否顯示，標示詞與值可能分在不同欄位。unclear 表示因無法判斷而未顯示。
 func printEntry(w io.Writer, label string, e *memory.StoredEntry, notSecret bool) (unclear bool) {
 	all := strings.Join(append([]string{e.Title, e.Body, e.Level, e.Reason}, e.Exceptions...), "\n")
-	withheld := e.Withheld()
+	withheld := e.Barred()
 	unclear = withheld == "" && memory.CheckSecret(all, notSecret) != nil
 	title := e.Title
 	if withheld != "" || unclear {

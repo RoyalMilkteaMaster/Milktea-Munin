@@ -142,6 +142,7 @@ var sharedProjectID = regexp.MustCompile(`^p-[0-9a-f]{16}$`)
 type settingsCenter struct {
 	home, runtimeRoot string
 	context           memory.Context
+	access            *memory.Access // 讀取設定時共用，套用每一項以前重新取得
 	layer             memory.PreferenceLayer
 	stdout, stderr    io.Writer
 }
@@ -181,15 +182,25 @@ func runSettings(args []string, stdout, stderr io.Writer) int {
 	if len(changes) > 0 {
 		op = memory.Write
 	}
-	if err := checkLocalState(s.runtimeRoot, s.context, op); err != nil {
+	if s.access, err = openLocalState(s.runtimeRoot, s.context, op); err != nil {
 		fmt.Fprintf(stderr, "未提供也未變更任何設定：%v\n", err)
 		if !errors.Is(err, errAccessUnknown) {
 			fmt.Fprintln(stderr, "未提供帳號、專案、AI 或環境識別時，套用該類最嚴的限制。授權由使用者本人以 munin memory-access 調整。")
 		}
 		return exitFailed
 	}
+	fmt.Fprintln(s.stdout, s.access.ProjectNote())
 	if len(changes) == 0 {
-		return s.show()
+		var out maskedOutput // 確認結果屬於同一個記憶庫以後才送出
+		s.stdout, s.stderr = out.stream(stdout), out.stream(stderr)
+		code := s.show()
+		if err := s.access.CheckUnchanged(); err != nil {
+			fmt.Fprintln(stderr, "未提供任何設定：", err)
+			return exitFailed
+		}
+		tidyKeeper(s.runtimeRoot, s.stdout)
+		out.flush(nil)
+		return code
 	}
 	return s.change(changes, *confirm)
 }
@@ -248,7 +259,7 @@ func (s *settingsCenter) questions(changes map[string]string) (list []string, er
 		if err != nil {
 			return nil, err
 		}
-		status, err := k.Status()
+		status, err := k.Inspect()
 		if err != nil {
 			return nil, err
 		}
@@ -267,9 +278,19 @@ func (s *settingsCenter) change(changes map[string]string, confirmed bool) int {
 		}
 	}
 	for _, p := range preferences {
-		if _, ok := changes[p.key]; ok && p.shared && s.layer == memory.ProjectPreference {
+		_, ok := changes[p.key]
+		if ok && p.shared && s.layer == memory.ProjectPreference {
 			fmt.Fprintf(s.stderr, "%s 作用於整個記憶庫，不能只套用到一個專案\n", p.key)
 			return exitUsage
+		}
+		if ok && s.layer == memory.ProjectPreference {
+			if err := s.access.CheckProjectPreference(); err != nil {
+				fmt.Fprintln(s.stderr, "未變更設定：", err)
+				if invalid := memory.InvalidInput(""); errors.As(err, &invalid) {
+					return exitUsage
+				}
+				return exitFailed
+			}
 		}
 	}
 	if !confirmed {
@@ -294,7 +315,16 @@ func (s *settingsCenter) change(changes map[string]string, confirmed bool) int {
 		return exitFailed
 	}
 	defer unlock()
+	// 各項在設定的同一個鎖內核對並套用，期間不能改接記憶庫或調整授權，不會只有部分項目屬於新的記憶庫。
+	code := exitFailed
+	if err := memory.HoldConfig(s.runtimeRoot, func() error { code = s.apply(changes); return nil }); err != nil {
+		fmt.Fprintln(s.stderr, "未變更設定：", err)
+	}
+	return code
+}
 
+// apply 依序套用各項設定，由 HoldConfig 呼叫。
+func (s *settingsCenter) apply(changes map[string]string) int {
 	type step struct {
 		keys  []string
 		apply func(map[string]string) error
@@ -321,9 +351,9 @@ func (s *settingsCenter) change(changes map[string]string, confirmed bool) int {
 		for _, key := range step.keys {
 			before[key], _ = s.moduleSetting(key)
 		}
-		// 取得鎖或套用前一項的期間，授權可能已收緊。
-		err := checkLocalState(s.runtimeRoot, s.context, memory.Write)
-		if err == nil {
+		// 等待鎖的期間授權可能已收緊，因此在鎖內重新取得。
+		var err error
+		if s.access, err = openLocalState(s.runtimeRoot, s.context, memory.Write); err == nil {
 			err = step.apply(changes)
 		}
 		if err == nil {
@@ -349,8 +379,13 @@ func (s *settingsCenter) change(changes map[string]string, confirmed bool) int {
 		if rest := len(changes) - applied - len(keys); rest > 0 {
 			fmt.Fprintf(s.stdout, "另有 %d 項尚未處理，沒有變更\n", rest)
 		}
-		if question != nil && applied == 0 {
+		invalid := memory.InvalidInput("")
+		switch {
+		case applied > 0: // 已有部分套用，不能只當成輸入不符或待決
+		case question != nil:
 			return exitNeedsConfirm
+		case errors.As(err, &invalid): // 等待鎖的期間才發現宣告的專案不同，與事先發現時相同
+			return exitUsage
 		}
 		return exitFailed
 	}
@@ -391,20 +426,12 @@ func (s *settingsCenter) verify(key, value string) error {
 	return nil
 }
 
-func (s *settingsCenter) preference(p preferenceSetting) (string, memory.PreferenceLayer, error) {
-	access, err := memory.OpenAccess(s.runtimeRoot, s.context)
-	if err != nil {
-		return "", "", err
-	}
-	return access.Preference(p.key, p.choices[0].value)
+func (s *settingsCenter) preference(p preferenceSetting) (value string, layer memory.PreferenceLayer, err error) {
+	return s.access.Preference(p.key, p.choices[0].value)
 }
 
 func (s *settingsCenter) changePreference(p preferenceSetting, value string) error {
-	access, err := memory.OpenAccess(s.runtimeRoot, s.context)
-	if err != nil {
-		return err
-	}
-	return access.SetPreference(s.layer, p.key, value)
+	return s.access.SetPreference(s.layer, p.key, value)
 }
 
 func (s *settingsCenter) changeEnvironment(changes map[string]string) error {
@@ -506,7 +533,7 @@ func (s *settingsCenter) moduleSetting(key string) (string, error) {
 		return "", err
 	}
 	if key == "keeper.manager" {
-		status, err := k.Status()
+		status, err := k.Inspect()
 		if err != nil {
 			return "", err
 		}
@@ -562,7 +589,7 @@ func (s *settingsCenter) show() int {
 			}
 		}
 	}
-	h := inspect(s.home, s.runtimeRoot, s.context)
+	h := inspect(s.home, s.runtimeRoot, s.access)
 
 	fmt.Fprintln(s.stdout, "記憶庫")
 	var enabled bool

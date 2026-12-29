@@ -58,7 +58,7 @@ func openRepository(ctx context.Context, dataRoot string) *repository {
 // gitDir 回傳記憶庫自己的 Git 目錄。.git 是檔案時（工作樹）依其內容取得。
 func gitDir(root string) string {
 	dir := filepath.Join(root, ".git")
-	if data, err := readFile(dir); err == nil {
+	if data, err := readRegular(dir); err == nil {
 		if target, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir: "); ok {
 			if dir = filepath.FromSlash(target); !filepath.IsAbs(dir) {
 				dir = filepath.Join(root, dir)
@@ -219,7 +219,7 @@ func (r *repository) statesIn(dir, prefix string) (list []gitState, err error) {
 	}
 	stash(prefix+"MERGE_AUTOSTASH", "MERGE_AUTOSTASH")
 	for _, file := range []string{"MERGE_HEAD", "rebase-merge/autostash", "rebase-apply/autostash"} {
-		ids, err := readFile(filepath.Join(dir, filepath.FromSlash(file)))
+		ids, err := readRegular(filepath.Join(dir, filepath.FromSlash(file)))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
 		}

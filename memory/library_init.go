@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 
 	"milktea-munin/templates"
 )
@@ -58,16 +59,36 @@ func Init(o InitOptions) (*InitReport, error) {
 		}
 	}
 	report := &InitReport{DataRoot: root, Created: !exists}
-	if err := addMissingFiles(root, report); err != nil {
-		return nil, err
-	}
-	if err := connect(o.RuntimeRoot, root); err != nil {
+	if err := initLibrary(o.RuntimeRoot, root, report); err != nil {
 		return nil, err
 	}
 	checkAccess(root, report)
 	checkPlatforms(o.Home, o.RuntimeRoot, report)
 	checkSync(root, report)
 	return report, nil
+}
+
+// initLibrary 在 config.json 的鎖內補上根文件並接入，途中不會由其他 Munin 程序改接。
+func initLibrary(runtimeRoot, root string, report *InitReport) error {
+	unlock, err := lockConfig(runtimeRoot)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := refreshConfig(runtimeRoot); err != nil {
+		return err
+	}
+	config, err := readConfig(runtimeRoot)
+	if err != nil {
+		return err
+	}
+	if err := addMissingFiles(root, report); err != nil {
+		return err
+	}
+	if connected, err := libraryIn(runtimeRoot, config); err == nil && connected == root {
+		return nil // 已接入同一個位置，沒有要改寫的設定
+	}
+	return connect(runtimeRoot, root)
 }
 
 // Inspect 檢查已接入的記憶庫與平台，不改動既有內容，只以暫存檔確認能否寫入。尚未接入時 DataRoot 為空字串。
@@ -236,7 +257,7 @@ func createIfMissing(path string, content []byte) (bool, error) {
 		if !info.Mode().IsRegular() {
 			return false, fmt.Errorf("%s 不是一般檔案，未變更", path)
 		}
-		existing, err := os.Open(path)
+		existing, err := openRegular(path)
 		if err != nil {
 			return false, err
 		}
@@ -267,7 +288,7 @@ func excludePrivate(root string, report *InitReport) error {
 		report.Added = append(report.Added, ".gitignore")
 		return nil
 	}
-	data, err := readFile(path)
+	data, err := readRegular(path)
 	if err != nil {
 		return err
 	}
@@ -285,7 +306,7 @@ func excludePrivate(root string, report *InitReport) error {
 		report.Kept = append(report.Kept, ".gitignore")
 		return nil
 	}
-	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|syscall.O_NONBLOCK, 0) // 檢查之後才被換成具名管道時也不等待
 	if err != nil {
 		return err
 	}
