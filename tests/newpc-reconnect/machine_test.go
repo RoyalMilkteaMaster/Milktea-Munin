@@ -45,6 +45,7 @@ type machine struct {
 	home, windows        string
 	programs, state      string // 替代程式與它們的紀錄，每行一筆
 	download, installApp string
+	env                  []string // 額外的環境變數
 }
 
 // 替代程式只讀寫 $S，$S/log 記錄所有會改變電腦的操作。PATH 沒有其他程式，
@@ -219,6 +220,7 @@ func (m *machine) command(exe string, args ...string) *exec.Cmd {
 	cmd.Dir = m.home
 	cmd.Env = []string{"HOME=" + m.home, "PATH=" + m.programs, "WSL_DISTRO_NAME=Synthetic", "GIT_CONFIG_NOSYSTEM=1",
 		"CLAUDECODE=1", "CLAUDE_CODE_SESSION_ID=synthetic"}
+	cmd.Env = append(cmd.Env, m.env...)
 	return cmd
 }
 

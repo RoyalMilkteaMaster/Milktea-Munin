@@ -28,7 +28,19 @@ type command struct {
 var commands = map[string]command{}
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	os.Exit(runSafely(os.Args[1:], os.Stdout, os.Stderr))
+}
+
+// runSafely 攔截未預期的崩潰。Go 預設的結束碼 2 會被當成「輸入不符，未變更」，堆疊與崩潰的值也沒有經過憑證遮蔽。
+// 與 run 分開，直接呼叫 run 的測試才看得到崩潰。
+func runSafely(args []string, stdout, stderr io.Writer) (code int) {
+	defer func() {
+		if recover() != nil {
+			fmt.Fprintln(stderr, "程式發生未預期的錯誤，已中止。無法判斷是否已經變更，重做前先檢查目前的內容。")
+			code = exitFailed
+		}
+	}()
+	return run(args, stdout, stderr)
 }
 
 func run(args []string, stdout, stderr io.Writer) (code int) {
