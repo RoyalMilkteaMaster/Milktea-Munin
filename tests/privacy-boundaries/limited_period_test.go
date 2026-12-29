@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -922,6 +923,70 @@ func TestPlacesAreKeptWhileSettingsAreBusy(t *testing.T) {
 			c.sync()
 			lacks(t, "遠端", objects(t, private), "DURING")
 		})
+	}
+}
+
+// 位置記不下來時，不論是工作目錄或來源，也不論原因是鎖被占用或設定不能寫入，讀取來源的命令都停止並說明，其他命令照常執行並說明。
+// 在依據消失以前重試成功，內容就不匯入。
+func TestReadsStopWhenPlacesCannotBeKept(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("這裡無法以權限讓設定不能寫入")
+	}
+	for _, place := range []string{"工作目錄", "來源"} {
+		for reason, x := range map[string]struct {
+			code int
+			said string
+		}{"設定正常": {0, ""}, "設定目錄不可寫": {1, "permission denied"}, "鎖持續占用": {1, "另一個 Munin 程序正在使用"}} {
+			t.Run(place+"/"+reason, func(t *testing.T) {
+				t.Parallel()
+				c, private := newComputer(t), newRemote(t)
+				other := c.importer()
+				closed := c.room(chatID(1), filepath.Join(c.home, "projects", "closed"))
+				target := "project:" + closed.project("乙")
+				open := c.room(chatID(3), other.dir)
+				open.say(time.Now(), "OPENTALK")
+				sub := c.room(chatID(2), filepath.Join(closed.dir, "sub"))
+				from, id, words := sub, indexOf(t, open.id), "OPENTALK" // 來源不受限，只有工作目錄需要記下
+				if place == "來源" {
+					from, id, words = other, indexOf(t, sub.id), "SUBTALK"
+				}
+				other.munin(0, "memory-access", "--limit", target+"=read-only")
+				sub.say(time.Now(), "SUBTALK")
+
+				config := filepath.Join(c.home, ".munin", "config.json")
+				restore := func() {}
+				switch reason {
+				case "設定目錄不可寫":
+					c.must(os.Chmod(filepath.Dir(config), 0o500))
+					restore = func() { c.must(os.Chmod(filepath.Dir(config), 0o700)) }
+				case "鎖持續占用":
+					unlock, err := memory.Lock(config + ".lock")
+					c.must(err)
+					restore = unlock
+				}
+				defer func() { restore() }()
+				out := from.munin(x.code, "memory-history", id)
+				if x.code == 0 {
+					has(t, "讀取原文", out, words)
+				} else {
+					has(t, "讀取原文", out, x.said)
+					lacks(t, "讀取原文", out, words)
+					has(t, "其他命令", sub.munin(0, "memory-access"), "read-only", "無法記下這個工作目錄")
+					lacks(t, "設定", c.read(config), "limited_places")
+				}
+				restore()
+				restore = func() {}
+				if x.code != 0 {
+					has(t, "重試", from.munin(0, "memory-history", id), words)
+				}
+				has(t, "設定", c.read(config), "limited_places", sub.dir)
+				sub.run(0, "git", "init", "-q")
+				lacks(t, "匯入", other.munin(0, "memory-import"), "SUBTALK")
+				c.connect(private)
+				c.sync()
+				lacks(t, "遠端", objects(t, private), indexOf(t, sub.id))
+			})
+		}
 	}
 }
 

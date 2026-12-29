@@ -285,7 +285,7 @@ func TestRememberingASourceWaitsOnce(t *testing.T) {
 	for name, x := range map[string]struct {
 		level  Level
 		inside bool // 命令的工作目錄也是受限的位置
-	}{"提供原文": {ReadOnly, false}, "因授權而拒絕": {Isolated, false}, "在受限的目錄中": {ReadOnly, true}} {
+	}{"提供原文": {ReadOnly, false}, "因授權而拒絕": {Isolated, false}, "在唯讀的目錄中": {ReadOnly, true}, "在隔離的目錄中": {Isolated, true}} {
 		c := newCommitCase(t)
 		dir := t.TempDir()
 		c.put(strings.Replace(c.line("user", "2026-02-15", "合成"), `"cwd":""`, `"cwd":"`+dir+`"`, 1))

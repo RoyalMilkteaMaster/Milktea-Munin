@@ -398,11 +398,9 @@ func newImportScan(r ImportRequest) (*importScan, error) {
 	if s.access, err = openAccess(r.RuntimeRoot, config, r.Context); err != nil { // 與來源、記憶庫位置取自同一份設定
 		return nil, err
 	}
-	if err := s.access.Check(Read, Resource{}); err != nil {
+	// 記不下工作目錄時停止，與記不下來源的位置相同，也不再等第二次鎖。
+	if err := errors.Join(s.access.Check(Read, Resource{}), s.access.unkept); err != nil {
 		return nil, err
-	}
-	if s.access.timedOut && !r.DryRun { // 之後同樣需要這把鎖，不再等第二次
-		return nil, ErrLocked
 	}
 	if s.sources, err = importSources(config); err != nil {
 		return nil, err

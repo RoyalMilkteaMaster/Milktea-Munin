@@ -129,7 +129,7 @@ type Access struct {
 	config      map[string]json.RawMessage // 授權、記憶庫位置與專案的對照都取自這一份
 	here        *Project                   // 工作目錄的辨識結果，沒有辨識時為 nil
 	declined    bool                       // 宣告的專案與採用的不同
-	timedOut    bool                       // 記下位置時等不到設定的鎖
+	unkept      error                      // 記不下工作目錄的原因，讀取來源的命令因此停止
 }
 
 // OpenAccess 依目前設定核對存取情境。
@@ -383,9 +383,9 @@ func (a *Access) markPlace(dir string, p *Project) {
 		return
 	}
 	// 其他程序正在改寫設定時等待，因為歸屬的依據之後可能改變，不一定還有命令能補記。
-	// 等不到，或平台的沙箱不能寫入時，不影響這次的授權，因此不停止。
+	// 等不到，或平台的沙箱不能寫入時，不影響這次的授權，因此不停止，只有讀取來源的命令停止，見 newImportScan。
 	if err := UpdateConfig(a.runtimeRoot, rememberPlaces(places)); err != nil {
-		a.timedOut = errors.Is(err, ErrLocked)
+		a.unkept = err
 		a.Gaps = append(a.Gaps, "無法記下這個工作目錄屬於受限的對象，之後它若不再認得，稍後匯入可能無從辨識")
 	}
 }
