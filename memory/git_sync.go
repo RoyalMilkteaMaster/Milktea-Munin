@@ -148,7 +148,7 @@ type syncRun struct {
 	pastLinks  []origin               // 歷史中的符號連結，見 everyVersion
 	versions   []introducedFile       // 見 everyVersion
 	versionsOf []string
-	disk       map[string]*diskFile
+	disk       diskCache
 	gone       bool // 尚未送出的歷史有內容引用已經找不到的來源
 }
 
@@ -189,9 +189,9 @@ func SyncLibrary(ctx context.Context, r SyncRequest) (_ *SyncResult, err error) 
 	if err != nil {
 		state = SyncState{} // 可重建
 	}
-	state = trackCopies(ctx, s.root, state) // 同步可能放回同名的檔案，之前之後各核對一次
+	state = trackCopies(ctx, s.root, state, s.disk) // 同步可能放回同名的檔案，之前之後各核對一次
 	err = s.execute(state)
-	state = trackCopies(ctx, s.root, state)
+	state = trackCopies(ctx, s.root, state, s.disk)
 	outside := 0
 	for _, name := range slices.Sorted(maps.Keys(s.withheld)) {
 		if s.withheld[name].outside {
@@ -299,7 +299,7 @@ func (s *syncRun) updateCopies(ctx context.Context) error {
 		if s.local { // 不再同步，先前的失敗不需繼續提醒
 			state = SyncState{Copies: state.Copies, Pending: state.Pending, Told: state.Told, Scanned: state.Scanned, Checks: state.Checks}
 		}
-		state = trackCopies(ctx, s.root, state)
+		state = trackCopies(ctx, s.root, state, s.disk)
 		if s.Event == SyncManual {
 			state = s.tell(state)
 		}
@@ -605,7 +605,10 @@ func (s *syncRun) reload() error {
 	}
 	access, err := s.authorize()
 	if err == nil {
-		s.policy, err = openSyncPolicy(s.RuntimeRoot, s.root, access)
+		if s.disk == nil {
+			s.disk = diskCache{}
+		}
+		s.policy, err = openSyncPolicy(s.RuntimeRoot, s.root, access, s.disk)
 	}
 	if err == nil {
 		err = s.trace()

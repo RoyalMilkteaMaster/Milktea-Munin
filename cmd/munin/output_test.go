@@ -190,7 +190,7 @@ func TestEveryOutputOfMemoryAndProjectCommandsIsMasked(t *testing.T) {
 			check(flags, exitUsage, badWants, "project-update", bad)
 
 			// 樣本中有兩個檔案的條目註解寫壞，同步因此停止，檔名含憑證時同樣不顯示。暫時移走它們之後，照原本的判準核對一般的結果。
-			check(result, exitFailed, "因此整個同步停止|有問題的段落："+hidden, "memory-sync")
+			check(result, exitFailed, "同步因此停止|有問題的段落："+hidden, "memory-sync")
 			broken := []string{filepath.Join(f.library, "project-overviews", secret+".md"), filepath.Join(f.library, "lessons", "red", secret+".md")}
 			for _, name := range broken {
 				if err := os.Rename(name, name+".aside"); err != nil {

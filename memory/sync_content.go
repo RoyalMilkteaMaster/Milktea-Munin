@@ -96,9 +96,11 @@ type syncPolicy struct {
 
 	privateData map[string][]byte // 記憶檔案的內容
 	root        string            // 記憶庫的實體位置，見 readPrivate
-	unsure      []unsureAt        // private/ 之下無法確定身分的段落，由 trace 連同其他工作檔一起回報
-	topics      *indexTopics      // 只記在這台電腦的匯入限制，與讀取用同一個判斷，見 owners
-	diskTree    *linkTree         // 讀取當時的工作目錄與其中每個連結的內容，見 workLinks
+	unsure      []*diskFile       // private/ 之下有無法確定身分的段落的檔案，由 trace 連同其他工作檔一起回報
+	disk        diskCache         // 讀過的檔案。一次同步重讀設定好幾次，private/ 的檔案只讀取、解析一次
+	privateDisk map[string]*diskFile
+	topics      *indexTopics // 只記在這台電腦的匯入限制，與讀取用同一個判斷，見 owners
+	diskTree    *linkTree    // 讀取當時的工作目錄與其中每個連結的內容，見 workLinks
 	diskLinks   map[string][]byte
 
 	// 由 syncRun.trace 計算。
@@ -112,7 +114,8 @@ type syncPolicy struct {
 }
 
 func newSyncPolicy(access *Access) *syncPolicy {
-	return &syncPolicy{access: access, privateIDs: map[string]bool{}, privateFiles: map[string]bool{}, privateText: map[string]bool{}, privateProjects: map[string]bool{}, privateData: map[string][]byte{}}
+	return &syncPolicy{access: access, privateIDs: map[string]bool{}, privateFiles: map[string]bool{}, privateText: map[string]bool{}, privateProjects: map[string]bool{},
+		privateData: map[string][]byte{}, privateDisk: map[string]*diskFile{}, disk: diskCache{}}
 }
 
 // syncSettings 只取得設定，尚未讀取本機限定的內容。root 是記憶庫的實體位置。
@@ -125,7 +128,7 @@ func syncSettings(root string, access *Access) (*syncPolicy, error) {
 			return nil, err
 		}
 		if _, _, outside := tree.resolve(settingsFile, links); outside {
-			return nil, fmt.Errorf("%s 是指向記憶庫以外的連結，同步用的設定不在記憶庫內，未提交也未推送。請使用者把它換成記憶庫內的檔案，或改成記憶庫內的相對路徑", settingsFile)
+			return nil, fmt.Errorf("%s 是指向記憶庫以外的連結，同步用的設定不在記憶庫內，同步因此停止，尚未完成的步驟不再繼續。請使用者把它換成記憶庫內的檔案，或改成記憶庫內的相對路徑", settingsFile)
 		}
 	}
 	p := newSyncPolicy(access)
@@ -151,14 +154,15 @@ func syncSettings(root string, access *Access) (*syncPolicy, error) {
 }
 
 // openSyncPolicy 讀取設定與本機限定的內容。root 是記憶庫的實體位置，與 Git 用的是同一個（見 syncRun.root）。
-func openSyncPolicy(runtimeRoot, root string, access *Access) (*syncPolicy, error) {
+func openSyncPolicy(runtimeRoot, root string, access *Access, disk diskCache) (*syncPolicy, error) {
 	p, err := syncSettings(root, access)
 	if err != nil {
 		return nil, err
 	}
+	p.disk = disk
 	// 匯入紀錄存在卻讀不出來時，這台電腦記下的限制無從得知，不能照不完整的授權同步。名稱確實不存在時表示沒有匯入過，照常。
 	if checkLocalLimits(runtimeRoot) != nil {
-		return nil, &Restricted{"匯入紀錄 " + importRecordFile + " 無法讀取，不能確認這台電腦記下的範圍限制，同步已停止，未提交也未推送。" +
+		return nil, &Restricted{"匯入紀錄 " + importRecordFile + " 無法讀取，不能確認這台電腦記下的範圍限制，同步因此停止，尚未完成的步驟不再繼續。" +
 			"請先修復本機狀態目錄（預設 ~/.munin）的這個檔案，或由備份放回，再重新同步"}
 	}
 	p.topics = &indexTopics{runtimeRoot: runtimeRoot, strict: true}
@@ -186,7 +190,7 @@ func openSyncPolicy(runtimeRoot, root string, access *Access) (*syncPolicy, erro
 // 依連結的名稱與目標逐類處理時，每多一類就可能漏掉一類。dataRoot 須是記憶庫的實體位置。
 func (p *syncPolicy) readPrivate(dataRoot string) error {
 	fail := func(name string, err error) error {
-		return errors.Join(fmt.Errorf("無法讀取本機限定的內容，不能確認其他檔案是否衍生自它，未提交也未推送。請使用者檢查 %s", p.shown(name)), err)
+		return errors.Join(fmt.Errorf("無法讀取本機限定的內容，不能確認其他檔案是否衍生自它，同步因此停止，尚未完成的步驟不再繼續。請使用者檢查 %s", p.shown(name)), err)
 	}
 	tree, links, err := workLinks(dataRoot)
 	if err != nil {
@@ -220,18 +224,21 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 				return fail(folder+"/"+rel, err)
 			}
 			p.privateInfo = append(p.privateInfo, info)
-			// shortcut: 每次讀入 private/ 的全部檔案，放入大型檔案而變慢時改為先比對大小。
-			data, err := readRegular(full)
+			name := folder + "/" + rel
+			file, err := p.disk.read(name, full, info)
 			if err != nil {
-				return fail(folder+"/"+rel, err)
+				return fail(name, err)
 			}
-			p.privateText[plainText(string(data))] = true
+			p.privateDisk[name] = file
+			p.privateText[file.plain()] = true
 			// 不分名稱與深度，每個文字檔的段落與識別都要比對，其中的識別與 Markdown 的一樣記進來源的紀錄。
 			// 一般名稱的 Markdown 在下面連同它的其他名稱一起處理；不是文字的檔案只比對整份，不因此停止。
-			if name := folder + "/" + rel; utf8.Valid(data) && (neverRead(name) || !strings.EqualFold(path.Ext(name), ".md")) {
-				p.privateData[name] = data
-				p.unsure = append(p.unsure, unsureIn(name, string(data))...)
-				p.keep(markdown{name: name, real: name}, parseSections(string(data)))
+			if utf8.Valid(file.data) && (neverRead(name) || !strings.EqualFold(path.Ext(name), ".md")) {
+				p.privateData[name] = file.data
+				if len(file.uncertain()) > 0 {
+					p.unsure = append(p.unsure, file)
+				}
+				p.keep(markdown{name: name, real: name}, file.sections())
 			}
 			return nil
 		})
@@ -244,29 +251,21 @@ func (p *syncPolicy) readPrivate(dataRoot string) error {
 		if !namedPrivate(f.name) && !namedPrivate(f.real) {
 			continue
 		}
-		data, err := readRegular(filepath.Join(dataRoot, filepath.FromSlash(f.real)))
+		file, err := p.disk.read(f.real, filepath.Join(dataRoot, filepath.FromSlash(f.real)), f.info)
 		if err != nil {
 			return fail(f.name, err)
 		}
-		if !utf8.Valid(data) {
+		if !utf8.Valid(file.data) {
 			return fail(f.name, errors.New("不是 UTF-8 文字"))
 		}
-		p.privateData[f.name] = data
-		doc := parseSections(string(data)) // 起始標記之後的內容也是本機限定，只用來擋下，不輸出
-		entries := 0
-		for _, s := range doc.sections {
-			if identityOf(s) != nil {
-				entries++
+		p.privateData[f.name] = file.data
+		if f.name == f.real { // 同一個檔案的其他名稱另外解析，寫壞的註解也不重複列
+			p.privateDisk[f.name] = file
+			if len(file.uncertain()) > 0 {
+				p.unsure = append(p.unsure, file)
 			}
 		}
-		if found := unsureIn(f.name, string(data)); len(found) > 0 {
-			if f.name == f.real { // 同一個檔案的其他名稱不重複列
-				p.unsure = append(p.unsure, found...)
-			}
-		} else if strayComments(entries, string(data)) != nil {
-			return fail(f.name, errors.New("條目註解無法解析"))
-		}
-		p.keep(f, doc)
+		p.keep(f, file.sections()) // 起始標記之後的內容也是本機限定，只用來擋下，不輸出
 	}
 	p.private = slices.DeleteFunc(p.private, func(ref string) bool { return ref == "" })
 	return p.forgetTemplates()
@@ -316,7 +315,7 @@ func privateLinks(links map[string][]byte, shown func(string) string) error {
 	if len(list) == 0 {
 		return nil
 	}
-	return fmt.Errorf("private/ 只能放實際的檔案與資料夾，其中有符號連結：%s。同步不解開它們，不能確認其他檔案是否衍生自本機限定的內容，未提交也未推送。"+
+	return fmt.Errorf("private/ 只能放實際的檔案與資料夾，其中有符號連結：%s。同步不解開它們，不能確認其他檔案是否衍生自本機限定的內容，同步因此停止，尚未完成的步驟不再繼續。"+
 		"請使用者把連結換成實際的檔案，或移出 private/。移出之後，連結指向的檔案會照一般內容同步；要讓它留在這台電腦，請把實際的檔案放進 private/", strings.Join(list, "、"))
 }
 
@@ -447,7 +446,7 @@ type piece struct {
 	Entry
 	path, text, full string
 	whole            string // 所在檔案的完整文字，供辨識整份本機限定副本
-	unsure           bool   // 見 unsure。工作檔有這種段落時同步已經停止；Git 中的版本（只可能來自手動提交）取保守的一邊，所在的位置視為本機限定
+	unsure           bool   // 檔案有無法確定身分的段落，見 piecesOf。工作檔有這種段落時同步已經停止；Git 中的版本取保守的一邊，所在的位置視為本機限定
 	place            string // 見 anywhere
 }
 
@@ -460,7 +459,7 @@ type sectionMemo map[[2]string]sectionPiece
 
 type sectionPiece struct {
 	piece
-	entry bool
+	unsure bool // 見 uncertain
 }
 
 func (m sectionMemo) piecesOf(name string, data []byte) (list []piece) {
@@ -468,7 +467,7 @@ func (m sectionMemo) piecesOf(name string, data []byte) (list []piece) {
 	whole := plainText(text)
 	switch {
 	case strings.EqualFold(path.Ext(name), ".md"), namedPrivate(name), name == "": // private/ 之下的文字檔不分名稱都取段落，見 readPrivate
-		entries := 0
+		var stray []string
 		for _, raw := range splitSections(text) { // 起始標記之後的範圍也決定能不能說出檔名
 			one, known := m[[2]string{name, raw}]
 			if !known {
@@ -479,18 +478,20 @@ func (m sectionMemo) piecesOf(name string, data []byte) (list []piece) {
 				s := doc.sections[0]
 				e := sectionOf(name, s)
 				full, _ := e.allText()
-				one = sectionPiece{piece{Entry: e, path: name, text: sectionText(s), full: searchable(name + "\n" + s.raw + "\n" + full), unsure: unsure(s)}, identityOf(s) != nil}
+				one = sectionPiece{piece{Entry: e, path: name, text: sectionText(s), full: searchable(name + "\n" + s.raw + "\n" + full)}, unsure(s)}
 				if m != nil {
 					m[[2]string{name, raw}] = one
 				}
 			}
-			list = append(list, one.piece)
-			if one.entry {
-				entries++
+			if list = append(list, one.piece); one.unsure {
+				stray = append(stray, raw)
 			}
 		}
-		if stray := strayComments(entries, text); stray != nil {
-			list = append(list, piece{Entry: Entry{Scope: mentionedProjects(strings.Join(stray, "\n"))}, path: name})
+		// 有無法確定身分的段落時，檔案另有一筆沒有識別的來源：寫壞的註解（可能跨過標題）與那些段落提到的專案是它的範圍，位置視為本機限定。
+		// 只限制這個檔案，不動其中認得出的條目：它們的識別、範圍與來源仍然照自己的註解。
+		if stray != nil {
+			stray = append(stray, muninComments.FindAllString(text, -1)...)
+			list = append(list, piece{Entry: Entry{Scope: mentionedProjects(strings.Join(stray, "\n"))}, path: name, unsure: true})
 		}
 	default:
 		if file, err := decodePortable(data); err == nil { // 識別可能以跳脫字元寫成
@@ -512,55 +513,98 @@ func (m sectionMemo) piecesOf(name string, data []byte) (list []piece) {
 // 但它仍然是那一筆。同步不自己解讀註解：帶著條目註解而主線無法確定的段落見 unsure，工作檔有這種段落時整個同步停止。
 func identityOf(s section) *Entry { return s.known() }
 
-// unsure 表示段落帶著看得出是條目註解的註解，主線卻不能確定它是哪一筆：位置不對、格式不對、JSON 無法解析或欄位的型別不對。
-// 「看得出是條目註解」沿用主線讀取的判斷（hasEntryComment），不另寫一套。這種段落的識別、範圍與來源都無從得知，
-// 猜一種寫法就會被下一種寫法繞過，因此不猜。
-func unsure(s section) bool { return s.known() == nil && hasEntryComment(foldComment(s.raw)) }
-
-// unsureAt 是工作檔中一個 unsure 的段落。不引用它的標題或正文：範圍無從得知，不能確認可以顯示。
-type unsureAt struct {
-	name  string
-	line  int // 段落的第一行
-	kind  fault
-	scope []string // 段落的文字提到的專案。其中有授權不允許的，連位置都不列出
+// uncertain 說明一個段落為什麼無法確定它是哪一筆，可以確定時為空字串。這是唯一的判斷：工作檔有這種段落時整個同步停止，
+// Git 中的版本、其他設備送來的內容與合併的結果有這種段落時，那個檔案不送出也不套用（見 document）。
+// 「看得出是條目註解」沿用主線讀取的判斷（hasEntryComment），不另寫一套辨認，也不從寫壞的註解猜識別：猜一種寫法，下一種就繞過。
+// 以 munin 開頭的一般註解也算：它與條目註解只差在內容，放在哪裡都同樣處理，才不會同一種寫法在不同位置有不同的結果。
+func uncertain(s section) string {
+	who, marked := s.known(), 0
+	if strings.Contains(s.raw, "<!--") {
+		marked = len(muninComments.FindAllString(s.raw, 2))
+	}
+	switch {
+	case who == nil && s.broken == unparsed:
+		return "註解無法解析"
+	// 主線切段時已經判定過，不必每一段再比對一次。只有「另提到其他專案」會蓋掉「註解無法解析」的判定，這時才重新看。
+	case who == nil && (s.broken == misplaced || s.broken == identified && hasEntryComment(foldComment(s.raw))):
+		return "註解不在二級標題的下一行"
+	case who == nil && marked > 0:
+		return "以 munin 開頭的註解不是條目註解"
+	case who == nil:
+		return ""
+	case s.broken == extraComment: // 例如下一筆的標題寫壞，它的註解併進這一段：那一筆的識別、範圍與來源都不見了
+		return "同一段有兩個條目註解，其中一筆的標題可能寫壞了"
+	case len(who.twice) > 0: // 讀取以最後一個為準，前一個寫的範圍或來源就被略過
+		return "註解的同一個欄位寫了兩次"
+	case marked > 1:
+		return "條目的正文另有以 munin 開頭的註解"
+	}
+	return ""
 }
 
-// unsureIn 找出一份文字中 unsure 的段落。
-func unsureIn(name, text string) (list []unsureAt) {
+func unsure(s section) bool { return uncertain(s) != "" }
+
+// unsureAt 是一個 unsure 的段落。不引用它的標題或正文：範圍無從得知，不能確認可以顯示。
+type unsureAt struct {
+	line int // 段落的第一行
+	why  string
+}
+
+// unsureIn 找出一份文件中 unsure 的段落。
+func unsureIn(doc *Document) (list []unsureAt) {
 	line := 1
-	for _, s := range parseSections(text).sections {
-		if unsure(s) {
-			list = append(list, unsureAt{name, line, s.broken, mentionedProjects(s.raw)})
+	for _, s := range doc.sections {
+		if why := uncertain(s); why != "" {
+			list = append(list, unsureAt{line, why})
 		}
 		line += strings.Count(s.raw, "\n")
 	}
 	return list
 }
 
+// concealed 表示這個檔案對這次的對話不能說出位置：其中任何一段的範圍或來源授權不允許，或文字提到被隔離的對象。
+// 只看寫壞的那一段不夠，同一個檔案的其他條目屬於隔離專案時，檔名一樣不能說。
+func (p *syncPolicy) concealed(file *diskFile) bool {
+	if p.access == nil {
+		return false
+	}
+	text := strings.ToLower(string(file.data))
+	if p.access.settings.names(text) {
+		return true
+	}
+	for target, level := range p.access.settings.Limits {
+		if level == Isolated && strings.Contains(text, strings.ToLower(target)) {
+			return true
+		}
+	}
+	return slices.ContainsFunc(piecesOf(file.name, file.data), func(c piece) bool { return len(p.owners(c.Entry)) > 0 })
+}
+
 // unsureError 是工作檔有 unsure 的段落時停止同步的說明，沒有時為 nil。做法寫在前面、位置列在最後：
-// 名稱疑似含憑證時輸出會遮掉它之後的文字，做法不能跟著不見。
-func (p *syncPolicy) unsureError(list []unsureAt) error {
-	if len(list) == 0 {
+// 名稱疑似含憑證時輸出會遮掉它之後的文字，做法不能跟著不見。同步可能已經做到一半，因此不說提交或推送了沒有，由結果的其他部分回報。
+func (p *syncPolicy) unsureError(files []*diskFile) error {
+	if len(files) == 0 {
 		return nil
 	}
-	slices.SortFunc(list, func(a, b unsureAt) int { return cmp.Or(cmp.Compare(a.name, b.name), cmp.Compare(a.line, b.line)) })
+	slices.SortFunc(files, func(a, b *diskFile) int { return cmp.Compare(a.name, b.name) })
 	var items []string
 	hidden := 0
-	for _, at := range list {
-		if p.access != nil && len(p.access.owners(Sync, Entry{Scope: at.scope})) > 0 { // 授權受限的內容只列數量
-			hidden++
+	for _, file := range slices.Compact(files) {
+		if p.concealed(file) { // 授權受限的內容只列數量
+			hidden += len(file.uncertain())
 			continue
 		}
-		why := map[fault]string{unparsed: "註解無法解析", misplaced: "註解不在二級標題的下一行"}[at.kind]
-		items = append(items, fmt.Sprintf("%s 第 %d 行起的段落（%s）", p.shown(at.name), at.line, cmp.Or(why, "註解無法確認")))
+		for _, at := range file.uncertain() {
+			items = append(items, fmt.Sprintf("%s 第 %d 行起的段落（%s）", p.shown(file.name), at.line, at.why))
+		}
 	}
-	if items = slices.Compact(items); hidden > 0 {
+	if hidden > 0 {
 		items = append(items, fmt.Sprintf("另有 %d 處在授權受限的內容中，不列出位置", hidden))
 	}
-	return fmt.Errorf("有段落帶著條目註解，卻無法確定它是哪一筆，因此整個同步停止，未提交、未推送，也沒有套用其他設備的變更。"+
+	return fmt.Errorf("有段落帶著條目註解，卻無法確定它是哪一筆，同步因此停止，尚未完成的步驟不再繼續。"+
 		"請使用者開啟檔案修正後重新執行 munin memory-sync：註解須緊接在二級標題的下一行，寫成一行 <!-- munin {…} -->，內容是合格的 JSON，"+
-		"每個欄位只寫一次、型別正確（id、kind、status 是文字，scope、sources 是文字的清單）；不是條目的說明文字，請改掉 munin 註解的寫法。"+
-		"有問題的段落：%s", strings.Join(items, "、"))
+		"每個欄位只寫一次、型別正確（id、kind、status 是文字，scope、sources 是文字的清單），一個二級標題只有一個註解；"+
+		"不是條目的說明文字，不要寫成以 munin 開頭的註解。有問題的段落：%s", strings.Join(items, "、"))
 }
 
 // owners 是條目的範圍與來源中，授權不允許同步的。匯入的歷史索引另加只記在這台電腦的限制，與讀取用同一個判斷：
@@ -598,18 +642,6 @@ var (
 	muninComments = regexp.MustCompile(`(?is)<!--\s*munin\s.*?(-->|$)`)
 	conflictMarks = regexp.MustCompile(`(?m)^(<<<<<<<|>>>>>>>)( |$)`)
 )
-
-// strayComments 在註解數與條目數不同時回傳全部 munin 註解。損壞或不在條目位置的註解會被當成手寫內容，看不出授權範圍。
-func strayComments(entries int, text string) []string {
-	// 每筆條目恰有一個在同一行結束的識別註解。全文的註解開頭與條目一樣多時，就沒有其他註解，不必逐字比對。
-	if strings.Count(text, "<!--") == entries {
-		return nil
-	}
-	if found := muninComments.FindAllString(text, -1); len(found) != entries {
-		return found
-	}
-	return nil
-}
 
 // sectionOf 以讀取與寫入共用的判定，說明一段內容是什麼。
 func sectionOf(name string, s section) Entry {
@@ -678,7 +710,8 @@ func (p *syncPolicy) document(name, text string) *heldReason {
 		return held("含未處理的 Git 衝突標記")
 	}
 	doc := ParseDocument([]byte(text))
-	if strayComments(len(doc.Entries()), text) != nil {
+	// 與工作檔用同一個判斷：有無法確定身分的段落，或有不提供內容的條目，這個檔案在任何位置都不送出也不套用。
+	if slices.ContainsFunc(doc.sections, func(s section) bool { return unsure(s) || s.entry == nil && identityOf(s) != nil }) {
 		return held("條目註解無法解析，不能核對授權範圍")
 	}
 	for _, s := range doc.sections {

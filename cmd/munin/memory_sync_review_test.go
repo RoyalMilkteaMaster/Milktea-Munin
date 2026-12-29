@@ -54,12 +54,18 @@ func TestExistingCommitsPassTheSameCheck(t *testing.T) {
 			memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
 			put(t, d, map[string]string{name: text})
 			ownGit(t, d)
-			// 註解寫壞的三種還在工作檔時，整個同步先停止，而且不說出隔離專案的檔案；移走工作檔後只剩提交裡的版本，照原本的判定不推送。
-			unsure := slices.Contains([]string{"decisions/broken.md", "decisions/title.md", "decisions/misplaced.md"}, name)
+			// 無法確定身分的四種還在工作檔時，整個同步先停止，而且不說出隔離專案的檔案；移走工作檔後只剩提交裡的版本，照原本的判定不推送。
+			// nested.md 的文字沒有寫出隔離的專案，所以說明會指出它的位置，但不引用標題。
+			unsure := slices.Contains([]string{"decisions/broken.md", "decisions/title.md", "decisions/misplaced.md", "decisions/nested.md"}, name)
 			if unsure {
 				stopped := syncNow(t, exitFailed, "--remote", remote, "--confirm")
-				wantContains(t, stopped, stoppedUnsure, "另有 1 處在授權受限的內容中，不列出位置")
-				wantMissing(t, stopped, "隔離標題", name)
+				if wantContains(t, stopped, stoppedUnsure); name == "decisions/nested.md" {
+					wantContains(t, stopped, "decisions/nested.md 第 1 行起的段落")
+				} else {
+					wantContains(t, stopped, "另有 1 處在授權受限的內容中，不列出位置")
+					wantMissing(t, stopped, name)
+				}
+				wantMissing(t, stopped, "隔離標題")
 				remove(t, d, name)
 			}
 			out := syncNow(t, exitNeedsConfirm, "--remote", remote, "--confirm")

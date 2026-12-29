@@ -44,7 +44,7 @@ func readLimits(runtimeRoot string) (list []limitRecord, err error) {
 		err = json.Unmarshal(data, &list)
 	}
 	if err != nil { // 不能當成沒有限制
-		return nil, fmt.Errorf("無法讀取本機狀態目錄的 %s，不能確認哪些內容受到限制，未提交也未推送：%w", limitsFile, err)
+		return nil, fmt.Errorf("無法讀取本機狀態目錄的 %s，不能確認哪些內容受到限制，同步因此停止，尚未完成的步驟不再繼續：%w", limitsFile, err)
 	}
 	return list, nil
 }
@@ -109,8 +109,8 @@ func (s *syncRun) trace() error {
 	// 工作檔有段落帶著條目註解卻無法確定身分時，限制、保護與搬移都無從判定，整個同步停止。
 	found := slices.Clone(p.unsure)
 	for _, file := range files {
-		if strings.EqualFold(path.Ext(file.name), ".md") && !namedPrivate(file.name) {
-			found = append(found, unsureIn(file.name, string(file.data))...)
+		if strings.EqualFold(path.Ext(file.name), ".md") && !namedPrivate(file.name) && len(file.uncertain()) > 0 {
+			found = append(found, file)
 		}
 	}
 	if err := p.unsureError(found); err != nil {
@@ -435,7 +435,11 @@ func (s *syncRun) everyFile() (files []*diskFile, seen []origin, err error) {
 	p := s.policy
 	var names, dirs []string
 	for name, data := range p.privateData {
-		files = append(files, &diskFile{name: name, data: data})
+		if file := p.privateDisk[name]; file != nil { // 沿用已經解析過的結果
+			files = append(files, file)
+		} else {
+			files = append(files, &diskFile{name: name, data: data})
+		}
 	}
 	for name := range p.privateFiles {
 		names = append(names, "private/"+name)
@@ -610,6 +614,56 @@ type diskFile struct {
 	time   time.Time
 	data   []byte
 	pieces []piece // 由 current 解析
+
+	// 以下由各自的方法在第一次需要時算出，之後沿用。
+	doc     *Document
+	text    *string
+	checked bool
+	unsure  []unsureAt
+}
+
+// sections 是檔案切段並解析的結果，起始標記之後的也在內。
+func (f *diskFile) sections() *Document {
+	if f.doc == nil {
+		f.doc = parseSections(string(f.data))
+	}
+	return f.doc
+}
+
+// plain 是整份檔案的文字，供辨識整份本機限定的副本。
+func (f *diskFile) plain() string {
+	if f.text == nil {
+		text := plainText(string(f.data))
+		f.text = &text
+	}
+	return *f.text
+}
+
+// uncertain 是檔案中無法確定身分的段落，見 uncertain。
+func (f *diskFile) uncertain() []unsureAt {
+	if !f.checked { // 工作檔很多，解析的結果用完就放掉，只留下結論；private/ 的檔案另由 sections 留著
+		doc := f.doc
+		if doc == nil {
+			doc = parseSections(string(f.data))
+		}
+		f.checked, f.unsure = true, unsureIn(doc)
+	}
+	return f.unsure
+}
+
+// diskCache 記下讀過的檔案，以名稱為鍵。大小與時間沒有改變就不重讀，解析的結果也跟著沿用。
+type diskCache map[string]*diskFile
+
+func (c diskCache) read(name, full string, info fs.FileInfo) (*diskFile, error) {
+	if old := c[name]; old != nil && old.size == info.Size() && old.time.Equal(info.ModTime()) {
+		return old, nil
+	}
+	data, err := readRegular(full)
+	if err != nil {
+		return nil, err
+	}
+	c[name] = &diskFile{name: name, size: info.Size(), time: info.ModTime(), data: data}
+	return c[name], nil
 }
 
 func (s *syncRun) readFile(name, full string, d fs.DirEntry) (*diskFile, error) {
@@ -617,18 +671,10 @@ func (s *syncRun) readFile(name, full string, d fs.DirEntry) (*diskFile, error) 
 	if err != nil {
 		return nil, err
 	}
-	if old := s.disk[name]; old != nil && old.size == info.Size() && old.time.Equal(info.ModTime()) {
-		return old, nil
-	}
-	data, err := readRegular(full)
-	if err != nil {
-		return nil, err
-	}
 	if s.disk == nil {
-		s.disk = map[string]*diskFile{}
+		s.disk = diskCache{}
 	}
-	s.disk[name] = &diskFile{name: name, size: info.Size(), time: info.ModTime(), data: data}
-	return s.disk[name], nil
+	return s.disk.read(name, full, info)
 }
 
 // stored 是 Git 中每一處現在的內容。mark 記下每個位置有哪些，相同的檔案只列一次。

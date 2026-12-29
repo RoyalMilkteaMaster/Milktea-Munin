@@ -24,7 +24,7 @@ func CurrentSyncState(ctx context.Context, runtimeRoot string) (_ SyncState, err
 	if err != nil {
 		return state, err
 	}
-	return trackCopies(ctx, dataRoot, state), nil
+	return trackCopies(ctx, dataRoot, state, nil), nil
 }
 
 // CopiesID 辨識目前等待說明的項目，供通知記下告知過哪些。只含雜湊。
@@ -43,8 +43,11 @@ func (state SyncState) CopiesID() string {
 // Pending 的每一項是「內容的雜湊@出現時的 Checks」。讀取與同步每次核對後 Checks 加一，因此移回後經過核對再移入就是新的項目，
 // 即使先前只由 notices 看過、沒有存檔。相同的存檔一定得到相同的結果，notices 與之後的存檔因此一致。
 // 說明前就移回的項目，以及同步中停止追蹤的檔案，開頭加上 -，仍須說明但不再對應目前的內容。
-func trackCopies(ctx context.Context, dataRoot string, state SyncState) SyncState {
+func trackCopies(ctx context.Context, dataRoot string, state SyncState, disk diskCache) SyncState {
 	p := newSyncPolicy(nil)
+	if disk != nil { // 同一次同步讀過的 private/ 檔案不再重讀
+		p.disk = disk
+	}
 	dataRoot, err := filepath.EvalSymlinks(dataRoot) // 與同步一樣只解開一次，見 syncRun.root
 	if err != nil || !HasRepository(dataRoot) || p.readPrivate(dataRoot) != nil {
 		return state

@@ -138,8 +138,8 @@ func TestVersionResultsDoNotDependOnPlace(t *testing.T) {
 				if !reflect.DeepEqual(got, want) {
 					t.Errorf("各段或註解範圍不同：%+v，整份原文應為 %+v", got, want)
 				}
-				if stray := strayComments(len(parseSections(form.Version).Entries()), form.Version); (stray != nil) != form.Stray {
-					t.Errorf("無法對應的註解 %q，預期有註解 %t", stray, form.Stray)
+				if found := unsureIn(parseSections(form.Version)); (len(found) > 0) != form.Stray {
+					t.Errorf("無法確定身分的段落 %v，預期有 %t", found, form.Stray)
 				}
 				limits := map[string]limit{}
 				switch {
@@ -151,6 +151,8 @@ func TestVersionResultsDoNotDependOnPlace(t *testing.T) {
 					limits[name], limits["m-0c01"] = forbidden, forbidden
 				case form.PrivateCopy:
 					limits[name], limits["m-0c01"] = localOnly, localOnly
+				case form.Stray: // 註解沒有提到受限的對象，位置仍取保守的一邊
+					limits[name] = localOnly
 				}
 				if actual := traceOrigins(seen).limits; !maps.Equal(actual, limits) {
 					t.Errorf("受限來源 %v，預期 %v", actual, limits)
@@ -374,16 +376,6 @@ func TestLinkOriginsMatchTheFileSystem(t *testing.T) {
 				t.Errorf("解開的結果\n%s\n換了位置之後的檔案系統是\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 			}
 		})
-	}
-}
-
-// 共用的合成版本中，哪些有「帶著條目註解卻無法確定身分」的段落，以主線的判定為準；表上的標示必須與它一致，
-// 兩台設備的測試才會在正確的格子預期同步停止。
-func TestFormsMarkWhatTheMainlineCannotIdentify(t *testing.T) {
-	for _, form := range syncforms.All() {
-		if found := unsureIn("decisions/b.md", form.Version); (len(found) > 0) != form.Unsure {
-			t.Errorf("%s：主線無法確定的段落 %v，表上標示 %t", form.Name, found, form.Unsure)
-		}
 	}
 }
 

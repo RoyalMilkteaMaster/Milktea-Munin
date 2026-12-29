@@ -1174,7 +1174,7 @@ func TestDamagedLimitsStopTheSync(t *testing.T) {
 	put(t, a, map[string]string{"topics/new.md": "# SYNTHETIC_NEW\n"})
 	write(t, filepath.Join(a.home, ".munin", "sync-limits.json"), "{")
 	_, out := runMunin("memory-sync", "--project", "none")
-	wantContains(t, out, "sync-limits.json", "未提交也未推送")
+	wantContains(t, out, "sync-limits.json", "同步因此停止")
 	wantMissing(t, published(t, remote)+a.git(t, "log", "-p", "--all"), "SYNTHETIC_NEW")
 }
 
@@ -2313,7 +2313,7 @@ func TestGuardDigestsDoNotDependOnPlace(t *testing.T) {
 				held, other, remote := guardedLibrary(t, false, first, "memory:m-0c01")
 				before := guardTexts(t, held, "m-0c01")
 				putVersion(t, held, place, version)
-				if form.Unsure && place == "工作檔" { // 工作檔有無法確定身分的註解，整個同步停止，受保護的內容自然沒有離開
+				if form.Stray && place == "工作檔" { // 工作檔有無法確定身分的註解，整個同步停止，受保護的內容自然沒有離開
 					wantContains(t, syncNow(t, exitFailed, "--project", "none"), stoppedUnsure)
 					wantOnlyHere(t, held, other, remote, "SYNTHETIC_M", "SYNTHETIC_B", "SYNTHETIC_C")
 					return
@@ -2333,7 +2333,7 @@ func TestGuardDigestsDoNotDependOnPlace(t *testing.T) {
 					"decisions/f.md": strings.NewReplacer("m-0c01", "m-0c08", "SYNTHETIC_M", "SYNTHETIC_FREE").Replace(version),
 				})
 				for range 2 {
-					if form.Unsure { // 複製到工作檔的兩份同樣讓同步停止
+					if form.Stray { // 複製到工作檔的兩份同樣讓同步停止
 						wantContains(t, syncNow(t, exitFailed, "--project", "none"), stoppedUnsure)
 						wantOnlyHere(t, held, other, remote, "SYNTHETIC_M", "SYNTHETIC_B", "SYNTHETIC_C", "SYNTHETIC_FREE")
 						continue
@@ -2353,7 +2353,7 @@ func TestGuardDigestsDoNotDependOnPlace(t *testing.T) {
 }
 
 // stoppedUnsure 是工作檔有段落帶著條目註解、卻無法確定身分時，同步停止的說明。
-const stoppedUnsure = "卻無法確定它是哪一筆，因此整個同步停止"
+const stoppedUnsure = "卻無法確定它是哪一筆，同步因此停止"
 
 func putVersion(t *testing.T, d device, place, version string) {
 	t.Helper()
@@ -2388,7 +2388,7 @@ func TestOriginLimitsDoNotDependOnPlace(t *testing.T) {
 					"decisions/file.md": plainEntry("m-0c06", "檔案", "SYNTHETIC_BY_FILE", []string{"file:decisions/b.md"}),
 					"decisions/id.md":   plainEntry("m-0c07", "識別", "SYNTHETIC_BY_ID", []string{"memory:m-0c01"}),
 				})
-				stops := form.Unsure && place == "工作檔" // 工作檔有無法確定身分的註解，整個同步停止，兩筆都沒有送出
+				stops := form.Stray && place == "工作檔" // 工作檔有無法確定身分的註解，整個同步停止，兩筆都沒有送出
 				if code, out := runMunin("memory-sync", "--project", "none"); stops != (code == exitFailed) || stops != strings.Contains(out, stoppedUnsure) {
 					t.Fatalf("預期停止 %t，結束碼 %d：\n%s", stops, code, out)
 				}
@@ -2402,7 +2402,7 @@ func TestOriginLimitsDoNotDependOnPlace(t *testing.T) {
 						t.Errorf("%s：預期受限 %t，遠端有正文 %t，第二台有檔案 %t，內容 %q", file, blocked, strings.Contains(all, marker), exists, text)
 					}
 				}
-				check("file", "SYNTHETIC_BY_FILE", form.FileOnly || form.Isolated || form.PrivateCopy || form.Second)
+				check("file", "SYNTHETIC_BY_FILE", form.Stray || form.Isolated || form.PrivateCopy || form.Second) // 有無法確定的註解時，位置取保守的一邊
 				check("id", "SYNTHETIC_BY_ID", form.Isolated || form.PrivateCopy || stops)
 			})
 		}
@@ -3762,10 +3762,9 @@ func rawEntry(id, title, fields, body string) string {
 	return "## " + title + "\n<!-- munin {\"id\":\"" + id + "\",\"kind\":\"decision\"," + fields + ",\"sources\":[\"user:2026-01-05\"],\"status\":\"active\"} -->\n" + body + "\n"
 }
 
-// notOffered 是主線不提供內容、但確定它是哪一筆的兩種寫法：註解正確，問題在正文。
+// notOffered 是主線不提供內容、但確定它是哪一筆的寫法：註解正確，正文寫著自己範圍以外的專案正式識別。
 var notOffered = map[string]struct{ fields, body string }{
 	"正文寫著另一個專案的正式識別": {`"scope":["global"]`, " 見 project:p-00000000000000cc"},
-	"正文另有一個條目註解":     {`"scope":["global"]`, "\n<!-- munin {\"id\":\"m-0f99\",\"kind\":\"decision\",\"scope\":[\"global\"]} -->"},
 }
 
 // brokenComments 是條目註解寫壞的各種寫法。識別都還看得出來，但主線不能確定它是哪一筆；同步不猜，整個停止。
@@ -3787,7 +3786,32 @@ var brokenComments = map[string]func(entry string) string{
 	"自訂欄位寫著另一個專案": func(e string) string {
 		return scopeField.ReplaceAllString(e, `"scope":[$1],"note":"project:p-00000000000000cc"`)
 	},
+	// 同一欄位寫兩次：讀取以最後一個為準，前一個寫的就被略過
+	"id 寫了兩次": func(e string) string { return strings.Replace(e, `{"id":`, `{"id":"m-0f98","id":`, 1) },
+	"kind 寫了兩次": func(e string) string {
+		return strings.Replace(e, `"kind":"decision"`, `"kind":"rule","kind":"decision"`, 1)
+	},
+	"status 寫了兩次": func(e string) string {
+		return strings.Replace(e, `"status":"active"`, `"status":"archived","status":"active"`, 1)
+	},
+	"sources 寫了兩次": func(e string) string {
+		return strings.Replace(e, `"sources":[`, `"sources":["user:2026-01-04"],"sources":[`, 1)
+	},
+	// 前面另有一筆正常的條目，這一筆的標題寫壞，它的註解因此併進前一段
+	"前面有一筆，這一筆的標題寫成三級": func(e string) string { return fillerEntry + "\n" + strings.Replace(e, "## ", "### ", 1) },
+	"前面有一筆，這一筆的標題少了空白": func(e string) string { return fillerEntry + "\n" + strings.Replace(e, "## ", "##", 1) },
+	"前面有一筆，這一筆的標題行不見":  func(e string) string { return fillerEntry + "\n" + e[strings.Index(e, "\n")+1:] },
+	"正文另有一個條目註解": func(e string) string {
+		return e + "<!-- munin {\"id\":\"m-0f99\",\"kind\":\"decision\",\"scope\":[\"global\"]} -->\n"
+	},
+	// 第二個註解連 munin 都漏了：主線仍認得它是條目註解
+	"正文另有一個少了 munin 的條目註解": func(e string) string {
+		return e + "<!-- {\"id\":\"m-0000000000000f99\",\"kind\":\"decision\",\"scope\":[\"global\"]} -->\n"
+	},
+	"正文另有以 munin 開頭的一般註解": func(e string) string { return e + "<!-- munin 之後再整理 -->\n" },
 }
+
+var fillerEntry = rawEntry("m-0f77", "前一筆", `"scope":["global"]`, "SYNTHETIC_FILLER")
 
 var scopeField = regexp.MustCompile(`"scope":\[("[^"]*")\]`)
 
@@ -3906,7 +3930,7 @@ func TestSameIdentifierAddedTwiceNeverStaysTwice(t *testing.T) {
 				check("乙第一次同步")
 				check("乙第二次同步")
 				text, _ := b.text("topics/from-b.md") // 就地拿掉造成拒絕的寫法；這一筆已另存為待確認時，那些寫法可能已經不在
-				put(t, b, map[string]string{"topics/from-b.md": strings.NewReplacer(" 見 project:p-00000000000000cc", "", notOffered["正文另有一個條目註解"].body, "").Replace(text)})
+				put(t, b, map[string]string{"topics/from-b.md": strings.ReplaceAll(text, " 見 project:p-00000000000000cc", "")})
 				check("乙改回正常的寫法")
 				check("再同步一次")
 				a.use(t)
@@ -3958,7 +3982,7 @@ func TestEveryPrivateFileIsCompared(t *testing.T) {
 			device, other, remote := twoDevices(t, nil)
 			device.use(t)
 			put(t, device, map[string]string{
-				"private/" + name: note, "private/plain.txt": "## 不是條目\n<!-- munin 之後再整理 -->\n",
+				"private/" + name: note, "private/plain.txt": "## 不是條目\n<!-- 之後再整理 -->\n",
 				"topics/seg.md": "# 共用\n\n## 段落\nSYNTHETIC_SEGMENT\n", "topics/same.md": "## 換了標題\n<!-- munin {\"id\":\"m-0c30\",\"kind\":\"decision\",\"scope\":[\"global\"],\"sources\":[\"user:2026-01-05\"],\"status\":\"active\"} -->\nSYNTHETIC_ENTRY\n",
 				"decisions/e.md":  plainEntry("m-0c06", "戊", "SYNTHETIC_E", []string{"memory:m-0c21"}),
 				"topics/plain.md": plainEntry("m-0c22", "一般", "SYNTHETIC_KEEP", []string{"user:2026-01-05"}),
@@ -4138,14 +4162,14 @@ func TestBrokenCommentsStopBeforeLimitsAreLost(t *testing.T) {
 	}
 }
 
-// private/ 之下的檔案也一樣，不分名稱：註解寫壞時同步停止並指出檔案。只是寫著 munin 的一般註解不算條目註解，照常同步。
+// private/ 之下的檔案也一樣，不分名稱：註解寫壞時同步停止並指出檔案。一般的 HTML 註解不受影響。
 func TestBrokenCommentsUnderPrivateStopTheSync(t *testing.T) {
 	entry := rawEntry("m-0c21", "私事", `"scope":["global"]`, "SYNTHETIC_ENTRY")
 	for _, name := range []string{"private/n.md", "private/n.txt", "private/.hidden/n.md", "private/deep/.x/note"} {
 		t.Run(name, func(t *testing.T) {
 			device, other, remote := twoDevices(t, nil)
 			device.use(t)
-			put(t, device, map[string]string{name: brokenComments["status 是數字"](entry), "private/plain.txt": "## 不是條目\n<!-- munin 之後再整理 -->\n",
+			put(t, device, map[string]string{name: brokenComments["status 是數字"](entry), "private/plain.txt": "## 不是條目\n<!-- 之後再整理 -->\n",
 				"decisions/e.md": plainEntry("m-0c06", "戊", "SYNTHETIC_E", []string{"memory:m-0c21"})})
 			wantStopped(t, device, other, remote, name)
 			put(t, device, map[string]string{name: entry})
@@ -4199,7 +4223,7 @@ func TestSyncAppliesImportLimitsRecordedHere(t *testing.T) {
 			write(t, h.record, "{")
 			before := gitText(remote, "rev-list", "--all")
 			_, out := h.run("memory-sync")
-			wantContains(t, out, "匯入紀錄 import-record.json 無法讀取", "同步已停止", "修復本機狀態目錄")
+			wantContains(t, out, "匯入紀錄 import-record.json 無法讀取", "同步因此停止", "修復本機狀態目錄")
 			if gitText(remote, "rev-list", "--all") != before {
 				t.Error("匯入紀錄損壞時仍然推送")
 			}
@@ -4280,6 +4304,154 @@ func TestBrokenCommentsInGitKeepTheirFileLocal(t *testing.T) {
 			if _, exists := other.text("decisions/file.md"); exists {
 				t.Error("第二台取得了以那個檔案為來源的條目")
 			}
+		})
+	}
+}
+
+// 「這個檔案有沒有無法確定身分的條目註解」在每個位置用同一個判斷。只在 Git 的提交裡、工作檔已經移走時不停止，
+// 但那個提交的內容不送出；由另一台手動推送來的不寫進這台的工作目錄，完整同步與讀取觸發的取得都一樣，之後的同步也不因此停止。
+// 四種寫法都是主線認得、舊的另一套辨認認不出來的；這台沒有任何隔離設定，也沒有本機限定的內容。
+func TestBrokenCommentsInGitAreNeitherSentNorApplied(t *testing.T) {
+	entry := rawEntry("m-0000000000000f01", "乙", `"scope":["global"]`, "SYNTHETIC_MUST_STAY")
+	author := []string{"-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid"}
+	for name, text := range map[string]string{
+		"標記拼成 muninn":  strings.Replace(entry, "<!-- munin ", "<!-- muninn ", 1),
+		"拿掉 munin":     strings.Replace(entry, "<!-- munin ", "<!-- ", 1),
+		"少了驚嘆號":        strings.Replace(entry, "<!-- munin ", "<-- munin ", 1),
+		"munin 後面少了空白": strings.Replace(entry, "<!-- munin ", "<!-- munin", 1),
+	} {
+		for _, way := range []string{"既有提交的送出", "完整同步的接收", "讀取觸發的接收"} {
+			t.Run(name+"/"+way, func(t *testing.T) {
+				a, b, remote := twoDevices(t, nil)
+				a.use(t)
+				put(t, a, map[string]string{"topics/x.md": text, "topics/plain.md": plainEntry("m-0c22", "一般", "SYNTHETIC_KEEP", []string{"user:2026-01-05"})})
+				wantContains(t, syncNow(t, exitFailed), stoppedUnsure) // 還在工作檔時整個同步停止
+				a.git(t, "add", "-f", "topics/x.md")
+				a.git(t, append(slices.Clone(author), "commit", "-qm", "synthetic")...)
+				if way == "既有提交的送出" {
+					remove(t, a, "topics/x.md")
+					for range 2 {
+						runMunin("memory-sync") // 會請使用者決定未送出的提交
+						wantMissing(t, published(t, remote), "SYNTHETIC_MUST_STAY")
+					}
+					return
+				}
+				a.git(t, "push", "-q", "origin", "HEAD:main") // 另一台繞過 Munin 手動推送
+				b.use(t)
+				command := "memory-sync"
+				if way == "讀取觸發的接收" {
+					command = "memory-read"
+				}
+				for range 2 {
+					if code, out := runMunin(command); code != exitOK {
+						t.Errorf("%s 結束碼 %d：\n%s", command, code, out)
+					}
+					if _, exists := b.text("topics/x.md"); exists {
+						t.Fatal("另一台送來的壞註解被寫進工作目錄")
+					}
+				}
+			})
+		}
+	}
+}
+
+// 以 munin 開頭的一般註解與條目註解只差在內容。放在共用的 Markdown、private/ 的 Markdown 或 private/ 的其他文字檔，
+// 處理都相同：無法確定，整個同步停止；改成一般的 HTML 註解後照常同步。
+func TestMuninCommentsThatAreNotEntriesStopEverywhere(t *testing.T) {
+	for _, name := range []string{"topics/simple.md", "private/simple.md", "private/simple.txt"} {
+		t.Run(name, func(t *testing.T) {
+			device, other, remote := twoDevices(t, nil)
+			device.use(t)
+			put(t, device, map[string]string{name: "## 筆記\n<!-- munin 之後再整理 -->\n合成。\n",
+				"topics/plain.md": plainEntry("m-0c22", "一般", "SYNTHETIC_KEEP", []string{"user:2026-01-05"})})
+			wantStopped(t, device, other, remote, name)
+			wantContains(t, syncNow(t, exitFailed, "--project", "none"), name+" 第 1 行起的段落（以 munin 開頭的註解不是條目註解）")
+			put(t, device, map[string]string{name: "## 筆記\n<!-- 之後再整理 -->\n合成。\n"})
+			syncNow(t, exitOK, "--project", "none")
+			wantContains(t, published(t, remote), "SYNTHETIC_KEEP")
+		})
+	}
+}
+
+// 停止的說明依整份檔案能不能顯示決定：同一個檔案另有一筆隔離專案的條目，或壞掉的那一段寫著被隔離的帳號時，
+// 都只說有幾處，不列出檔名與行數。
+func TestStopNoticesHideWholeRestrictedFiles(t *testing.T) {
+	broken := brokenComments["status 是數字"]
+	for name, c := range map[string]struct{ limit, text string }{
+		"同檔另有隔離專案的條目": {"project:" + isolatedProject, rawEntry("m-0f01", "受限", `"scope":["project:`+isolatedProject+`"]`, "SYNTHETIC_X") + "\n" +
+			broken(rawEntry("m-0f02", "一般", `"scope":["global"]`, "SYNTHETIC_Y"))},
+		"壞掉的段落寫著隔離的帳號": {"account:codex/work", broken(rawEntry("m-0f02", "一般", `"scope":["account:codex/work"]`, "SYNTHETIC_Y"))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			device, other, remote := twoDevices(t, nil)
+			device.use(t)
+			memoryAccess(t, exitOK, "--limit", c.limit+"=isolated")
+			put(t, device, map[string]string{"topics/synthetic-sensitive.md": c.text})
+			// 有帳號被隔離時，對話須表明自己是另一個帳號才能同步
+			code, out := runMunin("memory-sync", "--project", "none", "--ai", "claude", "--account", "claude/self")
+			if code != exitFailed {
+				t.Fatalf("結束碼 %d，預期停止：\n%s", code, out)
+			}
+			wantContains(t, out, stoppedUnsure, "另有 1 處在授權受限的內容中，不列出位置")
+			wantMissing(t, out, "synthetic-sensitive", "行起的段落")
+			wantMissing(t, published(t, remote), "SYNTHETIC_X", "SYNTHETIC_Y")
+			other.use(t)
+			syncNow(t, exitOK)
+			if _, exists := other.text("topics/synthetic-sensitive.md"); exists {
+				t.Error("第二台取得了那個檔案")
+			}
+		})
+	}
+}
+
+// 同步做到一半才遇到寫壞的註解或損壞的匯入紀錄而停止時，說明不預先斷言提交或推送了沒有：這裡本機已經提交，
+// 輸出不能同時說「已提交」與「未提交」。以 Git 的 hook 停在取得遠端內容的時候，再放進壞掉的東西。
+func TestStopsMidSyncDoNotClaimNothingWasCommitted(t *testing.T) {
+	for _, what := range []string{"寫壞的註解", "損壞的匯入紀錄"} {
+		t.Run(what, func(t *testing.T) {
+			a, b, _ := twoDevices(t, nil)
+			a.use(t)
+			put(t, a, map[string]string{"topics/a.md": plainEntry("m-0e01", "甲", "SYNTHETIC_A", []string{"user:2026-01-05"})})
+			syncNow(t, exitOK)
+			b.use(t)
+			record := filepath.Join(b.home, ".munin", "import-record.json")
+			write(t, record, "{}")
+			put(t, b, map[string]string{"topics/own.md": plainEntry("m-0e04", "乙", "SYNTHETIC_OWN", []string{"user:2026-01-05"})})
+			ready, resume := filepath.Join(t.TempDir(), "ready"), filepath.Join(t.TempDir(), "resume")
+			hook := filepath.Join(b.library, ".git", "hooks", "reference-transaction")
+			write(t, hook, "#!/bin/sh\n[ \"$1\" = committed ] && grep -q refs/remotes/ || exit 0\ntouch '"+ready+"'\nwhile [ ! -e '"+resume+"' ]; do sleep 0.02; done\n")
+			if err := os.Chmod(hook, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			var code int
+			var out string
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				code, out = runMunin("memory-sync")
+			}()
+			for deadline := time.Now().Add(8 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+				if _, err := os.Stat(ready); err == nil {
+					break
+				}
+				if time.Now().After(deadline) {
+					write(t, resume, "")
+					t.Fatal("沒有取得遠端的內容")
+				}
+			}
+			if what == "寫壞的註解" {
+				put(t, b, map[string]string{"topics/late.md": brokenComments["status 是數字"](rawEntry("m-0e05", "丙", `"scope":["global"]`, "SYNTHETIC_LATE"))})
+			} else {
+				write(t, record, "{")
+			}
+			write(t, resume, "")
+			<-done
+			if code != exitFailed {
+				t.Fatalf("結束碼 %d，預期停止：\n%s", code, out)
+			}
+			wantContains(t, b.git(t, "log", "-p", "HEAD"), "SYNTHETIC_OWN") // 本機確實已經提交
+			wantContains(t, out, "同步因此停止，尚未完成的步驟不再繼續")
+			wantMissing(t, out, "未提交", "未推送", "沒有套用")
 		})
 	}
 }
