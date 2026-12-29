@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"milktea-munin/memory"
@@ -62,7 +63,7 @@ type State struct {
 // LoadState 讀取最近一次更新的狀態，尚未檢查過時為零值。
 func LoadState(runtimeRoot string) (State, error) {
 	var state State
-	data, err := os.ReadFile(filepath.Join(runtimeRoot, "update", "state.json"))
+	data, err := memory.ReadRegular(filepath.Join(runtimeRoot, "update", "state.json"))
 	if errors.Is(err, fs.ErrNotExist) {
 		return state, nil
 	}
@@ -435,7 +436,7 @@ func backup(o UpdateOptions, version string, files map[string][]byte, store, ins
 		if !info.Mode().IsRegular() {
 			return r, fmt.Errorf("%s 不是一般檔案", name)
 		}
-		data, err := install.ReadFile(name)
+		data, err := readIn(install, name)
 		if err != nil {
 			return r, err
 		}
@@ -488,11 +489,33 @@ func sameDir(a, b string) bool {
 	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
 }
 
+// readIn 與 root.ReadFile 相同，但遇到具名管道等特殊檔案時不等待，作法同 memory.ReadRegular。
+func readIn(root *os.Root, name string) ([]byte, error) {
+	regular := func(info fs.FileInfo, err error) error {
+		if err == nil && !info.Mode().IsRegular() {
+			err = &fs.PathError{Op: "read", Path: filepath.Join(root.Name(), name), Err: errors.New("不是一般檔案，未讀取")}
+		}
+		return err
+	}
+	if err := regular(root.Stat(name)); err != nil {
+		return nil, err
+	}
+	file, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0) // 辨識之後才被換成具名管道時也不等待
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	if err := regular(file.Stat()); err != nil {
+		return nil, err
+	}
+	return io.ReadAll(file)
+}
+
 // loadBackup 讀取備份紀錄，並確認備份屬於目前的安裝位置。
 // 從備份中的執行檔啟動時，目前位置就是備份本身，只要求原安裝位置仍在。
 func loadBackup(o UpdateOptions, store *os.Root, saved string) (record, error) {
 	var r record
-	data, err := store.ReadFile(saved + "/" + recordFile)
+	data, err := readIn(store, saved+"/"+recordFile)
 	if err != nil {
 		return r, err
 	}
@@ -521,7 +544,7 @@ func restore(store *os.Root, saved string, r record) error {
 	var changes []change
 	for _, name := range r.Files {
 		source := saved + "/files/" + name
-		data, err := store.ReadFile(source)
+		data, err := readIn(store, source)
 		if err != nil {
 			return err
 		}
@@ -529,7 +552,7 @@ func restore(store *os.Root, saved string, r record) error {
 		if err != nil {
 			return err
 		}
-		if current, err := install.ReadFile(name); err == nil && bytes.Equal(current, data) {
+		if current, err := readIn(install, name); err == nil && bytes.Equal(current, data) {
 			continue
 		}
 		changes = append(changes, change{name, data, info.Mode().Perm()})

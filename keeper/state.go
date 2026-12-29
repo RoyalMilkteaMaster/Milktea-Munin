@@ -50,7 +50,7 @@ type TaskState struct {
 	Items []string `json:"items,omitempty"`
 	// Judging 是交給 AI 判斷的這一批事項，喚醒時決定，回報完成時只結算這一批。
 	Judging []string `json:"judging,omitempty"`
-	// Undelivered 表示這一批因 AI 不獲准啟動而沒有交付，恢復授權後不等重試間隔。真正請求過 AI 時為 false。
+	// Undelivered 表示這一批因 AI 不獲准啟動，或未能完成啟動以前的核對而沒有交付，恢復後不等重試間隔。真正請求過 AI 時為 false。
 	Undelivered bool `json:"undelivered,omitempty"`
 	// Ignored 是使用者或 AI 決定不再詢問的事項。
 	// shortcut: 只增不減，每項 16 個字元，造成負擔時再移除已不存在的事項。
@@ -73,7 +73,7 @@ func (k *Keeper) statePath(name string) string { return filepath.Join(k.RuntimeR
 
 func (k *Keeper) readState() (state, error) {
 	s := state{Tasks: map[string]TaskState{}}
-	data, err := os.ReadFile(k.statePath(stateFile))
+	data, err := memory.ReadRegular(k.statePath(stateFile))
 	if errors.Is(err, fs.ErrNotExist) {
 		return s, nil
 	}
@@ -161,7 +161,7 @@ func (k *Keeper) log(event, result, kind string) error {
 		return err
 	}
 	defer unlock()
-	old, err := os.ReadFile(path)
+	old, err := memory.ReadRegular(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}

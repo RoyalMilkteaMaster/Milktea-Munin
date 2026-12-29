@@ -67,3 +67,60 @@ func TestConcealKeepsTheCause(t *testing.T) {
 		})
 	}
 }
+
+// 隔離專案的識別 × 路徑的寫法。看起來是路徑時不論名稱裡有什麼都不顯示識別，單獨的識別照常顯示。
+func TestConcealHidesNamesWithSpaces(t *testing.T) {
+	const id, shown = "p-00000000000000bb", "\x00"
+	settings := AccessSettings{Limits: map[string]Level{"project:" + id: Isolated}}
+	for text, want := range map[string]string{ // shown 表示不變
+		"壞了：topics/ID notes/x y.md":              "壞了：記憶庫內的檔案",
+		"壞了：topics/ID notes.md":                  "壞了：記憶庫內的檔案",
+		"壞了：topics/甲 ID notes/x y.md":            "壞了：記憶庫內的檔案",
+		"壞了：topics/甲 ID":                         "壞了：記憶庫內的檔案",
+		"壞了：topics/甲 乙/丙 ID\n下一行 ID":             "壞了：記憶庫內的檔案\n下一行 ID",
+		"壞了：ID notes/x.md":                       "壞了：記憶庫內的檔案",
+		"壞了：甲 ID notes.md，請修正":                   "壞了：甲 記憶庫內的檔案，請修正",
+		"壞了：topics/甲　ID　x y.md":                  "壞了：記憶庫內的檔案",
+		"壞了：甲　ID　x y.md":                         "壞了：記憶庫內的檔案",
+		`open "topics/甲 ID x.md": denied`:        "open 記憶庫內的檔案",
+		`壞了："ID.md"`:                             "壞了：記憶庫內的檔案",
+		`壞了："甲 ID.md" 不存在`:                       `壞了："甲 記憶庫內的檔案`,
+		"壞了：「topics/甲 ID x」":                     "壞了：記憶庫內的檔案",
+		"壞了：topics/甲 (ID) x.md":                  "壞了：記憶庫內的檔案",
+		"壞了：topics/甲（ID）x y.md":                  "壞了：topics/甲（記憶庫內的檔案）x y.md",
+		"壞了：甲（ID）x y.md":                         "壞了：甲（記憶庫內的檔案）x y.md",
+		"壞了（topics/甲 ID x.md）請修正":                "壞了（記憶庫內的檔案）請修正",
+		`壞了：topics\甲 ID x y.md`:                  "壞了：記憶庫內的檔案",
+		`壞了：topics\甲 ID`:                         "壞了：記憶庫內的檔案",
+		"壞了：topics/甲：乙，丙 ID x":                   "壞了：topics/甲：乙，丙 記憶庫內的檔案",
+		"壞了：topics/甲 P-0000_0000 0000-00BB x.md": "壞了：記憶庫內的檔案",
+		"壞了：甲 P-0000_0000 0000-00BB x.md":        "壞了：記憶庫內的檔案",
+		"找不到專案 ID":                               shown,
+		"找不到專案（ID），請重試":                          shown,
+		`專案識別 "ID" 無效`:                           shown,
+		"專案 ID 有 2 份概覽，請先決定保留哪一份：private/project-overviews、project-overviews": shown,
+		"找不到專案 ID。\n請檢查 topics/a.md":                                          shown,
+		"壞了：topics/a b.md": shown,
+	} {
+		for _, spelled := range []string{id, strings.ToUpper(id)} {
+			in := strings.ReplaceAll(text, "ID", spelled)
+			if want == shown {
+				want = text
+			}
+			if got := settings.conceal("/庫", in, nil); got != strings.ReplaceAll(want, "ID", spelled) {
+				t.Errorf("%q\n得到 %q\n預期 %q", in, got, want)
+			}
+		}
+	}
+	// 設定無法解析時不知道哪些專案受隔離，任何像路徑的文字都不顯示。
+	broken := AccessSettings{Limits: map[string]Level{"project:": Isolated}}
+	for text, want := range map[string]string{
+		"壞了：topics/機密 名稱.md，請修正":   "壞了：記憶庫內的檔案，請修正",
+		"壞了：topics/甲（" + id + "）x": "壞了：記憶庫內的檔案（記憶庫內的檔案）x",
+		"找不到專案 " + id:              "找不到專案 " + id,
+	} {
+		if got := broken.conceal("/庫", text, nil); got != want {
+			t.Errorf("%q\n得到 %q\n預期 %q", text, got, want)
+		}
+	}
+}

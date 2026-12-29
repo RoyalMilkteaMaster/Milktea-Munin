@@ -213,7 +213,7 @@ func (o Options) skills() map[string][]string {
 				for _, e := range entries {
 					path := filepath.Join(dir, e.Name())
 					if e.Name() == "SKILL.md" && e.Type().IsRegular() {
-						data, _ := os.ReadFile(path) // 無法讀取時 Codex 同樣不會載入
+						data, _ := memory.ReadRegular(path) // 無法讀取時 Codex 同樣不會載入
 						for _, name := range names(filepath.Base(real), string(data)) {
 							found[name] = append(found[name], path)
 						}
@@ -345,7 +345,7 @@ func splitSection(text string) (before, section, after string, err error) {
 }
 
 func frontmatter(path string) (string, error) {
-	data, err := os.ReadFile(path)
+	data, err := memory.ReadRegular(path)
 	if err != nil {
 		return "", err
 	}
@@ -385,7 +385,7 @@ func open(path string) (file, error) {
 	if err != nil {
 		return f, err
 	}
-	data, err := os.ReadFile(real)
+	data, err := memory.ReadRegular(real)
 	return file{real, string(data), info.Mode().Perm()}, err
 }
 

@@ -831,19 +831,48 @@ func (s AccessSettings) conceal(dataRoot, text string, paths []string) string {
 			text = text[:from] + "記憶庫內的檔案" + text[from+end:]
 		}
 	}
-	// 其餘含隔離專案識別的文字若是路徑也不顯示。單獨的識別當成這次的參數，照常顯示，見 conceal。
-	for target, level := range s.Limits {
-		if kind, id := splitTag(target); level == Isolated && kind == "project" {
-			const part = `[^\s：、；，。（）]*`
-			text = regexp.MustCompile(`(?i)`+part+regexp.QuoteMeta(id)+part).ReplaceAllStringFunc(text, func(found string) string {
-				if strings.ContainsAny(found, `/\`) || strings.HasSuffix(strings.ToLower(found), ".md") {
-					return "記憶庫內的檔案"
-				}
-				return found
-			})
+	return s.hideNamed(text)
+}
+
+var (
+	pathLike     = regexp.MustCompile(`(?i)[/\\]|\.md\b`)
+	inSentence   = regexp.MustCompile(`\n|[^\n：、；，。]+`)
+	inBrackets   = regexp.MustCompile(`[^（）]+`)
+	noWhitespace = regexp.MustCompile(`\S+`)
+)
+
+// hideNamed 換掉其餘路徑中含隔離專案識別的部分。單獨的識別當成這次的參數，照常顯示，見 conceal。
+// 名稱可以含空白、括號與標點，因此同一句有像路徑的文字，或同一行前面已經出現過時，都當成路徑的一部分。
+func (s AccessSettings) hideNamed(text string) string {
+	named := s.names
+	if level, ok := s.Limits["project:"]; ok && level == Isolated { // 不知道是哪些專案，見 strictSettings
+		named = func(text string) bool {
+			return anyProject.MatchString(strings.ToLower(text)) || pathLike.MatchString(text)
 		}
 	}
-	return text
+	inPath := false
+	return inSentence.ReplaceAllStringFunc(text, func(part string) string {
+		inPath = part != "\n" && (inPath || pathLike.MatchString(part))
+		if !inPath {
+			return part
+		}
+		return inBrackets.ReplaceAllStringFunc(part, func(found string) string {
+			if !named(found) {
+				return found
+			}
+			said := "" // 路徑以前的說明
+			for _, at := range noWhitespace.FindAllStringIndex(found, -1) {
+				if word := found[at[0]:at[1]]; pathLike.MatchString(word) || named(word) {
+					said = found[:at[0]]
+					break
+				}
+			}
+			if named(said) { // 識別本身夾了空白
+				said = ""
+			}
+			return said + "記憶庫內的檔案"
+		})
+	})
 }
 
 // pathsIn 列出錯誤與所有原因提到的路徑。

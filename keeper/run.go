@@ -133,7 +133,7 @@ func (k *Keeper) Inspect() (*Status, error) {
 	if status.Stuck() {
 		status.Gaps = append(status.Gaps, fmt.Sprintf("最近一次喚醒時 %s 無權處理維護工作，沒有啟動，需要判斷的工作會停在「%s」。調整後由下次喚醒重新核對：%s", settings.Agent, resultText[NeedsAI], status.Refused))
 	} else if settings.Enabled && settings.Agent != "" && slices.ContainsFunc(status.Tasks, func(t TaskStatus) bool {
-		return t.Blocked == "" && t.Result == NeedsAI
+		return t.Blocked == "" && t.Result == NeedsAI && !t.Undelivered
 	}) {
 		status.Gaps = append(status.Gaps, "已請求 AI 但尚未回報完成。持續出現時，請確認 "+settings.Agent+" 有執行 munin 及寫入本機狀態目錄的權限")
 	}
@@ -285,6 +285,7 @@ func (k *Keeper) run(ctx context.Context, scheduler string) (report Report, prob
 		if next.Result == Failed {
 			problems = append(problems, t.Name+"："+next.Error)
 		}
+		next.Undelivered = next.Result == NeedsAI && settings.Agent != "" // 通過啟動以前的核對才算交付，核對不了時下次喚醒重試
 		// 狀態先存檔才算完成，存檔失敗時停止，避免反覆請求 AI。
 		if err := k.record(t.Name, next, changed); err != nil {
 			return report, problems, err

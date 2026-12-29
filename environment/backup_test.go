@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -58,19 +57,13 @@ func TestRestoreKeepsOtherChanges(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			// 讀取第二份清單時會停在這裡，直到另一端寫入，因此修改的時機固定。
-			if err := exec.Command("mkfifo", profile).Run(); err != nil {
-				t.Skip("需要 mkfifo")
-			}
-			changed := make(chan struct{})
-			go func() {
-				defer close(changed)
-				pipe, err := os.OpenFile(profile, os.O_WRONLY, 0)
-				if err != nil {
-					t.Error(err)
+			// 核對第二份清單以前，其他程式改動了檔案，也剛建立了第二份清單。
+			changed := false
+			duringRead(t, func(_ int, path string) {
+				if path != profile || changed {
 					return
 				}
-				defer pipe.Close()
+				changed = true
 				if data, err := os.ReadFile(common); err != nil || !strings.Contains(string(data), "npm:synthetic") {
 					t.Errorf("第一份清單還沒有寫入：%v", err)
 				}
@@ -90,14 +83,13 @@ func TestRestoreKeepsOtherChanges(t *testing.T) {
 					t.Error(err)
 				}
 				replace(t, config, string(data))
-				pipe.WriteString("其他程式剛建立的內容")
-			}()
+				replace(t, profile, "其他程式剛建立的內容")
+			})
 			err = memory.HoldConfig(runtimeRoot, func() error {
 				_, err := saveLists(runtimeRoot, dataRoot, saved, settings, l)
 				return err
 			})
-			<-changed
-			if err == nil || !strings.Contains(err.Error(), "在盤點期間已被修改") {
+			if !changed || err == nil || !strings.Contains(err.Error(), "在盤點期間已被修改") {
 				t.Fatalf("第二份清單應寫入失敗：%v", err)
 			}
 			if test.report == "" && strings.Contains(err.Error(), "未能還原") || !strings.Contains(err.Error(), test.report) {
@@ -149,6 +141,18 @@ func TestRestoreNeverOverwritesConcurrentSave(t *testing.T) {
 		if names, err := os.ReadDir(filepath.Dir(path)); err != nil || len(names) != 1 {
 			t.Fatalf("留下暫存檔：%v %v", names, err)
 		}
+	}
+}
+
+// duringRead 在第 n 次讀取清單以前執行 change。清單不讀取具名管道（見 memory.ReadRegular），不能再用管道固定時機。
+func duringRead(t *testing.T, change func(n int, path string)) {
+	t.Helper()
+	old, n := readFile, 0
+	t.Cleanup(func() { readFile = old })
+	readFile = func(path string) ([]byte, error) {
+		n++
+		change(n, path)
+		return old(path)
 	}
 }
 
