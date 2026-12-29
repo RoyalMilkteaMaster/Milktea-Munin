@@ -505,6 +505,10 @@ func (d *Document) Put(e Entry) error {
 	if err != nil {
 		return err
 	}
+	// 同步用的判斷（見 uncertain）：寫得進去卻會讓整個同步停止的內容不寫入。只擋寫入，markdown 另供遺忘與復原核對既有的原文，不在那裡擋。
+	if unsure(ParseDocument([]byte(text)).sections[0]) {
+		return InvalidInput("標題與正文不能有以 munin 開頭的註解，程式碼區塊裡也一樣，否則整個同步會停止。要提到它時請改用一般的 HTML 註解，或把 < 與所有引號改成 HTML 寫法（&lt;、&quot;）")
+	}
 	at := -1
 	for i, s := range d.sections {
 		if s.entry != nil && s.entry.ID == e.ID {

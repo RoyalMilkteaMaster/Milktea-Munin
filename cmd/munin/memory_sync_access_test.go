@@ -4054,7 +4054,7 @@ func TestBrokenCommentsStopBeforeGuardsAreLost(t *testing.T) {
 			rewritten := rawEntry("m-0c01", "乙", `"scope":["global"]`, "SYNTHETIC_NEW_GUARDED")
 			put(t, held, map[string]string{"decisions/b.md": broken(rewritten),
 				"topics/copy.md": plainEntry("m-0c99", "副本", "SYNTHETIC_NEW_GUARDED", []string{"user:2026-01-05"})})
-			wantStopped(t, held, other, remote, "decisions/b.md")
+			wantStopped(t, held, other, remote, "") // 受保護的內容在正常同步時只列數量，停止的說明也不指出它在哪個檔案
 			wantOnlyHere(t, held, other, remote, "SYNTHETIC_NEW_GUARDED")
 			put(t, held, map[string]string{"decisions/b.md": rewritten})
 			for range 2 {
@@ -4373,34 +4373,81 @@ func TestMuninCommentsThatAreNotEntriesStopEverywhere(t *testing.T) {
 	}
 }
 
-// 停止的說明依整份檔案能不能顯示決定：同一個檔案另有一筆隔離專案的條目，或壞掉的那一段寫著被隔離的帳號時，
-// 都只說有幾處，不列出檔名與行數。
+// 停止的說明依整份檔案能不能顯示決定，判斷與正常同步對這個檔案的來源授權相同：同一個檔案另有一筆隔離專案的條目、
+// 其中一筆條目引用隔離專案的條目或檔案（間接的限制），或壞掉的那一段以任何寫法寫著被隔離的帳號、AI 或它引用的內容時，
+// 都只說有幾處，不列出檔名與行數。同時寫壞的一般檔案不受影響，照常指出位置。
 func TestStopNoticesHideWholeRestrictedFiles(t *testing.T) {
 	broken := brokenComments["status 是數字"]
-	for name, c := range map[string]struct{ limit, text string }{
-		"同檔另有隔離專案的條目": {"project:" + isolatedProject, rawEntry("m-0f01", "受限", `"scope":["project:`+isolatedProject+`"]`, "SYNTHETIC_X") + "\n" +
-			broken(rawEntry("m-0f02", "一般", `"scope":["global"]`, "SYNTHETIC_Y"))},
-		"壞掉的段落寫著隔離的帳號": {"account:codex/work", broken(rawEntry("m-0f02", "一般", `"scope":["account:codex/work"]`, "SYNTHETIC_Y"))},
+	bad := func(old, new string) string {
+		return strings.Replace(broken(rawEntry("m-0f02", "一般", `"scope":["global"]`, "SYNTHETIC_Y")), old, new, 1)
+	}
+	x := map[string]string{"topics/x.md": rawEntry("m-0000000000000f01", "受限", `"scope":["project:`+isolatedProject+`"]`, "SYNTHETIC_X")}
+	citing := func(source string) string {
+		return plainEntry("m-0f03", "引用", "SYNTHETIC_CITING", []string{source}) + "\n" + bad("", "")
+	}
+	for name, c := range map[string]struct {
+		limit, text string
+		more        map[string]string
+	}{
+		"同檔另有隔離專案的條目":    {"project:" + isolatedProject, rawEntry("m-0f01", "受限", `"scope":["project:`+isolatedProject+`"]`, "SYNTHETIC_X") + "\n" + bad("", ""), nil},
+		"壞掉的段落寫著隔離的帳號":   {"account:codex/work", bad(`["global"]`, `["account:codex/work"]`), nil},
+		"同檔的條目引用隔離專案的條目": {"project:" + isolatedProject, citing("memory:m-0000000000000f01"), x},
+		"同檔的條目引用隔離專案的檔案": {"project:" + isolatedProject, citing("file:topics/x.md"), x},
+		"壞掉的段落引用隔離專案的條目": {"project:" + isolatedProject, bad(`["user:2026-01-05"]`, `["memory:m-0000000000000f01"]`), x},
+		"帳號以全形冒號寫成":      {"account:codex/work", bad(`["global"]`, `["account：codex/work"]`), nil},
+		"帳號以 JSON 跳脫寫成":  {"account:codex/work", bad(`["global"]`, `["\u0061ccount:codex/work"]`), nil},
+		"來源是隔離的 AI 的對話":  {"ai:codex", bad(`["user:2026-01-05"]`, `["codex:synthetic-0001"]`), nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			device, other, remote := twoDevices(t, nil)
 			device.use(t)
 			memoryAccess(t, exitOK, "--limit", c.limit+"=isolated")
-			put(t, device, map[string]string{"topics/synthetic-sensitive.md": c.text})
-			// 有帳號被隔離時，對話須表明自己是另一個帳號才能同步
+			put(t, device, c.more)
+			put(t, device, map[string]string{"topics/synthetic-sensitive.md": c.text, // 同時有一個不受限的檔案也寫壞了：它照常指出位置
+				"topics/open.md": broken(rawEntry("m-0f09", "公開", `"scope":["global"]`, "SYNTHETIC_OPEN"))})
+			// 有帳號或 AI 被隔離時，對話須表明自己是另一個才能同步
 			code, out := runMunin("memory-sync", "--project", "none", "--ai", "claude", "--account", "claude/self")
 			if code != exitFailed {
 				t.Fatalf("結束碼 %d，預期停止：\n%s", code, out)
 			}
-			wantContains(t, out, stoppedUnsure, "另有 1 處在授權受限的內容中，不列出位置")
-			wantMissing(t, out, "synthetic-sensitive", "行起的段落")
-			wantMissing(t, published(t, remote), "SYNTHETIC_X", "SYNTHETIC_Y")
+			wantContains(t, out, stoppedUnsure, "topics/open.md 第 1 行起的段落", "另有 1 處在授權受限的內容中，不列出位置")
+			if wantMissing(t, out, "synthetic-sensitive"); strings.Count(out, "行起的段落") != 1 {
+				t.Errorf("列出的位置不是恰好一處：\n%s", out)
+			}
+			wantMissing(t, published(t, remote), "SYNTHETIC_X", "SYNTHETIC_Y", "SYNTHETIC_CITING", "SYNTHETIC_OPEN")
 			other.use(t)
 			syncNow(t, exitOK)
 			if _, exists := other.text("topics/synthetic-sensitive.md"); exists {
 				t.Error("第二台取得了那個檔案")
 			}
 		})
+	}
+}
+
+// 受保護的內容（限制的原因已經遺失，只留在這台）複製成另一筆時，正常同步照樣不送出；同一個檔案另有寫壞的註解時，
+// 停止的說明也不指出這個檔案。檔案的文字沒有任何被隔離對象的識別，只有來源的判定認得它。
+func TestStopNoticesHideProtectedCopies(t *testing.T) {
+	held, other, remote := guardedLibrary(t, false, plainEntry("m-0c01", "乙", "SYNTHETIC_B", []string{"memory:m-0c00"}), "memory:m-0c01")
+	copied := "## 乙\nSYNTHETIC_B\n" // 手寫的一段，沒有識別
+	put(t, held, map[string]string{"topics/copy.md": copied})
+	wantContains(t, syncNow(t, exitOK, "--project", "none"), "受授權限制")
+	put(t, held, map[string]string{"topics/copy.md": copied + "\n" + brokenComments["status 是數字"](rawEntry("m-0f02", "一般", `"scope":["global"]`, "SYNTHETIC_Y"))})
+	out := syncNow(t, exitFailed, "--project", "none")
+	wantContains(t, out, stoppedUnsure, "另有 1 處在授權受限的內容中，不列出位置")
+	wantMissing(t, out, "topics/copy.md", "行起的段落")
+	wantOnlyHere(t, held, other, remote, "SYNTHETIC_B", "SYNTHETIC_Y")
+}
+
+// 一個檔案有很多處無法確定時，說明只列出前 20 處，其餘只說數量；做法仍在說明的前面。
+func TestStopNoticesListOnlyTheFirstPlaces(t *testing.T) {
+	device, _, _ := twoDevices(t, nil)
+	device.use(t)
+	put(t, device, map[string]string{"topics/many.md": strings.Repeat("## 筆記\n<!-- munin 之後再整理 -->\n", 3000)})
+	out := syncNow(t, exitFailed, "--project", "none")
+	wantContains(t, out, stoppedUnsure, "topics/many.md 第 1 行起的段落", "topics/many.md 第 39 行起的段落", "其餘 2980 處未列出")
+	wantMissing(t, out, "第 41 行起的段落")
+	if len(out) > 4000 {
+		t.Errorf("說明有 %d 個位元組", len(out))
 	}
 }
 
@@ -4454,4 +4501,144 @@ func TestStopsMidSyncDoNotClaimNothingWasCommitted(t *testing.T) {
 			wantMissing(t, out, "未提交", "未推送", "沒有套用")
 		})
 	}
+}
+
+// 等待記憶庫的鎖時，private/ 的檔案或工作檔被換成大小與修改時間都相同的另一份：鎖到手之後以當時讀得到的內容判定，
+// 新的本機限定正文、引用它的條目，以及引用剛改為隔離的來源的條目都不送出；改成讀不到時照原本的規則停止。
+func TestContentIsReadAgainAfterWaitingForTheLock(t *testing.T) {
+	entry := func(id, fields, body string) string { return rawEntry("m-0000000000000a"+id, "私事", fields, body) }
+	namedPrivateFile := func(name string) bool { return strings.HasPrefix(name, "private/") }
+	global, isolated := `"scope":["global"]`, `"scope":["project:`+isolatedProject+`"]`
+	for name, c := range map[string]struct {
+		file, before, after  string
+		sameTime, unreadable bool
+	}{
+		"private 的 txt 同大小同時間": {"private/local.txt", entry("01", global, "SYNTH_RESTRICTED_OLD"), entry("02", global, "SYNTH_RESTRICTED_NEW"), true, false},
+		"private 的 md 同大小同時間":  {"private/local.md", entry("01", global, "SYNTH_RESTRICTED_OLD"), entry("02", global, "SYNTH_RESTRICTED_NEW"), true, false},
+		"private 修改時間不同":       {"private/local.txt", entry("01", global, "SYNTH_RESTRICTED_OLD"), entry("02", global, "SYNTH_RESTRICTED_NEW"), false, false},
+		"private 改為不可讀":        {"private/local.txt", entry("02", global, "SYNTH_RESTRICTED_NEW"), "", true, true},
+		"工作檔的來源改為隔離的專案":        {"topics/origin.md", entry("02", global, "SYNTH_ORIGIN"+strings.Repeat("_", len(isolated)-len(global))), entry("02", isolated, "SYNTH_ORIGIN"), true, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, b, remote := twoDevices(t, nil)
+			a.use(t)
+			memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+			put(t, a, map[string]string{c.file: c.before})
+			syncNow(t, exitOK, "--project", "none")
+			put(t, a, map[string]string{
+				"topics/copy.md":  entry("03", global, "SYNTH_RESTRICTED_NEW"),
+				"decisions/e.md":  plainEntry("m-0000000000000a04", "戊", "SYNTH_DERIVED_E", []string{"memory:m-0000000000000a02"}),
+				"topics/plain.md": plainEntry("m-0000000000000a05", "一般", "SYNTHETIC_KEEP", []string{"user:2026-01-05"}),
+			})
+			full := filepath.Join(a.library, filepath.FromSlash(c.file))
+			info, err := os.Stat(full)
+			if err != nil {
+				t.Fatal(err)
+			}
+			started := func() bool {
+				unlock, err := memory.TryLock(filepath.Join(a.home, ".munin", "sync.lock"))
+				if err == nil {
+					unlock()
+				}
+				return err != nil
+			}
+			code, out := whileWaiting(t, filepath.Join(a.home, ".munin", "library.lock"), started, func() {
+				if c.unreadable {
+					if err := os.Chmod(full, 0); err != nil {
+						t.Error(err)
+					}
+					return
+				}
+				if len(c.after) != len(c.before) {
+					t.Errorf("替換的內容大小不同：%d、%d", len(c.before), len(c.after))
+				}
+				when := info.ModTime()
+				if !c.sameTime {
+					when = when.Add(time.Hour)
+				}
+				other := full + ".next" // 另一個實體檔案，換過來之後大小與修改時間都與原本的相同
+				write(t, other, c.after)
+				if err := errors.Join(os.Chtimes(other, when, when), os.Rename(other, full)); err != nil {
+					t.Error(err)
+				}
+			}, "memory-sync", "--project", "none")
+			if c.unreadable {
+				if err := os.Chmod(full, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if code != exitFailed {
+					t.Errorf("結束碼 %d，預期停止：\n%s", code, out)
+				}
+				wantContains(t, out, "無法讀取本機限定的內容")
+			} else if code != exitOK {
+				t.Errorf("結束碼 %d：\n%s", code, out)
+			}
+			kept := []string{"SYNTH_RESTRICTED_NEW", "SYNTH_DERIVED_E"}
+			if !namedPrivateFile(c.file) { // 換過來的是隔離專案的來源：它自己與引用它的條目都不送出，copy.md 這時只是一般內容
+				kept = []string{isolated, "SYNTH_DERIVED_E"}
+			}
+			wantMissing(t, published(t, remote), kept...)
+			b.use(t)
+			syncNow(t, exitOK)
+			wantMissing(t, fmt.Sprint(b.work(t)), kept...)
+			if !c.unreadable {
+				wantContains(t, fmt.Sprint(b.work(t)), "SYNTHETIC_KEEP")
+			}
+		})
+	}
+}
+
+// Munin 自己的寫入命令不會存入讓同步停止的內容：標題或正文有以 munin 開頭的註解時拒絕寫入並說明改法，
+// 判斷與同步相同（見 memory 的 uncertain）。被拒之後同步照常；一般的 HTML 註解與改成 HTML 寫法的範例可以寫入並同步。
+func TestWritesRefuseWhatWouldStopTheSync(t *testing.T) {
+	const comment = "<!-- munin 之後再整理 -->"
+	for name, args := range map[string][]string{
+		"正文有以 munin 開頭的註解":   append([]string{"memory-write"}, preference("甲", "SYNTHETIC_BODY\n"+comment, "--project", "none")...),
+		"正文在行內程式碼提到註解的開頭":    append([]string{"memory-write"}, preference("甲", "SYNTHETIC_BODY 寫成 `<!-- munin ` 開頭", "--project", "none")...),
+		"標題有以 munin 開頭的註解":   append([]string{"memory-write"}, preference("甲 <!-- munin 整理 -->", "SYNTHETIC_BODY", "--project", "none")...),
+		"正文的程式碼區塊裡有這種註解":     append([]string{"memory-write"}, preference("甲", "SYNTHETIC_BODY\n```md\n"+comment+"\n```", "--project", "none")...),
+		"project-update 的簡介": {"project-update", "--summary", "SYNTHETIC_BODY " + comment},
+		"project-update 的進度": {"project-update", "--progress", "SYNTHETIC_BODY " + comment},
+		"project-update 的名稱": {"project-update", "--name", "甲 " + comment},
+		"project-update 的依據": {"project-update", "--state", "已完成", "--basis", "SYNTHETIC_BODY " + comment},
+	} {
+		t.Run(name, func(t *testing.T) {
+			device, _, remote := twoDevices(t, nil)
+			device.use(t)
+			if args[0] == "project-update" {
+				args = append(slices.Clone(args), "--dir", newProject(t, filepath.Join(t.TempDir(), "甲"), "甲"))
+			}
+			out := munin(t, exitUsage, args...)
+			wantContains(t, out, "不能有以 munin 開頭的註解", "請改用一般的 HTML 註解", "&lt;", "&quot;")
+			wantMissing(t, fmt.Sprint(device.work(t)), "SYNTHETIC_BODY", "<!-- munin 整理", comment)
+			put(t, device, map[string]string{"topics/plain.md": plainEntry("m-0c22", "一般", "SYNTHETIC_KEEP", []string{"user:2026-01-05"})})
+			syncNow(t, exitOK, "--project", "none")
+			wantContains(t, published(t, remote), "SYNTHETIC_KEEP")
+		})
+	}
+	t.Run("memory-import-apply 的正文", func(t *testing.T) {
+		f := newImport(t)
+		f.document(t, "notes.md", "2026-01-02", "- 偏好深色主題\n")
+		_, items := wantWaiting(t, 1)
+		out := munin(t, exitUsage, append([]string{"memory-import-apply", "--item", items[0][0]}, asPreference("global", "主題", "SYNTHETIC_BODY "+comment)...)...)
+		wantContains(t, out, "不能有以 munin 開頭的註解", "請改用一般的 HTML 註解")
+		wantMissing(t, fmt.Sprint(snapshot(t, f.library)), "SYNTHETIC_BODY", comment)
+	})
+	t.Run("memory-pending 的採用", func(t *testing.T) { // 待確認的一筆是手寫進去的，採用會改寫它
+		device := newDevice(t, "agents-memory")
+		text := entryText("m-0f03", "decision", "推測", "SYNTHETIC_BODY\n"+comment, `,"status":"pending"`)
+		put(t, device, map[string]string{"decisions/pending.md": text})
+		waiting := only(t, stored(t, device.library, "pending"))
+		out := munin(t, exitUsage, "memory-pending", "--project", "none", "--id", waiting.ID, "--seen", waiting.Version(), "--accept")
+		wantContains(t, out, "不能有以 munin 開頭的註解")
+		if now, _ := device.text("decisions/pending.md"); now != text {
+			t.Errorf("檔案被改寫：\n%s", now)
+		}
+	})
+	device, _, remote := twoDevices(t, nil)
+	device.use(t)
+	remember(t, exitOK, preference("乙", "SYNTHETIC_NOTE\n<!-- 之後再整理 -->", "--project", "none")...)
+	remember(t, exitOK, preference("丙", "SYNTHETIC_SAMPLE\n&lt;!-- munin {&quot;id&quot;:&quot;m-0001&quot;} --&gt;", "--project", "none")...)
+	syncNow(t, exitOK, "--project", "none")
+	wantContains(t, published(t, remote), "SYNTHETIC_NOTE", "SYNTHETIC_SAMPLE")
 }

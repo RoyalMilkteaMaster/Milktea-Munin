@@ -1,6 +1,7 @@
 package memory
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -13,7 +14,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"time"
 )
 
 // limitsFile 記下這台曾經確定受限的來源，因此來源刪除後，引用它的內容仍不同步。
@@ -107,14 +107,12 @@ func (s *syncRun) trace() error {
 		return err
 	}
 	// 工作檔有段落帶著條目註解卻無法確定身分時，限制、保護與搬移都無從判定，整個同步停止。
+	// 說明能不能指出檔案，要看這個檔案完整的來源限制（它引用的內容可能屬於被隔離的對象），因此算完來源才回報，見下面兩處。
 	found := slices.Clone(p.unsure)
 	for _, file := range files {
 		if strings.EqualFold(path.Ext(file.name), ".md") && !namedPrivate(file.name) && len(file.uncertain()) > 0 {
 			found = append(found, file)
 		}
-	}
-	if err := p.unsureError(found); err != nil {
-		return err
 	}
 	var states []gitState
 	var history []introducedFile
@@ -138,7 +136,7 @@ func (s *syncRun) trace() error {
 		!slices.ContainsFunc(states, func(at gitState) bool { return anyKey(at.tree, never) }) &&
 		!slices.ContainsFunc(history, func(file introducedFile) bool { return never(file.path) }) &&
 		!slices.ContainsFunc(slices.Concat(links, s.pastLinks), func(one origin) bool { return one.local }) {
-		return nil
+		return p.unsureError(found) // 沒有隔離的對象，每個檔案都可以指出
 	}
 	now := s.current(files, &seen)
 	visible := map[[2]string]bool{} // 位置與其中現在看得到的識別、檔案
@@ -331,6 +329,9 @@ func (s *syncRun) trace() error {
 	}
 	follow() // 剩下的紀錄剛指出的對象也要在這一次就跟上，保存的保護才與這次判定用的相同
 	p.origins = traceOrigins(append(slices.Clone(seen), gone...))
+	if err := p.unsureError(found); err != nil { // 停止時不保存這次算出的紀錄：無法確定的段落原本的識別與來源都不在其中
+		return err
+	}
 	list := p.records(seen, gone)
 	p.goneRecords = slices.ContainsFunc(list, func(r limitRecord) bool { return r.Gone })
 	if !chosen && !slices.ContainsFunc(list, func(r limitRecord) bool { return len(r.Cites) > 0 }) {
@@ -471,7 +472,7 @@ func (s *syncRun) everyFile() (files []*diskFile, seen []origin, err error) {
 			seen = append(seen, origin{path: name, local: true})
 			return fs.SkipDir
 		}
-		file, err := s.readFile(name, full, d)
+		file, err := p.disk.read(name, full) // 與 private/ 共用，見 openSyncPolicy
 		if err != nil {
 			seen = append(seen, origin{path: name, local: true})
 			return nil
@@ -607,11 +608,9 @@ func (s *syncRun) current(files []*diskFile, seen *[]origin) (now []piece) {
 	return now
 }
 
-// diskFile 是讀過的檔案，大小與時間沒有改變就不重讀。
+// diskFile 是讀過的檔案與由它算出的結果。
 type diskFile struct {
 	name   string
-	size   int64
-	time   time.Time
 	data   []byte
 	pieces []piece // 由 current 解析
 
@@ -651,30 +650,20 @@ func (f *diskFile) uncertain() []unsureAt {
 	return f.unsure
 }
 
-// diskCache 記下讀過的檔案，以名稱為鍵。大小與時間沒有改變就不重讀，解析的結果也跟著沿用。
+// diskCache 記下讀過的檔案，以名稱為鍵，讓解析的結果可以沿用。每次都重新讀取，內容完全相同才沿用：
+// 大小與修改時間都可以不變而內容不同，等待鎖的期間被換掉的檔案必須以換過之後的內容判定。
 type diskCache map[string]*diskFile
 
-func (c diskCache) read(name, full string, info fs.FileInfo) (*diskFile, error) {
-	if old := c[name]; old != nil && old.size == info.Size() && old.time.Equal(info.ModTime()) {
-		return old, nil
-	}
+func (c diskCache) read(name, full string) (*diskFile, error) {
 	data, err := readRegular(full)
 	if err != nil {
+		delete(c, name)
 		return nil, err
 	}
-	c[name] = &diskFile{name: name, size: info.Size(), time: info.ModTime(), data: data}
+	if old := c[name]; old == nil || !bytes.Equal(old.data, data) {
+		c[name] = &diskFile{name: name, data: data}
+	}
 	return c[name], nil
-}
-
-func (s *syncRun) readFile(name, full string, d fs.DirEntry) (*diskFile, error) {
-	info, err := d.Info()
-	if err != nil {
-		return nil, err
-	}
-	if s.disk == nil {
-		s.disk = diskCache{}
-	}
-	return s.disk.read(name, full, info)
 }
 
 // stored 是 Git 中每一處現在的內容。mark 記下每個位置有哪些，相同的檔案只列一次。
