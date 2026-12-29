@@ -202,10 +202,11 @@ func runMemoryRestore(args []string, stdout, stderr io.Writer) int {
 		}
 		return printArchived(stdout, result, "已復原（%s）")
 	}
-	if err := memory.RemoveExpired(r.RuntimeRoot, r.Now); err != nil {
-		return writeFailure(err, stdout, stderr)
-	}
+	// 先確認可以列出才清理期滿的內容：被拒絕時不變更任何資料。期限內的內容與清理的先後無關。
 	found, damaged, err := memory.Recoverables(r.RuntimeRoot, r.Context, r.Now)
+	if err == nil {
+		err = memory.RemoveExpired(r.RuntimeRoot, r.Now)
+	}
 	if err != nil {
 		return writeFailure(err, stdout, stderr)
 	}

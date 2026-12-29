@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -26,6 +27,7 @@ type hereOnly struct {
 	id             []string // 索引的 --id 與 --seen
 	decision       []string // 同一個對話得到的全域決定，沒有要求時為 nil
 	config, record string
+	changing       string // 測試自己在命令途中改寫的檔案，不列入 kept
 }
 
 // newHereOnly 的 control 表示先完成重新匯入才限制甲，索引上已有甲。decision 另由同一個對話保存一筆全域決定。
@@ -117,27 +119,31 @@ func (h *hereOnly) recordCode() string {
 	return "1-" + shortSum(batches[0])
 }
 
-// kept 是不能改變的資料：記憶庫、復原紀錄與它的金鑰、匯入紀錄。匯入紀錄可能讀不到或是失效的連結，因此只記下它的狀態。
+// kept 是家目錄中的所有檔案：記憶庫、本機狀態目錄（復原紀錄、金鑰、匯入紀錄、設定與其他紀錄）與各專案。命令被拒絕時都不能改變。
+// 匯入紀錄可能讀不到或是失效的連結，因此連結記下目標，讀不到的記下權限與大小。
 func (h *hereOnly) kept() map[string]string {
 	h.Helper()
-	files := snapshot(h.T, h.path("agents-memory"))
-	for _, name := range []string{"forgotten.json", "forgotten.key"} {
-		if data, err := os.ReadFile(h.path(".munin", name)); err == nil {
+	files := map[string]string{}
+	h.must(filepath.WalkDir(h.home, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		name, _ := filepath.Rel(h.home, path)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		switch data, failed := os.ReadFile(path); {
+		case d.Type()&fs.ModeSymlink != 0:
+			files[name], err = os.Readlink(path)
+		case failed != nil:
+			files[name] = fmt.Sprint(info.Mode(), info.Size())
+		default:
 			files[name] = string(data)
 		}
-	}
-	info, err := os.Lstat(h.record)
-	switch data, failed := os.ReadFile(h.record); {
-	case err != nil:
-		files["import-record.json"] = "不存在"
-	case info.Mode()&fs.ModeSymlink != 0:
-		target, _ := os.Readlink(h.record)
-		files["import-record.json"] = "連結：" + target + "\n" + string(data)
-	case failed != nil:
-		files["import-record.json"] = fmt.Sprint(info.Mode(), info.Size())
-	default:
-		files["import-record.json"] = string(data)
-	}
+		return err
+	}))
+	delete(files, h.changing)
 	return files
 }
 
@@ -410,6 +416,7 @@ func TestLocalLimitsReachRelatedItemsAndLateChanges(t *testing.T) {
 			t.Run(level+"／兩個鎖之間才限制甲／"+operation, func(t *testing.T) {
 				h := newHereOnly(t, level, false, false)
 				h.relax()
+				h.changing = filepath.Join(".munin", "config.json")
 				args := append([]string{"memory-forget"}, h.id...)
 				if operation != "遺忘" {
 					args = []string{"memory-purge", "--id", h.index.ID, "--confirm", field(t, h.ok(exitNeedsConfirm, "memory-purge", "--id", h.index.ID), "範圍代碼：")}
@@ -471,5 +478,50 @@ func TestRecoveryRecordsStopWhenTheImportRecordIsUnreadable(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// 匯入紀錄讀不出來時，復原清單在停止以前不清理期滿的內容，「未變更任何資料」才是真的（Reviewer B 第 26 輪的 B34）。
+// 期滿的內容仍由讀取命令與 Keeper 移除；匯入紀錄修好後，清單照常清理。
+func TestRecoveryListLeavesExpiredContentWhenItStops(t *testing.T) {
+	for _, scene := range []string{"單筆期滿", "期滿與未期滿並存"} {
+		t.Run(scene, func(t *testing.T) {
+			f := newImport(t)
+			t.Chdir(f.b)
+			onDay(t, "2026-01-05")
+			expired := saved(t, "合成標題", "合成正文")
+			lifecycle(t, exitOK, "memory-forget", expired)
+			var current []string
+			if scene != "單筆期滿" {
+				onDay(t, "2026-01-25")
+				current = saved(t, "另一個合成標題", "另一段合成正文")
+				lifecycle(t, exitOK, "memory-forget", current)
+			}
+			onDay(t, "2026-02-10")
+			record, list, key := filepath.Join(f.home, ".munin", "import-record.json"), filepath.Join(f.home, ".munin", "forgotten.json"), filepath.Join(f.home, ".munin", "forgotten.key")
+			write(t, record, "{")
+			before := snapshot(t, f.home)
+			code, out := calm(t, "memory-restore")
+			if code != exitFailed || !strings.Contains(out, limitsUnknown) {
+				t.Errorf("結束碼 %d，預期 %d 並說明要先修復匯入紀錄：\n%s", code, exitFailed, out)
+			}
+			wantLacks(t, out, expired[1], "合成標題")
+			wantSame(t, before, snapshot(t, f.home))
+
+			write(t, record, "{}\n")
+			out = munin(t, exitOK, "memory-restore")
+			wantLacks(t, out, expired[1])
+			if current == nil {
+				for _, path := range []string{list, key} {
+					if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+						t.Errorf("修好後清單應移除期滿的內容，%s 仍在：%v", filepath.Base(path), err)
+					}
+				}
+				return
+			}
+			wantContains(t, out, current[1])
+			wantLacks(t, readFile(t, list), expired[1])
+			wantContains(t, readFile(t, list), current[1])
+		})
 	}
 }
