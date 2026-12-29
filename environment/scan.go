@@ -655,15 +655,11 @@ func claudePlugins(path string) ([]Item, error) {
 	return items, nil
 }
 
-// muninSkills 是 Munin 安裝的四個入口，muninEntry 是安裝命令寫在其中的標記。兩者都相符才是 Munin 的，
-// 使用者自己的同名 Skill 與改名的副本不算。內容見 ai-platforms/ 各平台的 entry.md。
-var (
-	muninSkills = []string{"munin-memory-init", "munin-make-a-requirement-backup", "munin-newpc-requirement-setup", "munin-settings"}
-	muninEntry  = regexp.MustCompile(`<!-- munin:entry 由 (munin (?:claude|codex)-install) 產生`)
-)
+// Munin 的四個入口由它的安裝命令帶入，不進入盤點：不是需求，也不能代替使用者自己寫的同名 Skill。
+// 名稱與安裝命令寫入的標記都相符才算，自己的同名 Skill 與改名的副本照常列出。標記見 ai-platforms/ 各平台的 entry.md。
+var muninSkills = []string{"munin-memory-init", "munin-make-a-requirement-backup", "munin-newpc-requirement-setup", "munin-settings"}
 
-// bundled 表示由 Munin 的安裝命令帶入，不是需要確認的需求。
-func bundled(item Item) bool { return strings.HasPrefix(item.Source, "munin ") }
+const muninEntry = "<!-- munin:entry"
 
 func skills(path string) ([]Item, error) {
 	entries, err := os.ReadDir(path)
@@ -674,14 +670,13 @@ func skills(path string) ([]Item, error) {
 	for _, entry := range entries {
 		folder := filepath.Join(path, entry.Name())
 		if _, err := os.Stat(filepath.Join(folder, "SKILL.md")); err == nil {
-			item := Item{ID: entry.Name(), Kind: "skill", Location: folder}
-			if slices.Contains(muninSkills, item.ID) {
-				text, _ := os.ReadFile(filepath.Join(folder, "SKILL.md")) // 無法讀取時來源不明，由使用者確認
-				if m := muninEntry.FindSubmatch(text); m != nil {
-					item.Source = string(m[1])
+			if slices.Contains(muninSkills, entry.Name()) {
+				text, _ := os.ReadFile(filepath.Join(folder, "SKILL.md")) // 無法讀取時照常列出，由使用者確認
+				if bytes.Contains(text, []byte(muninEntry)) {
+					continue
 				}
 			}
-			items = append(items, item)
+			items = append(items, Item{ID: entry.Name(), Kind: "skill", Location: folder})
 		}
 	}
 	return items, nil

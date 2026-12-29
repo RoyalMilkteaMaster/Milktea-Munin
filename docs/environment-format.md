@@ -176,7 +176,7 @@ keeper: {frequency: balanced, agent: codex, scheduler: orca, workspace: syntheti
 | ORCA | 可攜偏好、自動化的名稱與排程、Bot 名稱 |
 
 - MCP 只取名稱、套件名、指定的版本與網址主機，不讀環境變數與其他參數。ORCA 自動化與 Bot 的指示內容不複製，備份結果會列出這些項目，由本人在清除舊電腦前另行保存。Keeper 自己的喚醒項目由接回 Keeper 重建，不列入盤點。只有名稱完全符合 `Munin Keeper <設備識別>` 才視為喚醒項目。
-- Munin 的四個入口由 `munin claude-install` 與 `munin codex-install` 帶入，基準中的來源就是這兩個命令，不列為待決或需求。只認四個名稱且帶有安裝標記的 Skill，自己寫的同名 Skill 與改名的副本照常列出。本人清單寫到這台電腦已安裝的入口時，只說明不需列入。這台電腦沒有安裝的平台無法核對標記，以 `id` 指明它的入口時照常列為待決，不需要帶走就不要寫入清單。先前已確認為需求的入口不會自動移除，其他電腦若因此列為人工處理，在決定檔將它改為 `category: ignored` 並指明 `scope: common`，或手動移除該筆。
+- Munin 的四個入口由 `munin claude-install` 與 `munin codex-install` 帶入，不進入盤點，也不需要寫入本人清單。只略過名稱是四個入口之一、而且帶有安裝標記的 Skill，自己寫的同名 Skill 與改名的副本照常列出。因此 `claude-skill:munin-settings` 這類識別一律指自己寫的那一個，只有它存在才算具備，Munin 的入口不能代替。先前若曾把入口確認為需求，會如實列為缺少，在決定檔將它改為 `category: ignored` 並指明 `scope: common`，或手動移除該筆。改為忽略後，自己寫的同名 Skill 也不再詢問。
 - Linux 與 WSL 的 ORCA 指令是 `orca-ide`，與 Keeper 使用相同的尋找順序，不執行 PATH 中的 `orca`。
 - 盤點失敗或找不到來源時，不會把該來源的項目判斷為已移除。
 - 未涵蓋：平台帳號端的連接器、瀏覽器擴充功能、專案內的 MCP、其他套件管理器，以及存在 ORCA 資料庫中的偏好。由本人清單補充。

@@ -69,7 +69,6 @@ type Report struct {
 	Sources      []SourceStatus
 	Requirements []Requirement
 	Suspicious   []string // 疑似含憑證的可攜需求
-	Bundled      []string // 本人清單有寫、但由 Munin 的安裝帶入的入口
 }
 
 // hideCredentials 只處理要顯示的內容，比對與寫入使用原值。
@@ -148,7 +147,7 @@ func Backup(o Options) (*Report, error) {
 		c.kept = kept
 		c.run(l.effective(settings.Mode))
 	}
-	report.Pending, report.Updated, report.Missing, report.Unjudged, report.Bundled = c.pending, c.updated, c.missing, c.unjudged, c.bundled
+	report.Pending, report.Updated, report.Missing, report.Unjudged = c.pending, c.updated, c.missing, c.unjudged
 	report.Requirements = l.effective(settings.Mode)
 	report.hideCredentials()
 	if len(c.pending) > 0 && o.Decisions == nil {
@@ -409,12 +408,11 @@ type comparison struct {
 	updated  []string
 	missing  []Requirement
 	unjudged []string
-	bundled  []string
 }
 
 func (c *comparison) run(requirements []Requirement) {
-	c.pending, c.updated, c.missing, c.unjudged, c.bundled = nil, nil, nil, nil, nil
-	for _, item := range distinct(slices.DeleteFunc(slices.Clone(c.inventory.Items), bundled)) {
+	c.pending, c.updated, c.missing, c.unjudged = nil, nil, nil, nil
+	for _, item := range distinct(c.inventory.Items) {
 		old := findItem(c.previous.Items, item)
 		if old != nil && old.Version != item.Version {
 			c.updated = append(c.updated, fmt.Sprintf("%s（%s）%s → %s", item.ID, item.Environment, cmp.Or(old.Version, "不明"), cmp.Or(item.Version, "不明")))
@@ -590,16 +588,8 @@ func (c *comparison) mergeUserList(requirements []Requirement) {
 			}
 			found = append(found, p)
 		}
-		var entries []string
-		for _, item := range c.inventory.Items {
-			if bundled(item) && same(Requirement{ID: item.ID, Name: item.Name}) && !slices.Contains(entries, item.ID) {
-				entries = append(entries, item.ID)
-			}
-		}
 		switch {
 		case satisfied:
-		case len(found) == 0 && entries != nil:
-			c.bundled = append(c.bundled, entries...)
 		case len(found) == 1 && found[0].Reason == ListDiffers:
 			c.pending = append(c.pending, *found[0])
 		case len(found) == 1:
@@ -690,7 +680,7 @@ func (c *comparison) newBaseline() []Item {
 	}
 	for _, p := range c.pending {
 		for _, item := range p.Items {
-			items = slices.DeleteFunc(items, item.same)
+			items = slices.DeleteFunc(items, func(i Item) bool { return i.ID == item.ID && i.Environment == item.Environment })
 			if old := findItem(c.previous.Items, item); old != nil {
 				items = append(items, *old)
 			}
@@ -757,13 +747,8 @@ func generic(item Item) bool { return slices.Contains(nameOnly, sourceOf(item.ID
 
 var nameOnly = []string{"windows-app", "appx", "command"}
 
-// same 判斷是否為同一個本機項目。不同帳號可以各有 Munin 的入口與使用者自己的同名 Skill，兩者分開記錄。
-func (i Item) same(other Item) bool {
-	return i.ID == other.ID && i.Environment == other.Environment && bundled(i) == bundled(other)
-}
-
 func findItem(items []Item, like Item) *Item {
-	i := slices.IndexFunc(items, like.same)
+	i := slices.IndexFunc(items, func(i Item) bool { return i.ID == like.ID && i.Environment == like.Environment })
 	if i < 0 {
 		return nil
 	}

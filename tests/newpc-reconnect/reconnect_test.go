@@ -93,7 +93,7 @@ func TestOldComputerToNewComputer(t *testing.T) {
 	t.Parallel()
 	old := oldComputer(t, true, true)
 	listed := old.backUp()
-	lacks(t, "舊電腦盤點", listed, "munin-") // 入口由 Munin 的安裝帶入
+	lacks(t, "舊電腦盤點", listed, "skill:munin-") // 入口由 Munin 的安裝帶入
 	has(t, "舊電腦盤點", listed, "orca-setting:theme", "orca-automation:每週整理")
 	// Keeper 的喚醒項目由接回 Keeper 重建，當成需求帶走會多出一份舊設備的排程。
 	lacks(t, "舊電腦盤點", listed, "Munin Keeper")
@@ -195,45 +195,76 @@ func TestOldComputerToNewComputer(t *testing.T) {
 	}
 }
 
-// A10：兩個平台的入口由 Munin 的安裝命令帶入，不列為待決，也不成為另一台電腦的缺項。使用者自己的 Skill 照常列出。
+// A10：兩個平台的入口由 Munin 的安裝命令帶入，不進入盤點，也不成為另一台電腦的缺項。使用者自己的 Skill 照常列出。
 func TestMuninEntriesAreNotRequirements(t *testing.T) {
 	t.Parallel()
-	const notNeeded = "由 Munin 的安裝帶入，不需列為需求"
 	m := newMachine(t)
 	m.installMunin()
 	m.write(m.path(".codex/AGENTS.md"), "我的 Codex 指令\n")
 	m.munin(0, "codex-install")
-	mine := m.read(m.path(".codex/skills/munin-settings/SKILL.md"))
-	m.write(m.path(".codex/skills/my-settings/SKILL.md"), mine) // 由入口改名的副本，重新安裝不會帶回
-	list := filepath.Join(t.TempDir(), "list.yaml")
-	m.write(list, "items:\n  - {name: munin-settings, purpose: 設定, category: required}\n")
+	entry := m.read(m.path(".codex/skills/munin-settings/SKILL.md"))
+	m.write(m.path(".codex/skills/my-settings/SKILL.md"), entry) // 由入口改名的副本，重新安裝不會帶回
 
-	out := m.munin(3, "requirement-backup", "--list", list)
+	out := m.munin(3, "requirement-backup")
 	has(t, "盤點", out, "有 2 項待決", "command:git", "codex-skill:my-settings｜類型 skill｜環境 wsl｜來源不明")
-	has(t, "本人清單", group(out, notNeeded), "claude-skill:munin-settings", "codex-skill:munin-settings")
-	lacks(t, "沒有寫在本人清單的入口", out, "munin-memory-init")
-	m.apply(0, "requirement-backup", "ignore: [\"codex-skill:my-settings\", \"command:git\"]\n", "--list", list)
-	lacks(t, "可攜需求", m.read(filepath.Join(m.library(), "environment/common/requirements.yaml")), "munin-")
-	has(t, "本機基準的來源", m.read(m.path(".munin/environment/baseline.json")), `"source": "munin claude-install"`, `"source": "munin codex-install"`)
-	lacks(t, "再次盤點", m.munin(0, "requirement-backup"), "munin-")
+	m.apply(0, "requirement-backup", "ignore: [\"codex-skill:my-settings\", \"command:git\"]\n")
+	for _, saved := range []string{filepath.Join(m.library(), "environment/common/requirements.yaml"), m.path(".munin/environment/baseline.json")} {
+		lacks(t, saved, m.read(saved), "skill:munin-")
+	}
+	lacks(t, "再次盤點", m.munin(0, "requirement-backup"), "skill:munin-")
+
+	pc := newComputer(t)
+	m.must(os.CopyFS(pc.library(), os.DirFS(m.library())))
+	lacks(t, "另一台電腦", pc.munin(0, append([]string{"requirement-setup"}, pc.at()...)...), "skill:munin-")
+	pc.apply(0, "requirement-setup", "install: {}\n", pc.at()...)
+	lacks(t, "另一台電腦盤點", pc.munin(3, "requirement-backup"), "skill:munin-")
 
 	// 同名但不是由 Munin 安裝的 Skill 是使用者自己的，仍要確認。
 	m.write(m.path(".codex/skills/munin-settings/SKILL.md"), "我的 Skill\n")
 	has(t, "自己的同名 Skill", m.munin(3, "requirement-backup"), "有 1 項待決", "codex-skill:munin-settings｜類型 skill｜環境 wsl｜來源不明")
-	m.write(m.path(".codex/skills/munin-settings/SKILL.md"), mine)
+	m.write(m.path(".codex/skills/munin-settings/SKILL.md"), entry)
 
-	// 先前已確認為需求的入口仍視為已安裝，不要求重新確認來源。改為忽略後，只安裝另一個平台的電腦不再列出。
-	common := filepath.Join(m.library(), "environment/common/requirements.yaml")
+	// 先前曾把入口確認為需求時如實列為缺少，改為忽略後不再提出。
+	common, baseline := filepath.Join(m.library(), "environment/common/requirements.yaml"), m.path(".munin/environment/baseline.json")
 	m.write(common, m.read(common)+"  - {id: \"codex-skill:munin-settings\", name: munin-settings, kind: skill, purpose: 設定, source: \"https://example.invalid/munin\", category: required, environments: [wsl]}\n")
-	lacks(t, "先前已確認", m.munin(0, "requirement-backup"), "munin-")
+	m.write(baseline, strings.Replace(m.read(baseline), `"items": [`, `"items": [{"id": "codex-skill:munin-settings", "name": "munin-settings", "kind": "skill", "environment": "wsl"},`, 1))
+	has(t, "先前的需求", group(m.munin(3, "requirement-backup"), "待決｜上次基準有、這次未偵測到，需求未變更"), "codex-skill:munin-settings")
 	m.apply(0, "requirement-backup", "items:\n  - {id: \"codex-skill:munin-settings\", category: ignored, scope: common}\n")
+	lacks(t, "改為忽略後", m.munin(0, "requirement-backup"), "skill:munin-")
+}
 
-	pc := newComputer(t)
-	m.must(os.CopyFS(pc.library(), os.DirFS(m.library())))
-	out = pc.munin(0, append([]string{"requirement-setup"}, pc.at()...)...)
-	lacks(t, "另一台電腦", group(out, "需人工處理"), "munin-")
-	pc.apply(0, "requirement-setup", "install: {}\n", pc.at()...)
-	lacks(t, "另一台電腦盤點", pc.munin(3, "requirement-backup"), "munin-")
+// A10、A11：識別為入口名稱的需求指使用者自己寫的那一個，Munin 的入口不能代替它。結果須與名稱普通的 Skill 相同。
+func TestMuninEntryDoesNotStandInForOwnSkill(t *testing.T) {
+	t.Parallel()
+	const removed, missing, manual, met = "待決｜上次基準有、這次未偵測到，需求未變更", "需求中有、本機未偵測到（未安裝，或不在自動盤點範圍）", "需人工處理", "已符合，未重裝"
+	for _, name := range []string{"munin-settings", "review"} {
+		id := "claude-skill:" + name
+		withBoth := func() (m *machine, own string) { // 預設帳號有 Munin 的入口，另一個帳號有自己的 Skill
+			m = newMachine(t)
+			m.installMunin()
+			m.env = []string{"CLAUDE_CONFIG_DIR=" + m.path("other")}
+			return m, m.path("other/skills/" + name + "/SKILL.md")
+		}
+		old, own := withBoth()
+		old.write(own, "我的 Skill\n")
+		old.munin(3, "requirement-backup")
+		old.apply(0, "requirement-backup", "items:\n  - {id: \""+id+"\", purpose: 我的設定, category: required, source: \"https://example.invalid/mine\"}\nignore: [\"command:git\"]\n")
+
+		// 移除自己的那一個，保留 Munin 的入口。
+		old.must(os.RemoveAll(filepath.Dir(own)))
+		has(t, name+" 移除後", group(old.munin(3, "requirement-backup"), removed), id)
+
+		// 新電腦只有 Munin 的入口：缺少的由本人處理，放好之後才算具備，不需要再確認一次。
+		pc, own := withBoth()
+		pc.must(os.CopyFS(pc.library(), os.DirFS(old.library())))
+		out := pc.munin(0, append([]string{"requirement-setup"}, pc.at()...)...)
+		has(t, name+" 新電腦", group(out, manual), id+"（wsl）")
+		lacks(t, name+" 新電腦", group(out, met), id)
+		has(t, name+" 新電腦盤點", group(pc.munin(0, append([]string{"requirement-backup"}, pc.at()...)...), missing), id)
+		pc.write(own, "我的 Skill\n")
+		has(t, name+" 放好之後", group(pc.munin(0, "requirement-setup"), met), id+"（wsl）")
+		lacks(t, name+" 放好之後盤點", pc.munin(0, "requirement-backup"), id)
+	}
 }
 
 // A10：一個帳號有 Munin 的入口、另一個帳號有自己寫的同名 Skill 時，確認過自己的那一份，沒有變動就不再詢問。
