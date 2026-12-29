@@ -236,14 +236,23 @@ func itemAI(id string) string {
 }
 
 // owners 是匯入紀錄記下的一個來源項目的歸屬，寫成範圍標籤，引用它的內容都受它們的限制。只看紀錄與工作目錄現在屬於哪個專案，不開啟來源。
-// 沒有紀錄時沒有歸屬可用。帳號不明時見 Context.tags。使用者確認移除的限制不再採用。
+// 帳號不明時見 Context.tags。使用者確認移除的限制不再採用。沒有這個項目的紀錄，或排除之後只剩一部分時，另採用同步先前記下的，見 brought。
 func (t *indexTopics) owners(id string, a *Access) (tags []string) {
-	item := t.record[id]
+	item, recorded := t.record[id]
 	tags = slices.Clone(item.Scope)
-	if item.Chat != "" && len(item.Basis) == 0 { // 讀過這個對話，排除之後沒有留下它屬於哪個帳號
+	partial := item.Chat != "" && len(item.Basis) == 0
+	if partial { // 讀過這個對話，排除之後沒有留下它屬於哪個帳號
 		tags = append(tags, "account:")
 	}
+	if !recorded || partial {
+		for _, tag := range a.brought(id) {
+			if !slices.Contains(item.Lifted, canonicalTag(tag)) {
+				tags = append(tags, tag)
+			}
+		}
+	}
 	for _, b := range item.Basis {
+		tags = append(tags, a.ephemeralTags(b.context("", ""))...)
 		for i, c := range t.contexts(b, itemAI(id), a) {
 			for _, tag := range c.tags() {
 				if i > 0 || !slices.Contains(item.Lifted, canonicalTag(tag)) {

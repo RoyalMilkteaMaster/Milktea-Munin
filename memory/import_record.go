@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -64,11 +65,16 @@ func (i importedItem) same(other importedItem) bool { return reflect.DeepEqual(i
 
 type importRecord map[string]importedItem
 
+// loadImportRecord 是唯一決定「沒有紀錄」與「紀錄無法讀取」的地方。名稱還在而目標不見的連結是無法讀取，不是沒有。
 func loadImportRecord(runtimeRoot string) (importRecord, error) {
 	record := importRecord{}
-	data, err := readRegular(filepath.Join(runtimeRoot, importRecordFile))
+	path := filepath.Join(runtimeRoot, importRecordFile)
+	data, err := readRegular(path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return record, nil
+		if _, gone := os.Lstat(path); errors.Is(gone, fs.ErrNotExist) {
+			return record, nil
+		}
+		data, err = readRegular(path) // 剛好在這時建立的可以讀取，失效的連結仍然失敗
 	}
 	if err == nil {
 		if err = json.Unmarshal(data, &record); err == nil && record == nil {

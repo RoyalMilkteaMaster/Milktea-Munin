@@ -111,10 +111,7 @@ func (a *Access) namedBy(op Operation, e Entry, index bool) (list []string) {
 			list = append(list, a.named(op, source)...)
 		}
 	}
-	if index {
-		return list
-	}
-	return append(list, a.recalled(op, e)...)
+	return list
 }
 
 // asSource 是一筆內容被引用時的樣子，呼叫端另外填寫位置。
@@ -146,37 +143,42 @@ func (a *Access) noteOverview(path string, e Entry) {
 	}
 }
 
-// recalled 是同步先前記下的這一筆的歸屬中仍然受限的，只在它來自一個對話、現在的匯入紀錄卻沒有那個對話時採用：
-// 對話屬於誰已無從得知，先前確定過的不能因此變成沒有限制。紀錄中有它引用的對話，見 named。
-func (a *Access) recalled(op Operation, e Entry) (list []string) {
-	id := plainSource(e.ID)
-	records, _ := a.syncLimits() // 讀不出來時由 sourceLimits 與 syncRun.trace 停止
-	for _, r := range records {
-		if id != "" && r.ID == id && slices.ContainsFunc(chatRefs(e.Sources), func(ref chatRef) bool {
-			_, known := a.topics().record[ref.id]
-			return !known && slices.Contains(r.Owners, ref.id)
-		}) {
-			list = append(list, a.stillLimited(op, r.Owners)...)
+// 同步的紀錄在 owners 另外留下「來源 → 對象」：這項限制由哪個對話或匯入項目而來。匯入紀錄不見時，引用同一個來源的每一筆都由它判定，
+// 而條目自己的範圍不寫成這樣，因此不會沿著來源傳給別的條目，改寬之後也不再算數。
+const broughtMark = " → "
+
+// brought 是同步記下的、由來源 id 而來的對象，不論現在是否仍受限。
+func (a *Access) brought(id string) []string {
+	if a.cache().brought == nil {
+		a.cache().brought = map[string][]string{}
+		records, _ := a.syncLimits() // 讀不出來時由 sourceLimits 與 syncRun.trace 停止
+		for _, r := range records {
+			for _, owner := range r.Owners {
+				if from, tag, ok := strings.Cut(owner, broughtMark); ok && !slices.Contains(a.cache().brought[from], tag) {
+					a.cache().brought[from] = append(a.cache().brought[from], tag)
+				}
+			}
 		}
 	}
-	return list
+	return a.cache().brought[id]
 }
 
-// stillLimited 是同步紀錄的 owners 中仍然受限的，有的時候連同它們來自哪個對話，重新保存時才不會遺失，見 recalled。
+// stillLimited 是同步紀錄的 owners 中仍然受限的，保留它們由哪個來源而來。
 func (a *Access) stillLimited(op Operation, owners []string) []string {
-	list := a.limited(op, owners)
-	if len(list) == 0 {
-		return nil
-	}
-	return append(list, slices.DeleteFunc(slices.Clone(owners), func(tag string) bool { return !isChat(tag) })...)
+	return slices.DeleteFunc(slices.Clone(owners), func(owner string) bool {
+		if _, tag, ok := strings.Cut(owner, broughtMark); ok {
+			owner = tag
+		}
+		return len(a.limited(op, []string{owner})) == 0
+	})
 }
 
 // syncLimits 是同步記下的限制，一次載入只讀一次。
 func (a *Access) syncLimits() ([]limitRecord, error) {
 	c := a.cache()
-	if !c.recalled {
+	if !c.recorded {
 		c.records, c.recordsErr = readLimits(a.runtimeRoot)
-		c.recalled = true
+		c.recorded = true
 	}
 	return c.records, c.recordsErr
 }
@@ -196,7 +198,12 @@ func (a *Access) named(op Operation, source string) []string {
 		unknown := a.topics().damaged && a.topics().record == nil // 無法得知它屬於誰，也無法得知有沒有它
 		a.cache().unknown = a.cache().unknown || unknown
 		if found := a.limited(op, scope); unknown || len(found) > 0 {
-			list = append(append(list, ref.id), found...) // 同步的紀錄因此知道這些限制來自這個對話，見 recalled
+			list = append(append(list, ref.id), found...)
+			for _, tag := range found {
+				if tag != ref.id { // 對話自己的隨拋紀錄不在匯入紀錄裡，不會一起不見
+					list = append(list, ref.id+broughtMark+tag)
+				}
+			}
 		}
 	}
 	if a.cache().owned == nil {
@@ -232,14 +239,45 @@ func needs(op Operation) Level {
 	return ReadOnly
 }
 
-// limited 留下授權不允許的範圍。對話的項目識別也可以是範圍，依隨拋聊天的紀錄與設定判斷。
+// limited 留下授權不允許的範圍。對話的項目識別也可以是範圍，依隨拋聊天的紀錄與設定判斷。隨拋工作目錄見 ephemeralTags。
 func (a *Access) limited(op Operation, scope []string) (list []string) {
 	for _, tag := range scope {
+		if dir, ok := strings.CutPrefix(tag, targetEphemeralDir+":"); ok {
+			if a.overlapsEphemeral(dir) && min(ReadOnly, a.settings.Ephemeral) < needs(op) {
+				list = append(list, tag) // 路徑保留大小寫
+			}
+			continue
+		}
 		if a.scopeLevel([]string{tag}) < needs(op) || isChat(tag) && a.topics().ephemeral(foldTag(tag), a) < needs(op) {
 			list = append(list, foldTag(tag))
 		}
 	}
 	return list
+}
+
+// ephemeralTags 是 c 的工作目錄所屬的隨拋工作目錄，寫成範圍標籤。留下的是使用者設定的目錄，不是對話自己的，
+// 因此遺忘或排除之後也不留下對話在哪裡進行。由標記得知，或工作目錄不明時沒有目錄可寫，寫成沒有識別的，與帳號不明相同。
+func (a *Access) ephemeralTags(c Context) (tags []string) {
+	known := filepath.IsAbs(c.Dir)
+	for _, dir := range a.settings.EphemeralDirs {
+		if known && contains(foldedPath(dir), foldedPath(c.Dir)) {
+			tags = append(tags, targetEphemeralDir+":"+dir)
+		}
+	}
+	if known { // 目錄已經比對過，只剩標記
+		a = &Access{}
+	}
+	if tags == nil && a.isEphemeral(c) {
+		tags = []string{targetEphemeralDir + ":"}
+	}
+	return tags
+}
+
+// overlapsEphemeral 表示 dir 現在仍是隨拋工作目錄。改設為它的上層或下層時也算：不知道對話在其中的哪裡，不能確認已經解除。
+func (a *Access) overlapsEphemeral(dir string) bool {
+	return dir == "" || slices.Contains(a.settings.EphemeralDirs, dir) || slices.ContainsFunc(a.settings.EphemeralDirs, func(now string) bool {
+		return contains(foldedPath(now), foldedPath(dir)) || contains(foldedPath(dir), foldedPath(now))
+	})
 }
 
 // cited 是一次載入的記憶庫中可以被引用的每一段，以及由它們算出的來源限制。同一次操作的各份 Access 共用。
@@ -251,7 +289,8 @@ type cited struct {
 
 	records    []limitRecord // 見 syncLimits
 	recordsErr error
-	recalled   bool
+	recorded   bool
+	brought    map[string][]string // 見 brought
 
 	traced  map[Operation]origins
 	owned   map[Operation]map[string][]string // 見 named

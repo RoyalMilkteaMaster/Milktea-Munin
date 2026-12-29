@@ -415,7 +415,8 @@ func (s *syncRun) restricts() bool {
 	}
 	config, failed := readConfig(s.RuntimeRoot)
 	saved, err := readLimits(s.RuntimeRoot)
-	return failed != nil || strictSettings(config).isolates() || err != nil || len(saved) > 0
+	access := &Access{runtimeRoot: s.RuntimeRoot, settings: strictSettings(config)}
+	return failed != nil || access.restricts(Sync) || err != nil || len(saved) > 0
 }
 
 // SyncSetupError 是同步的請求還沒有建立就失敗時（例如讀不到這台設備的識別），錯誤要輸出的樣子。這時還問不到記憶庫

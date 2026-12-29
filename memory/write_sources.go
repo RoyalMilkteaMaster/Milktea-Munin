@@ -2,6 +2,7 @@ package memory
 
 import (
 	"errors"
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -125,10 +126,12 @@ func (w *writer) checkSources(s *importScan, refs []chatRef) {
 			w.chats[ref.id] = checkSource(s, ref)
 		}
 	}
-	// 沒有標明平台的對話，其中一個平台有它時（匯入紀錄中的也由 s.find 登記為依據），其他平台的就不是它。
+	// 沒有標明平台的對話，其中一個平台有它時（匯入紀錄中的也由 s.find 登記為依據），其他平台的就不是它。有它的那一個可以另外標明了平台。
 	for _, ref := range refs {
 		_, hash, _ := strings.Cut(ref.id, ":")
-		if ref.bare && s.relied[ref.id] == nil && slices.ContainsFunc(refs, func(r chatRef) bool { return r.bare && strings.HasSuffix(r.id, ":"+hash) && s.relied[r.id] != nil }) {
+		if ref.bare && s.relied[ref.id] == nil && slices.ContainsFunc(refs, func(r chatRef) bool {
+			return isChat(r.id) && strings.HasSuffix(r.id, ":"+hash) && s.relied[r.id] != nil
+		}) {
 			w.chats[ref.id] = nil
 		}
 	}
@@ -148,6 +151,9 @@ func checkSource(s *importScan, ref chatRef) error {
 		return err
 	case !ref.exact && s.relied[ref.id] == nil: // 匯入紀錄與來源中都沒有它
 		return nil
+	}
+	if ref.bare {
+		err = fmt.Errorf("%w。來源中的 UUID 一律當成對話的識別；它如果不是對話，請改用不含 UUID 的說明文字", err)
 	}
 	return unsettledSource{err}
 }

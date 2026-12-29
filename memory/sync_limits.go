@@ -26,7 +26,7 @@ type limitRecord struct {
 	ID       string   `json:"id,omitempty"`
 	Cites    []string `json:"cites,omitempty"`    // 它引用的其他受限來源
 	Mentions []string `json:"mentions,omitempty"` // 它的文字提到的本機限定識別與檔案，或本機限定概覽的專案
-	Owners   []string `json:"owners,omitempty"`   // 受限的範圍，例如 project:<識別>，與這些限制來自哪個對話
+	Owners   []string `json:"owners,omitempty"`   // 受限的範圍，例如 project:<識別>。由來源而來的另有一筆，前面加上那個來源，見 brought
 	Local    bool     `json:"local,omitempty"`    // 本機限定
 	Project  string   `json:"project,omitempty"`  // 它是這個專案的本機限定概覽
 	Gone     bool     `json:"gone,omitempty"`     // 已經找不到

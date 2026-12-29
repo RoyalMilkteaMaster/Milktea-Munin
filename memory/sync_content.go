@@ -625,11 +625,11 @@ func unsureIn(doc *Document) (list []unsureAt) {
 	return list
 }
 
-// restricts 表示對這次執行來說，記憶庫有受限的內容或生效的限制：有對象的等級低於同步所需，或來源追蹤判定任何內容的授權不允許
+// restricts 表示對這次執行來說，記憶庫有受限的內容或生效的限制：有對象（含隨拋聊天）的等級低於同步所需，或來源追蹤判定任何內容的授權不允許
 // （受保護的內容與遺失的紀錄也在其中）。來源還沒有追蹤完時（讀取 private/ 就失敗的時候），這台只要有保存的來源紀錄就算有。
 // 同步的輸出能不能說出檔名、行數與其他程式的訊息，都只問這裡，而且只在結束時問一次，見 syncRun.conceal。
 func (p *syncPolicy) restricts() bool {
-	if p.access != nil && len(p.access.limited(Sync, slices.Collect(maps.Keys(p.access.settings.Limits)))) > 0 {
+	if p.access != nil && p.access.restricts(Sync) {
 		return true
 	}
 	if !p.traced {

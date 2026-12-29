@@ -352,3 +352,233 @@ func TestRescopedEntryIsNotHeldByOldRecords(t *testing.T) {
 	syncNow(t, exitOK)
 	wantContains(t, published(t, remote), "RESCOPED")
 }
+
+// 匯入紀錄是指向不存在檔案的連結時，它是無法讀取，不是沒有紀錄。
+func TestDanglingRecordIsNotAnAbsentOne(t *testing.T) {
+	f, save := sourceChats(t)
+	munin(t, exitOK, "memory-import")
+	direct, path := chatItem("claude", conversation(1)), "file:chats/"+conversation(1)+".jsonl"
+	put(t, device{f.home, f.library}, map[string]string{
+		"decisions/direct.md": sourceOf(0xa1, "直接", "DERIVED 一", direct), "decisions/path.md": sourceOf(0xa2, "路徑", "DERIVED 二", path), "decisions/plain.md": sourceOf(0xa3, "一般", "PLAIN", "user:2026-01-05"),
+	})
+	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
+	wantLacks(t, told(t, "DERIVED"), "DERIVED 一", "DERIVED 二")
+	record := f.path(".munin", "import-record.json")
+	if err := os.Remove(record); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(f.path("沒有這個檔案"), record); err != nil {
+		t.Skip("無法建立符號連結")
+	}
+	before := device{f.home, f.library}.work(t)
+	wantLacks(t, told(t, "DERIVED"), "DERIVED 一", "DERIVED 二")
+	wantContains(t, told(t, "PLAIN"), "PLAIN")
+	for _, source := range []string{direct, path, "memory:m-00000000000000a1"} {
+		if code, out := save(source); code == exitOK {
+			t.Errorf("引用 %s 仍能寫入：%s", source, out)
+		}
+	}
+	for _, command := range []string{"memory-sync", "memory-restore", "memory-import"} {
+		wantContains(t, munin(t, exitFailed, command, "--project", "none"), "import-record.json", "無法讀取")
+	}
+	wantSame(t, before, device{f.home, f.library}.work(t))
+}
+
+// 同步記下一個對話受限之後，匯入紀錄不見了：引用同一個對話的每一筆仍然受限，包括之後才出現的。解除之後照常。
+func TestLostRecordKeepsWhatSyncKnew(t *testing.T) {
+	limit := func(target string) func(t *testing.T, f importFixture, level string) {
+		return func(t *testing.T, f importFixture, level string) {
+			memoryAccess(t, exitOK, "--limit", strings.ReplaceAll(target, "甲", f.idA)+"="+level, "--confirm")
+		}
+	}
+	for target, set := range map[string]func(t *testing.T, f importFixture, level string){
+		"帳號": limit("account:claude/work"), "專案": limit("project:甲"),
+		"隨拋目錄": func(t *testing.T, f importFixture, level string) {
+			if level == "isolated" {
+				memoryAccess(t, exitOK, "--ephemeral-dir", f.a, "--ephemeral", level)
+			} else { // 等級不變，只移除這個目錄
+				memoryAccess(t, exitOK, "--remove-ephemeral-dir", f.a, "--confirm")
+			}
+		},
+	} {
+		t.Run(target, func(t *testing.T) {
+			f := newImport(t)
+			onDay(t, "2026-01-05")
+			t.Setenv(memory.EphemeralEnv, "0")
+			claudeChat(t, f.path("chats"), 1, f.a, said{"user", "2026-01-02", "甲的對話"})
+			allow(t, "claude-sessions", f.path("chats"), "--source-account", "claude/work")
+			munin(t, exitOK, "memory-import")
+			here, id, path := device{f.home, f.library}, chatItem("claude", conversation(1)), "file:chats/"+conversation(1)+".jsonl"
+			put(t, here, map[string]string{
+				"decisions/direct.md": sourceOf(0xa1, "直接", "DERIVED 一", id), "decisions/relay.md": sourceOf(0xa2, "轉手", "DERIVED 二", "memory:m-00000000000000a1"),
+				"decisions/plain.md": sourceOf(0xa3, "一般", "PLAIN", "user:2026-01-05"),
+			})
+			set(t, f, "isolated")
+			remote := bareRemote(t)
+			syncHome(t, remote)
+			if err := os.Remove(f.path(".munin", "import-record.json")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.RemoveAll(f.path("chats")); err != nil { // 寫入時不能靠重新讀取對話
+				t.Fatal(err)
+			}
+			put(t, here, map[string]string{"decisions/later.md": sourceOf(0xa4, "之後", "DERIVED 三", id), "decisions/bypath.md": sourceOf(0xa5, "路徑", "DERIVED 四", path)})
+
+			all := []string{"DERIVED 一", "DERIVED 二", "DERIVED 三", "DERIVED 四", "DERIVED 五"}
+			save := func(source string) (int, string) {
+				return call(append([]string{"memory-write", "--project", "none", "--basis", "requested", "--kind", "decision", "--scope", "global", "--title", "新的 " + source, "--body", "NEWTEXT", "--source", source}, asHome...)...)
+			}
+			other := newDevice(t, "agents-memory") // 沒有設限制的另一台，引用同一個對話
+			connectRemote(t, remote)
+			put(t, other, map[string]string{"decisions/received.md": sourceOf(0xb1, "另一台", "DERIVED 五", id), "decisions/control.md": sourceOf(0xb2, "另一台的一般", "CONTROL", "user:2026-01-05")})
+			syncNow(t, exitOK)
+			here.use(t)
+			for range 2 { // 第二次以重新保存過的紀錄判定
+				wantLacks(t, told(t, "DERIVED", asHome...), all...)
+				for _, source := range []string{id, path, "memory:m-00000000000000a1", "memory:m-00000000000000a4"} {
+					if code, out := save(source); code != exitFailed {
+						t.Errorf("引用 %s，結束碼 %d：%s", source, code, out)
+					}
+				}
+				wantLacks(t, fmt.Sprint(here.work(t)), "NEWTEXT")
+				syncHome(t, remote)
+				wantMissing(t, published(t, remote), all[:4]...)
+				work := fmt.Sprint(here.work(t))
+				wantLacks(t, work, "DERIVED 五")
+				wantContains(t, work, "CONTROL")
+			}
+			wantContains(t, published(t, remote), "PLAIN")
+
+			set(t, f, "read-write")
+			wantContains(t, told(t, "DERIVED", asHome...), all[:4]...)
+			syncHome(t, remote)
+			wantContains(t, published(t, remote), all[:4]...)
+		})
+	}
+}
+
+// 同步記下的限制中，只有由對話而來的才適用於引用它的其他條目，條目自己的範圍不沿著對話傳遞。
+func TestOwnScopeDoesNotFollowTheChat(t *testing.T) {
+	f := newImport(t)
+	t.Setenv(memory.EphemeralEnv, "0")
+	claudeChat(t, f.path("chats"), 1, f.a, said{"user", "2026-01-02", "甲的對話"})
+	allow(t, "claude-sessions", f.path("chats"), "--source-account", "claude/work")
+	munin(t, exitOK, "memory-import")
+	id := chatItem("claude", conversation(1))
+	put(t, device{f.home, f.library}, map[string]string{
+		"decisions/own.md":   cites(item(0xa1, "自己的範圍", "decision", `"project:`+f.idB+`"`, "active", "", "DERIVED 一"), id),
+		"decisions/other.md": sourceOf(0xa2, "同一個對話", "DERIVED 二", id),
+	})
+	memoryAccess(t, exitOK, "--limit", "account:claude/work=isolated")
+	memoryAccess(t, exitOK, "--limit", "project:"+f.idB+"=isolated")
+	remote := bareRemote(t)
+	syncHome(t, remote)
+	if err := os.Remove(f.path(".munin", "import-record.json")); err != nil {
+		t.Fatal(err)
+	}
+	wantLacks(t, told(t, "DERIVED", asHome...), "DERIVED 一", "DERIVED 二")
+	memoryAccess(t, exitOK, "--limit", "account:claude/work=read-write", "--confirm")
+	out := told(t, "DERIVED", asHome...)
+	wantLacks(t, out, "DERIVED 一")
+	wantContains(t, out, "DERIVED 二")
+}
+
+// 排除對話之後紀錄不留下它的工作目錄，同步先前記下的隨拋目錄仍然算數。
+func TestExcludedChatKeepsWhatSyncKnew(t *testing.T) {
+	f := newImport(t)
+	t.Setenv(memory.EphemeralEnv, "0")
+	claudeChat(t, f.path("chats"), 1, f.a, said{"user", "2026-01-02", "甲的對話"})
+	allow(t, "claude-sessions", f.path("chats"), "--source-account", "claude/work")
+	munin(t, exitOK, "memory-import")
+	id := chatItem("claude", conversation(1))
+	put(t, device{f.home, f.library}, map[string]string{"decisions/a.md": sourceOf(0xa1, "條目", "DERIVED", id)})
+	munin(t, exitOK, "settings", "--set", "sync_timing=manual")
+	memoryAccess(t, exitOK, "--ephemeral-dir", f.a, "--ephemeral", "isolated")
+	syncNow(t, exitOK, append([]string{"--project", "none"}, asHome...)...)
+	memoryAccess(t, exitOK, "--remove-ephemeral-dir", f.a, "--confirm")
+	munin(t, exitOK, "memory-import-apply", "--project", "none", "--item", id, "--exclude")
+	wantContains(t, told(t, "DERIVED", asHome...), "條目")
+	memoryAccess(t, exitOK, "--ephemeral-dir", f.a)
+	wantLacks(t, told(t, "DERIVED", asHome...), "條目")
+	memoryAccess(t, exitOK, "--remove-ephemeral-dir", f.a, "--confirm")
+	wantContains(t, told(t, "DERIVED", asHome...), "條目")
+}
+
+// 只有隨拋受限，而同步在追蹤來源以前就停止時，同樣不說出檔名。
+func TestEarlyStopHidesNamesWithOnlyEphemeralLimits(t *testing.T) {
+	for name, c := range map[string]struct {
+		restrict func(t *testing.T, f importFixture)
+		named    bool
+	}{
+		"沒有限制": {func(*testing.T, importFixture) {}, true},
+		"隨拋目錄": {func(t *testing.T, f importFixture) {
+			memoryAccess(t, exitOK, "--ephemeral-dir", f.a, "--ephemeral", "isolated")
+		}, false},
+		"隨拋對話": {func(t *testing.T, f importFixture) {
+			memoryAccess(t, exitOK, "--ephemeral", "isolated")
+			t.Setenv(memory.EphemeralEnv, "1")
+			munin(t, exitFailed, "memory-read", "--project", "none", "--conversation", conversation(1))
+			t.Setenv(memory.EphemeralEnv, "0")
+		}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newImport(t)
+			t.Setenv(memory.EphemeralEnv, "0")
+			here := device{f.home, f.library}
+			put(t, here, map[string]string{"private/HIDDENNAME.md": sourceOf(0xa1, "條目", "DERIVED", chatItem("claude", conversation(1)))})
+			c.restrict(t, f)
+			lock(t, here, "private/HIDDENNAME.md")
+			out := syncNow(t, exitFailed, append([]string{"--project", "none"}, asHome...)...)
+			if strings.Contains(out, "HIDDENNAME") != c.named || !c.named && strings.Contains(out, f.library) {
+				t.Errorf("應說出名稱：%v\n%s", c.named, out)
+			}
+		})
+	}
+}
+
+// 同一個對話以兩種寫法一起作為來源，與各自單獨使用的結果相同，更正時合併也一樣。
+func TestSameChatInTwoFormsIsOneSource(t *testing.T) {
+	f, save := sourceChats(t)
+	munin(t, exitOK, "memory-import")
+	setLimits(t, f.home, limitTo("project:"+f.idB, memory.Isolated)) // 第 1 個對話不受限，第 2 個受限
+	forms := func(n int) (tagged []string, path string) {
+		id := chatItem("claude", conversation(n))
+		_, hash, _ := strings.Cut(id, ":")
+		return []string{id, "claude:" + conversation(n), "claude:" + hash}, "file:chats/" + conversation(n) + ".jsonl"
+	}
+	tagged, path := forms(1)
+	limited, limitedPath := forms(2)
+	for i, form := range tagged {
+		for _, pair := range [][2]string{{form, path}, {path, form}} {
+			if code, out := save(pair[0], "--source", pair[1]); code != exitOK {
+				t.Errorf("%v，結束碼 %d：%s", pair, code, out)
+			}
+			id := fmt.Sprintf("m-%016x", 0xd1)
+			put(t, device{f.home, f.library}, map[string]string{"decisions/fix.md": sourceOf(0xd1, "更正", "原文", pair[0])})
+			for _, e := range stored(t, f.library, "active") {
+				if e.ID == id {
+					munin(t, exitOK, "memory-write", "--project", "none", "--basis", "requested", "--id", id, "--seen", e.Version(), "--body", "改過", "--source", pair[1])
+				}
+			}
+		}
+		for _, pair := range [][2]string{{limited[i], limitedPath}, {limitedPath, limited[i]}} {
+			if code, out := save(pair[0], "--source", pair[1]); code != exitFailed {
+				t.Errorf("受限的 %v，結束碼 %d：%s", pair, code, out)
+			}
+		}
+	}
+	// 明白寫成另一個平台的對話不因此算是核對過。
+	_, hash, _ := strings.Cut(tagged[0], ":")
+	if code, out := save(path, "--source", "codex-chat:"+hash); code != exitUsage {
+		t.Errorf("另一個平台的對話，結束碼 %d：%s", code, out)
+	}
+	// 不是對話的 UUID 說明原因與做法。
+	code, out := save("jira:" + conversation(8))
+	if code != exitUsage {
+		t.Errorf("結束碼 %d：%s", code, out)
+	}
+	wantContains(t, out, "UUID", "說明文字")
+	if _, out := save("codex-chat:" + hash); strings.Contains(out, "UUID") {
+		t.Errorf("沒有寫 UUID，不應提到它：%s", out)
+	}
+}

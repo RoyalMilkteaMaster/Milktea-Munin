@@ -360,8 +360,6 @@ func TestLocalOnlyStaysOnThisComputer(t *testing.T) {
 	has(t, "一般聊天室", a.munin(0, "memory-search", "LOCALBODY"), "LOCALBODY 只留在這台", "本機限定")
 	has(t, "唯讀聊天室", reader.munin(0, "memory-search", "LOCALBODY"), "LOCALBODY 只留在這台")
 	has(t, "本機限定的專案", b.munin(0, "memory-read"), "LOCALPROGRESS")
-	a.munin(0, "memory-access", "--ephemeral", "isolated")
-	lacks(t, "隔離的聊天室", reader.munin(1, "memory-search", "LOCALBODY"), "LOCALBODY")
 
 	for i, content := range []string{"standard", "memory-only", "with-history"} {
 		a.munin(0, "settings", "--confirm", "--set", "sync_content="+content)
@@ -384,6 +382,17 @@ func TestLocalOnlyStaysOnThisComputer(t *testing.T) {
 		said := second.room(chatID(5), filepath.Join(second.home, "projects", "alpha")).asks(nil, localWords...)
 		has(t, "另一台電腦", said["memory-read"], "SHAREDBODY")
 		lacksAll(t, content+" 另一台電腦的聊天室", said, traces...)
+	}
+
+	// 隨拋對話隔離之後，同一批檔案仍不送出，但同步不再說出名稱。
+	a.munin(0, "memory-access", "--ephemeral", "isolated")
+	lacks(t, "隔離的聊天室", reader.munin(1, "memory-search", "LOCALBODY"), "LOCALBODY")
+	out := c.sync()
+	has(t, "隔離之後", out, "未納入同步", "不顯示名稱")
+	lacks(t, "隔離之後", out, "decisions/global.md", "RULES.md", "USER.md", "lessons/yellow/global.md")
+	second.sync()
+	for where, dir := range map[string]string{"遠端": private, "另一台的 Git": second.library()} {
+		lacks(t, "隔離之後 "+where, objects(t, dir), traces...)
 	}
 }
 

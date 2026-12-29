@@ -886,7 +886,10 @@ func TestRestrictsLooksAtSettingsOriginsAndRecords(t *testing.T) {
 		t.Error("沒有任何限制時不應算受限")
 	}
 	for why, change := range map[string]func(p *syncPolicy){
-		"有隔離的對象":       func(p *syncPolicy) { p.access.settings.Limits = map[string]Level{"account:codex/work": Isolated} },
+		"有隔離的對象": func(p *syncPolicy) { p.access.settings.Limits = map[string]Level{"account:codex/work": Isolated} },
+		"還沒有追蹤，只有隨拋目錄隔離": func(p *syncPolicy) {
+			p.traced, p.access.settings.EphemeralDirs, p.access.settings.Ephemeral = false, []string{"/synthetic"}, Isolated
+		},
 		"來源追蹤有不允許的內容":  func(p *syncPolicy) { p.origins.limits = map[string]limit{"m-0001": forbidden} },
 		"還沒有追蹤，已有來源紀錄": func(p *syncPolicy) { p.traced, p.recorded = false, true },
 	} {
@@ -904,6 +907,15 @@ func TestRestrictsLooksAtSettingsOriginsAndRecords(t *testing.T) {
 	early := &syncRun{SyncRequest: SyncRequest{RuntimeRoot: root}}
 	if early.restricts() {
 		t.Error("沒有任何設定與紀錄時不應算受限")
+	}
+	for _, limited := range []string{`{"ephemeral_dirs":["/synthetic"],"ephemeral_access":"isolated"}`, `{"access_limits":{"ai:claude":"isolated"}}`} {
+		unopened := &syncRun{SyncRequest: SyncRequest{RuntimeRoot: t.TempDir()}}
+		if err := os.WriteFile(filepath.Join(unopened.RuntimeRoot, "config.json"), []byte(limited), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if !unopened.restricts() {
+			t.Errorf("還沒有讀成設定時應算受限：%s", limited)
+		}
 	}
 	if err := os.WriteFile(filepath.Join(root, limitsFile), []byte(`[{"id":"m-0001","local":true}]`), 0o600); err != nil {
 		t.Fatal(err)
