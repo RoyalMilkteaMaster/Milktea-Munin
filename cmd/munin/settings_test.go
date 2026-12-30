@@ -56,7 +56,7 @@ func set(pairs ...string) (args []string) {
 func wantMissing(t *testing.T, out string, parts ...string) {
 	t.Helper()
 	for _, part := range parts {
-		if strings.Contains(out, part) {
+		if strings.Contains(slashed(out), slashed(part)) {
 			t.Errorf("輸出不應包含 %q：\n%s", part, out)
 		}
 	}

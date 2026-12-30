@@ -28,7 +28,7 @@ func lesson(id int, level, title, scope, body string) string {
 func wantLacks(t *testing.T, out string, parts ...string) {
 	t.Helper()
 	for _, part := range parts {
-		if strings.Contains(out, part) {
+		if strings.Contains(slashed(out), slashed(part)) {
 			t.Errorf("輸出不應含 %q：\n%s", part, out)
 		}
 	}
