@@ -1,3 +1,5 @@
+//go:build !windows
+
 package main
 
 import (
@@ -6,13 +8,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
 	"unsafe"
 )
 
-// terminal 在新的偽終端機執行命令，回傳畫面上的文字與結束碼。只有 Linux 的做法，其他平台沒有對應的測試。
+// terminal 在新的偽終端機執行命令，回傳畫面上的文字與結束碼。原生 Windows 沒有對應的測試。
 func terminal(t *testing.T, cmd *exec.Cmd) (string, int) {
 	t.Helper()
 	screen, err := os.OpenFile("/dev/ptmx", os.O_RDWR|syscall.O_NOCTTY, 0)
@@ -20,15 +23,26 @@ func terminal(t *testing.T, cmd *exec.Cmd) (string, int) {
 		t.Skip("這個環境不能建立偽終端機：", err)
 	}
 	defer screen.Close()
-	control := func(request uintptr, value *int32) {
-		if _, _, code := syscall.Syscall(syscall.SYS_IOCTL, screen.Fd(), request, uintptr(unsafe.Pointer(value))); code != 0 {
+	control := func(request uintptr, value unsafe.Pointer) {
+		if _, _, code := syscall.Syscall(syscall.SYS_IOCTL, screen.Fd(), request, uintptr(value)); code != 0 {
 			t.Fatal(code)
 		}
 	}
-	var number, unlocked int32
-	control(syscall.TIOCGPTN, &number)
-	control(syscall.TIOCSPTLCK, &unlocked)
-	tty, err := os.OpenFile(fmt.Sprintf("/dev/pts/%d", number), os.O_RDWR|syscall.O_NOCTTY, 0)
+	// syscall 只定義目前平台的常數，因此寫出數值。
+	var name string
+	if runtime.GOOS == "darwin" {
+		var path [128]byte
+		control(0x20007454, nil)                      // TIOCPTYGRANT
+		control(0x20007452, nil)                      // TIOCPTYUNLK
+		control(0x40807453, unsafe.Pointer(&path[0])) // TIOCPTYGNAME
+		name, _, _ = strings.Cut(string(path[:]), "\x00")
+	} else {
+		var number, unlocked int32
+		control(0x80045430, unsafe.Pointer(&number))   // TIOCGPTN
+		control(0x40045431, unsafe.Pointer(&unlocked)) // TIOCSPTLCK
+		name = fmt.Sprintf("/dev/pts/%d", number)
+	}
+	tty, err := os.OpenFile(name, os.O_RDWR|syscall.O_NOCTTY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +53,7 @@ func terminal(t *testing.T, cmd *exec.Cmd) (string, int) {
 		t.Fatal(err)
 	}
 	var shown bytes.Buffer
-	shown.ReadFrom(screen) // 程式結束後以 EIO 結束
+	shown.ReadFrom(screen) // 程式結束後以 EIO 或檔案結尾結束
 	cmd.Wait()
 	return strings.ReplaceAll(shown.String(), "\r\n", "\n"), cmd.ProcessState.ExitCode()
 }

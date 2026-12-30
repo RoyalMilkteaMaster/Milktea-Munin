@@ -22,8 +22,8 @@ import (
 var program string
 
 func TestMain(m *testing.M) {
-	if runtime.GOOS != "linux" {
-		fmt.Println("略過：以 Linux 的替代程式模擬排程與 AI")
+	if runtime.GOOS == "windows" {
+		fmt.Println("略過：以 sh 的替代程式模擬排程與 AI")
 		return
 	}
 	trap := hosttrap.Set()
@@ -47,7 +47,7 @@ case "$1" in
 -l) [ -e "$S/crontab" ] && exec /bin/cat "$S/crontab"; echo "no crontab for user" >&2; exit 1;;
 -) exec /bin/cat > "$S/crontab";;
 esac`,
-	"npm": `exit 1`, "orca-ide": `exit 1`, "systemctl": `exit 1`, "powershell.exe": `exit 1`,
+	"npm": `exit 1`, "orca-ide": `exit 1`, "orca": `exit 1`, "systemctl": `exit 1`, "powershell.exe": `exit 1`,
 	// 替代的 AI 依指示查詢狀態與匯入後回報，讀到的內容留在 $S/ai-saw。
 	"claude": `
 [ "$1" = -p ] || exit 9
@@ -58,7 +58,7 @@ munin="$HOME/.munin/app/munin"
 "$munin" keeper-status --runtime-root "$HOME/.munin" > "$S/ai-now"
 /bin/cat "$S/ai-now" >> "$S/ai-saw"
 "$munin" memory-import --project none >> "$S/ai-saw" 2>&1
-for task in $(/bin/sed -n 's/^待 AI 判斷：\([a-z-]*\) .*/\1/p' "$S/ai-now"); do
+for task in $(/usr/bin/sed -n 's/^待 AI 判斷：\([a-z-]*\) .*/\1/p' "$S/ai-now"); do
   "$munin" keeper-done --runtime-root "$HOME/.munin" "$task" >> "$S/ai-saw" 2>&1
 done`,
 }

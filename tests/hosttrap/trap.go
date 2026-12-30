@@ -106,6 +106,10 @@ func usePlainTemp() {
 	if !plainPath.MatchString(os.TempDir()) {
 		must(os.Setenv("TMPDIR", "/tmp"))
 	}
+	// macOS 的 /var 與 /tmp 是連結，而程式取得的工作目錄是實際位置。先解開，測試比對的路徑才會相同。
+	real, err := filepath.EvalSymlinks(os.TempDir())
+	must(err)
+	must(os.Setenv("TMPDIR", real))
 	if !plainPath.MatchString(os.Getenv("GOTMPDIR")) {
 		must(os.Unsetenv("GOTMPDIR")) // t.TempDir 與 go 指令優先使用它，移除後沿用 TMPDIR
 	}

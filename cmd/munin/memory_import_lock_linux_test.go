@@ -18,7 +18,8 @@ import (
 )
 
 // heldLock 持有 path，直到呼叫 release。wait 確認另一個命令已在等待：它第二次開啟鎖檔時，第一次必定沒有取得。
-// 命令在取得鎖以前就結束時回傳 false。只有 Linux 的做法，其他平台沒有對應的測試。
+// 命令在取得鎖以前就結束時回傳 false。
+// 檔案開啟的通知只有 Linux 的 inotify 提供，macOS 的 kqueue 沒有，因此其他平台沒有對應的測試。
 func heldLock(t *testing.T, path string) (wait func(done <-chan struct{}) bool, release func()) {
 	t.Helper()
 	release, err := memory.Lock(path)

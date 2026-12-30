@@ -160,8 +160,8 @@ func TestCleanInstallInOddTempFolders(t *testing.T) {
 
 // 建置的 munin 執行替身，不使用寫在程式中的主機位置。
 func TestFlagsReplaceHostLocations(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("以 Linux 模擬 WSL")
+	if runtime.GOOS == "windows" {
+		t.Skip("替換的主機位置只用於類 Unix 系統")
 	}
 	keepEnv(t)
 	trap := hosttrap.Set()
@@ -198,6 +198,10 @@ func TestFlagsReplaceHostLocations(t *testing.T) {
 	}
 	if out := run("codex-install"); !strings.Contains(out, skill) {
 		t.Errorf("沒有搜尋替代的系統 Skills：%s", out)
+	}
+	if runtime.GOOS != "linux" { // 只有 WSL 會查詢 Windows
+		trap.Check(0)
+		return
 	}
 	out := run("requirement-backup")
 	if code := trap.Check(0); code == 0 {

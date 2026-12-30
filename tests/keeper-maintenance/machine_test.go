@@ -23,9 +23,17 @@ import (
 
 var program string
 
+// ORCA 的指令與設定目錄依平台不同。
+var orcaProgram, orcaFolder = func() (string, string) {
+	if runtime.GOOS == "darwin" {
+		return "orca", "Library/Application Support/orca"
+	}
+	return "orca-ide", ".config/orca"
+}()
+
 func TestMain(m *testing.M) {
-	if runtime.GOOS != "linux" {
-		fmt.Println("略過：以 Linux 的替代程式模擬排程、AI 與 ORCA")
+	if runtime.GOOS == "windows" {
+		fmt.Println("略過：以 sh 的替代程式模擬排程、AI 與 ORCA")
 		return
 	}
 	trap := hosttrap.Set()
@@ -57,7 +65,7 @@ case "$*" in
   while read -r n v; do printf '%s"%s":{"version":"%s"}' "$sep" "$n" "$v"; sep=,; done < "$S/npm"; echo '}}';;
 *) echo "npm $*" >> "$S/changed"; exit 9;;
 esac`,
-	"orca-ide": `
+	orcaProgram: `
 echo "orca $*" >> "$S/calls"
 case "$1 $2" in
 "automations list") printf '{"ok":true,"result":{"automations":['; sep=
@@ -79,9 +87,9 @@ echo "$*" >> "$S/ai"
 export CLAUDECODE=1 CLAUDE_CODE_SESSION_ID=synthetic
 munin="$HOME/.munin/app/munin"
 "$munin" keeper-status --runtime-root "$HOME/.munin" > "$S/ai-saw"
-for task in $(/bin/sed -n 's/^待 AI 判斷：\([a-z-]*\) .*/\1/p' "$S/ai-saw"); do
+for task in $(/usr/bin/sed -n 's/^待 AI 判斷：\([a-z-]*\) .*/\1/p' "$S/ai-saw"); do
   set --
-  [ "$task" = memory-dedupe ] && for code in $(/bin/sed -n 's/^代號 \([0-9a-f]*\)：文字相近.*/\1/p' "$S/ai-saw"); do set -- "$@" --ignore "$code"; done
+  [ "$task" = memory-dedupe ] && for code in $(/usr/bin/sed -n 's/^代號 \([0-9a-f]*\)：文字相近.*/\1/p' "$S/ai-saw"); do set -- "$@" --ignore "$code"; done
   "$munin" keeper-done --runtime-root "$HOME/.munin" "$@" "$task" >> "$S/ai-saw" 2>&1
 done`,
 }
@@ -117,7 +125,7 @@ func newComputer(t *testing.T) *computer {
 	c.write(downloaded, c.read(program))
 	c.must(os.Chmod(downloaded, 0o700))
 	c.write(filepath.Join(c.home, ".claude", "CLAUDE.md"), "我的指令\n")
-	c.write(filepath.Join(c.home, ".config", "orca", "orca-data.json"), "{}")
+	c.write(filepath.Join(c.home, orcaFolder, "orca-data.json"), "{}")
 	c.run(0, downloaded, "claude-install")
 	return c
 }

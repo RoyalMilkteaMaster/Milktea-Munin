@@ -40,7 +40,7 @@ func put(t *testing.T, path, content string) {
 // 正式掃描器對合成的指令與設定檔執行，涵蓋 WSL 與 Windows 兩端。
 func TestScanMachine(t *testing.T) {
 	if runtime.GOOS != "linux" {
-		t.Skip("以 Linux 指令模擬 WSL")
+		t.Skip("以 Linux 指令模擬 WSL 與 Windows 兩端")
 	}
 	home, windowsHome, account, bin := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)
@@ -167,8 +167,12 @@ func TestScanMachine(t *testing.T) {
 
 // 確實不存在、查詢失敗與沒有項目分開。ORCA 的三種來源都由同一個目錄判斷，npm 失敗時輸出的 JSON 不是空清單。
 func TestScanTellsAbsentFromFailed(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("以 Linux 指令模擬")
+	if runtime.GOOS == "windows" {
+		t.Skip("替代程式使用 sh")
+	}
+	here, config := "wsl", ".config"
+	if Current() == "macos" {
+		here, config = "macos", "Library/Application Support"
 	}
 	home, bin := t.TempDir(), t.TempDir()
 	for name, value := range map[string]string{"HOME": home, "PATH": bin, "WSL_DISTRO_NAME": "Synthetic", "CLAUDE_CONFIG_DIR": "", "CODEX_HOME": "", "XDG_CONFIG_HOME": "", "ORCA_CLI_COMMAND": ""} {
@@ -179,13 +183,13 @@ func TestScanTellsAbsentFromFailed(t *testing.T) {
 		t.Helper()
 		found := ScanPart(orca)
 		for _, source := range sources {
-			if !slices.ContainsFunc(found.Sources, func(s SourceStatus) bool { return s.Environment == "wsl" && s.Source == source && s.Status == status }) {
+			if !slices.ContainsFunc(found.Sources, func(s SourceStatus) bool { return s.Environment == here && s.Source == source && s.Status == status }) {
 				t.Errorf("%s 應為 %s：%+v", source, status, found.Sources)
 			}
 		}
 	}
 	want(true, Absent, "orca-setting", "orca-automation", "orca-bot")
-	folder := filepath.Join(home, ".config", "orca")
+	folder := filepath.Join(home, config, "orca")
 	put(t, filepath.Join(folder, "orca-profile-index.json"), "{壞")
 	want(true, Failed, "orca-setting") // 找不到 orca-data.json 不代表沒有設定
 	if err := os.RemoveAll(folder); err != nil {
