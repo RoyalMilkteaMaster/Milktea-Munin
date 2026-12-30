@@ -156,8 +156,8 @@ func TestSchemesKeepRedLightsAndIsolation(t *testing.T) {
 		}
 	}
 
-	// 精簡方案就是日常預設，實驗後預設仍相同。
-	for command, budget := range map[string]string{"memory-read": "300", "memory-check": "500"} {
+	// 日常預設就是第 6 級，實驗後預設仍相同。
+	for command, budget := range map[string]string{"memory-read": "900", "memory-check": "1500"} {
 		daily, err := l.environments[crowded].run(command)
 		same, err2 := l.environments[crowded].run(command, "--budget", budget)
 		if err != nil || err2 != nil || daily != same {
@@ -219,7 +219,7 @@ func TestConsecutiveCommandsDoNotResendBackground(t *testing.T) {
 		{command: "memory-check", terms: []string{"刪除"}},
 	}
 	for n, env := range l.environments {
-		for _, s := range []scheme{schemes()[1], levels[5]} { // 日常預設，以及初載內容最多的一級
+		for _, s := range []scheme{schemes()[1], levels[5]} { // 精簡方案，以及日常預設
 			c := conversation{env: env, scheme: s, ai: "claude"}
 			c.begin(tasks[4])
 			delivered := 0
