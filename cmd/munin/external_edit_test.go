@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -409,6 +410,10 @@ func look(t *testing.T, root string) map[string]string {
 			files[name+"@"] = pipeEntry
 			return nil
 		}
+		if runtime.GOOS == "windows" && strings.HasSuffix(name, ".lock") { // 與 snapshot 相同
+			files[name] = ""
+			return nil
+		}
 		data, err := os.ReadFile(path)
 		if errors.Is(err, fs.ErrNotExist) { // 失效的連結
 			return nil
@@ -467,6 +472,9 @@ func (r sceneRun) symlink(dest, name string) bool {
 
 // stopPipe 是目前的具名管道，由 TestExternalEditsAreNeverLost 結束。
 var stopPipe func() bool
+
+// heldFolders 表示命令新建的目錄在它結束以前都開著，其他程式不能搬走。
+const heldFolders = runtime.GOOS == "windows"
 
 // copied 是外部動作放進新目錄的檔案。
 var copied map[string]string
@@ -550,7 +558,7 @@ var outsideActions = []outsideAction{
 		files[target+"@"], files[spareName] = r.path(spareName), files[target]
 	}, false},
 	{"新建的目錄換成另一個空目錄", func(r sceneRun, target string) bool {
-		if _, old := r.base[target]; old || !strings.HasSuffix(target, "/") || !r.kind(target).IsDir() {
+		if _, old := r.base[target]; heldFolders || old || !strings.HasSuffix(target, "/") || !r.kind(target).IsDir() {
 			return false
 		}
 		return r.must(os.Rename(r.path(target), r.path("away")), os.Mkdir(r.path(target), 0o700))
@@ -559,7 +567,7 @@ var outsideActions = []outsideAction{
 		files[target] = ""
 	}, true},
 	{"寫入後，新建的目錄換成內含相同檔案的另一個目錄", func(r sceneRun, target string) bool {
-		if _, old := r.base[target]; old || !strings.HasSuffix(target, "/") || !r.kind(target).IsDir() {
+		if _, old := r.base[target]; heldFolders || old || !strings.HasSuffix(target, "/") || !r.kind(target).IsDir() {
 			return false
 		}
 		entries, err := os.ReadDir(r.path(target))
@@ -657,7 +665,7 @@ func TestExternalEditsAreNeverLost(t *testing.T) {
 		t.Error("每種結果都要測到")
 	}
 	for _, a := range outsideActions {
-		if kinds[a.name] == 0 && (hasPipes || a.name != "一般檔案換成具名管道") {
+		if kinds[a.name] == 0 && (hasPipes || a.name != "一般檔案換成具名管道") && !(heldFolders && strings.Contains(a.name, "新建的目錄")) {
 			t.Error("沒有測到", a.name)
 		}
 	}
@@ -753,7 +761,11 @@ func (r sceneRun) injectEverywhere(seen, kinds, wrong map[string]int, only ...st
 					}
 					stopPipe = nil
 				}
-				if took := time.Since(began); took > 5*time.Second {
+				limit := 5 * time.Second
+				if runtime.GOOS == "windows" { // 每個命令較慢
+					limit = time.Minute
+				}
+				if took := time.Since(began); took > limit {
 					problem = fmt.Sprintf("花了 %v\n%s", took, problem)
 				}
 				if problem != "" {

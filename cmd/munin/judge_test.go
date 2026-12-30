@@ -571,7 +571,6 @@ func TestProjectUpdateExplainsWhatItCannotConfirm(t *testing.T) {
 
 // B19：概覽與每日摘要的檢查全部通過才寫入，失敗時對照、摘要與概覽都不變。
 func TestProjectUpdateWritesNothingWhenAnyCheckFails(t *testing.T) {
-	hosttrap.SkipOnWindows(t, "使用中的目錄不能搬走或換掉")
 	const overview, daily = "project-overviews/@.md", "daily/2026-02-03.md"
 	broken := func(t *testing.T, path string) {
 		data, _ := os.ReadFile(path)
@@ -605,9 +604,11 @@ func TestProjectUpdateWritesNothingWhenAnyCheckFails(t *testing.T) {
 			f := newReadFixture(t)
 			version := seen(t, f.a)
 			moved := f.a + "-搬移" // 原位置改名，成功時會更新本機對照
+			chdir(t, f.home)     // 使用中的目錄在 Windows 不能搬移
 			if err := os.Rename(f.a, moved); err != nil {
 				t.Fatal(err)
 			}
+			chdir(t, moved)
 			c.edit(t, filepath.Join(f.library, filepath.FromSlash(strings.ReplaceAll(c.file, "@", f.idA))))
 			before := snapshot(t, f.home)
 			for _, id := range [][]string{{"--project", f.idA}, {"--new"}} {
@@ -631,10 +632,11 @@ func TestProjectUpdateWritesNothingWhenAnyCheckFails(t *testing.T) {
 				wantLacks(t, unknown, f.idA) // 專案不明時不採用宣告，也不提其他專案的檔案
 				wantContains(t, unknown, "未提供")
 				wantLacks(t, munin(t, exitUsage, "project-show", "--project", f.idA), "甲簡介", "甲進度")
+				chdir(t, f.home)
 				if err := os.Rename(moved, f.a); err != nil { // 移回登記的位置
 					t.Fatal(err)
 				}
-				t.Chdir(f.a)
+				chdir(t, f.a)
 				wantContains(t, munin(t, exitOK, "memory-read", "--project", f.idA), f.idA+".md：無法讀取")
 			}
 		})

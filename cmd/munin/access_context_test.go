@@ -19,7 +19,6 @@ import (
 
 	"milktea-munin/environment"
 	"milktea-munin/memory"
-	"milktea-munin/tests/hosttrap"
 )
 
 // secretWords 只出現在甲的內容、名稱與位置，隔離甲之後任何輸出都不應含有。
@@ -278,7 +277,6 @@ func TestEveryCommandGoesThroughAccessContext(t *testing.T) {
 
 // 隔離專案的工作樹、複本、子目錄與搬移後的位置都仍受限，宣告或另立專案都不能解除。
 func TestCopiesOfAnIsolatedProjectStayIsolated(t *testing.T) {
-	hosttrap.SkipOnWindows(t, "使用中的目錄不能搬走或換掉")
 	for kind, remote := range map[string]string{"有遠端": "https://git.example.invalid/team/a.git", "無遠端": ""} {
 		t.Run(kind, func(t *testing.T) {
 			home := newUser(t)
@@ -296,7 +294,7 @@ func TestCopiesOfAnIsolatedProjectStayIsolated(t *testing.T) {
 			places := []string{repo, filepath.Join(repo, "docs"), worktree, link, copyDir(t, repo, filepath.Join(home, "copy"))}
 			check := func(dir string) {
 				t.Helper()
-				t.Chdir(dir)
+				chdir(t, dir)
 				fresh := libraryState(t, home)
 				munin(t, exitFailed, "memory-read") // 第一個命令只記下受限的工作目錄，之後的命令都不變更檔案
 				before := libraryState(t, home)
@@ -311,7 +309,7 @@ func TestCopiesOfAnIsolatedProjectStayIsolated(t *testing.T) {
 					wantContains(t, out, "受限")
 					wantLacks(t, out, "甲", id, home)
 				}
-				t.Chdir(filepath.Join(home, "other")) // 從可讀寫的對話指定同一位置
+				chdir(t, filepath.Join(home, "other")) // 從可讀寫的對話指定同一位置
 				for _, args := range [][]string{{"project-show"}, {"project-update", "--new"}, {"project-update", "--project", other}} {
 					out := munin(t, exitFailed, append(args, "--dir", dir)...)
 					wantContains(t, out, "受限")
@@ -322,7 +320,7 @@ func TestCopiesOfAnIsolatedProjectStayIsolated(t *testing.T) {
 			for _, dir := range places {
 				check(dir)
 			}
-			t.Chdir(home)
+			chdir(t, home)
 			os.Remove(link)
 			moved := filepath.Join(home, "moved")
 			if err := os.Rename(repo, moved); err != nil {
@@ -337,14 +335,13 @@ func TestCopiesOfAnIsolatedProjectStayIsolated(t *testing.T) {
 // 沒有 Git 的複本只有名稱可以比對。改成與另一個未受限的專案同名時，可能的專案不再包含甲，
 // 結果與改成任何沒有登記過的名稱相同：等同未登記的目錄，讀不到甲的內容。原位置不在時仍視為可能是甲。
 func TestRenamedCopyWithoutGitIsNoWiderThanUnregistered(t *testing.T) {
-	hosttrap.SkipOnWindows(t, "使用中的目錄不能搬走或換掉")
 	f := newReadFixture(t)
 	t.Setenv(memory.EphemeralEnv, "0")
 	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
 	named, renamed := copyDir(t, f.a, filepath.Join(f.home, "別處", "乙")), copyDir(t, f.a, filepath.Join(f.home, "沒有登記過的名稱"))
 	reads := func(dir string, claim ...string) string {
 		t.Helper()
-		t.Chdir(dir)
+		chdir(t, dir)
 		return munin(t, exitOK, slices.Concat([]string{"memory-search", "--budget", "4000"}, claim, []string{"--deep", "資料"})...)
 	}
 	outside := reads(renamed, "--project", "none")
@@ -365,12 +362,12 @@ func TestRenamedCopyWithoutGitIsNoWiderThanUnregistered(t *testing.T) {
 	})
 	wantContains(t, munin(t, exitFailed, "project-update", "--new"), "受限")
 	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
-	t.Chdir(f.home)
+	chdir(t, f.home)
 	if err := os.Rename(f.a, filepath.Join(f.home, "搬走後改名")); err != nil {
 		t.Fatal(err)
 	}
 	for _, dir := range []string{named, renamed, filepath.Join(f.home, "搬走後改名")} {
-		t.Chdir(dir)
+		chdir(t, dir)
 		wantContains(t, munin(t, exitFailed, "memory-read"), "受限")
 		wantContains(t, munin(t, exitFailed, "project-update", "--new"), "受限")
 	}

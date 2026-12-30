@@ -8,8 +8,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"milktea-munin/tests/hosttrap"
 )
 
 // as 以某個專案的身分搜尋：在未登記、沒有候選的儲存庫宣告那個專案。
@@ -184,7 +182,6 @@ func TestUnclearLinkedPlaceKeepsTheStrictestLimit(t *testing.T) {
 
 // 索引歸給甲，不代表只看甲的匯入設定：那個位置認定的專案（乙）或甲任何一個關閉歷史匯入時，都不匯入。
 func TestLinkedChatsFollowTheStrictestImportSetting(t *testing.T) {
-	hosttrap.SkipOnWindows(t, "使用中的目錄不能搬走或換掉")
 	const topic = "搬進乙之後才匯入的合成主題"
 	for _, off := range []string{"", "甲", "乙"} {
 		w := newTierWorld(t)
@@ -373,7 +370,6 @@ func TestIdentifiedProjectKeepsItsLimitOnAnotherProjectsIndex(t *testing.T) {
 // Root/child 也連到乙。工作目錄記成 A/child 的對話，文字上經過的是 A 那一筆，而實際通到乙的是 A2 那一筆；
 // A 那一筆並沒有通到這裡，對話屬於乙。沒有 A2 的對照組相同。
 func TestAnotherRegistrationOfTheSameProjectDoesNotCarryTheIndex(t *testing.T) {
-	hosttrap.SkipOnWindows(t, "使用中的目錄不能搬走或換掉")
 	const topic = "甲的另一筆登記通到乙的合成主題"
 	for _, git := range []bool{false, true} {
 		for _, second := range []bool{true, false} {

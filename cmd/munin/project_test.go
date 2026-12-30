@@ -42,6 +42,18 @@ func newRepo(t *testing.T, dir, label, remote string) string {
 	return dir
 }
 
+var packageDir, _ = os.Getwd()
+
+// chdir 與 t.Chdir 相同，但不占用離開的目錄。t.Chdir 直到測試結束都開著它，在 Windows 因此不能再搬移或移除。
+func chdir(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PWD", dir)
+	t.Cleanup(func() { os.Chdir(packageDir) })
+}
+
 func onDay(t *testing.T, day string) {
 	t.Helper()
 	date, err := time.ParseInLocation(time.DateOnly, day, time.Local)

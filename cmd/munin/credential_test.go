@@ -1490,7 +1490,6 @@ func outcome(t *testing.T, home, masked string, code int, args []string) string 
 
 // 手動寫進概覽或當日摘要的憑證，project-show 不顯示，project-update 不沿用也不留下部分變更。
 func TestProjectCommandsHideHandEditedCredentials(t *testing.T) {
-	hosttrap.SkipOnWindows(t, "使用中的目錄不能搬走或換掉")
 	f := newReadFixture(t)
 	path := filepath.Join(f.library, "project-overviews", f.idA+".md")
 	good, err := os.ReadFile(path)
@@ -1517,6 +1516,7 @@ func TestProjectCommandsHideHandEditedCredentials(t *testing.T) {
 			copyOf := newProject(t, filepath.Join(t.TempDir(), "丙"), "丙")
 			out += munin(t, exitNeedsConfirm, "project-update", "--dir", f.a, "--new")
 			if name == "標題" {
+				chdir(t, f.home) // 使用中的目錄在 Windows 不能搬移
 				if err := os.Rename(f.a, f.a+"-moved"); err != nil {
 					t.Fatal(err)
 				}
@@ -1524,6 +1524,7 @@ func TestProjectCommandsHideHandEditedCredentials(t *testing.T) {
 				if err := os.Rename(f.a+"-moved", f.a); err != nil {
 					t.Fatal(err)
 				}
+				chdir(t, f.a)
 				wantContains(t, question, f.idA)
 				_, candidates, _ := strings.Cut(question, "可能是：") // 前面是使用者自己的目錄
 				out += candidates
@@ -1543,9 +1544,11 @@ func TestProjectCommandsHideHandEditedCredentials(t *testing.T) {
 	}
 	write(t, daily, strings.Replace(string(data), "- 甲進度", "- 密碼：hunter", 1))
 	other := filepath.Join(f.home, "搬移後")
+	chdir(t, f.home)
 	if err := os.Rename(f.a, other); err != nil {
 		t.Fatal(err)
 	}
+	chdir(t, other)
 	version := versionID.FindString(munin(t, exitOK, "project-show", "--project", f.idA))
 	before := snapshot(t, f.home)
 	wantLacks(t, munin(t, exitUsage, "project-update", "--dir", other, "--project", f.idA, "--seen", version, "--progress", "新進度"), "hunter")

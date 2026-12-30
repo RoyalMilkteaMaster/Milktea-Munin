@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -644,11 +645,12 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 						fresh, ok := again(files, id)
 						moved, now := map[string]bool{}, maps.Clone(before) // 有一項不能放回原處，加在結尾時，同一個檔案的位置本來就不同
 						for _, x := range slices.Backward(old.Items) {
-							text := now[libraryDir+x.Path]
+							place := libraryDir + filepath.ToSlash(x.Path)
+							text := now[place]
 							if shortSum(text) != x.Rest {
 								moved[x.Path] = true
 							} else {
-								now[libraryDir+x.Path] = text[:x.At] + x.Text + text[x.At:]
+								now[place] = text[:x.At] + x.Text + text[x.At:]
 							}
 						}
 						for _, item := range fresh.Items {
@@ -681,6 +683,9 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 	}
 	for _, m := range mutants(root) {
 		for _, owned := range []bool{true, false} {
+			if owned && runtime.GOOS == "windows" && namesNoFile(m.root.String()) {
+				continue // 要實際寫出檔案才能核對
+			}
 			with := otherKey
 			if owned {
 				with = key
@@ -701,6 +706,17 @@ func mutateRecord(t *testing.T, f importFixture, id, expired, record string) {
 	for _, kind := range slices.Sorted(maps.Keys(other)) {
 		t.Logf("接受，程式也寫得出來：%s，%d 次", kind, other[kind])
 	}
+}
+
+// namesNoFile 表示紀錄中有 Windows 不接受的檔名。
+func namesNoFile(record string) bool {
+	var batches []recovery
+	_ = json.Unmarshal([]byte(record), &batches)
+	return slices.ContainsFunc(batches, func(batch recovery) bool {
+		return slices.ContainsFunc(batch.Items, func(item recoveryItem) bool {
+			return strings.ContainsFunc(item.Path, func(c rune) bool { return c < ' ' || strings.ContainsRune(`<>:"|?*`, c) })
+		})
+	})
 }
 
 // onlyExpired 表示列出時最多只移除期滿的批次，其他批次與檔案都逐位元組不變。
