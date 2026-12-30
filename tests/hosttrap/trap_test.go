@@ -1,6 +1,7 @@
 package hosttrap_test
 
 import (
+	"cmp"
 	"fmt"
 	"io/fs"
 	"os"
@@ -111,6 +112,35 @@ func TestTrapCatchesCalls(t *testing.T) {
 	}
 	if data, err := os.ReadFile(calls); err == nil {
 		t.Errorf("執行了呼叫端的程式：%s", data)
+	}
+}
+
+// 暫存位置是連結時改用實際位置，而且實際位置的名稱同樣不得有特殊意義。
+func TestLinkedTempFolders(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("只有類 Unix 系統會檢查名稱")
+	}
+	for _, variable := range []string{"TMPDIR", "GOTMPDIR"} {
+		for _, name := range []string{"real", "a'b"} {
+			t.Run(variable+" "+name, func(t *testing.T) {
+				keepEnv(t)
+				link := filepath.Join(t.TempDir(), "link")
+				if err := os.Symlink(oddTemp(t, name), link); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv(variable, link)
+				trap := hosttrap.Set()
+				for _, dir := range []string{os.TempDir(), cmp.Or(os.Getenv("GOTMPDIR"), os.TempDir())} {
+					if real, err := filepath.EvalSymlinks(dir); err != nil || real != dir || strings.Contains(dir, "'") {
+						t.Errorf("暫存位置 %s 應為名稱沒有特殊意義的實際位置：%s %v", dir, real, err)
+					}
+				}
+				exec.Command("orca-ide", "probe").Run()
+				if trap.Check(0) == 0 {
+					t.Error("替身沒有記錄呼叫")
+				}
+			})
+		}
 	}
 }
 

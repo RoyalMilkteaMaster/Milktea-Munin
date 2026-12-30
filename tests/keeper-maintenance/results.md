@@ -10,7 +10,7 @@
 go test -count=1 ./tests/keeper-maintenance
 ```
 
-需要 Linux、WSL 或 macOS，以及 Go 與 Git，約 6 秒。原生 Windows 會略過。
+需要 Linux、WSL 或 macOS，以及 Go 與 Git，在 Linux 約 6 秒，代管的 macOS 約 30 秒。原生 Windows 會略過。
 
 - 每台電腦是一組獨立的暫存目錄，執行編譯後的 `munin`。PATH 只有 Git 與替代的 npm、ORCA、crontab、systemctl、PowerShell 與 `claude`。
 - 到期以改寫狀態檔的上次執行時間模擬。替代的 `claude` 依指示執行 `keeper-status` 與 `keeper-done`，呼叫次數由它記錄。

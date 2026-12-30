@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build linux || darwin
 
 package main
 
@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -28,21 +27,7 @@ func terminal(t *testing.T, cmd *exec.Cmd) (string, int) {
 			t.Fatal(code)
 		}
 	}
-	// syscall 只定義目前平台的常數，因此寫出數值。
-	var name string
-	if runtime.GOOS == "darwin" {
-		var path [128]byte
-		control(0x20007454, nil)                      // TIOCPTYGRANT
-		control(0x20007452, nil)                      // TIOCPTYUNLK
-		control(0x40807453, unsafe.Pointer(&path[0])) // TIOCPTYGNAME
-		name, _, _ = strings.Cut(string(path[:]), "\x00")
-	} else {
-		var number, unlocked int32
-		control(0x80045430, unsafe.Pointer(&number))   // TIOCGPTN
-		control(0x40045431, unsafe.Pointer(&unlocked)) // TIOCSPTLCK
-		name = fmt.Sprintf("/dev/pts/%d", number)
-	}
-	tty, err := os.OpenFile(name, os.O_RDWR|syscall.O_NOCTTY, 0)
+	tty, err := os.OpenFile(unlockTerminal(control), os.O_RDWR|syscall.O_NOCTTY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
