@@ -14,9 +14,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest]
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 180
     defaults:
       run:
         shell: bash
@@ -28,5 +28,19 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go mod download
-      - name: 短執行
-        run: MUNIN_TEST_SCHEDULE=1 go test -count=1 -v -run 'TestEndToEnd|TestProjectCommandsReadOnlyWhatMemoryCanRead|TestProjectUpdateNeverDuplicatesAnOverviewReadingCanSee' ./tests/end-to-end ./cmd/munin
+      - name: 全套檢查
+        run: |
+          # 代管的電腦用完即丟，可以使用真實的系統排程。sudo 不保留環境變數，因此逐一指定
+          check=(env "PATH=$PATH" "HOME=$HOME" MUNIN_TEST_SCHEDULE=1 go run ./tests/ci -out "$RUNNER_TEMP/results")
+          if [ "$RUNNER_OS" = Linux ]; then # 只留本機迴路的網路空間
+            sudo ip netns add offline
+            sudo ip netns exec offline ip link set lo up
+            check=(sudo ip netns exec offline sudo -u "$USER" "${check[@]}")
+          fi
+          "${check[@]}"
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: results-${{ matrix.os }}
+          path: ${{ runner.temp }}/results
+          retention-days: 30

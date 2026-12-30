@@ -10,7 +10,7 @@
 go test -count=1 ./tests/privacy-boundaries
 ```
 
-需要 Linux 或 WSL、Go 與 Git，約 20 至 60 秒。其他系統會略過。
+需要 Linux、WSL 或 macOS，以及 Go 與 Git，約 20 至 60 秒。原生 Windows 會略過。
 
 - 每台電腦是一組獨立的暫存目錄，執行編譯後的 `munin`。PATH 只有 Git 與替代的 crontab、systemctl、npm、ORCA、PowerShell 與 `claude`。Git 遠端是本機 bare repo。
 - 每個聊天室放入各自的合成標記，再搜尋標記出現在哪裡：Munin 保存的每一個檔案（記憶、歷史索引、每日摘要、匯入紀錄、Keeper 狀態、日誌、通知紀錄）、Git 的全部物件（含沒有分支指到的）、交給 AI 的指示與 AI 讀到的內容（替代的 AI 也以 Keeper 的身分執行一次 `memory-import`）、其他聊天室執行每一種查詢的輸出，以及另一台電腦的相同位置。
@@ -118,5 +118,5 @@ go test -count=1 ./tests/privacy-boundaries
 ## 未驗證
 
 - 真實的 AI 平台如何標明隨拋聊天，以及真實模型的行為。隨拋標識由測試設定。
-- 真實的排程與 ORCA、兩台實體電腦、Windows 與 macOS。
+- 真實的排程與 ORCA、兩台實體電腦與原生 Windows。
 - Codex 使用依公開說明製作的合成格式，沒有以真實資料驗證。Codex 的原生記憶不標明來源對話，無法逐一對應到聊天室。

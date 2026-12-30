@@ -43,7 +43,7 @@ go run ./tests/ci
 
 會使用這台電腦的排程、CLI 或本人額度的開關只接受寫明的值，其他值（例如 `0`、`false`）與沒有設定相同：`MUNIN_TEST_SCHEDULE`、`MUNIN_TEST_PLATFORMS` 與 `MUNIN_TEST_CODEX` 為 `1`，`MUNIN_TEST_MODELS` 為保存逐字紀錄的絕對路徑。
 
-推送到 GitHub 時，`.github/workflows/tests.yml` 會執行同一個命令，包含排程那一步，並保存上述結果 30 天。兩核心的代管 Linux 約需 80 分鐘。Linux 的測試在沒有對外網路的環境中執行。
+推送到 GitHub 時，`.github/workflows/tests.yml` 會執行同一個命令，包含排程那一步，並保存上述結果 30 天。兩核心的代管 Linux 約需 80 分鐘，代管 macOS 約需 85 分鐘。私人儲存庫的 macOS 時間以 10 倍計入額度。Linux 的測試在沒有對外網路的環境中執行。
 
 ## 建立與檢查發行包
 
