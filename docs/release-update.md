@@ -37,7 +37,7 @@ go run ./tests/ci -out <保存結果的目錄>
 
 `tests/end-to-end` 以實際的執行檔在暫存的家目錄走完初始化、寫入、讀取、查找、同步、安裝與排程。排程是整台電腦共用的，該步驟預設略過，只在拋棄式的電腦設定 `MUNIN_TEST_SCHEDULE=1` 執行。
 
-推送到 GitHub 時，`.github/workflows/tests.yml` 會執行同一個命令，包含排程那一步，並保存上述結果 30 天。Linux 的測試在沒有對外網路的環境中執行。
+推送到 GitHub 時，`.github/workflows/tests.yml` 會執行同一個命令，包含排程那一步，並保存上述結果 30 天。兩核心的代管 Linux 約需 80 分鐘。Linux 的測試在沒有對外網路的環境中執行。
 
 ## 建立與檢查發行包
 
