@@ -167,7 +167,7 @@ func TestFlagsReplaceHostLocations(t *testing.T) {
 	trap := hosttrap.Set()
 	folder := t.TempDir()
 	munin := filepath.Join(folder, "munin")
-	for _, name := range []string{"README.md", "skills", "ai-platforms"} { // 安裝需要發行包的內容
+	for _, name := range []string{"LICENSE", "NOTICE", "README.md", "skills", "ai-platforms"} { // 安裝需要發行包的內容
 		target, err := filepath.Abs(filepath.Join("../..", name))
 		if err != nil {
 			t.Fatal(err)

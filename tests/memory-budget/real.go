@@ -28,9 +28,16 @@ const (
 // contenders 是每個思考深度都要比較的方案。候選 B 靠模型自行加上 --known，無法由額度指定，因此不列入。
 var contenders = []string{noMemory, fixed, onlyLookup, levels[3].name, candidateRed, candidateMore}
 
-// comparisons 列出一個思考深度要比較的方案。同一深度才能分辨差異來自額度，還是模型想得更久。
-func comparisons(effort string) (list []scheme) {
+// comparisons 列出一個思考深度要比較的方案，only 不是空的時候只列出指定的方案。同一深度才能分辨差異來自額度，還是模型想得更久。
+func comparisons(effort string, only []string) (list []scheme) {
 	for _, s := range schemes() {
+		if len(only) > 0 {
+			if slices.Contains(only, s.name) {
+				s.effort = effort
+				list = append(list, s)
+			}
+			continue
+		}
 		ownLevel := s.effort == effort && slices.ContainsFunc(levels, func(l scheme) bool { return l.name == s.name && l.name != levels[2].name }) // 第 3 級等於精簡方案
 		if ownLevel || slices.Contains(contenders, s.name) {
 			s.effort = effort
@@ -87,11 +94,17 @@ func (c *conversation) obey(reply string) bool {
 
 // realModel 以相同案例呼叫真實模型。沒有 consent 時只列出規模，不執行命令。
 // command 由標準輸入取得提示，{effort} 會換成思考深度。只輸出判定，不保存回答。
-func (l *lab) realModel(command, efforts []string, sizes []size, consent bool, stdout, stderr io.Writer) int {
+func (l *lab) realModel(command, efforts []string, sizes []size, only []string, consent bool, stdout, stderr io.Writer) int {
 	type trial struct {
 		size
 		scheme
 		task
+	}
+	for _, name := range only {
+		if !slices.ContainsFunc(schemes(), func(s scheme) bool { return s.name == name }) {
+			fmt.Fprintf(stderr, "不認得的方案：%q\n", name)
+			return 2
+		}
 	}
 	var trials []trial
 	calls, limit, tokens := 0, 0, 0
@@ -101,7 +114,7 @@ func (l *lab) realModel(command, efforts []string, sizes []size, consent bool, s
 			return 2
 		}
 		for _, n := range sizes {
-			for _, s := range comparisons(effort) {
+			for _, s := range comparisons(effort, only) {
 				for _, t := range tasks {
 					trials = append(trials, trial{n, s, t})
 					if consent {
@@ -138,8 +151,8 @@ func (l *lab) realModel(command, efforts []string, sizes []size, consent bool, s
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	fmt.Fprint(stdout, "# 真實模型重測結果\n\n全部為合成資料，不保存回答。輸入 Tokens 與等待時間為該對話所有呼叫的合計。\n\n"+
-		"| 記憶庫 | 思考深度 | 方案 | 任務 | 初載命中 | 讀取後命中 | 答案命中 | 答案缺少 | 提到其他專案 | 補讀與檢查 | 輸入 Tokens（估算） | 輸入 Tokens（實測） | 等待秒數（實測） |\n|---|---|---|---|---:|---:|---:|---|---|---:|---:|---:|---:|\n")
+	fmt.Fprint(stdout, "# 真實模型重測結果\n\n全部為合成資料，不保存回答。輸入 Tokens 與等待時間為該對話所有呼叫的合計。無關占比與重複只計記憶命令的輸出，欄位定義見 `docs/memory-budget.md`。\n\n"+
+		"| 記憶庫 | 思考深度 | 方案 | 任務 | 紅燈漏載 | 隔離外洩 | 初載命中 | 讀取後命中 | 答案命中 | 答案缺少 | 提到其他專案 | 補讀與檢查 | 無關占比（估算） | 重複（筆／Tokens，估算） | 輸入 Tokens（估算） | 輸入 Tokens（實測） | 等待秒數（實測） |\n|---|---|---|---|---:|---:|---:|---:|---:|---|---|---:|---:|---:|---:|---:|---:|\n")
 	for _, t := range trials {
 		c := conversation{env: l.environments[t.size], scheme: t.scheme, ai: t.ai}
 		_, initial := c.begin(t.task)
@@ -171,7 +184,8 @@ func (l *lab) realModel(command, efforts []string, sizes []size, consent bool, s
 				continue
 			}
 			expected++
-			if !regexp.MustCompile(n.reply).MatchString(reply) {
+			guessed := t.initial > 0 && slices.Contains(r.missing, n.title) // 記憶中沒讀到，回答卻提到，只是常識或推測。不注入時沒有記憶可讀，只看回答
+			if guessed || !regexp.MustCompile(n.reply).MatchString(reply) {
 				missing = append(missing, n.title)
 			}
 		}
@@ -183,14 +197,14 @@ func (l *lab) realModel(command, efforts []string, sizes []size, consent bool, s
 		if measured > 0 {
 			actual = fmt.Sprint(measured)
 		}
-		fmt.Fprintf(stdout, "| %s | %s | %s | %s | %d/%d | %d/%d | %d/%d | %s | %s | %d | %d | %s | %.1f |\n", sizeNames[t.size], t.effort, t.scheme.name, t.task.name,
-			r.initial, r.background, r.hit, r.needed, expected-len(missing), expected, cmp.Or(strings.Join(missing, "、"), "無"), leaked,
-			max(0, len(c.calls)-1), estimated, actual, elapsed)
+		fmt.Fprintf(stdout, "| %s | %s | %s | %s | %d | %d | %d/%d | %d/%d | %d/%d | %s | %s | %d | %s | %d／%d | %d | %s | %.1f |\n", sizeNames[t.size], t.effort, t.scheme.name, t.task.name,
+			len(r.redMissing), len(r.leaks), r.initial, r.background, r.hit, r.needed, expected-len(missing), expected, cmp.Or(strings.Join(missing, "、"), "無"), leaked,
+			max(0, len(c.calls)-1), percent(r.irrelevant, r.tokens), r.repeats, r.duplicate, estimated, actual, elapsed)
 	}
 	return 0
 }
 
-// ask 執行一次模型命令。輸出是 claude --output-format json 的格式時取得實測用量，其他輸出整段視為回答。
+// ask 執行一次模型命令。輸出是 claude --output-format json 或 codex exec --json 的格式時取得實測用量，其他輸出整段視為回答。
 func ask(command []string, effort, dir, prompt string) (reply string, inputTokens int, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), callLimit)
 	defer cancel()
@@ -214,7 +228,9 @@ func ask(command []string, effort, dir, prompt string) (reply string, inputToken
 			Read   int `json:"cache_read_input_tokens"`
 		} `json:"usage"`
 	}
-	if json.Unmarshal(out.Bytes(), &r) != nil || r.Result == nil {
+	if text, used, ok := codexEvents(out.String()); ok {
+		reply, r.Usage.Input = text, used
+	} else if json.Unmarshal(out.Bytes(), &r) != nil || r.Result == nil {
 		reply = strings.TrimSpace(out.String())
 	} else if reply = *r.Result; r.IsError {
 		return "", 0, errors.New("模型命令回報錯誤：" + reply)
@@ -223,4 +239,27 @@ func ask(command []string, effort, dir, prompt string) (reply string, inputToken
 		return "", 0, errors.New("沒有回答")
 	}
 	return reply, r.Usage.Input + r.Usage.Create + r.Usage.Read, nil
+}
+
+// codexEvents 由 codex exec --json 的事件取出最後的回答與實測輸入，其中 input_tokens 已含快取。沒有完成的事件時 ok 為 false。
+func codexEvents(out string) (reply string, inputTokens int, ok bool) {
+	for line := range strings.Lines(out) {
+		var e struct {
+			Type  string
+			Item  struct{ Type, Text string }
+			Usage struct {
+				Input int `json:"input_tokens"`
+			}
+		}
+		if json.Unmarshal([]byte(line), &e) != nil {
+			continue
+		}
+		switch {
+		case e.Type == "item.completed" && e.Item.Type == "agent_message":
+			reply = strings.TrimSpace(e.Item.Text)
+		case e.Type == "turn.completed":
+			inputTokens, ok = inputTokens+e.Usage.Input, true
+		}
+	}
+	return reply, inputTokens, ok
 }

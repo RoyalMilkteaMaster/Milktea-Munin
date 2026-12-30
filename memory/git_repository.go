@@ -27,6 +27,7 @@ type repository struct {
 	deadline  time.Time          // 連線命令的期限，本機命令不受影響
 	contents  map[string][]byte  // 讀過的 blob，內容由雜湊決定，不會改變
 	trees     map[string]gitTree // 見 states
+	warning   string             // 最近一次成功的命令寫在標準錯誤的訊息
 }
 
 // gitTree 是提交中的檔案，以 / 分隔的路徑對應內容。
@@ -66,6 +67,19 @@ func gitDir(root string) string {
 		}
 	}
 	return dir
+}
+
+// commonDir 是各工作樹共用的 Git 目錄，設定與分支都在那裡。dir 不是附加的工作樹時就是它自己。
+func commonDir(dir string) (string, error) {
+	data, found, err := readState(filepath.Join(dir, "commondir"), readRegular)
+	if err != nil || !found {
+		return dir, err
+	}
+	common := filepath.FromSlash(strings.TrimSpace(string(data)))
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(dir, common)
+	}
+	return common, nil
 }
 
 // HasRepository 表示記憶庫有自己的 Git，不含上層目錄的儲存庫。
@@ -111,6 +125,7 @@ func (r *repository) runWith(env []string, input []byte, args ...string) ([]byte
 		detail := urlUser.ReplaceAllString(strings.TrimSpace(problem.String()+"\n"+pushStatus(out.String())), "://")
 		return out.Bytes(), &gitError{args[0], detail, err}
 	}
+	r.warning = problem.String()
 	return out.Bytes(), nil
 }
 
@@ -136,6 +151,81 @@ func (r *repository) commit(name string) string {
 		return ""
 	}
 	return id
+}
+
+// branches 是 HEAD 與全部分支的提交，包含已取得、還沒合併的。還沒有任何提交時 head 為空字串。
+// Git 列舉時略過讀不到或不見的分支而不回報錯誤，看起來與沒有相同。因此不能確認列舉完整時就是錯誤，不以列出的一部分推定。
+func (r *repository) branches() (head string, tips []string, err error) {
+	head, err = r.line("rev-parse", "--verify", "--quiet", "HEAD")
+	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) && exit.ExitCode() == 1 {
+		head, err = "", nil
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	common, err := commonDir(r.dir)
+	if err != nil {
+		return "", nil, err
+	}
+	refs, err := r.line("for-each-ref", "--format=%(objectname)", "refs/heads/", "refs/remotes/")
+	if err != nil {
+		return "", nil, err
+	}
+	whole := !strings.Contains(r.warning, "ignoring broken ref")
+	// reftable 格式的 refs/heads 是一般檔案，分支不在這些資料夾，由 Git 自己回報問題
+	for _, place := range []struct {
+		name   string
+		inside bool
+	}{{"refs", false}, {"refs/heads", true}, {"refs/remotes", true}} {
+		ok, err := plainRefs(filepath.Join(common, filepath.FromSlash(place.name)), place.inside)
+		if err != nil {
+			return "", nil, err
+		}
+		whole = whole && ok
+	}
+	packed, _, err := readState(filepath.Join(common, "packed-refs"), os.Stat)
+	if err != nil {
+		return "", nil, err
+	}
+	log, _, err := readState(filepath.Join(r.dir, "logs", "HEAD"), os.Stat)
+	if err != nil {
+		return "", nil, err
+	}
+	if !whole || packed != nil && packed.Size() == 0 || head == "" && log != nil && log.Size() > 0 {
+		return "", nil, &gitError{"for-each-ref", "分支的紀錄損壞、不見，或放在連結指向的位置", errors.New("無法確認 Git 列出了全部分支")}
+	}
+	tips = strings.Fields(refs)
+	slices.Sort(tips)
+	return head, slices.Compact(tips), nil
+}
+
+// plainRefs 表示 path 是一般檔案或資料夾，inside 時包含其中 Git 會看的每一項。讀不到的資料夾是錯誤。
+// 只看資料夾的名單，不開啟檔案：Git 讀不到檔案時會自己警告。連結不跟隨也不算，它指向的位置不能確認，又可能在記憶庫以外。
+// 名稱以句點開頭或 .lock 結尾的不是分支，Git 不看，這裡也不碰。
+func plainRefs(path string, inside bool) (bool, error) {
+	info, found, err := readState(path, os.Lstat)
+	if !found || err != nil || info.Mode().IsRegular() {
+		return true, err
+	}
+	if !info.IsDir() {
+		return false, nil
+	}
+	if !inside {
+		return true, nil
+	}
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return false, err
+	}
+	for _, one := range entries {
+		if strings.HasPrefix(one.Name(), ".") || strings.HasSuffix(one.Name(), ".lock") || one.Type().IsRegular() {
+			continue
+		}
+		if ok, err := plainRefs(filepath.Join(path, one.Name()), true); !ok || err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func (r *repository) tree(commit string) (gitTree, error) {
@@ -482,7 +572,7 @@ func (r *repository) updateIndex(from, to gitTree) error {
 			}
 		}
 	}
-	var removed, added bytes.Buffer
+	var removed, added, marks bytes.Buffer // 標記不在工作目錄，標明後 git status 與 git commit -a 才不會當成刪除
 	for path, file := range from {
 		if _, kept := to[path]; !kept && index[path] == file {
 			fmt.Fprintf(&removed, "0 %s\t%s\x00", strings.Repeat("0", len(file.id)), path)
@@ -491,13 +581,19 @@ func (r *repository) updateIndex(from, to gitTree) error {
 	for path, file := range to {
 		if from[path] != file && index[path] == from[path] {
 			fmt.Fprintf(&added, "%s %s\t%s\x00", file.mode, file.id, path)
+			if classify(path) == classExcluded {
+				marks.WriteString(path + "\x00")
+			}
 		}
 	}
 	if removed.Len()+added.Len() == 0 {
 		return nil
 	}
-	_, err = r.run(append(removed.Bytes(), added.Bytes()...), "update-index", "-z", "--index-info")
-	return err
+	if _, err = r.run(append(removed.Bytes(), added.Bytes()...), "update-index", "-z", "--index-info"); err != nil || marks.Len() == 0 {
+		return err
+	}
+	_, _ = r.run(marks.Bytes(), "update-index", "-z", "--skip-worktree", "--stdin") // 只影響使用者看到的狀態，失敗時索引仍然正確
+	return nil
 }
 
 type introducedFile struct {

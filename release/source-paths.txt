@@ -4,6 +4,7 @@
 .gitignore
 CONTEXT.md
 LICENSE
+NOTICE
 README.md
 go.mod
 go.sum

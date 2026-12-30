@@ -15,6 +15,9 @@ type LifecycleRequest struct {
 	ID, Seen    string // 條目與所見的版本
 	Confirmed   bool   // 使用者本人已確認解除或恢復紅燈
 	Now         time.Time
+
+	// Device 取得這個執行環境的設備識別，與 SyncRequest 的相同。只在須確認由哪個環境負責 Git 時呼叫，可為 nil。
+	Device func() string
 }
 
 // openLibrary 取得記憶庫的鎖。要變更資料時另須 hold。

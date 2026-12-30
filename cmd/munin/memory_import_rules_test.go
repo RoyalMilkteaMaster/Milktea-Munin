@@ -890,12 +890,12 @@ func TestTopicsOnlyQuoteWhatIsProvided(t *testing.T) {
 func TestTopicsCountTowardTheBudget(t *testing.T) {
 	c := newChats(t, false)
 	long := strings.Repeat("很長的主題", 11)
-	for n := range 12 {
+	for n := range 40 {
 		write(t, c.path("one", "x", conversation(n+1)+".jsonl"), claudeLines("", said{"user", "2026-02-01", fmt.Sprint(n, long)}))
 	}
 	c.update()
 	out := c.search("很長的主題")
-	if n := strings.Count(out, long); n == 0 || n == 12 || memory.EstimateTokens(out) > memory.LookupBudget {
+	if n := strings.Count(out, long); n == 0 || n == 40 || memory.EstimateTokens(out) > memory.LookupBudget {
 		t.Errorf("顯示 %d 筆，共 %d Tokens，額度 %d：\n%s", n, memory.EstimateTokens(out), memory.LookupBudget, out)
 	}
 }

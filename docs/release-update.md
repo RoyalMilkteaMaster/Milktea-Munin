@@ -59,7 +59,7 @@ go run ./cmd/munin release-check-package --marker "<不得公開的文字>" dist
 
 `release-check-package` 會重建壓縮檔並逐位元組比對，擋下 ZIP 註解與夾帶資料。須使用與建置時相同的 Go 版本。
 
-發行包只含指定平台的執行檔與 `release/package-files.txt` 逐檔列出的資源。新增 Skills 資源時在該檔加一行，位置限於 `skills/`、`ai-platforms/`、`README.md` 與 `LICENSE`。
+發行包只含指定平台的執行檔與 `release/package-files.txt` 逐檔列出的資源。新增 Skills 資源時在該檔加一行，位置限於 `skills/`、`ai-platforms/`、`README.md`、`LICENSE` 與 `NOTICE`。升級或新增 Go 模組時，把它附帶的授權檔與聲明原文更新到 `NOTICE`，升級 Go 時也核對 Go 的授權檔。
 
 ## 更新
 

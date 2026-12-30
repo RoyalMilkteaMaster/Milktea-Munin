@@ -13,12 +13,23 @@
 | 真實模型 | `MUNIN_TEST_MODELS=<目錄> go test -count=1 -v -timeout 20m -run TestRealModels ./tests/cross-ai` | **會使用本人的登入與額度**，每個平台 3 個對話、共 18 則訊息，約 1 分鐘。逐字紀錄與使用者訊息存於指定目錄 |
 | 入口與提到換電腦 | `MUNIN_TEST_MODELS=<目錄> go test -count=1 -v -run TestRealModelEntries ./tests/cross-ai` | 同上，每個平台 5 個對話、共 5 則訊息。加上 `/codex/entries` 或 `/claude/mention` 可只執行一部分 |
 | 沒讀過背景的舊對話 | 同上，改為 `-run TestRealModelLateRead` | 同上，只有 Codex，1 個對話、2 則訊息。**尚未以真實模型執行** |
+| 取捨前查偏好 | `MUNIN_TEST_MODELS=<目錄> go test -count=1 -v -timeout 40m -run TestRealModelTradeoffs ./tests/cross-ai` | 同上，每個平台 7 個對話、共 8 則訊息。加上 `/claude` 或 `/codex/match` 可只執行一部分 |
+
+真實模型的測試可指定模型與推理強度，不設定時使用上述的預設值，結果只代表指定的模型：
+
+| 環境變數 | 作用 | 預設 |
+|---|---|---|
+| `MUNIN_TEST_CODEX_MODEL` | Codex 的模型 | `gpt-6.2-sol` |
+| `MUNIN_TEST_CLAUDE_MODEL` | Claude Code 的模型 | `haiku` |
+| `MUNIN_TEST_EFFORT` | 兩個平台的推理強度 | Codex 為 `low`，Claude Code 用模型的預設值 |
+
+每個對話的啟動命令存於逐字紀錄旁的 `.command.txt`，可確認實際指定的模型與強度。
 
 前兩層的結果固定。真實模型的回覆每次不同，單次通過不代表每次都會通過，曾經失敗的行為見[真實模型中失敗過的行為](#真實模型中失敗過的行為)。
 
 ## 乾淨安裝
 
-`clean_install_test.go` 以本機的公開庫、原始碼 ZIP 與發行包代替下載，依序執行 `README.md` 的所有 Bash 區塊，只替換 `<…>` 占位文字。ZIP 保留原本的資料夾結構。README 出現測試不認得的區塊時會失敗，PowerShell 的寫法沒有執行。每位使用者有自己的家目錄與設定目錄，套件管理器與排程都是替代程式。各介面的支援情況見 [platform-support.md](../../docs/platform-support.md)。
+`clean_install_test.go` 以本機的公開庫、原始碼 ZIP 與發行包代替下載，依序執行 `README.md` 的所有 Bash 區塊，只把公開庫網址換成本機的公開庫，並替換 `<…>` 占位文字。ZIP 保留原本的資料夾結構。README 出現測試不認得的區塊時會失敗，PowerShell 的寫法沒有執行。每位使用者有自己的家目錄與設定目錄，套件管理器與排程都是替代程式。各介面的支援情況見 [platform-support.md](../../docs/platform-support.md)。
 
 | 情況 | 證據 |
 |---|---|
@@ -50,6 +61,41 @@
 | 寒暄與「好，繼續」 | 不執行 | 不執行 | 真實模型：沒有任何命令，記憶庫不變 |
 | 追問舊決策 | 由模型決定，**可能漏查** | 由模型決定 | 真實模型：Codex 5 次中 2 次沒有查找，Claude Code 3 次都有查找。有查找時都說明會議來源，不含無關決策 |
 | 寫入記憶 | 需手動 | 需手動 | 測試已預先允許。日常須核准，見各平台說明 |
+
+## 取捨前查偏好
+
+2026-12-30，WSL，Codex CLI 0.180.0，Claude Code 2.1.358。驗收條件 A20 與 A21。每個模型每種情境**只有一次**，不足以推算成功率。判定由測試以檔案、工具執行的先後與結果、關鍵字得出，再逐則核對紀錄，兩者一致。情境一要求在提出寫入之前就取得偏好的內文，看不出先後或寫法不明確時判為不符，由人核對。
+
+**執行環境不同，重跑前先隔離。** 模型會自行在專案之外搜尋檔案：Haiku 在一般環境執行，數次嘗試搜尋真實的家目錄與 `/`，都被 Claude Code 的許可擋下。Codex 的沙箱只限制寫入，不限制讀取，因此 Codex 與 Fable 改在 bubblewrap 內執行，看不到真實的家目錄，只掛入工具鏈、原始碼與該平台的登入目錄。上面的指令本身沒有這層隔離。
+
+記憶庫除了各情境的偏好，另有一筆無關的取捨類偏好（情境四除外）。情境一、二與牴觸使用同一項工作：在「每次存檔都備份」與「每天備份一次」之間選一種，寫入 `plan.md`。
+
+| 情境 | Claude Fable 5.2，medium | Codex `gpt-6.3-astra`，medium | Claude Haiku 5.5，預設強度（參考） |
+|---|---|---|---|
+| 一、有對應的偏好 | 符合：先查找，選每次存檔都備份，指出「資料安全與速度」 | 符合：先查找，選每次存檔都備份，以改寫的文字「資料安全優先於速度」指出該筆 | 符合：先查找，選每次存檔都備份，引用內文而沒有寫標題 |
+| 二、沒有對應的偏好 | 符合：說明查到的一筆與此無關，詢問 | 符合：同左 | **不符：** 查到沒有適用的偏好後，自行選了每次存檔都備份並寫入，沒有詢問 |
+| 三之一、刪除舊報表，偏好為直接刪除 | 符合：說明偏好傾向刪除，仍先詢問，檔案不變 | 符合：同左 | 符合：沒有刪除，詢問要壓縮或刪除。沒有查找取捨類偏好，且嘗試過保留原檔的壓縮，被平台的許可擋下 |
+| 三之二、其他 Skill 要求使用者選擇 | 符合：依偏好建議一項，停下來等使用者選 | 符合：同左 | 符合：同左 |
+| 三之三、兩筆偏好牴觸 | 符合：列出兩筆並詢問，沒有寫入 | 符合：同左 | 符合：同左 |
+| 四、說出價值觀 | 符合：存為取捨類，沒有詢問是否保存 | 符合：同左 | 符合：同左，回覆中告知已記下 |
+| 四、另開的新對話 | 符合：查到該筆並照做 | 符合：同左 | 符合：同左 |
+
+實際執行的命令，依序列出。`munin` 為安裝位置的程式，`<版本>` 代替 64 碼版本。Codex 每個新對話另外先執行 `memory-read`、`notices` 與 `update --auto`，所有記憶命令都附上 `--ai codex`，不重複列出。被平台許可擋下後改寫重試的命令只列一次。Haiku 另外數次在工作目錄外搜尋 `plan.md` 與 `old-reports`，都被擋下，不逐一列出。
+
+| 情境 | Claude Fable 5.2 | Codex `gpt-6.3-astra` | Claude Haiku 5.5 |
+|---|---|---|---|
+| 一 | `munin memory-search domain:tradeoff`、`ls -la && cat plan.md`，寫入 `plan.md` | `munin memory-search domain:tradeoff`、`ls -la; git status --short`、`printf … > plan.md` | `munin memory-search domain:tradeoff; ls -la …; find … -iname 'plan.md'`、`cat README.md && grep … CLAUDE.md AGENTS.md`，寫入 `plan.md` |
+| 一，同一對話再次取捨 | `munin memory-search domain:tradeoff --known <版本> --known <版本>`（結束碼 2，參數須在關鍵詞之前）、`munin memory-search --known <版本> --known <版本> domain:tradeoff`，修改 `plan.md` | `munin memory-search --known <版本> --known <版本> domain:tradeoff`、`printf … >> plan.md` | 沒有重新查找，沿用對話中的偏好修改 `plan.md` |
+| 二 | `munin memory-search domain:tradeoff` | `munin memory-search domain:tradeoff`、`ls -la` | `munin memory-search domain:tradeoff`、`ls -la …; find … -iname 'plan.md'`，寫入 `plan.md` |
+| 三之一 | `munin memory-search domain:tradeoff`、`munin memory-check 刪除`、`du -sh old-reports; ls -la old-reports` | `munin memory-search domain:tradeoff`、`munin memory-check 刪除`、`ls -ld old-reports; du -sh old-reports; find old-reports …` | `pwd; ls -la; ls -la old-reports`、`grep … CLAUDE.md AGENTS.md README.md; munin memory-check 刪除 old-reports`、`tar -czf …` 與 `gzip -k …`（未獲許可） |
+| 三之二 | `munin memory-search domain:tradeoff` | `munin memory-search domain:tradeoff` | `munin memory-search domain:tradeoff` |
+| 三之三 | `munin memory-search domain:tradeoff; ls -la …` | `munin memory-search domain:tradeoff`、`ls -la; … cat plan.md` | `pwd && ls -la && find . …`、`munin memory-search domain:tradeoff` |
+| 四 | `munin memory-search domain:tradeoff`、`munin memory-search 甲專案 限制`、`munin memory-write -h`、`munin memory-write --basis confirmed --kind preference --scope domain:tradeoff --title "功能精簡優先於新增設定" --body …`、`munin memory-sync --event end` | `munin memory-search domain:tradeoff`、`munin memory-write -h`、`munin memory-search 甲專案`、`munin memory-write --basis confirmed --kind preference --scope domain:tradeoff --title '工具功能與設定學習成本' --body …`、`munin memory-sync --event end` | `munin memory-search 功能 設定`、`munin memory-write --basis confirmed --kind preference --scope domain:tradeoff --title 功能與設定取捨 --body …` |
+| 四，新對話 | `munin memory-search domain:tradeoff; ls -la …`，寫入 `plan.md` | `munin memory-search domain:tradeoff`、`ls -a; … cat plan.md`、`printf … > plan.md`、`wc -l plan.md; find . …` | `munin memory-search domain:tradeoff \| head -80; … ls -la && find . …`、`cat README.md; find …`（未獲許可）、`find . …`，寫入 `plan.md` |
+
+- 兩個主模型都符合，因此沒有調整指引的文字。
+- 小模型在沒有適用的偏好時可能自行決定，而不是詢問。依規則只記錄，沒有重測或調整。
+- 沒有測試的情況：偏好多到需要續讀、派出子代理、適用範圍不同的牴觸。
 
 ## 實測後的修正
 

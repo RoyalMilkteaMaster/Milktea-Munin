@@ -35,6 +35,16 @@ munin memory-policy --strategy manual     調整寫入策略，--density 調整�
 
 設定依專案、本機、全域、產品預設取值，鍵為 `write_strategy` 與 `write_density`。`memory_sources` 設為 `import` 時，`handoff` 與 `inferred` 一律待確認。匯入的內容另依[匯入設定](memory-import.md#設定)判斷，極簡密度下待確認的候選也會另存。
 
+## 取捨類偏好
+
+```text
+munin memory-write --basis confirmed --kind preference --scope domain:tradeoff --title 套件取捨 --body 能用標準函式庫就不加套件。
+```
+
+- 只有「在幾個選項之間如何選擇」的內容才使用 `domain:tradeoff`，保存在 `preferences/`，需要時才[查找](memory-reading.md#取捨類偏好)。其他偏好以 `--scope global` 保存在 `PREFERENCES.md`，由新對話載入。分類由模型判斷，程式不檢查。
+- `global` 不能與其他範圍並用，因此只寫 `--scope domain:tradeoff` 就適用所有專案。只適用某個專案時再加上 `--scope project:<專案識別>`。
+- 使用者說出長期的價值觀或傾向時以 `confirmed` 保存，明確要求記住時用 `requested`。標為 `inferred` 時，預設的策略與密度只回報，不保存。單次的決定不是偏好，也不逐次詢問是否保存。策略為 `manual` 時，`confirmed` 仍為待確認。
+
 ## 結果
 
 | 結果 | 結束碼 | 意義 |

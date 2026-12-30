@@ -25,7 +25,8 @@ type PurgeReport struct {
 	Dailies []StoredEntry // Clear 中隨概覽清除的每日摘要，由 Munin 寫入，可能含同一天較早的進度
 	Keep    []string      // Munin 無法清除或無法確認的副本
 	Remaining
-	Remote RemoteState
+	Unmarked string // 有內容會從 Git 移除，卻沒有留下排除標記的原因
+	Remote   RemoteState
 }
 
 // purgeScope 是確認代碼綁定的全部項目，其中任何一項改變都須重新確認。
@@ -97,7 +98,9 @@ func Purge(r LifecycleRequest, code string) (_ *PurgeReport, err error) {
 	}
 
 	rest := p.without()
-	_, include, err := exclude(r.RuntimeRoot, p.sources, true)
+	marks := w.marking(r.Device, p.current)
+	p.report.Unmarked = marks.missing
+	_, include, err := exclude(r.RuntimeRoot, p.sources, true, marks.edit())
 	if err != nil {
 		return nil, err
 	}
@@ -279,7 +282,8 @@ func (p *purgePlan) without() (rest []forgotten) {
 			f.ID = items[0].entry().ID
 		}
 		f.Items = items
-		f.Excluded = slices.DeleteFunc(slices.Clone(f.Excluded), func(id string) bool { return slices.Contains(p.sources, id) })
+		purged := func(id string) bool { return slices.Contains(p.sources, id) }
+		f.Excluded, f.Marked = slices.DeleteFunc(slices.Clone(f.Excluded), purged), slices.DeleteFunc(slices.Clone(f.Marked), purged)
 		if len(items) > 0 || f.damaged != nil {
 			rest = append(rest, f)
 		}

@@ -277,7 +277,7 @@ func TestWithheldEntriesDoNotCrowdOutResults(t *testing.T) {
 		},
 	}
 	for name, add := range kinds {
-		for size, body := range map[string]string{"短": "- 附註：" + match, "長": "- 附註：" + match + "\n" + strings.Repeat("- 說明一段一般的內容。\n", 80)} {
+		for size, body := range map[string]string{"短": "- 附註：" + match, "長": "- 附註：" + match + "\n" + strings.Repeat("- 說明一段一般的內容。\n", 240)} {
 			t.Run(name+"/"+size, func(t *testing.T) {
 				hits, added := map[int]string{}, 0
 				f := newReadFixture(t)

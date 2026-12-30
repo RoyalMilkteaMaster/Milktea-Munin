@@ -36,6 +36,9 @@ const (
 	entryMark  = "<!-- munin:entry" // 用來辨認入口是否由 Munin 安裝
 	memoryInit = "munin-memory-init"
 	newPC      = "munin-newpc-requirement-setup"
+
+	// connectedByReference 只有註解，Claude Code 載入時會移除，不占用對話。
+	connectedByReference = "<!-- 這個帳號已接入。完整指引由這個檔案引用的指示檔提供，該檔移除 Munin 後，須在這個帳號重新執行 munin claude-install -->\n"
 )
 
 // Entries 是公開的四個管理入口。
@@ -152,6 +155,9 @@ func Install(o Options) (*Report, error) {
 	}
 	if report.Account != "" {
 		text := strings.TrimSpace(lf(templates.MemoryGuidance)) + "\n" + fill(guidance, "")
+		if loadsGuidance(o.Home, filepath.Join(dir, "CLAUDE.md")) {
+			text = connectedByReference
+		}
 		err := add(filepath.Join(dir, "CLAUDE.md"), func(current []byte) ([]byte, error) {
 			return updateSection(string(current), text)
 		})
