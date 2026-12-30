@@ -3,13 +3,11 @@ package memory
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
-	"syscall"
 )
 
 // HasRemote 回傳記憶庫是否已設定 Git 遠端。只讀取本機 Git 設定，不連線。
@@ -27,12 +25,13 @@ type remoteState int
 
 const (
 	remoteNone    remoteState = iota
-	remoteUnknown             // 讀檔不能判定，例如條件式引用的檔案有遠端，或內容不符合 Git 的格式
+	remoteUnknown             // 讀檔不能判定：引用了其他設定檔，或內容不符合 Git 的格式
 	remoteFound
 )
 
-// remoteConfigured 表示要不要讀取排除標記，也就是記憶庫自己的 Git 設定有沒有遠端。結果與 git remote 相同，但直接讀取設定檔，
-// 因此 Git 無法執行時也分得出來。只有讀檔不能判定時才由 Git 判斷，這時 Git 無法執行就是錯誤，不當成沒有：那會讓遺忘的內容回來。
+// remoteConfigured 表示要不要讀取排除標記，也就是記憶庫自己的 Git 設定有沒有遠端。只讀取設定檔本身，
+// 因此沒有遠端的記憶庫在 Git 無法執行時也分得出來。讀檔不能判定時由 Git 判斷，這時 Git 無法執行就是錯誤，
+// 不當成沒有：那會讓遺忘的內容回來。
 func remoteConfigured(dataRoot string) (bool, error) {
 	root := realPath(dataRoot)
 	if noRepository(root) {
@@ -43,8 +42,7 @@ func remoteConfigured(dataRoot string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	file := filepath.Join(common, "config")
-	data, _, err := readState(file, readRegular)
+	data, _, err := readState(filepath.Join(common, "config"), readRegular)
 	if err != nil {
 		return false, err
 	}
@@ -52,9 +50,9 @@ func remoteConfigured(dataRoot string) (bool, error) {
 	if err == nil && len(items) == 0 { // 不見或被清空，看不出原本有沒有遠端。Git 當成沒有，不回報
 		return true, nil
 	}
-	state := remoteIn(file, data, 0)
-	own, enabled, versioned := filepath.Join(dir, "config.worktree"), false, false
-	for _, item := range items { // Git 只看這個檔案自己的，不含引用的。沒有版本時不採用延伸設定
+	state := remoteIn(items, err)
+	enabled, versioned := false, false
+	for _, item := range items { // 沒有版本時 Git 不採用延伸設定
 		switch item.name {
 		case "core.repositoryformatversion":
 			versioned = true
@@ -68,10 +66,10 @@ func remoteConfigured(dataRoot string) (bool, error) {
 		}
 	}
 	if enabled && versioned && state == remoteNone {
-		if data, _, err = readState(own, readRegular); err != nil {
+		if data, _, err = readState(filepath.Join(dir, "config.worktree"), readRegular); err != nil {
 			return false, err
 		}
-		state = remoteIn(own, data, 0)
+		state = remoteIn(parseGitConfig(data))
 	}
 	if state == remoteUnknown {
 		remotes, err := openRepository(context.Background(), root).line("remote")
@@ -80,59 +78,24 @@ func remoteConfigured(dataRoot string) (bool, error) {
 	return state == remoteFound, nil
 }
 
-// remoteIn 判斷一個設定檔與它引用的檔案有沒有遠端。只有段落、沒有任何項目的不是遠端，與 Git 相同。
-func remoteIn(file string, data []byte, depth int) remoteState {
-	items, err := parseGitConfig(data)
+// remoteIn 判斷一個設定檔的項目有沒有遠端。只有段落、沒有任何項目的不是遠端，與 Git 相同。
+// 被引用的檔案不解析也不開啟：Git 決定引用位置與條件的規則很多，自己推算一旦有出入，就會把有遠端看成沒有。
+func remoteIn(items []configItem, err error) remoteState {
+	state := remoteNone
 	if err != nil {
-		return remoteUnknown
+		state = remoteUnknown
 	}
 	for _, item := range items {
-		section, rest, _ := strings.Cut(item.name, ".")
-		dot := strings.LastIndex(rest, ".") // 子段落名稱本身可以含句點
-		switch {
-		case section == "remote" && dot >= 0 && !strings.HasPrefix(rest, "/"): // Git 不接受 / 開頭的名稱
+		switch section, rest, _ := strings.Cut(item.name, "."); {
+		case section == "include", section == "includeif":
+			state = max(state, remoteUnknown)
+		case section == "remote" && strings.HasPrefix(rest, "/"): // Git 不接受這種名稱，只給警告
+			state = max(state, remoteUnknown)
+		case section == "remote" && strings.Contains(rest, "."): // remote.<名稱>.<鍵>
 			return remoteFound
-		case item.name == "include.path", section == "includeif" && dot >= 0 && rest[dot+1:] == "path":
-			state := includedRemote(file, item, depth+1)
-			if state == remoteFound && section == "includeif" { // 條件成不成立只有 Git 知道
-				state = remoteUnknown
-			}
-			if state != remoteNone {
-				return state
-			}
 		}
 	}
-	return remoteNone
-}
-
-// includedRemote 判斷 file 以 item 引用的檔案。與 Git 相同，不存在的略過，超過 10 層是錯誤。
-func includedRemote(file string, item configItem, depth int) remoteState {
-	if item.value == "" || depth > 10 {
-		return remoteUnknown
-	}
-	path := filepath.FromSlash(item.value)
-	if home, inHome := strings.CutPrefix(item.value, "~/"); inHome {
-		base := os.Getenv("HOME")
-		if base == "" {
-			base, _ = os.UserHomeDir()
-		}
-		if base == "" {
-			return remoteUnknown
-		}
-		path = filepath.Join(base, home)
-	} else if strings.ContainsAny(item.value[:1], "~%:") || !filepath.IsAbs(path) && os.IsPathSeparator(path[0]) {
-		return remoteUnknown // 其他使用者的家目錄、Git 的安裝位置等寫法
-	} else if !filepath.IsAbs(path) {
-		path = filepath.Join(filepath.Dir(file), path)
-	}
-	data, err := readRegular(path)
-	switch {
-	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
-		return remoteNone
-	case err != nil:
-		return remoteUnknown
-	}
-	return remoteIn(path, data, depth)
+	return state
 }
 
 // configItem 是 Git 設定檔的一項，名稱是「段落.子段落.鍵」，段落與鍵為小寫。

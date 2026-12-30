@@ -154,7 +154,7 @@ func (r *repository) commit(name string) string {
 }
 
 // branches 是 HEAD 與全部分支的提交，包含已取得、還沒合併的。還沒有任何提交時 head 為空字串。
-// Git 列舉時略過讀不到或不見的分支而不回報錯誤，看起來與沒有相同，因此另外核對。
+// Git 列舉時略過讀不到或不見的分支而不回報錯誤，看起來與沒有相同。因此不能確認列舉完整時就是錯誤，不以列出的一部分推定。
 func (r *repository) branches() (head string, tips []string, err error) {
 	head, err = r.line("rev-parse", "--verify", "--quiet", "HEAD")
 	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) && exit.ExitCode() == 1 {
@@ -167,22 +167,21 @@ func (r *repository) branches() (head string, tips []string, err error) {
 	if err != nil {
 		return "", nil, err
 	}
-	refs, err := r.line("for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/", "refs/remotes/")
+	refs, err := r.line("for-each-ref", "--format=%(objectname)", "refs/heads/", "refs/remotes/")
 	if err != nil {
 		return "", nil, err
 	}
-	var names []string
-	for line := range strings.Lines(refs) {
-		id, name, _ := strings.Cut(strings.TrimSpace(line), " ")
-		tips, names = append(tips, id), append(names, name)
-	}
-	lost := strings.Contains(r.warning, "ignoring broken ref")
-	for _, kind := range []string{"refs/heads", "refs/remotes"} {
-		complete, err := refsListed(common, kind, names)
+	whole := !strings.Contains(r.warning, "ignoring broken ref")
+	// reftable 格式的 refs/heads 是一般檔案，分支不在這些資料夾，由 Git 自己回報問題
+	for _, place := range []struct {
+		name   string
+		inside bool
+	}{{"refs", false}, {"refs/heads", true}, {"refs/remotes", true}} {
+		ok, err := plainRefs(filepath.Join(common, filepath.FromSlash(place.name)), place.inside)
 		if err != nil {
 			return "", nil, err
 		}
-		lost = lost || !complete
+		whole = whole && ok
 	}
 	packed, _, err := readState(filepath.Join(common, "packed-refs"), os.Stat)
 	if err != nil {
@@ -192,36 +191,37 @@ func (r *repository) branches() (head string, tips []string, err error) {
 	if err != nil {
 		return "", nil, err
 	}
-	if lost || packed != nil && packed.Size() == 0 || head == "" && log != nil && log.Size() > 0 {
-		return "", nil, &gitError{"for-each-ref", "分支的紀錄損壞或不見", errors.New("Git 沒有列出全部分支")}
+	if !whole || packed != nil && packed.Size() == 0 || head == "" && log != nil && log.Size() > 0 {
+		return "", nil, &gitError{"for-each-ref", "分支的紀錄損壞、不見，或放在連結指向的位置", errors.New("無法確認 Git 列出了全部分支")}
 	}
+	tips = strings.Fields(refs)
 	slices.Sort(tips)
 	return head, slices.Compact(tips), nil
 }
 
-// refsListed 核對 dir 中的 name 以下沒有 Git 略過而不回報的分支，names 是 Git 列出的。讀不到的資料夾是錯誤。
-// 只看資料夾的名單，不開啟檔案，Git 讀不到檔案時會自己警告。連結不跟隨，Git 沒有由它列出任何分支時無法確認。
-// 名稱以句點開頭或 .lock 結尾的不是分支，Git 也不看。
-func refsListed(dir, name string, names []string) (bool, error) {
-	path := filepath.Join(dir, filepath.FromSlash(name))
+// plainRefs 表示 path 是一般檔案或資料夾，inside 時包含其中 Git 會看的每一項。讀不到的資料夾是錯誤。
+// 只看資料夾的名單，不開啟檔案：Git 讀不到檔案時會自己警告。連結不跟隨也不算，它指向的位置不能確認，又可能在記憶庫以外。
+// 名稱以句點開頭或 .lock 結尾的不是分支，Git 不看，這裡也不碰。
+func plainRefs(path string, inside bool) (bool, error) {
 	info, found, err := readState(path, os.Lstat)
-	switch {
-	case !found || err != nil:
+	if !found || err != nil || info.Mode().IsRegular() {
 		return true, err
-	case info.Mode().IsRegular():
-		return true, nil
-	case !info.IsDir():
-		return slices.ContainsFunc(names, func(ref string) bool { return ref == name || strings.HasPrefix(ref, name+"/") }), nil
 	}
-	inside, _, err := readState(path, os.ReadDir)
+	if !info.IsDir() {
+		return false, nil
+	}
+	if !inside {
+		return true, nil
+	}
+	entries, err := os.ReadDir(path)
 	if err != nil {
 		return false, err
 	}
-	for _, one := range inside {
+	for _, one := range entries {
 		if strings.HasPrefix(one.Name(), ".") || strings.HasSuffix(one.Name(), ".lock") || one.Type().IsRegular() {
 			continue
 		}
-		if ok, err := refsListed(dir, name+"/"+one.Name(), names); !ok || err != nil {
+		if ok, err := plainRefs(filepath.Join(path, one.Name()), true); !ok || err != nil {
 			return false, err
 		}
 	}

@@ -749,15 +749,16 @@ func TestDailyWritesDoNotNeedMarks(t *testing.T) {
 	}
 }
 
-// 核對分支時只看 Git 也看的名稱：連到記憶庫以外的連結不跟隨，也不開啟無關的檔案，它們讀不到時不影響匯入。
-// Git 會採用的位置是連結而列不出分支時，不能確認有沒有標記，因此停止。
+// 核對分支時只看 Git 也看的名稱，不開啟檔案，也不跟隨連結：連到記憶庫以外的無關連結讀不到時不影響匯入。
+// 分支的資料夾本身是連結時不能確認列舉完整，因此停止，不論其中讀不讀得到：只憑 Git 列出的一部分會漏掉還沒合併的標記。
 func TestRefCheckStaysInsideTheLibrary(t *testing.T) {
 	t.Parallel()
 	a, b, e := importedPair(t)
 	b.sync()
-	a.on("memory-forget", e)
-	b.sync()
 	b.manual()
+	b.git("update-ref", "refs/remotes/second/main", "HEAD") // 另一個遠端，沒有標記
+	a.on("memory-forget", e)
+	b.git("fetch", "-q", "origin") // 標記已取得，還沒合併
 	outside, heads := t.TempDir(), filepath.Join(b.library, ".git", "refs", "heads")
 	file, folder := filepath.Join(outside, "info", "synthetic.txt"), filepath.Join(outside, "closed")
 	b.write(file, "合成\n")
@@ -768,20 +769,39 @@ func TestRefCheckStaysInsideTheLibrary(t *testing.T) {
 	b.must(os.Symlink(folder, filepath.Join(heads, "synthetic.lock")))
 	b.must(os.Mkdir(filepath.Join(heads, ".closed"), 0))
 	b.write(filepath.Join(heads, "main~"), "編輯器的備份\n")
-	b.wantGone("乙機")
+	excluded := func(where string) {
+		t.Helper()
+		if b.offersNew() {
+			t.Errorf("%s不應再匯入", where)
+		}
+		has(t, where+"的原文", b.munin(2, "memory-history", b.chatRef()), "這個項目已排除")
+	}
+	excluded("乙機")
 	b.must(os.Chmod(filepath.Join(heads, ".closed"), 0o700))
 
-	remotes := filepath.Join(b.library, ".git", "refs", "remotes", "origin")
-	b.must(os.Rename(remotes, filepath.Join(outside, "origin")))
-	b.must(os.Symlink(filepath.Join(outside, "origin"), remotes)) // Git 會跟隨，也列得出來
-	b.wantGone("分支放在別處的乙機")
+	remotes := filepath.Join(b.library, ".git", "refs", "remotes")
+	b.must(os.Rename(remotes, filepath.Join(outside, "remotes")))
+	b.must(os.Symlink(filepath.Join(outside, "remotes"), remotes)) // Git 會跟隨
+	stopped := func(where string) {
+		t.Helper()
+		out := b.munin(1, "memory-import") + b.munin(1, "memory-history", b.chatRef())
+		has(t, where, out, "Git 無法讀取")
+		lacks(t, where, out, "我偏好合成編輯器。")
+	}
+	stopped("分支的資料夾是連結")
+	if os.Getuid() != 0 { // Git 只列出 second，看起來沒有標記
+		origin := filepath.Join(outside, "remotes", "origin")
+		b.must(os.Chmod(origin, 0))
+		stopped("連結中有一個遠端讀不到")
+		b.must(os.Chmod(origin, 0o700))
+	}
 	b.must(os.Remove(remotes))
-	b.must(os.Symlink(folder, remotes))
-	has(t, "連結的位置列不出分支", b.munin(1, "memory-import")+b.munin(1, "memory-history", b.chatRef()), "Git 無法讀取")
+	b.must(os.Rename(filepath.Join(outside, "remotes"), remotes))
+	excluded("放回之後的乙機")
 }
 
 // 沒有設定遠端時不讀取標記，也不需要 Git：匯入與原文照常。有沒有遠端由記憶庫自己的 Git 設定得知，與 .git 的形式無關。
-// 只有讀檔不能判定時（unsure）才由 Git 判斷，不能執行 Git 就停止，不當成沒有。各種寫法由 memory 套件與 git remote 比對。
+// 設定檔引用其他檔案時（unsure）不由讀檔判定，交給 Git：不能執行 Git 就停止，不當成沒有。各種寫法由 memory 套件與 git remote 比對。
 func TestMarksNeedARemote(t *testing.T) {
 	t.Parallel()
 	const no, yes, unsure = 0, 1, 2
@@ -826,6 +846,15 @@ func TestMarksNeedARemote(t *testing.T) {
 			d.write(filepath.Join(d.library, ".git", "more"), "[remote \"origin\"]\n\turl = https://git.example.invalid/memory.git\n")
 			d.git("config", "include.path", "more")
 		}, yes},
+		"引用的位置經過連結再回到上層": {func(d *device) { // Git 先跟隨連結，讀到的是庫外的檔案
+			remove(d)
+			extras := filepath.Join(d.home, "extras")
+			d.write(filepath.Join(extras, "dir", "unused"), "")
+			d.write(filepath.Join(extras, "remoteconfig"), "[remote \"origin\"]\n\turl = https://git.example.invalid/memory.git\n")
+			d.write(filepath.Join(d.library, ".git", "remoteconfig"), "[user]\n\tname = synthetic\n")
+			d.must(os.Symlink(filepath.Join(extras, "dir"), filepath.Join(d.library, ".git", "configs")))
+			d.git("config", "include.path", "configs/../remoteconfig")
+		}, yes},
 		"遠端的段落在開頭，前面有 BOM": {config(func(text string) string {
 			before, after, _ := strings.Cut(text, section)
 			return "\ufeff" + section + after + before
@@ -843,7 +872,7 @@ func TestMarksNeedARemote(t *testing.T) {
 			remove(d)
 			d.write(filepath.Join(d.library, ".git", "more"), "[user]\n\tname = synthetic\n")
 			d.git("config", "include.path", "more")
-		}, no},
+		}, unsure},
 		"空的遠端段落": {func(d *device) { remove(d); config(func(text string) string { return text + section + "\n" })(d) }, no},
 		"沒有啟用的工作樹設定": {func(d *device) {
 			remove(d)
