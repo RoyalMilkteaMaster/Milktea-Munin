@@ -1477,6 +1477,13 @@ func TestForgetSaysWhenItCannotLeaveAMark(t *testing.T) {
 	if len(a.marks()) != 0 {
 		t.Errorf("判定只在遺忘的當下：%v", a.marks())
 	}
+	for _, lost := range []string{"HEAD", "refs/heads/main"} { // 看起來像沒有儲存庫，或還沒有任何提交
+		a, _, e := importedPair(t)
+		a.manual()
+		restore := a.away(lost)
+		has(t, "少了 "+lost+" 時遺忘", a.on("memory-forget", e), "本機：已停止使用", "沒有為其他設備留下排除標記")
+		restore()
+	}
 }
 
 // 一次復原多筆時移除的標記不算誤刪，不需要另外確認。

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -94,10 +93,7 @@ func loadExclusions(runtimeRoot, dataRoot string) (marks exclusions, err error) 
 }
 
 func (r *repository) exclusions(runtimeRoot string) (exclusions, error) {
-	head, err := r.line("rev-parse", "--verify", "--quiet", "HEAD")
-	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) && exit.ExitCode() == 1 { // 還沒有任何提交
-		head, err = "", nil
-	}
+	head, tips, err := r.branches()
 	if err != nil {
 		return nil, err
 	}
@@ -120,16 +116,7 @@ func (r *repository) exclusions(runtimeRoot string) (exclusions, error) {
 			}
 		}
 	}
-	refs, err := r.line("for-each-ref", "--format=%(objectname)", "refs/heads/", "refs/remotes/")
-	if err == nil && strings.Contains(r.warning, "ignoring broken ref") { // 損壞的分支只有警告，HEAD 指向它時又與還沒有提交的樣子相同
-		err = &gitError{"for-each-ref", r.warning, errors.New("分支的紀錄損壞")}
-	}
-	if err != nil {
-		return nil, err
-	}
-	tips := strings.Fields(refs)
-	slices.Sort(tips)
-	for _, tip := range slices.Compact(tips) {
+	for _, tip := range tips {
 		base := ""
 		if tip != head && head != "" {
 			base, _ = r.line("merge-base", head, tip) // 沒有共同歷史時為空字串
@@ -209,7 +196,7 @@ func without(list []string, gone map[string]bool) []string {
 // 移除由哪個對話送出都一樣，因此以不屬於任何對話的身分判定，與 Keeper 相同。
 func (w *writer) marking(device func() string, pieces []StoredEntry) (m marking) {
 	root := realPath(w.dataRoot)
-	if !slices.ContainsFunc(itemsOf(pieces), isChat) || !HasRepository(root) {
+	if !slices.ContainsFunc(itemsOf(pieces), isChat) || noRepository(root) {
 		return m
 	}
 	outside := Context{AI: None, Account: None, Project: None, Environment: w.access.viewer().Environment, Ephemeral: "0"}
@@ -222,9 +209,10 @@ func (w *writer) marking(device func() string, pieces []StoredEntry) (m marking)
 	if err == nil {
 		err = s.trace()
 	}
-	m.head = s.repo.commit("HEAD")
-	tree, treeErr := s.repo.tree(m.head)
-	if err = errors.Join(err, treeErr); err == nil {
+	head, _, headErr := s.repo.branches()
+	m.head = head
+	tree, treeErr := s.repo.tree(head)
+	if err = errors.Join(err, headErr, treeErr); err == nil {
 		err = s.repo.load(tree)
 	}
 	record, recordErr := loadImportRecord(s.RuntimeRoot)

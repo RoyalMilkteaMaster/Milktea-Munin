@@ -61,9 +61,12 @@ go test -count=1 ./tests/offline-lifecycle
 | 匯入、保存或調整範圍等待寫入時，同步取得標記 | 以標記為準，不保存也不建索引 | `memory` 套件的 `TestMarksSyncedWhileWaitingAreRespected` |
 | 遺忘後、同步前中斷 | Keeper 的核對仍判定需要同步，標記與移除一起送出 | `TestInterruptedForgetIsSyncedByKeeper` |
 | 兩台都只同步正式記憶（`memory-only`） | 標記仍同步，歷史索引不進 Git | `TestExclusionFollowsMemoryOnly` |
-| **沒有 Git、沒有設定遠端** | 匯入、索引與原文照常，不能執行 Git 時也一樣。`.git` 是目錄、檔案、連結的工作樹，或遠端寫在引用的設定檔時，都認得有沒有遠端 | `TestMarksNeedARemote` |
+| **沒有 Git、沒有設定遠端** | 匯入、索引與原文照常，不能執行 Git 時也一樣。`.git` 是目錄、檔案或連結的工作樹時都認得 | `TestMarksNeedARemote` |
+| 遠端的段落前有 BOM、與其他段落同一行、大寫，或寫在引用的設定檔、工作樹的設定 | 認得有遠端，標記有效 | 同上 |
+| 設定檔不見或被清空 | 看不出有沒有遠端，標記照樣有效 | 同上 |
+| 沒有遠端，但設定檔有引用、空的遠端段落，或沒有啟用的工作樹設定 | 由 Git 判斷，匯入與原文照常。**不能執行 Git 時停止並說明** | 同上 |
 | 先在沒有遠端時遺忘，之後才接上遠端 | 標記已在提交中，另一台照樣不匯入 | `TestMarksMadeBeforeTheRemote` |
-| **設有遠端而不能執行 Git，或分支的紀錄、`HEAD`、設定檔損壞** | 匯入與原文停止並說明，查找不提供索引並列為缺口。日常讀取照常 | `TestUnreadableGitStopsImport` |
+| **設有遠端而不能執行 Git，或分支、`HEAD`、設定檔損壞、不見或沒有讀取權限** | 匯入與原文停止並說明，查找不提供索引並列為缺口。日常讀取照常。已取得、還沒合併的分支讀不到時也一樣 | `TestUnreadableGitStopsImport`、`TestFetchedMarksCountBeforeTheyAreMerged` |
 | 同上，記住與更正，包含引用對話而且設有存取限制的條目 | 照常完成 | `TestDailyWritesDoNotNeedMarks` |
 | 設有隔離對象或受保護內容時，Git 的錯誤含有檔名 | 只列出原因的分類，不說出檔名 | `TestGitMessagesDoNotNameFilesWhenRestricted` |
 | 只隔離平台，或只隔離對話所屬的專案 | 讀不到原文的對話，有沒有標記時的輸出完全相同 | `TestMarksSayNothingAboutOtherProjects` |
@@ -73,7 +76,7 @@ go test -count=1 ./tests/offline-lifecycle
 | 使用者以 `git commit -a` 或 `git add -A` 自行提交 | `git status` 沒有多餘的修改，標記不會被刪除 | `TestMarksSurviveManualCommits` |
 | 索引有一行不能同步的備註 | 已同步的條目照樣留下標記，備註不進 Git | `TestUnsyncableTextInTheIndexDoesNotCancelTheMark` |
 | 由另一個執行環境負責 Git | 遺忘與復原都說明標記的狀態。改由這個環境負責後補上或移除 | `TestForgetSaysWhenAnotherEnvironmentRunsGit` |
-| 遺忘時無法判定同步的範圍，或另一個程序持有同步鎖 | 照常遺忘。前者說明沒有留下標記，後者不改寫同步的紀錄 | `TestForgetSaysWhenItCannotLeaveAMark`、`TestForgettingDoesNotWriteSyncRecords` |
+| 遺忘時無法判定同步的範圍（包含 `HEAD` 或分支不見），或另一個程序持有同步鎖 | 照常遺忘。前者說明沒有留下標記，後者不改寫同步的紀錄 | `TestForgetSaysWhenItCannotLeaveAMark`、`TestForgettingDoesNotWriteSyncRecords` |
 | 條目有自訂欄位 `"excluded":true`，或標記的內容不完整、不在該位置 | 不是標記，照一般內容處理 | `TestOnlyTheExactMarkExcludes` |
 | 改接到另一個記憶庫 | 先前的標記不帶過去，等待移除的也不影響新記憶庫中的標記 | `TestMarksStayInTheirOwnLibrary`、`TestPendingReleaseStaysInItsOwnLibrary` |
 

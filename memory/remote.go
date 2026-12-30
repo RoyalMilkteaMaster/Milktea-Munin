@@ -1,10 +1,10 @@
 package memory
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"regexp"
-	"strings"
 )
 
 // HasRemote 回傳記憶庫是否已設定 Git 遠端。只讀取本機 Git 設定，不連線。
@@ -17,46 +17,50 @@ func HasRemote(dataRoot string) (bool, error) {
 	return len(remotes) > 0, err
 }
 
-// remoteSection 是 Git 設定檔中一個遠端的段落，configInclude 是引用其他設定檔。
+// possibleRemote 是設定檔有遠端或引用其他設定檔的必要條件，註解與空的段落也算。Git 的段落名稱不能轉義，也不必在行首。
+// 有 NUL 表示內容已損壞。wholeConfig 是 Git 建立儲存庫時一定寫入的項目。
 var (
-	remoteSection = regexp.MustCompile(`(?im)^\s*\[\s*remote(\s+"|\.)`)
-	configInclude = regexp.MustCompile(`(?im)^\s*\[\s*include(if)?[\s\]]`)
+	possibleRemote = regexp.MustCompile(`(?i)\[(remote[\s.]|include)|\x00`)
+	wholeConfig    = regexp.MustCompile(`(?i)repositoryformatversion\s*=`)
 )
 
-// remoteConfigured 表示記憶庫自己的 Git 設定有遠端。直接讀取設定檔，因此 Git 無法執行時也分得出來。
-// 判斷不出來時（.git 或設定檔讀不到）是錯誤。只有設定檔引用其他檔案、而自己沒有遠端時才由 Git 判斷。
+// remoteConfigured 表示要不要讀取排除標記。只有直接由設定檔就能確定沒有遠端時才不執行 Git，不能確定時一律不當成沒有：
+// 誤判為沒有會讓遺忘的內容回來，誤判為有只是需要 Git。
+// shortcut: 不解析設定檔，只有引用、註解或空的遠端段落時由 Git 判斷，因此需要 Git。這種設定變得常見時才需要解析。
 func remoteConfigured(dataRoot string) (bool, error) {
 	root := realPath(dataRoot)
-	if _, found, err := readState(filepath.Join(root, ".git"), os.Stat); !found || err != nil {
-		return false, err
+	if noRepository(root) {
+		return false, nil
 	}
 	dir := gitDir(root)
-	if _, err := os.Stat(dir); err != nil { // 工作樹或子模組的 Git 目錄不在
+	common, err := commonDir(dir)
+	if err != nil {
 		return false, err
 	}
-	common := dir
-	if data, found, err := readState(filepath.Join(dir, "commondir"), readRegular); err != nil && found {
+	config, found, err := readState(filepath.Join(common, "config"), readRegular)
+	if err != nil {
 		return false, err
-	} else if found {
-		if common = filepath.FromSlash(strings.TrimSpace(string(data))); !filepath.IsAbs(common) {
-			common = filepath.Join(dir, common)
-		}
 	}
-	unsure := false
-	for _, file := range []string{filepath.Join(common, "config"), filepath.Join(dir, "config.worktree")} {
-		data, found, err := readState(file, readRegular)
-		switch {
-		case !found:
-		case err != nil:
-			return false, err
-		case remoteSection.Match(data):
-			return true, nil
-		default:
-			unsure = unsure || configInclude.Match(data)
-		}
+	if !found || !wholeConfig.Match(config) { // 遺失或被清空，Git 不回報，看起來像沒有遠端
+		return true, nil
 	}
-	if unsure {
-		return HasRemote(root)
+	own, _, err := readState(filepath.Join(dir, "config.worktree"), readRegular)
+	if err != nil {
+		return false, err
+	}
+	if possibleRemote.Match(config) || possibleRemote.Match(own) {
+		remotes, err := openRepository(context.Background(), root).line("remote")
+		return remotes != "", err
 	}
 	return false, nil
+}
+
+// noRepository 表示確定沒有儲存庫：沒有 .git，或只是空的資料夾。讀不到或不完整的不算。
+func noRepository(root string) bool {
+	path := filepath.Join(root, ".git")
+	if _, found, _ := readState(path, os.Stat); !found {
+		return true
+	}
+	inside, err := os.ReadDir(path)
+	return err == nil && len(inside) == 0
 }

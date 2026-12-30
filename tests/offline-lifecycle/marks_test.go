@@ -260,6 +260,19 @@ func TestFetchedMarksCountBeforeTheyAreMerged(t *testing.T) {
 		t.Error("標記還沒合併，但已取得，乙機不應再匯入")
 	}
 	has(t, "乙機的原文", b.munin(2, "memory-history", b.chatRef()), "這個項目已排除")
+	restore, packed := b.away("refs/remotes/origin"), filepath.Join(b.library, ".git", "packed-refs")
+	b.write(packed, "") // 已取得的分支原本合併存放在這裡，斷電後被清空
+	has(t, "已取得的分支紀錄被清空", b.munin(1, "memory-import")+b.munin(1, "memory-history", b.chatRef()), "Git 無法讀取")
+	b.must(os.Remove(packed))
+	restore()
+	if os.Getuid() != 0 { // Git 列舉時不回報讀不到的目錄，標記看起來像不存在
+		fetched := filepath.Join(b.library, ".git", "refs", "remotes", "origin")
+		b.must(os.Chmod(fetched, 0))
+		out := b.munin(1, "memory-import") + b.munin(1, "memory-history", b.chatRef())
+		b.must(os.Chmod(fetched, 0o700))
+		has(t, "讀不到已取得的分支", out, "Git 無法讀取")
+		lacks(t, "讀不到已取得的分支", out, "我偏好合成編輯器。")
+	}
 	b.git("rm", "-q", "--cached", "archive/excluded")
 	b.git("commit", "-qm", "synthetic")
 	b.git("reset", "-q", "--soft", "HEAD~2") // 沒有送出過，不留在歷史中
@@ -624,6 +637,14 @@ func (d *device) hideGit() (show func()) {
 	return func() { move("away", "git") }
 }
 
+// away 移走 .git 中的一項，空字串是整個 .git，回傳放回的方法。
+func (d *device) away(name string) (restore func()) {
+	d.t.Helper()
+	path := filepath.Join(d.library, ".git", filepath.FromSlash(name))
+	d.must(os.Rename(path, path+"-away"))
+	return func() { d.must(os.Rename(path+"-away", path)) }
+}
+
 // 設有遠端而 Git 讀不出來時不能確認有沒有標記，匯入與原文先停止，不當成沒有。
 func TestUnreadableGitStopsImport(t *testing.T) {
 	t.Parallel()
@@ -640,7 +661,8 @@ func TestUnreadableGitStopsImport(t *testing.T) {
 	show()
 	a.on("memory-forget", e)
 	b.sync()
-	for name, damage := range map[string]func() (repair func()){
+	b.manual() // 查找附帶的同步會由遠端修復不見的分支
+	damages := map[string]func() (repair func()){
 		"沒有 Git": b.hideGit,
 		"分支的紀錄是空的": func() func() { // 斷電後常見。Git 只給警告，看起來像還沒有任何提交
 			ref := filepath.Join(b.library, ".git", strings.TrimSpace(b.git("symbolic-ref", "HEAD")))
@@ -658,12 +680,37 @@ func TestUnreadableGitStopsImport(t *testing.T) {
 				b.must(os.Rename(config+"-away", config))
 			}
 		},
-		"HEAD 不見": func() func() {
-			head := filepath.Join(b.library, ".git", "HEAD")
-			b.must(os.Rename(head, head+"-away"))
-			return func() { b.must(os.Rename(head+"-away", head)) }
+		"HEAD 不見": func() func() { return b.away("HEAD") },
+		"目前的分支不見": func() func() { return b.away("refs/heads/main") }, // 看起來也像還沒有任何提交
+		"合併存放的分支紀錄是空的": func() func() {
+			restore := b.away("refs")
+			b.must(os.CopyFS(filepath.Join(b.library, ".git", "refs"), os.DirFS(filepath.Join(b.library, ".git", "refs-away"))))
+			b.git("pack-refs", "--all")
+			packed := filepath.Join(b.library, ".git", "packed-refs")
+			b.write(packed, "")
+			return func() {
+				b.must(os.Remove(packed))
+				b.must(os.RemoveAll(filepath.Join(b.library, ".git", "refs")))
+				restore()
+			}
 		},
-	} {
+		".git 是空的檔案": func() func() {
+			restore := b.away("")
+			b.write(filepath.Join(b.library, ".git"), "")
+			return func() {
+				b.must(os.Remove(filepath.Join(b.library, ".git")))
+				restore()
+			}
+		},
+	}
+	if os.Getuid() != 0 {
+		damages["分支的目錄讀不到"] = func() func() {
+			heads := filepath.Join(b.library, ".git", "refs", "heads")
+			b.must(os.Chmod(heads, 0))
+			return func() { b.must(os.Chmod(heads, 0o700)) }
+		}
+	}
+	for name, damage := range damages {
 		repair := damage()
 		has(t, name+"的匯入", b.munin(1, "memory-import"), "Git 無法讀取", "匯入與歷史查閱先停止")
 		has(t, name+"的原文", b.munin(1, "memory-history", b.chatRef()), "Git 無法讀取")
@@ -703,26 +750,37 @@ func TestDailyWritesDoNotNeedMarks(t *testing.T) {
 }
 
 // 沒有設定遠端時不讀取標記，也不需要 Git：匯入與原文照常。有沒有遠端由記憶庫自己的 Git 設定得知，與 .git 的形式無關。
+// 設定檔不能直接確定沒有遠端時（unsure）由 Git 判斷，不能執行 Git 就停止，不當成沒有。
 func TestMarksNeedARemote(t *testing.T) {
 	t.Parallel()
+	const no, yes, unsure = 0, 1, 2
 	remove := func(d *device) { d.git("remote", "remove", "origin") }
+	config := func(edit func(text string) string) func(d *device) {
+		return func(d *device) {
+			path := filepath.Join(d.library, ".git", "config")
+			text, err := os.ReadFile(path)
+			d.must(err)
+			d.write(path, edit(string(text)))
+		}
+	}
+	const section = "[remote \"origin\"]"
 	for name, c := range map[string]struct {
 		change func(d *device)
-		remote bool
+		remote int
 	}{
-		"沒有 .git": {func(d *device) { d.must(os.RemoveAll(filepath.Join(d.library, ".git"))) }, false},
+		"沒有 .git": {func(d *device) { d.must(os.RemoveAll(filepath.Join(d.library, ".git"))) }, no},
 		"空的 .git": {func(d *device) {
 			d.must(os.RemoveAll(filepath.Join(d.library, ".git")))
 			d.must(os.Mkdir(filepath.Join(d.library, ".git"), 0o700))
-		}, false},
-		"移除遠端":      {remove, false},
-		"只有遠端的一般設定": {func(d *device) { remove(d); d.git("config", "remote.pushDefault", "origin") }, false},
-		"有遠端":       {func(*device) {}, true},
-		".git 是檔案":  {func(d *device) { d.git("init", "-q", "--separate-git-dir", filepath.Join(d.home, "repository")) }, true},
+		}, no},
+		"移除遠端":      {remove, no},
+		"只有遠端的一般設定": {func(d *device) { remove(d); d.git("config", "remote.pushDefault", "origin") }, no},
+		"有遠端":       {func(*device) {}, yes},
+		".git 是檔案":  {func(d *device) { d.git("init", "-q", "--separate-git-dir", filepath.Join(d.home, "repository")) }, yes},
 		".git 是檔案，沒有遠端": {func(d *device) {
 			remove(d)
 			d.git("init", "-q", "--separate-git-dir", filepath.Join(d.home, "repository"))
-		}, false},
+		}, no},
 		"記憶庫是另一個儲存庫的工作樹": {func(d *device) {
 			main := filepath.Join(d.home, "main")
 			d.must(os.Mkdir(main, 0o700))
@@ -731,12 +789,35 @@ func TestMarksNeedARemote(t *testing.T) {
 			d.gitAt(main, "worktree", "add", "-q", filepath.Join(d.home, "linked"), "main")
 			d.must(os.Rename(filepath.Join(d.home, "linked", ".git"), filepath.Join(d.library, ".git")))
 			d.gitAt(main, "worktree", "repair", d.library)
-		}, true},
+		}, yes},
 		"遠端寫在引用的設定檔": {func(d *device) {
 			remove(d)
 			d.write(filepath.Join(d.library, ".git", "more"), "[remote \"origin\"]\n\turl = https://git.example.invalid/memory.git\n")
 			d.git("config", "include.path", "more")
-		}, true},
+		}, yes},
+		"遠端的段落在開頭，前面有 BOM": {config(func(text string) string {
+			before, after, _ := strings.Cut(text, section)
+			return "\ufeff" + section + after + before
+		}), yes},
+		"遠端的段落與其他段落同一行": {config(func(text string) string { return strings.Replace(text, section, "[user] "+section, 1) }), yes},
+		"遠端的段落是大寫":      {config(func(text string) string { return strings.Replace(text, section, `[REMOTE "origin"]`, 1) }), yes},
+		"遠端在工作樹的設定": {func(d *device) {
+			remove(d)
+			d.git("config", "extensions.worktreeConfig", "true")
+			d.git("config", "--worktree", "remote.origin.url", "https://git.example.invalid/memory.git")
+		}, yes},
+		"設定檔被清空": {config(func(string) string { return "" }), yes}, // Git 不回報，看起來像沒有遠端
+		"設定檔不見":  {func(d *device) { d.must(os.Remove(filepath.Join(d.library, ".git", "config"))) }, yes},
+		"引用的設定檔沒有遠端": {func(d *device) {
+			remove(d)
+			d.write(filepath.Join(d.library, ".git", "more"), "[user]\n\tname = synthetic\n")
+			d.git("config", "include.path", "more")
+		}, unsure},
+		"空的遠端段落": {func(d *device) { remove(d); config(func(text string) string { return text + section + "\n" })(d) }, unsure},
+		"沒有啟用的工作樹設定": {func(d *device) {
+			remove(d)
+			d.write(filepath.Join(d.library, ".git", "config.worktree"), section+"\n\turl = https://git.example.invalid/memory.git\n")
+		}, unsure},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -752,7 +833,7 @@ func TestMarksNeedARemote(t *testing.T) {
 					defer b.hideGit()()
 				}
 				switch {
-				case !c.remote:
+				case c.remote == no || c.remote == unsure && !hidden:
 					has(t, "匯入", b.munin(0, "memory-import"), "合成編輯器改用新版。")
 					has(t, "原文", b.munin(0, "memory-history", b.chatRef()), "我偏好合成編輯器。")
 					if !b.hasIndex() {

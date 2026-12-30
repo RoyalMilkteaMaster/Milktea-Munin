@@ -69,6 +69,19 @@ func gitDir(root string) string {
 	return dir
 }
 
+// commonDir 是各工作樹共用的 Git 目錄，設定與分支都在那裡。dir 不是附加的工作樹時就是它自己。
+func commonDir(dir string) (string, error) {
+	data, found, err := readState(filepath.Join(dir, "commondir"), readRegular)
+	if err != nil || !found {
+		return dir, err
+	}
+	common := filepath.FromSlash(strings.TrimSpace(string(data)))
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(dir, common)
+	}
+	return common, nil
+}
+
 // HasRepository 表示記憶庫有自己的 Git，不含上層目錄的儲存庫。
 func HasRepository(dataRoot string) bool { return dataRoot != "" && hasGit(realPath(dataRoot)) }
 
@@ -138,6 +151,62 @@ func (r *repository) commit(name string) string {
 		return ""
 	}
 	return id
+}
+
+// branches 是 HEAD 與全部分支的提交，包含已取得、還沒合併的。還沒有任何提交時 head 為空字串。
+// Git 列舉時略過讀不到或不見的分支而不回報錯誤，看起來與沒有相同，因此另外核對。
+func (r *repository) branches() (head string, tips []string, err error) {
+	head, err = r.line("rev-parse", "--verify", "--quiet", "HEAD")
+	if exit := (*exec.ExitError)(nil); errors.As(err, &exit) && exit.ExitCode() == 1 {
+		head, err = "", nil
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	common, err := commonDir(r.dir)
+	if err != nil {
+		return "", nil, err
+	}
+	for _, kind := range []string{"heads", "remotes"} {
+		if err := readableRefs(filepath.Join(common, "refs", kind)); err != nil {
+			return "", nil, err
+		}
+	}
+	refs, err := r.line("for-each-ref", "--format=%(objectname)", "refs/heads/", "refs/remotes/")
+	if err != nil {
+		return "", nil, err
+	}
+	packed, _, err := readState(filepath.Join(common, "packed-refs"), os.Stat)
+	if err != nil {
+		return "", nil, err
+	}
+	log, _, err := readState(filepath.Join(r.dir, "logs", "HEAD"), os.Stat)
+	if err != nil {
+		return "", nil, err
+	}
+	if strings.Contains(r.warning, "ignoring broken ref") || packed != nil && packed.Size() == 0 || head == "" && log != nil && log.Size() > 0 {
+		return "", nil, &gitError{"for-each-ref", "分支的紀錄損壞或不見", errors.New("Git 沒有列出全部分支")}
+	}
+	tips = strings.Fields(refs)
+	slices.Sort(tips)
+	return head, slices.Compact(tips), nil
+}
+
+// readableRefs 確認 path 以下的每個分支都讀得到。
+func readableRefs(path string) error {
+	info, found, err := readState(path, os.Stat)
+	if !found || err != nil || strings.HasSuffix(path, ".lock") {
+		return err
+	}
+	if !info.IsDir() {
+		_, _, err = readState(path, readRegular)
+		return err
+	}
+	inside, _, err := readState(path, os.ReadDir)
+	for _, one := range inside {
+		err = errors.Join(err, readableRefs(filepath.Join(path, one.Name())))
+	}
+	return err
 }
 
 func (r *repository) tree(commit string) (gitTree, error) {
