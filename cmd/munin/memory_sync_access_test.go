@@ -496,6 +496,7 @@ func TestCommittedDerivativesAreNotPushed(t *testing.T) {
 
 func pipe(t *testing.T, d device, name string) {
 	t.Helper()
+	hosttrap.SkipOnWindows(t, "資料夾中不能有具名管道，mkfifo 只建立模擬的檔案")
 	full := filepath.Join(d.library, filepath.FromSlash(name))
 	if err := errors.Join(os.MkdirAll(filepath.Dir(full), 0o700), exec.Command("mkfifo", full).Run()); err != nil {
 		t.Skip("無法建立具名管道：", err)
@@ -2519,6 +2520,7 @@ func TestLinksNeverLookOutsideTheLibrary(t *testing.T) {
 		"別名改指，原本指向隔離專案的條目":   {files: map[string]string{"other/real.md": held, "topics/real.md": free}, to: "other"},
 		"別名改指，原本指向本機限定的整份副本": {files: map[string]string{"other/real.md": copied, "private/whole.txt": copied, "topics/real.md": free}, to: "other"},
 		"指向庫外的具名管道": {files: map[string]string{"topics/real.md": free}, link: func(t *testing.T, outside string) string {
+			hosttrap.SkipOnWindows(t, "資料夾中不能有具名管道，mkfifo 只建立模擬的檔案")
 			pipe := filepath.Join(outside, "pipe")
 			if err := exec.Command("mkfifo", pipe).Run(); err != nil {
 				t.Skip("這個環境不能建立具名管道：", err)

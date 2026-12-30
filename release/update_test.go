@@ -475,12 +475,23 @@ func updated(t *testing.T) *user {
 	return u
 }
 
+// move 搬移安裝目錄。Windows 上剛執行過的程式可能暫時仍被占用，因此重試一段時間。
+func move(t *testing.T, from, to string) {
+	t.Helper()
+	err := os.Rename(from, to)
+	for i := 0; err != nil && runtime.GOOS == "windows" && i < 50; i++ {
+		time.Sleep(100 * time.Millisecond)
+		err = os.Rename(from, to)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRollbackOnlyAffectsTheCurrentInstallation(t *testing.T) {
 	u := updated(t)
 	moved := filepath.Join(u.home, "apps", "moved")
-	if err := os.Rename(u.install, moved); err != nil {
-		t.Fatal(err)
-	}
+	move(t, u.install, moved)
 	previous := filepath.Join(u.home, ".munin", "update", "previous", "files", exeName)
 	for _, exe := range []string{filepath.Join(moved, exeName), previous} {
 		wantContains(t, execute(t, exe, u.home, 1, "update", "--rollback"), "未變更", u.install)
@@ -492,9 +503,7 @@ func TestRollbackOnlyAffectsTheCurrentInstallation(t *testing.T) {
 		t.Error("在舊位置重建了安裝")
 	}
 	// 備份仍保留，移回後可以回復。
-	if err := os.Rename(moved, u.install); err != nil {
-		t.Fatal(err)
-	}
+	move(t, moved, u.install)
 	u.munin(0, "update", "--rollback")
 	u.wantVersion("v1.0.0")
 }

@@ -62,7 +62,7 @@ func TestLibrarySwitchedDuringCommand(t *testing.T) {
 	remember(t, exitOK, preference("乙庫偏好", "乙庫正文。")...)
 	munin(t, exitOK, "memory-access", "--limit", "project:"+id+"=isolated")
 	setB := readFile(t, config)
-	setA := strings.Replace(setB, second, first, 1) // 只有記憶庫位置不同
+	setA := strings.Replace(setB, filepath.Base(second), filepath.Base(first), 1) // 只有記憶庫位置不同
 	if setA == setB {
 		t.Fatal("兩份設定相同")
 	}

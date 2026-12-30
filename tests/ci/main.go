@@ -26,7 +26,7 @@ const (
 // large 是大型的列舉、生成與變異測試，各自單獨一批。
 var large = []string{"TestLifecycleKeepsItsPromises", "TestLifecycleKeepsItsPromisesForEveryPair", "TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame"}
 
-// slowOnWindows 在 Windows 各需 5 分鐘以上，合計約 4 小時：每個命令要多次啟動 Git，約為 Linux 的 12 倍。
+// slowOnWindows 估計在 Windows 各需 5 分鐘以上，合計約 4 小時：每個命令要多次啟動 Git，約為 Linux 的 12 倍。
 // 整份會超過代管工作的時間與額度，因此在 Windows 不執行，並列入沒有執行的清單。
 var slowOnWindows = []string{
 	"TestBackgroundIsBoundedAndComplete",
