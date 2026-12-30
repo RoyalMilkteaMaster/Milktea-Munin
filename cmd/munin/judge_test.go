@@ -337,8 +337,11 @@ func TestProjectCommandsReadOnlyWhatMemoryCanRead(t *testing.T) {
 			code := run([]string{"project-show", "--dir", other}, &asked, &asked)
 			wantLacks(t, out+asked.String(), outside, "外部檔名", "甲進度")
 			if strings.HasSuffix(from, ".MD") { // 副檔名不是 .md 的檔案不當成概覽，但同樣不另建一份
-				before := snapshot(t, f.home)
-				wantLacks(t, munin(t, exitNeedsConfirm, "project-update", "--dir", f.a, "--progress", "next"), outside)
+				before, want := snapshot(t, f.home), exitNeedsConfirm
+				if _, err := os.Lstat(overview); err == nil { // 不分大小寫的檔案系統中就是概覽的位置，與「庫外檔案」相同
+					want = exitFailed
+				}
+				wantLacks(t, munin(t, want, "project-update", "--dir", f.a, "--progress", "next"), outside)
 				wantSame(t, before, snapshot(t, f.home))
 				return
 			}
@@ -402,6 +405,7 @@ func TestProjectUpdateNeverDuplicatesAnOverviewReadingCanSee(t *testing.T) {
 
 			// 移回可使用的位置後即可更新，新專案不受影響。
 			os.Remove(moved)
+			os.Remove(filepath.Dir(moved)) // 只移除空的目錄，否則不分大小寫的檔案系統會沿用它的名稱
 			write(t, filepath.Join(f.library, "private", "project-overviews", f.idA+".md"), string(data))
 			munin(t, exitOK, "project-update", "--dir", f.a, "--seen", seen(t, f.a), "--progress", "只留本機")
 			for name, content := range snapshot(t, f.library) {
