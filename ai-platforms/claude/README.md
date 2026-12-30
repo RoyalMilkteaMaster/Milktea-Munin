@@ -10,7 +10,7 @@
 |---|---|
 | `~/.munin/app/` | 程式與四個流程，各帳號共用。已有較新的發行版時保留該版，並由它完成安裝 |
 | `<設定目錄>/skills/munin-*/` | 四個入口，指向上述流程，並設為只能手動呼叫 |
-| `<設定目錄>/CLAUDE.md` | 只在指定 `--connect` 後，加入 `munin:begin` 與 `munin:end` 標記之間的區段 |
+| `<設定目錄>/CLAUDE.md` | 只在指定 `--connect` 後，加入 `munin:begin` 與 `munin:end` 標記之間的區段。已引用另一份指引時只寫入簡短標記，見下節 |
 | `<設定目錄>/settings.json` | 只在指定 `--connect` 後，加入兩個 `SessionStart` Hook。保留其他設定與順序，縮排統一為兩格 |
 | `~/.munin/config.json` 的 `connected_accounts` | 已接入的設定目錄與帳號識別 |
 
@@ -18,6 +18,13 @@
 - 接入須先啟用 Memory。帳號識別為 `claude/<名稱>`，接入後固定，授權限制以它為準，見 `munin memory-access`。不同設定目錄須使用不同名稱。原目錄移走或移除指引後，名稱可由新位置使用。
 - `munin update` 會更新程式與流程。入口、指引與 Hook 在重新執行 `~/.munin/app/munin claude-install` 時更新。`~/.munin/app/` 內的檔案遺失時，從相同或較新版本的發行包重新執行 `claude-install` 即可補齊。
 - 移除：刪除 `<設定目錄>/skills/` 的四個 `munin-*` 資料夾、`CLAUDE.md` 中兩個標記與其間的內容，以及 `settings.json` 中含 `claude-session-start` 的 Hook。移除指引區段後，該帳號即視為未接入。記憶庫不受影響。
+
+## 指示檔引用另一個帳號的指示檔
+
+`<設定目錄>/CLAUDE.md` 可用一行 `@路徑` 引用另一個檔案，例如 `@~/.claude/CLAUDE.md`，Claude Code 會一併載入。引用的檔案已有完整的 Munin 指引時，接入只寫入簡短的標記區段，不重複寫入指引，對話只取得一份。帳號名稱、授權與 Hook 仍各自獨立，移除標記區段後同樣視為未接入。
+
+- 安裝時才判斷。被引用的設定目錄移除 Munin，或引用行增減後，須在引用方重新執行 `munin claude-install`，指引才會補上或改為簡短標記。移除之後、重新安裝之前，引用方仍是已接入，但對話沒有指引，只有 Hook 提供的背景。
+- 判斷依 Claude Code 的規則：相對路徑以引用它的檔案為準，最多經過四層引用，不計程式碼與註解內的路徑。縮排四格以上的引用行不計入，會照常寫入完整指引。
 
 ## 新對話如何取得背景
 

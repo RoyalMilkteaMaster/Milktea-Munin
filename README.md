@@ -110,7 +110,7 @@ Codex 使用 `$`，輸入 `/munin-settings` 不會啟動入口。
 
 名稱沒有命名空間前綴。
 
-接入共同記憶，會在該帳號的 `CLAUDE.md` 加入一段 Munin 指引，並在 `settings.json` 加入新對話啟動時的 Hook：
+接入共同記憶，會在該帳號的 `CLAUDE.md` 加入一段 Munin 指引（已引用另一個已接入帳號的指示檔時，只加入簡短標記），並在 `settings.json` 加入新對話啟動時的 Hook：
 
 ```bash
 ~/.munin/app/munin claude-install --connect work   # work 是你為這個帳號取的名稱
