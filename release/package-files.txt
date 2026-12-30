@@ -1,5 +1,7 @@
 # 發行包的核准資源，一行一個檔案，路徑相對於專案根目錄。
 # 執行檔由 release-build 加入，不列在這裡。新增 Skills 資源時須逐檔列出，未列出的檔案不會進入發行包。
+LICENSE
+NOTICE
 README.md
 ai-platforms/claude/README.md
 ai-platforms/codex/README.md
