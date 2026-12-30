@@ -13,6 +13,7 @@ import (
 
 	"milktea-munin/environment"
 	"milktea-munin/memory"
+	"milktea-munin/templates"
 )
 
 var entries = []string{"munin-make-a-requirement-backup", "munin-memory-init", "munin-newpc-requirement-setup", "munin-settings"}
@@ -161,7 +162,7 @@ func TestCodexConnectAddsOneSectionPerAccount(t *testing.T) {
 	if !strings.HasPrefix(guidance, original) {
 		t.Errorf("既有指令未完整保留：%q", guidance)
 	}
-	wantContains(t, guidance, "--ai codex", u.app(), "memory-read", "memory-write", "notices", "update --auto")
+	wantContains(t, guidance, strings.TrimSpace(templates.MemoryGuidance), "--ai codex", u.app(), "memory-read", "memory-write", "notices", "update --auto")
 	// 識別由程式依環境判斷，不寫進可能與其他帳號共用的指引。
 	wantLacks(t, guidance, "codex/work")
 

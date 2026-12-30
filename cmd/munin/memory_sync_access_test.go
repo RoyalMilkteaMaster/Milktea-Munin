@@ -926,7 +926,7 @@ func TestKnownLimitsOutliveTheirSources(t *testing.T) {
 				wantMissing(t, published(t, remote)+d.git(t, "log", "-p", "--all", "--", "decisions"), "SYNTHETIC_DERIVED", "SYNTHETIC_FURTHER", "sync-limits")
 				return out
 			}
-			wantMissing(t, blocked("memory-sync", "--event", "end"), "sync-limits.json")
+			wantMissing(t, blocked("memory-sync", "--event", "end"), "先前確認過受到限制") // 來源還在
 			c.vanish(t, d)
 			blocked("memory-sync", "--event", "end")
 			blocked("memory-read")
@@ -3441,14 +3441,118 @@ func TestPrivateFolderLinks(t *testing.T) {
 			}
 			device.use(t)
 			// 這項檢查在第一次核對授權以前：授權還不明，所以不說是哪一個連結，照說明做找得到。
-			wantContains(t, syncNow(t, exitFailed, "--project", "none"), "其中有符號連結：共 1 個，不顯示名稱。請使用者在記憶庫執行 find private -type l 列出它們。",
+			out := syncNow(t, exitFailed, "--project", "none")
+			wantContains(t, out, "其中有符號連結：共 1 個，不顯示名稱。請使用者在記憶庫執行 find ",
 				"把連結換成實際的檔案，或移出 private/", "連結指向的檔案會照一般內容同步", "請把實際的檔案放進 private/")
-			find := exec.Command("find", "private", "-type", "l")
-			find.Dir = device.library
-			if found, err := find.Output(); err != nil || strings.TrimSpace(string(found)) != "private" {
-				t.Errorf("照說明做找到的是 %q（%v），預期 private", found, err)
+			if found := asAdvised(t, device, out, "find "); found != "./private\n" {
+				t.Errorf("照說明做找到的是 %q，預期 private", found)
 			}
 			wantMissing(t, published(t, remote), "SYNTHETIC_LOCAL", "SYNTHETIC_PLAIN")
+		})
+	}
+}
+
+// asAdvised 從輸出取出以 command 開頭、寫給使用者的那一行命令，在記憶庫實際執行並回傳它印出的內容。
+func asAdvised(t *testing.T, d device, out, command string) string {
+	t.Helper()
+	_, rest, found := strings.Cut(out, "執行 "+command)
+	line, _, ended := strings.Cut(rest, " 列出")
+	if !found || !ended {
+		t.Fatalf("輸出沒有以 %q 開頭的做法：\n%s", command, out)
+	}
+	shell := exec.Command("sh", "-c", command+line)
+	shell.Dir = d.library
+	list, err := shell.CombinedOutput()
+	if err != nil {
+		t.Fatalf("執行 %s%s：%v\n%s", command, line, err, list)
+	}
+	return string(list)
+}
+
+// private 的判定不分大小寫，也不看結尾的句點與空白。照說明做找到的連結與輸出說的數量相同，只是以 private 開頭的名稱與其他位置的 private 不算。
+// 連結自己的名稱沒有限制，含換行或不是 UTF-8 的也要找得到。
+func TestPrivateLinksInAnySpellingAreFoundByTheAdvice(t *testing.T) {
+	for _, names := range [][]string{{"Private"}, {"PRIVATE/筆記/.x.md", "private./b.md"}, {"Private/a\nb.md"}, {"Private/\xff.md"}} {
+		t.Run(fmt.Sprintf("%+q", names[0]), func(t *testing.T) {
+			t.Setenv("LC_ALL", "C.UTF-8") // find 在 UTF-8 的環境才會拒絕不是 UTF-8 的名稱
+			device, _, _ := twoDevices(t, nil)
+			device.use(t)
+			if err := os.RemoveAll(filepath.Join(device.library, "private")); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range slices.Concat(names, []string{"private-notes/a.md", "Privately", "topics/private/c.md"}) {
+				linkTo(t, device, "RULES.md", name)
+			}
+			memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+			out := syncNow(t, exitFailed, "--project", "none")
+			wantContains(t, out, fmt.Sprintf("其中有符號連結：共 %d 個，不顯示名稱。", len(names)))
+			wantMissing(t, out, names...)
+			found := strings.Split(strings.TrimSuffix("\n"+asAdvised(t, device, out, "find "), "\n"), "\n./")[1:]
+			if slices.Sort(found); !slices.Equal(found, names) {
+				t.Errorf("照說明做找到 %q，預期 %q", found, names)
+			}
+		})
+	}
+}
+
+// 先前已同步、之後沒有再修改的檔案現在才受限時，git status 不會列出它。照說明實際執行找得到，輸出仍不說出名稱。
+func TestUnchangedFilesHeldLaterAreFoundByTheAdvice(t *testing.T) {
+	const name = "decisions/SYNTH_NAME＆&.md"
+	const limits, tracked = "grep ", "git -c "
+	const recorded = `"path": "decisions/synth_name\u0026\u0026.md"` // 紀錄中的寫法，與說明寫的相同
+	scoped := func(kind string) string {
+		return strings.NewReplacer(`"decision"`, `"`+kind+`"`).Replace(rawEntry("m-0c00", "甲", `"scope":["project:`+isolatedProject+`"]`, "SYNTHETIC_ORIGIN"))
+	}
+	cites := func(source string) string { return plainEntry("m-0c01", "乙", "SYNTHETIC_CITING", []string{source}) }
+	move := func(t *testing.T, d device) {
+		put(t, d, map[string]string{"private/origin.md": d.read(t, "topics/origin.md")})
+		remove(t, d, "topics/origin.md")
+	}
+	isolate := func(t *testing.T, d device) {
+		memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
+	}
+	for label, c := range map[string]struct {
+		files  map[string]string
+		later  func(t *testing.T, d device)
+		says   string // 輸出中的原因
+		advice string // 找得到它的那一行命令
+	}{
+		"引用的條目移到 private/": {map[string]string{"topics/origin.md": plainEntry("m-0c00", "甲", "SYNTHETIC_ORIGIN", nil), name: cites("memory:m-0c00")}, move,
+			unnamedHeld(1, "已提交的版本引用本機限定的內容"), limits},
+		"間接引用移到 private/ 的條目": {map[string]string{"topics/origin.md": plainEntry("m-0c00", "甲", "SYNTHETIC_ORIGIN", nil),
+			"topics/between.md": plainEntry("m-0c02", "丙", "SYNTHETIC_BETWEEN", []string{"memory:m-0c00"}), name: cites("memory:m-0c02")}, move,
+			unnamedHeld(1, "已提交的版本來源衍生自本機限定的內容"), limits},
+		"專案的概覽移到 private/": {map[string]string{"topics/origin.md": scoped("overview"), name: strings.NewReplacer("m-0c00", "m-0c01", "SYNTHETIC_ORIGIN", "SYNTHETIC_DAILY").Replace(scoped("daily"))}, move,
+			unnamedHeld(1, "已提交的版本衍生自本機限定的專案概覽"), limits},
+		"所屬的專案改為隔離": {map[string]string{name: scoped("decision")}, isolate, "未納入同步：另有 1 個檔案受授權限制", limits},
+		"引用的專案改為隔離": {map[string]string{name: cites("project:" + isolatedProject)}, isolate, "未納入同步：另有 1 個檔案受授權限制", limits},
+		"內容含後來登記的專案位置": {map[string]string{name: plainEntry("m-0c01", "乙", "位於 /synthetic/place/app", nil)}, func(t *testing.T, d device) {
+			d.editConfig(t, "project_locations", []map[string]string{{"project": "p-00000000000000cc", "root": "/synthetic/place/app"}})
+		}, unnamedHeld(1, "已提交的版本含這台電腦或使用者目錄的路徑"), tracked},
+	} {
+		t.Run(label, func(t *testing.T) {
+			device, _, remote := twoDevices(t, nil)
+			device.use(t)
+			memoryAccess(t, exitOK, "--limit", "project:p-00000000000000dd=isolated") // 與這些檔案無關的專案，輸出因此不說名稱
+			put(t, device, c.files)
+			wantMissing(t, syncNow(t, exitOK, "--project", "none"), "未納入同步")
+			wantContains(t, gitIn(t, remote, "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "main"), name)
+			c.later(t, device)
+			for range 2 {
+				out := syncNow(t, exitOK, "--project", "none")
+				wantContains(t, out, c.says, "下一步："+memory.UnnamedAdvice)
+				wantMissing(t, out, "SYNTH", "m-0c0")
+				if status := device.git(t, "status", "--porcelain", "--untracked-files=all"); status != "" {
+					t.Errorf("這個檔案沒有改過，git status 應該沒有內容：\n%s", status)
+				}
+				if c.advice == limits {
+					found := asAdvised(t, device, out, limits)
+					wantContains(t, found, recorded)
+					wantMissing(t, found, "rules.md", "memory.md") // 不受限的不列出
+					wantContains(t, out, "小寫與半形", `\u0026`)
+				}
+				wantContains(t, asAdvised(t, device, out, tracked), name) // 實際的名稱
+			}
 		})
 	}
 }
@@ -5006,7 +5110,7 @@ func TestRestrictedLibraryNamesNothingAndSaysHowToFind(t *testing.T) {
 			name := "private/" + mark + "-link.md"
 			put(t, b, map[string]string{"private/real.md": "## 私\n合成\n"})
 			linkTo(t, b, "real.md", name)
-			return result{exitFailed, []string{name}, []string{"其中有符號連結：共 1 個，不顯示名稱。請使用者在記憶庫執行 find private -type l 列出它們"},
+			return result{exitFailed, []string{name}, []string{"其中有符號連結：共 1 個，不顯示名稱。請使用者在記憶庫執行 find "},
 				func(t *testing.T, d device) string {
 					return under(d, func(info os.FileInfo) bool { return info.Mode()&fs.ModeSymlink != 0 })
 				}}

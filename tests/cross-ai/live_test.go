@@ -17,10 +17,12 @@ import (
 	"time"
 )
 
-// 較省而能遵守指引的模型。更小的 gpt-6-luna 會略過讀取，見 results.md。
-const (
-	codexModel  = "gpt-6.2-sol"
-	claudeModel = "haiku"
+// 預設是較省而能遵守指引的模型。更小的 gpt-6-luna 會略過讀取，見 results.md。
+// 以環境變數指定其他模型與推理強度。沒有指定強度時 Codex 用 low，Claude Code 用模型的預設值。
+var (
+	codexModel  = cmp.Or(os.Getenv("MUNIN_TEST_CODEX_MODEL"), "gpt-6.2-sol")
+	claudeModel = cmp.Or(os.Getenv("MUNIN_TEST_CLAUDE_MODEL"), "haiku")
+	effort      = os.Getenv("MUNIN_TEST_EFFORT")
 )
 
 // 本人的登入位置，只交給真實模型的 CLI。套件變數在 TestMain 之前取得，之後 hosttrap 會換掉整個環境。
@@ -83,6 +85,36 @@ type reply struct {
 	text     string   // 模型給使用者的文字
 	commands []string // 執行的命令
 	output   string   // 命令的輸出，也就是額外送入對話的內容
+	steps    []step   // 所有工具的執行，依提出的順序
+	clock    int
+}
+
+// step 是一次工具執行。asked 與 answered 是提出與取得結果的先後，取得結果前 answered 為 0。
+// 同一次一起提出的工具 asked 相同，因為提出時都還沒看到彼此的結果。
+type step struct {
+	id, group       string
+	call, output    string
+	asked, answered int
+}
+
+func (r *reply) ask(id, group, call string) {
+	r.clock++
+	s := step{id: id, group: group, call: call, asked: r.clock}
+	for _, earlier := range r.steps {
+		if group != "" && earlier.group == group {
+			s.asked = earlier.asked
+		}
+	}
+	r.steps = append(r.steps, s)
+}
+
+func (r *reply) answer(id, output string) {
+	r.clock++
+	for i := range r.steps {
+		if r.steps[i].id == id {
+			r.steps[i].output, r.steps[i].answered = output, r.clock
+		}
+	}
 }
 
 // conversation 是一個真實模型的對話，不保存到平台的歷史。
@@ -121,10 +153,14 @@ func (u *user) talk(ai, transcript string) conversation {
 func (u *user) talkClaude(transcript string) conversation {
 	u.t.Helper()
 	// 「請記住」不可寫入真實帳號的原生記憶，因此停用。
-	cmd, problems := u.command("claude", []string{"CLAUDE_CONFIG_DIR=" + claudeLogin, "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"},
-		"-p", "--model", claudeModel, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-hook-events",
+	args := []string{"-p", "--model", claudeModel, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-hook-events",
 		"--setting-sources", "project", "--strict-mcp-config", "--no-session-persistence", "--max-budget-usd", "1",
-		"--allowedTools", "Bash("+u.munin()+" *)")
+		"--allowedTools", "Bash(" + u.munin() + " *)"}
+	if effort != "" {
+		args = append(args, "--effort", effort)
+	}
+	cmd, problems := u.command("claude", []string{"CLAUDE_CONFIG_DIR=" + claudeLogin, "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"}, args...)
+	u.write(transcript+".command.txt", cmd.String()+"\n") // 事件不含推理強度，啟動參數是唯一的依據
 	in, err := cmd.StdinPipe()
 	u.must(err)
 	out, err := cmd.StdoutPipe()
@@ -144,27 +180,7 @@ func (u *user) talkClaude(transcript string) conversation {
 				u.t.Fatalf("Claude Code 沒有完成：%v\n%s\n%s", err, raw, problems)
 			}
 			raw += line
-			var event struct {
-				Type, Output, Result string
-				Message              struct{ Content json.RawMessage }
-			}
-			json.Unmarshal([]byte(line), &event)
-			var blocks []struct {
-				Type    string
-				Input   struct{ Command string }
-				Content any
-			}
-			json.Unmarshal(event.Message.Content, &blocks)
-			for _, b := range blocks {
-				if b.Type == "tool_use" {
-					r.commands = append(r.commands, b.Input.Command)
-				} else if b.Type == "tool_result" {
-					r.output += texts(b.Content)
-				}
-			}
-			r.output += event.Output // 啟動 Hook
-			if event.Type == "result" {
-				r.text = event.Result
+			if r.readClaude(line) {
 				replies = append(replies, r)
 				return
 			}
@@ -205,8 +221,9 @@ func (u *user) talkCodex(transcript string) conversation {
 			// 記憶庫在 /tmp 之下，workspace-write 可以寫入，等同使用者已核准在沙箱外執行。
 			cmd, problems = u.command("codex", []string{"CODEX_HOME=" + codexLogin},
 				"exec", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "-s", "workspace-write", "-m", codexModel,
-				"-c", `model_reasoning_effort="low"`, "-c", "features.plugins=false", "-c", "features.apps=false", "-c", "features.memories=false",
+				"-c", fmt.Sprintf("model_reasoning_effort=%q", cmp.Or(effort, "low")), "-c", "features.plugins=false", "-c", "features.apps=false", "-c", "features.memories=false",
 				"-c", hook, "-c", fmt.Sprintf("hooks.state={%q={trusted_hash=%q}}", key, hash), "--json", message)
+			u.write(transcript+".command.txt", cmd.String()+"\n") // 事件不含模型與推理強度
 			cmd.Stdout = &out
 			u.must(cmd.Start())
 			go func() { exited <- cmd.Wait() }()
@@ -225,30 +242,89 @@ func (u *user) talkCodex(transcript string) conversation {
 		send(object{})
 		<-exited
 		u.write(transcript, out.String())
-		replies := []reply{{}}
-		for line := range strings.Lines(out.String()) {
-			var event struct {
-				Type string
-				Item struct {
-					Type, Text, Command string
-					Output              string `json:"aggregated_output"`
-				}
-			}
-			if json.Unmarshal([]byte(line), &event) != nil || event.Type != "item.completed" {
-				continue
-			}
-			r := &replies[len(replies)-1]
-			switch event.Item.Type {
-			case "hook_prompt":
-				replies = append(replies, reply{})
-			case "agent_message":
-				r.text += event.Item.Text + "\n"
-			case "command_execution":
-				r.commands, r.output = append(r.commands, event.Item.Command), r.output+event.Item.Output
+		return codexReplies(out.String())
+	}}
+}
+
+// readClaude 把 Claude Code 輸出的一行併入回覆，回傳這則訊息是否結束。
+func (r *reply) readClaude(line string) bool {
+	var event struct {
+		Type, Output, Result string
+		Message              struct {
+			ID      string
+			Content json.RawMessage
+		}
+	}
+	json.Unmarshal([]byte(line), &event)
+	var blocks []struct {
+		Type, ID, Name string
+		ToolUseID      string `json:"tool_use_id"`
+		Input          struct {
+			Command string
+			File    string `json:"file_path"`
+		}
+		Content any
+	}
+	json.Unmarshal(event.Message.Content, &blocks)
+	for _, b := range blocks {
+		if b.Type == "tool_use" {
+			r.commands = append(r.commands, b.Input.Command)
+			r.ask(b.ID, event.Message.ID, cmp.Or(b.Input.Command, b.Name+" "+b.Input.File))
+		} else if b.Type == "tool_result" {
+			r.output += texts(b.Content)
+			r.answer(b.ToolUseID, texts(b.Content))
+		}
+	}
+	r.output += event.Output // 啟動 Hook
+	if event.Type == "result" {
+		r.text = event.Result
+	}
+	return event.Type == "result"
+}
+
+// codexReplies 由 Codex 的完整輸出取出每一則訊息的結果。
+func codexReplies(out string) []reply {
+	replies, group := []reply{{}}, ""
+	for line := range strings.Lines(out) {
+		var event struct {
+			Type string
+			Item struct {
+				ID, Type, Text, Command string
+				Output                  string `json:"aggregated_output"`
+				Changes                 []struct{ Path string }
 			}
 		}
-		return replies
-	}}
+		if json.Unmarshal([]byte(line), &event) != nil {
+			continue
+		}
+		r, item := &replies[len(replies)-1], event.Item
+		if event.Type == "item.started" {
+			switch item.Type {
+			case "tool_call": // 其中的命令由模型一次寫好
+				group = item.ID
+			case "command_execution":
+				r.ask(item.ID, group, item.Command)
+			}
+		}
+		if event.Type != "item.completed" {
+			continue
+		}
+		switch item.Type {
+		case "hook_prompt":
+			replies, group = append(replies, reply{}), ""
+		case "agent_message":
+			r.text += item.Text + "\n"
+		case "command_execution":
+			r.commands, r.output = append(r.commands, item.Command), r.output+item.Output
+			r.answer(item.ID, item.Output)
+		case "file_change":
+			for _, change := range item.Changes {
+				r.ask(item.ID, group, "Write "+change.Path)
+			}
+			r.answer(item.ID, "")
+		}
+	}
+	return replies
 }
 
 // hookTrust 取得這個 Hook 的識別與雜湊。
