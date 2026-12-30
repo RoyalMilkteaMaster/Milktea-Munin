@@ -123,7 +123,7 @@ func TestNewConversationGetsOnlyTheBackgroundItNeeds(t *testing.T) {
 
 func TestRedLessonsAreNeverCutAndOthersStayWithinBudget(t *testing.T) {
 	f := newReadFixture(t)
-	long := strings.Repeat("禁止直接覆寫正式資料。", 60) + "結尾標記"
+	long := strings.Repeat("禁止直接覆寫正式資料。", 180) + "結尾標記"
 	f.add(t, "lessons/red/long.md", lesson(20, "red", "很長的紅燈", `"global"`, long))
 	out := munin(t, exitOK, "memory-read")
 	wantContains(t, out, long, "先在副本驗證。")
@@ -334,7 +334,7 @@ func TestArchivedAndPendingEntriesNeedAnExplicitLookup(t *testing.T) {
 func TestLookupStopsAtTheBudgetAndCanContinue(t *testing.T) {
 	f := newReadFixture(t)
 	for i := range 12 {
-		f.add(t, "decisions/many.md", item(80+i, fmt.Sprintf("佈景%02d", i), "decision", `"global"`, "active", "", strings.Repeat("佈景說明", 12)))
+		f.add(t, "decisions/many.md", item(80+i, fmt.Sprintf("佈景%02d", i), "decision", `"global"`, "active", "", strings.Repeat("佈景說明", 36)))
 	}
 	shown := map[string]bool{}
 	args := []string{"memory-search"}
@@ -362,7 +362,7 @@ func TestLookupStopsAtTheBudgetAndCanContinue(t *testing.T) {
 
 	// 相關程度較高的放不下時就停止，不跳過它改放後面較短的內容。
 	f.add(t, "decisions/order.md", item(95, "佈局甲", "decision", `"global"`, "active", "", "短。"))
-	f.add(t, "decisions/order.md", item(96, "佈局乙", "decision", `"global"`, "active", "", strings.Repeat("說明", 250)))
+	f.add(t, "decisions/order.md", item(96, "佈局乙", "decision", `"global"`, "active", "", strings.Repeat("說明", 750)))
 	f.add(t, "decisions/order.md", item(97, "其他", "decision", `"global"`, "active", "", "佈局的瑣事。"))
 	out := munin(t, exitOK, "memory-search", "佈局")
 	wantContains(t, out, "短。", "2 筆未顯示，需要時以相同命令加上 --known <版本> 續讀：佈局乙")
@@ -472,7 +472,7 @@ func numbered(prefix string, n int) (lines []string) {
 
 func TestLongEntriesAreReadInFullWithoutOpeningTheFile(t *testing.T) {
 	f := newReadFixture(t)
-	ruleLines, decisionLines := numbered("規則", 80), numbered("快取決策", 80)
+	ruleLines, decisionLines := numbered("規則", 240), numbered("快取決策", 240)
 	inA, inB := `"project:`+f.idA+`"`, `"project:`+f.idB+`"`
 	write(t, filepath.Join(f.library, "RULES.md"), item(210, "甲長規則", "rule", inA, "active", "", strings.Join(ruleLines, "\n"))+
 		item(211, "乙規則", "rule", inB, "active", "", "乙機密正文"))
@@ -512,17 +512,17 @@ func TestLongEntriesAreReadInFullWithoutOpeningTheFile(t *testing.T) {
 	wantContains(t, munin(t, exitOK, "memory-search", "--continue", continuation.FindStringSubmatch(munin(t, exitOK, "memory-search", "快取決策"))[1]+"999"), "重新查找")
 
 	// 沒有換行的長內容同樣能讀完。
-	f.add(t, "decisions/one.md", item(215, "單行", "rule", inA, "active", "", "單行開頭"+strings.Repeat("文", 1500)+"單行結尾"))
+	f.add(t, "decisions/one.md", item(215, "單行", "rule", inA, "active", "", "單行開頭"+strings.Repeat("文", 4500)+"單行結尾"))
 	all := readToEnd(t, munin(t, exitOK, "memory-search", "單行"))
 	wantContains(t, all, "單行開頭", "已到結尾")
-	if n := strings.Count(all, "文"); n != 1500 { // 片段可能切在任何字之間，以字數確認沒有遺漏或重複
-		t.Errorf("讀到 %d 字，應為 1500", n)
+	if n := strings.Count(all, "文"); n != 4500 { // 片段可能切在任何字之間，以字數確認沒有遺漏或重複
+		t.Errorf("讀到 %d 字，應為 4500", n)
 	}
 }
 
 func TestOversizedCautionLessonCanBeReadInFull(t *testing.T) {
 	f := newReadFixture(t)
-	lines := numbered("上線檢查", 120)
+	lines := numbered("上線檢查", 360)
 	write(t, filepath.Join(f.library, "lessons", "orange", "long.md"), "# 上線檢查\n"+strings.Join(lines, "\n")+"\n")
 	out := munin(t, exitOK, "memory-check", "上線")
 	wantContains(t, out, "[橘燈] 上線檢查", lines[0], "操作前")
@@ -531,7 +531,7 @@ func TestOversizedCautionLessonCanBeReadInFull(t *testing.T) {
 
 func TestLongHandwrittenPreferencesStartInTheBackground(t *testing.T) {
 	f := newReadFixture(t)
-	lines := numbered("偏好", 60)
+	lines := numbered("偏好", 180)
 	write(t, filepath.Join(f.library, "PREFERENCES.md"), "# 長期偏好\n"+strings.Join(lines, "\n")+"\n")
 	out := munin(t, exitOK, "memory-read")
 	wantContains(t, out, lines[0], "節錄")
@@ -645,7 +645,7 @@ func TestContinuingFollowsTheSameLimitsAsSearching(t *testing.T) {
 			if status == "" {
 				status = "active"
 			}
-			f.add(t, start, item(300, "試驗決策", "decision", `"`+scope+`"`, status, "", strings.Join(numbered(text, 120), "\n")))
+			f.add(t, start, item(300, "試驗決策", "decision", `"`+scope+`"`, status, "", strings.Join(numbered(text, 360), "\n")))
 			first := munin(t, exitOK, "memory-search", "--deep", "試驗決策")
 			next := continuation.FindStringSubmatch(first)
 			if next == nil {
@@ -704,7 +704,7 @@ func TestHistoryCopyDoesNotHideTheActiveEntry(t *testing.T) {
 
 func TestContinuingExplainsWhyNothingIsShown(t *testing.T) {
 	f := newReadFixture(t)
-	f.add(t, "decisions/item.md", item(320, "試驗決策", "decision", `"project:`+f.idA+`"`, "active", "", strings.Join(numbered("試驗正文", 120), "\n")))
+	f.add(t, "decisions/item.md", item(320, "試驗決策", "decision", `"project:`+f.idA+`"`, "active", "", strings.Join(numbered("試驗正文", 360), "\n")))
 	t.Chdir(f.home)
 	out := munin(t, exitOK, "memory-search", "--project", f.idA, "試驗決策")
 	wantContains(t, out, "沿用相同參數")

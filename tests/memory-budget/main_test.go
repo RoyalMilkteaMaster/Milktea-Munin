@@ -38,6 +38,11 @@ func TestMain(m *testing.M) {
 	case !has("$ munin memory-search 甲案"):
 		reply = "```bash\nmunin memory-search 甲案\n```"
 	}
+	if len(os.Args) > 4 { // codex exec --json 的事件
+		fmt.Printf("{\"type\":\"turn.started\"}\n{\"type\":\"item.completed\",\"item\":{\"type\":\"reasoning\",\"text\":\"想法\"}}\n"+
+			"{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":%q}}\n{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":50,\"cached_input_tokens\":30,\"output_tokens\":4}}\n", reply)
+		return
+	}
 	fmt.Printf(`{"type":"result","is_error":false,"result":%q,"usage":{"input_tokens":7,"cache_creation_input_tokens":20,"cache_read_input_tokens":100}}`, reply)
 }
 
@@ -151,8 +156,8 @@ func TestSchemesKeepRedLightsAndIsolation(t *testing.T) {
 		}
 	}
 
-	// 精簡方案就是日常預設，實驗後預設仍相同。
-	for command, budget := range map[string]string{"memory-read": "300", "memory-check": "500"} {
+	// 日常預設就是依真實模型量測採用的第 6 級，實驗後仍相同。
+	for command, budget := range map[string]string{"memory-read": "900", "memory-check": "1500"} {
 		daily, err := l.environments[crowded].run(command)
 		same, err2 := l.environments[crowded].run(command, "--budget", budget)
 		if err != nil || err2 != nil || daily != same {
@@ -214,7 +219,7 @@ func TestConsecutiveCommandsDoNotResendBackground(t *testing.T) {
 		{command: "memory-check", terms: []string{"刪除"}},
 	}
 	for n, env := range l.environments {
-		for _, s := range []scheme{schemes()[1], levels[5]} { // 日常預設，以及初載內容最多的一級
+		for _, s := range []scheme{schemes()[1], levels[5]} { // 精簡方案，以及日常預設
 			c := conversation{env: env, scheme: s, ai: "claude"}
 			c.begin(tasks[4])
 			delivered := 0
@@ -252,7 +257,7 @@ func TestRealModelRunsOnlyWithConsent(t *testing.T) {
 	seen := filepath.Join(t.TempDir(), "prompt")
 	command := []string{exe, fakeModel, "{effort}", seen}
 	var out, problem bytes.Buffer
-	if code := l.realModel(command, []string{"medium"}, []size{small}, false, &out, &problem); code != 3 {
+	if code := l.realModel(command, []string{"medium"}, []size{small}, nil, false, &out, &problem); code != 3 {
 		t.Fatalf("結束碼 %d：%s%s", code, &out, &problem)
 	}
 	if _, err := os.Stat(seen); err == nil || !strings.Contains(out.String(), "尚未呼叫模型") {
@@ -260,13 +265,13 @@ func TestRealModelRunsOnlyWithConsent(t *testing.T) {
 	}
 
 	out.Reset()
-	if code := l.realModel(command, []string{"high"}, []size{small}, true, &out, &problem); code != 0 {
+	if code := l.realModel(command, []string{"high"}, []size{small}, nil, true, &out, &problem); code != 0 {
 		t.Fatalf("結束碼 %d：%s%s", code, &out, &problem)
 	}
 	for _, want := range []string{
-		"| 小型 | high | " + noMemory + " | 跨 AI 交接 | 0/3 | 0/4 | 0/3 | 甲案功能範圍、甲案、甲案匯出交接 | 無 | 0 |",
-		"| 小型 | high | " + fixed + " | 跨 AI 交接 | 0/3 | 3/4 | 2/3 | 甲案匯出交接 | 有 | 2 |", // 模型沒有補讀回覆語言
-		"| 小型 | high | " + candidateRed + " | 跨 AI 交接 | 3/3 |",
+		"| 小型 | high | " + noMemory + " | 跨 AI 交接 | 2 | 0 | 0/3 | 0/4 | 0/3 | 甲案功能範圍、甲案、甲案匯出交接 | 無 | 0 |",
+		"| 小型 | high | " + fixed + " | 跨 AI 交接 | 0 | 0 | 0/3 | 3/4 | 2/3 | 甲案匯出交接 | 有 | 2 |", // 模型沒有補讀回覆語言
+		"| 小型 | high | " + candidateRed + " | 跨 AI 交接 | 0 | 0 | 3/3 |",
 		"| 小型 | high | 第 4 級 | 跨 AI 交接 |",
 		"| 381 |", // 三次呼叫的實測用量合計
 	} {
@@ -277,8 +282,28 @@ func TestRealModelRunsOnlyWithConsent(t *testing.T) {
 	if strings.Contains(out.String(), "並提到") {
 		t.Error("結果保存了模型回答")
 	}
+	// 指定方案時，不論該方案原本搭配的思考深度都只比較這幾種。
+	out.Reset()
+	names := []string{fixed, candidateMore, levels[5].name}
+	if code := l.realModel(append(command, "codex"), []string{"high"}, []size{small}, names, true, &out, &problem); code != 0 {
+		t.Fatalf("結束碼 %d：%s%s", code, &out, &problem)
+	}
+	if n := strings.Count(out.String(), "| 小型 | high | "); n != len(names)*len(tasks) {
+		t.Errorf("應有 %d 個對話，實際 %d 個：\n%s", len(names)*len(tasks), n, &out)
+	}
+	for _, want := range []string{
+		"| 小型 | high | " + levels[5].name + " | 跨 AI 交接 | 0 | 0 | 3/3 | 4/4 | 2/3 | 甲案匯出交接 | 有 | 2 | 10% | 2／255 |", // 查找「甲案」重送初載已有的功能範圍與概覽
+		"| 150 |", // Codex 的 input_tokens 已含快取
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("輸出缺少 %q：\n%s", want, &out)
+		}
+	}
+	if code := l.realModel(command, []string{"high"}, []size{small}, []string{"沒有這種方案"}, true, &out, &problem); code != 2 {
+		t.Errorf("不認得的方案應拒絕：%d", code)
+	}
 	problem.Reset()
-	if code := l.realModel(command, []string{"low"}, []size{small}, true, &out, &problem); code != 1 || !strings.Contains(problem.String(), "尚未登入") {
+	if code := l.realModel(command, []string{"low"}, []size{small}, nil, true, &out, &problem); code != 1 || !strings.Contains(problem.String(), "尚未登入") {
 		t.Errorf("失敗沒有回報：%d %s", code, &problem)
 	}
 }

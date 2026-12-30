@@ -34,6 +34,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	consent := flags.Bool("consent", false, "使用者本人已同意呼叫真實模型，須在 -- 之後提供模型命令")
 	efforts := flags.String("effort", "medium", "真實模型重測的思考深度，可用逗號分隔 low、medium、high、xhigh、max")
 	libraries := flags.String("library", "small,crowded", "真實模型重測的記憶庫，可用逗號分隔 small、large、similar、crowded")
+	only := flags.String("scheme", "", "真實模型重測只比較這些方案，以逗號分隔方案名稱，留空表示預設的組合")
 	if err := flags.Parse(args); err != nil {
 		return 2
 	}
@@ -45,6 +46,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		sizes = append(sizes, size(n))
+	}
+	var names []string
+	if *only != "" {
+		names = strings.Split(*only, ",")
 	}
 	root, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}").Output()
 	if err != nil {
@@ -60,7 +65,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	l := lab{root: strings.TrimSpace(string(root)), temp: temp}
 	if err = l.setUp(); err == nil {
 		if flags.NArg() > 0 {
-			return l.realModel(flags.Args(), strings.Split(*efforts, ","), sizes, *consent, stdout, stderr)
+			return l.realModel(flags.Args(), strings.Split(*efforts, ","), sizes, names, *consent, stdout, stderr)
 		}
 		err = l.report(stdout, *transcripts)
 	}

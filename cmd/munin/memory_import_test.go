@@ -1017,7 +1017,7 @@ func TestLongMessagesAreOfferedInFull(t *testing.T) {
 	f := newImport(t)
 	prefer(t, "history_import=full")
 	root := f.path(".claude", "projects")
-	claudeChat(t, root, 1, f.a, said{"user", "2026-01-02", strings.Repeat("說明文字", 1100) + "結尾決定採用丙方案"}, said{"user", "2026-01-02", strings.Repeat("x", 1996) + "EndMarker"})
+	claudeChat(t, root, 1, f.a, said{"user", "2026-01-02", strings.Repeat("說明文字", 1100) + "結尾決定採用丙方案"}, said{"user", "2026-01-02", strings.Repeat("文", 1996) + "EndMarker"})
 	allow(t, "claude-sessions", root)
 	var all string
 	for range 10 {
@@ -1040,7 +1040,7 @@ func TestLongMessagesAreOfferedInFull(t *testing.T) {
 	wantContains(t, munin(t, exitOK, "memory-history", item, "丙方案"), "結尾決定採用丙方案")
 	out := munin(t, exitOK, "memory-history", item, "EndMarker") // 跨越分段處
 	_, after, ok := strings.Cut(out, "續讀：munin ")
-	if !ok || !strings.Contains(out, "xEndM") {
+	if !ok || !strings.Contains(out, "文EndM") {
 		t.Fatalf("應由命中處開始並可續讀：%s", out)
 	}
 	wantContains(t, munin(t, exitOK, strings.Fields(after)...), "使用者（續）：arker")

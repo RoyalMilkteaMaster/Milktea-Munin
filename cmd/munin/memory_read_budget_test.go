@@ -53,9 +53,10 @@ func (f readFixture) locate(t *testing.T, project string) {
 func TestTitlesOfUnknownScopeSurviveEveryBoundary(t *testing.T) {
 	f := newReadFixture(t)
 	t.Chdir(f.home)
+	filler := strings.Repeat("禁", 600) // 先占去大部分額度，下面逐字加長時才會經過額度的邊界
 	setup := func(t *testing.T, project string, others int) {
 		t.Helper()
-		write(t, filepath.Join(f.library, "lessons", "red", "data.md"), lesson(4, "red", "不改正式資料", `"project:`+project+`"`, "先在副本驗證。"))
+		write(t, filepath.Join(f.library, "lessons", "red", "data.md"), lesson(4, "red", "不改正式資料", `"project:`+project+`"`, "先在副本驗證。"+filler))
 		write(t, filepath.Join(f.library, "RULES.md"), item(2, "甲的限制", "rule", `"project:`+project+`"`, "active", "", "甲只支援單機。")+
 			item(200, "資料庫規則", "rule", `"domain:database"`, "active", "", "正式庫禁止刪表。"))
 		text := item(1, "回覆語言", "preference", `"global"`, "active", "", "使用繁體中文回覆。") +
@@ -95,10 +96,10 @@ func TestTitlesOfUnknownScopeSurviveEveryBoundary(t *testing.T) {
 	write(t, filepath.Join(f.library, "PREFERENCES.md"), item(1, "回覆語言", "preference", `"global"`, "active", "", "使用繁體中文回覆。")+
 		item(201, "很長的影片偏好"+strings.Repeat("長", 50), "preference", `"domain:video"`, "active", "", "內容"))
 	for length := range 120 {
-		write(t, filepath.Join(f.library, "lessons", "red", "data.md"), lesson(4, "red", "不改正式資料", `"global"`, strings.Repeat("禁", 150+length)))
+		write(t, filepath.Join(f.library, "lessons", "red", "data.md"), lesson(4, "red", "不改正式資料", `"global"`, strings.Repeat("禁", 750+length)))
 		out := munin(t, exitOK, "memory-read", "--project", fixedProject)
 		if !strings.Contains(followTitles(t, out, "--project", fixedProject), "很長的影片偏好") {
-			t.Errorf("紅燈 %d 字：情境不明的偏好只剩筆數：\n%s", 150+length, out)
+			t.Errorf("紅燈 %d 字：情境不明的偏好只剩筆數：\n%s", 750+length, out)
 		}
 	}
 }
@@ -117,7 +118,7 @@ func TestBackgroundHoldsAtEveryRuleLength(t *testing.T) {
 			text.WriteString(item(0x1000+i, titles[i], "preference", `"global"`, "active", "", strings.Repeat("內容", 8)))
 		}
 		write(t, filepath.Join(f.library, "PREFERENCES.md"), text.String())
-		for length := range 200 {
+		for length := 600; length < 800; length++ {
 			write(t, filepath.Join(f.library, "RULES.md"), item(2, "第一條規則", "rule", `"global"`, "active", "", strings.Repeat("規", length)+"則尾"))
 			out := munin(t, exitOK, "memory-read", "--project", fixedProject)
 			if n := memory.EstimateTokens(out); n > memory.BackgroundBudget {
@@ -139,7 +140,7 @@ func TestLongTitlesOfUnknownScopeYieldToBodies(t *testing.T) {
 	for _, count := range []int{0, 1, 2, 5, 8, 1000} {
 		var text strings.Builder
 		for i := range count {
-			fmt.Fprintf(&text, "## 情境%03d號%s\n情境正文\n", i, strings.Repeat("長", 65))
+			fmt.Fprintf(&text, "## 情境%03d號%s\n情境正文\n", i, strings.Repeat("長", 200))
 		}
 		write(t, filepath.Join(f.library, "preferences", "extras.md"), text.String())
 		out := munin(t, exitOK, "memory-read", "--project", fixedProject)
@@ -148,7 +149,7 @@ func TestLongTitlesOfUnknownScopeYieldToBodies(t *testing.T) {
 			t.Errorf("%d 筆情境偏好：列出或續讀到 %d 筆", count, n)
 		}
 	}
-	f.add(t, "lessons/red/long.md", lesson(20, "red", "很長", `"global"`, strings.Repeat("禁止", 200)))
+	f.add(t, "lessons/red/long.md", lesson(20, "red", "很長", `"global"`, strings.Repeat("禁止", 500)))
 	out := munin(t, exitOK, "memory-read", "--project", fixedProject)
 	wantContains(t, out, "其餘 2 筆的標題")
 	all := followTitles(t, out, "--project", fixedProject)
@@ -163,8 +164,8 @@ func TestExcerptOfARuleLeavesRoomForShortTitles(t *testing.T) {
 	f := newReadFixture(t)
 	t.Chdir(f.home)
 	write(t, filepath.Join(f.library, "lessons", "red", "data.md"), "")
-	write(t, filepath.Join(f.library, "RULES.md"), item(2, "很長的規則", "rule", `"global"`, "active", "", strings.Repeat("規則內容不可省略。", 80)))
-	for _, length := range []int{0, 100} {
+	write(t, filepath.Join(f.library, "RULES.md"), item(2, "很長的規則", "rule", `"global"`, "active", "", strings.Repeat("規則內容不可省略。", 240)))
+	for _, length := range []int{0, 300} {
 		write(t, filepath.Join(f.library, "PREFERENCES.md"), "")
 		for i := range 4 {
 			f.add(t, "PREFERENCES.md", item(0x100+i, fmt.Sprintf("偏好%d號%s", i, strings.Repeat("長", length)), "preference", `"global"`, "active", "", "內容"))
@@ -205,7 +206,7 @@ func TestBackgroundPriorityHoldsForEveryPair(t *testing.T) {
 			red.WriteString(entry(&reds, "紅燈", "lesson", inside, 0, pick(10, 40, 200)))
 		}
 		for range pick(0, 1, 1, 2, 4) {
-			rule.WriteString(entry(&rules, "規則", "rule", inside, pick(0, 0, 30), pick(5, 20, 60, 120, 250)))
+			rule.WriteString(entry(&rules, "規則", "rule", inside, pick(0, 0, 30), pick(5, 20, 60, 120, 700)))
 		}
 		for range pick(0, 1, 3, 6, 20) {
 			preference.WriteString(entry(&standing, "常駐", "preference", `"global"`, pick(0, 5, 40), pick(5, 20, 80)))
