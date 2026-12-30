@@ -244,6 +244,10 @@ func TestImportNeverTellsWhatReadingWithholds(t *testing.T) {
 		"欄位重複":      {extra: `,"index":2,"備註":1,"備註":2`},
 		"有起始標記":     {extra: `,"index":2`, change: func(text string) string { return text + "\n-----BEGIN " + "PRIVATE KEY-----\n" + theirs + "\n" }},
 	}
+	if runtime.GOOS == "windows" { // 權限位元不限制寫入
+		delete(states, "目錄不可寫")
+		delete(states, "舊版而且目錄不可寫")
+	}
 	s := newSeam(t)
 	for _, place := range sortedKeys(places) {
 		t.Run(place, func(t *testing.T) {

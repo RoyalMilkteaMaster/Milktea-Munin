@@ -2305,7 +2305,6 @@ func TestOtherInputsAreCheckedAgain(t *testing.T) {
 // 不替換任何函式：排程以編譯後的程式喚醒，時區與寫入都用實際的環境。
 // 登記排程會變更使用者的系統，因此只在啟用時替換，各種排程由 keeper 的測試以替身程式核對。
 func TestTheBuiltProgramImportsWhenWoken(t *testing.T) {
-	hosttrap.SkipOnWindows(t, "不使用 TZ 環境變數")
 	builds, err := buildMunin()
 	if err != nil {
 		t.Fatal(err)
@@ -2328,7 +2327,7 @@ func TestTheBuiltProgramImportsWhenWoken(t *testing.T) {
 	built := func(want int, args ...string) string {
 		t.Helper()
 		cmd := exec.Command(filepath.Join(builds, "v1.0.0"), args...)
-		cmd.Dir, cmd.Env = c.home, []string{"HOME=" + c.home, "PATH=" + os.Getenv("PATH"), "TZ=Asia/Taipei"}
+		cmd.Dir, cmd.Env = c.home, []string{"HOME=" + c.home, "USERPROFILE=" + c.home, "PATH=" + os.Getenv("PATH"), "TZ=Asia/Taipei"}
 		out, _ := cmd.CombinedOutput()
 		if code := cmd.ProcessState.ExitCode(); code != want {
 			t.Fatalf("%v 結束碼 %d，預期 %d：%s", args, code, want, out)
@@ -2336,10 +2335,14 @@ func TestTheBuiltProgramImportsWhenWoken(t *testing.T) {
 		return string(out)
 	}
 	built(exitFailed, "keeper-run", "--scheduler", "orca", "--runtime-root", c.path(".munin")) // 沒有工作需要 AI
-	if title := c.title(); title != "Claude Code 對話 2026-02-02" {
+	want := "Claude Code 對話 2026-02-02"
+	if runtime.GOOS == "windows" { // Go 在 Windows 不採用 TZ，日期依這台電腦的時區
+		want = "Claude Code 對話 " + time.Date(2026, 2, 1, 20, 0, 0, 0, time.UTC).Local().Format(time.DateOnly)
+	}
+	if title := c.title(); title != want {
 		t.Errorf("喚醒後的索引標題是 %q", title)
 	}
-	wantContains(t, built(exitOK, "memory-search", "--project", "none", "--deep", echo), "Claude Code 對話 2026-02-02："+echo)
+	wantContains(t, built(exitOK, "memory-search", "--project", "none", "--deep", echo), want+"："+echo)
 }
 
 // 記憶庫的檔案有私鑰標記時，匯入不讀出、不沿用也不改寫標記之後的內容，移除標記後照常完成。

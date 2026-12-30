@@ -26,57 +26,61 @@ const (
 // large 是大型的列舉、生成與變異測試，各自單獨一批。
 var large = []string{"TestLifecycleKeepsItsPromises", "TestLifecycleKeepsItsPromisesForEveryPair", "TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame"}
 
-// slowOnWindows 估計在 Windows 各需 5 分鐘以上，合計約 4 小時：每個命令要多次啟動 Git，約為 Linux 的 12 倍。
-// 整份會超過代管工作的時間與額度，因此在 Windows 不執行，並列入沒有執行的清單。
+// slowOnWindows 是在 Windows 耗時過長的測試，由長到短。整份會超過一次推送合理的時間與額度，因此平常不執行，
+// 並列入沒有執行的清單，另以 -slow 分成 slowParts 份執行。
 var slowOnWindows = []string{
-	"TestBackgroundIsBoundedAndComplete",
-	"TestBrokenCommentsStopBeforeGuardsAreLost",
-	"TestBrokenCommentsStopBeforeIdentifiersDouble",
-	"TestBrokenCommentsStopBeforeLimitsAreLost",
-	"TestBrokenCommentsStopBeforeMovesAreSplit",
-	"TestCopiesOfGuardedVersionsElsewhereStayHere",
-	"TestCopiesOfGuardedVersionsInHistoryStayHere",
-	"TestDeclaredContextNeverWidensDetectedContext",
-	"TestEveryCommandGuardsMaskedOverviews",
-	"TestEveryWaitFollowsTheLatestState",
 	"TestExternalEditsAreNeverLost",
-	"TestForgottenContentCanAlwaysComeBack",
-	"TestGuardDigestsDoNotDependOnPlace",
-	"TestImportNeverTellsWhatReadingWithholds",
-	"TestImportRechecksSourcesAfterWaiting",
-	"TestJudgementHoldsForEveryCombination",
-	"TestLifecycleKeepsItsPromisesForEveryPair",
-	"TestLimitsFollowEverySource",
-	"TestLinkHistoryFollowsEachCommit",
-	"TestLinksDoNotDependOnPlace",
-	"TestLinksUnderPrivateStopTheSync",
-	"TestMaskedTailNeverChangesAnything",
-	"TestMaskingNeverWeakensProjectOperations",
-	"TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame",
-	"TestNamesFollowTheAuthorizationLoadedLast",
-	"TestNoFailureNamesIsolatedProjects",
-	"TestNothingEndsAGuard",
-	"TestOnlyAppendedProgressLeavesTheUsersDailySummary",
-	"TestOnlyOutsideChangesKeepTheSyncResult",
-	"TestOperationsLeaveOtherQuarantinedContentAlone",
-	"TestOriginLimitsDoNotDependOnPlace",
 	"TestPossibleProjectsKeepTheirLimits",
-	"TestRestrictedLibraryNamesNothingAndSaysHowToFind",
-	"TestSwitchAtEveryPoint",
-	"TestUnrecognizedScopeIsJudgedOnItsOwn",
+	"TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame",
+	"TestLinksDoNotDependOnPlace",
+	"TestLifecycleKeepsItsPromisesForEveryPair",
+	"TestEveryCommandGuardsMaskedOverviews",
+	"TestOnlyOutsideChangesKeepTheSyncResult",
+	"TestGuardDigestsDoNotDependOnPlace",
+	"TestOperationsLeaveOtherQuarantinedContentAlone",
+	"TestImportNeverTellsWhatReadingWithholds",
+	"TestNoFailureNamesIsolatedProjects",
+	"TestDeclaredContextNeverWidensDetectedContext",
+	"TestOriginLimitsDoNotDependOnPlace",
+	"TestLimitsFollowEverySource",
+	"TestMaskedTailNeverChangesAnything",
+	"TestEveryWaitFollowsTheLatestState",
 	"TestWrittenLinksReachTheSamePlace",
+	"TestLinkHistoryFollowsEachCommit",
+	"TestNothingEndsAGuard",
+	"TestBrokenCommentsStopBeforeGuardsAreLost",
+	"TestMaskingNeverWeakensProjectOperations",
+	"TestCopiesOfGuardedVersionsElsewhereStayHere",
+	"TestNamesFollowTheAuthorizationLoadedLast",
+	"TestBrokenCommentsStopBeforeLimitsAreLost",
+	"TestBackgroundIsBoundedAndComplete",
+	"TestBrokenCommentsStopBeforeIdentifiersDouble",
+	"TestBrokenCommentsStopBeforeMovesAreSplit",
+	"TestOnlyAppendedProgressLeavesTheUsersDailySummary",
+	"TestRestrictedLibraryNamesNothingAndSaysHowToFind",
+	"TestForgottenContentCanAlwaysComeBack",
+	"TestJudgementHoldsForEveryCombination",
+	"TestCopiesOfGuardedVersionsInHistoryStayHere",
+	"TestUnrecognizedScopeIsJudgedOnItsOwn",
+	"TestLinksUnderPrivateStopTheSync",
 }
+
+const slowParts = 3
 
 func main() {
 	out := flag.String("out", "", "保存清單與完整紀錄的`目錄`，須在原始碼目錄以外，省略時使用新的暫存目錄")
+	slow := flag.Int("slow", 0, fmt.Sprintf("只執行在 Windows 耗時過長的測試的第幾`份`，1 到 %d", slowParts))
 	flag.Parse()
-	if err := run(*out); err != nil {
+	if err := run(*out, *slow); err != nil {
 		fmt.Fprintln(os.Stderr, "未通過：", err)
 		os.Exit(1)
 	}
 }
 
-func run(out string) (err error) {
+func run(out string, slow int) (err error) {
+	if slow < 0 || slow > slowParts {
+		return fmt.Errorf("-slow 須為 1 到 %d", slowParts)
+	}
 	if out == "" {
 		out, err = os.MkdirTemp("", "munin-ci-")
 	} else {
@@ -92,12 +96,22 @@ func run(out string) (err error) {
 		}
 	}
 
-	if runtime.GOOS == "windows" { // 生成測試使用較少的種子，理由與 slowOnWindows 相同
+	if runtime.GOOS == "windows" { // 每個命令較慢，生成測試使用較少的種子
 		for _, name := range []string{"MUNIN_LIFE_SEEDS", "MUNIN_PROPERTY_SEEDS"} {
 			if os.Getenv(name) == "" {
 				os.Setenv(name, "3")
 			}
 		}
+	}
+
+	r := newResults()
+	if slow > 0 {
+		var names, want []string
+		for i := slow - 1; i < len(slowOnWindows); i += slowParts {
+			names = append(names, slowOnWindows[i])
+			want = append(want, cli+" "+slowOnWindows[i])
+		}
+		return r.report(out, r.each(out, names, "-timeout=300m"), nil, want, nil)
 	}
 
 	if text, err := output("gofmt", "-l", "."); err != nil || text != "" {
@@ -154,24 +168,33 @@ func run(out string) (err error) {
 		want = append(want, cli+" "+name)
 	}
 
-	r := newResults()
 	broken := r.batch(out, "others", others...)
+	broken = r.each(out, append(batches, single...)) || broken
+	return r.report(out, broken, slices.Sorted(maps.Keys(packages)), want, left)
+}
+
+// each 把 names 的每一項各自作為一批執行，一項可以是以 | 分隔的多個測試。依序開始，因此最長的放在前面。
+func (r *results) each(out string, names []string, flags ...string) (broken bool) {
 	var wait sync.WaitGroup
 	var lock sync.Mutex
 	slots := make(chan struct{}, min(4, runtime.NumCPU())) // 同時執行更多批會因互相爭用而逾時
-	for i, names := range append(batches, single...) {
+	for i, name := range names {
+		slots <- struct{}{}
 		wait.Go(func() {
-			slots <- struct{}{}
 			defer func() { <-slots }()
-			failed := r.batch(out, fmt.Sprintf("munin-%d", i+1), "-run", "^("+strings.TrimPrefix(names, "|")+")$", cli)
+			failed := r.batch(out, fmt.Sprintf("munin-%d", i+1), slices.Concat(flags, []string{"-run", "^(" + strings.TrimPrefix(name, "|") + ")$", cli})...)
 			lock.Lock()
 			defer lock.Unlock()
 			broken = broken || failed
 		})
 	}
 	wait.Wait()
+	return broken
+}
 
-	l := r.lists(slices.Sorted(maps.Keys(packages)), want)
+// report 印出並保存各份清單，left 是另外列出的沒有執行的測試。有失敗時回傳錯誤。
+func (r *results) report(out string, broken bool, packages, want, left []string) error {
+	l := r.lists(packages, want)
 	l.notRun = append(l.notRun, left...)
 	for _, key := range slices.Sorted(maps.Keys(r.action)) {
 		if action := r.action[key]; action == "fail" || action == "run" {
@@ -251,10 +274,32 @@ func (r *results) read(data []byte) {
 	}
 }
 
+// skipParents 把子案例全部略過的測試改列為略過，go test 會回報它們通過。
+func (r *results) skipParents() {
+	skipped := map[string]bool{}                                              // 有子案例的測試，值表示子案例是否全部略過
+	for _, key := range slices.Backward(slices.Sorted(maps.Keys(r.action))) { // 子案例排在上層之後，因此先處理
+		if skipped[key] && r.action[key] == "pass" {
+			r.action[key], r.output[key] = "skip", "子案例全部略過"
+		}
+		test := strings.Index(key, " ")
+		if test < 0 { // 套件，不是測試
+			continue
+		}
+		for i := strings.LastIndex(key, "/"); i > test; i = strings.LastIndex(key[:i], "/") { // 子案例的名稱本身可能含有斜線
+			if parent := key[:i]; r.action[parent] != "" {
+				all, seen := skipped[parent]
+				skipped[parent] = (all || !seen) && r.action[key] == "skip"
+				break
+			}
+		}
+	}
+}
+
 type lists struct{ passed, skipped, notRun, failed []string }
 
 // lists 依套件的完整清單與必須有結果的測試分類。略過附上原因。
 func (r *results) lists(packages, want []string) (l lists) {
+	r.skipParents()
 	ran := map[string]bool{}
 	for key, action := range r.action {
 		name, test, _ := strings.Cut(key, " ")

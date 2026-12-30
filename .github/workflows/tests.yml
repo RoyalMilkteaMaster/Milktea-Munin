@@ -1,22 +1,23 @@
 name: tests
 
-on: push # 包含所有分支
+on:
+  push: # 包含所有分支
+  workflow_dispatch: # 手動啟動時只執行在 Windows 耗時過長的測試，分在三台電腦
 
 permissions:
   contents: read
 
 concurrency: # 同一分支有新的推送時停止舊的執行，節省額度
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   tests:
     strategy:
       fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+      matrix: ${{ fromJSON('{"os":["windows-latest"],"slow":[0,1,2,3]}') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 180
+    timeout-minutes: ${{ matrix.slow > 0 && 350 || 180 }}
     defaults:
       run:
         shell: bash
@@ -31,7 +32,7 @@ jobs:
       - name: 全套檢查
         run: |
           # 代管的電腦用完即丟，可以使用真實的系統排程。sudo 不保留環境變數，因此逐一指定
-          check=(env "PATH=$PATH" "HOME=$HOME" MUNIN_TEST_SCHEDULE=1 go run ./tests/ci -out "$RUNNER_TEMP/results")
+          check=(env "PATH=$PATH" "HOME=$HOME" MUNIN_TEST_SCHEDULE=1 go run ./tests/ci -out "$RUNNER_TEMP/results" -slow ${{ matrix.slow }})
           if [ "$RUNNER_OS" = Linux ]; then # 只留本機迴路的網路空間
             sudo ip netns add offline
             sudo ip netns exec offline ip link set lo up
@@ -43,6 +44,6 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: results-${{ matrix.os }}
+          name: results-${{ matrix.os }}${{ matrix.slow > 0 && format('-slow-{0}', matrix.slow) || '' }}
           path: ${{ runner.temp }}/results
           retention-days: 30

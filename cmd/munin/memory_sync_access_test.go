@@ -5090,9 +5090,7 @@ func TestRestrictedLibraryNamesNothingAndSaysHowToFind(t *testing.T) {
 			names := []string{"topics/" + mark + "-binary.md", "topics/" + mark + "-locked.md", "topics/" + mark + "-link.md", "topics/" + mark + "-secret.md", "topics/" + mark + "-path.md", "keeper.json"}
 			put(t, b, map[string]string{names[0]: "## 題\n\xff\xfe\n", names[1]: "## 鎖\n合成\n", names[3]: plain("01", "password"+": synthetic-value-1234"),
 				names[4]: plain("02", `位於 C:\Users\someone\work`), "keeper.json": "{"})
-			if err := os.Chmod(filepath.Join(b.library, filepath.FromSlash(names[1])), 0); err != nil {
-				t.Fatal(err)
-			}
+			lock(t, b, names[1])
 			linkTo(t, b, "plain.md", names[2])
 			return result{exitOK, names, []string{unnamedHeld(1, "不是 UTF-8 文字，無法檢查"), unnamedHeld(1, "無法讀取"), unnamedHeld(1, "是連結，只同步實際的檔案"),
 				unnamedHeld(1, "疑似含憑證"), unnamedHeld(1, "含這台電腦或使用者目錄的路徑"), unnamedHeld(1, "格式無法解析"), "下一步：" + memory.UnnamedAdvice}, status}
@@ -5107,9 +5105,7 @@ func TestRestrictedLibraryNamesNothingAndSaysHowToFind(t *testing.T) {
 		"private 讀不到的檔案": func(t *testing.T, a, b device) result {
 			name := "private/" + mark + "-locked.md"
 			put(t, b, map[string]string{name: "## 私\n合成\n"})
-			if err := os.Chmod(filepath.Join(b.library, filepath.FromSlash(name)), 0); err != nil {
-				t.Fatal(err)
-			}
+			lock(t, b, name)
 			return result{exitFailed, []string{name}, []string{"請使用者檢查 private/ 之下每一個檔案與資料夾的讀取權限", "原因：權限不足"},
 				func(t *testing.T, d device) string {
 					return under(d, func(info os.FileInfo) bool { return info.Mode().IsRegular() && info.Mode().Perm()&0o400 == 0 })
@@ -5348,6 +5344,7 @@ func TestNamesFollowTheAuthorizationLoadedLast(t *testing.T) {
 	}
 	// 第一次核對授權以前就失敗（這裡是記憶庫的資料夾讀不到）：同樣是授權不明，沒有任何隔離的記憶庫也只有固定的分類。
 	t.Run("核對授權以前就失敗", func(t *testing.T) {
+		hosttrap.SkipOnWindows(t, "權限位元不限制存取")
 		_, b, _ := twoDevices(t, nil)
 		b.use(t)
 		if err := os.Chmod(b.library, 0); err != nil {
