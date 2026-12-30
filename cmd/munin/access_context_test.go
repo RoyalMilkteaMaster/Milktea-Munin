@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -18,6 +19,7 @@ import (
 
 	"milktea-munin/environment"
 	"milktea-munin/memory"
+	"milktea-munin/tests/hosttrap"
 )
 
 // secretWords 只出現在甲的內容、名稱與位置，隔離甲之後任何輸出都不應含有。
@@ -276,6 +278,7 @@ func TestEveryCommandGoesThroughAccessContext(t *testing.T) {
 
 // 隔離專案的工作樹、複本、子目錄與搬移後的位置都仍受限，宣告或另立專案都不能解除。
 func TestCopiesOfAnIsolatedProjectStayIsolated(t *testing.T) {
+	hosttrap.SkipOnWindows(t, "使用中的目錄不能搬走或換掉")
 	for kind, remote := range map[string]string{"有遠端": "https://git.example.invalid/team/a.git", "無遠端": ""} {
 		t.Run(kind, func(t *testing.T) {
 			home := newUser(t)
@@ -334,6 +337,7 @@ func TestCopiesOfAnIsolatedProjectStayIsolated(t *testing.T) {
 // 沒有 Git 的複本只有名稱可以比對。改成與另一個未受限的專案同名時，可能的專案不再包含甲，
 // 結果與改成任何沒有登記過的名稱相同：等同未登記的目錄，讀不到甲的內容。原位置不在時仍視為可能是甲。
 func TestRenamedCopyWithoutGitIsNoWiderThanUnregistered(t *testing.T) {
+	hosttrap.SkipOnWindows(t, "使用中的目錄不能搬走或換掉")
 	f := newReadFixture(t)
 	t.Setenv(memory.EphemeralEnv, "0")
 	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
@@ -559,6 +563,9 @@ func TestAmbiguousReadingDoesNotNameOtherOverviews(t *testing.T) {
 		"失效的連結": func(path string) { os.Remove(path); os.Symlink(filepath.Join(f.home, "沒有"), path) },
 		"無法讀取":  func(path string) { os.Chmod(path, 0) },
 	} {
+		if name == "無法讀取" && runtime.GOOS == "windows" { // 權限位元不限制讀取
+			continue
+		}
 		path := filepath.Join(f.library, "project-overviews", f.idB+".md")
 		original := readFile(t, path)
 		spoil(path)

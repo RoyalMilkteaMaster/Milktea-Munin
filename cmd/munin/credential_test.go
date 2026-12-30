@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"milktea-munin/memory"
+	"milktea-munin/tests/hosttrap"
 )
 
 // fixedCredentials 是兩個模組都須認得的固定格式。拆開字面值，發行檢查才不會把這份測試判為含憑證。
@@ -687,6 +688,9 @@ func TestPathsAreCheckedAsEntered(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			home := newUser(t)
 			t.Setenv("MUNIN_EPHEMERAL", "0")
+			if strings.Contains(secret, ":") {
+				hosttrap.SkipOnWindows(t, "檔名不能含冒號")
+			}
 			work := newProject(t, t.TempDir(), "甲")
 			// 整理後的位置都存在，檢查失效時命令會成功並保存。
 			write(t, filepath.Join(work, "docs", secret), "文件\n")
@@ -1229,7 +1233,7 @@ func TestMaskedFilesAreReportedByLocation(t *testing.T) {
 			if slices.Contains(files, file) {
 				want = 1
 			}
-			if got := strings.Count(out, file); got != want {
+			if got := strings.Count(slashed(out), file); got != want {
 				t.Errorf("%s 列出 %d 次，預期 %d 次：\n%s", file, got, want, out)
 			}
 		}
@@ -1478,7 +1482,7 @@ func outcome(t *testing.T, home, masked string, code int, args []string) string 
 	normalize := regexp.MustCompile(`\b([mp]-)[0-9a-f]{16}\b|\b[0-9a-f]{64}\b|版本 [0-9a-f]{8}`)
 	codes := regexp.MustCompile(`(範圍代碼：|--confirm )[0-9a-f]{16}`) // 只出現在命令的輸出
 	for i := range lines {
-		lines[i] = normalize.ReplaceAllString(strings.ReplaceAll(lines[i], home, "<家目錄>"), "$1*")
+		lines[i] = normalize.ReplaceAllString(strings.ReplaceAll(slashed(lines[i]), slashed(home), "<家目錄>"), "$1*")
 	}
 	slices.Sort(lines)
 	return normalize.ReplaceAllString(codes.ReplaceAllString(strings.ReplaceAll(out, home, "<家目錄>"), "$1*"), "$1*") + "\n" + strings.Join(lines, "\n")
@@ -1486,6 +1490,7 @@ func outcome(t *testing.T, home, masked string, code int, args []string) string 
 
 // 手動寫進概覽或當日摘要的憑證，project-show 不顯示，project-update 不沿用也不留下部分變更。
 func TestProjectCommandsHideHandEditedCredentials(t *testing.T) {
+	hosttrap.SkipOnWindows(t, "使用中的目錄不能搬走或換掉")
 	f := newReadFixture(t)
 	path := filepath.Join(f.library, "project-overviews", f.idA+".md")
 	good, err := os.ReadFile(path)

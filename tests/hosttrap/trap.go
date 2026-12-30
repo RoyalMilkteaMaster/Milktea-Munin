@@ -14,6 +14,14 @@ import (
 	"testing"
 )
 
+// SkipOnWindows 略過依賴 POSIX 行為的測試。原因會列入 tests/ci 的略過清單。
+func SkipOnWindows(t testing.TB, why string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows：" + why)
+	}
+}
+
 // Trap 是只會記錄呼叫的替身，與供安裝檢查使用的空白系統位置。
 type Trap struct {
 	dir, log     string

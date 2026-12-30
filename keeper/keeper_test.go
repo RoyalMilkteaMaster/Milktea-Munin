@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"milktea-munin/memory"
+	"milktea-munin/tests/hosttrap"
 )
 
 var start = time.Date(2026, 1, 15, 8, 30, 20, 0, time.UTC)
@@ -217,6 +218,7 @@ func TestInvalidSettingsChangeNothing(t *testing.T) {
 // useAI 在 PATH 放入替代的 codex 與 claude，只記錄呼叫，script 是額外動作。
 func (c *computer) useAI(script string) {
 	c.t.Helper()
+	hosttrap.SkipOnWindows(c.t, "替代的 AI 是 shell 腳本")
 	dir := c.t.TempDir()
 	c.aiCalls = filepath.Join(dir, "calls")
 	for _, name := range []string{"codex", "claude"} {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -136,7 +137,11 @@ func TestIsolationOnlyWithholdsMore(t *testing.T) {
 				text := "## " + at("標題", "標題") + "\n<!-- munin {\"id\":" + quote(id) + `,"kind":` + quote(at("種類", kind)) + `,"scope":[` + quote(at("範圍", "global")) + `],"sources":[` + quote(at("來源", "user:2026-01-05")) +
 					`],"status":` + quote(status) + `,"level":` + quote(level) + `,"reason":` + quote(at("原因", "原因")) + `,"time":` + quote(at("時間", "2026-01-06")) + `,"exceptions":[` + quote(at("例外", "例外")) + `],"replaces":` + quote(at("取代", "")) +
 					`,"自訂":` + quote(at("自訂欄", "")) + "} -->\n" + mark + "\n" + at("正文", "內容") + "\n"
-				write(t, filepath.Join(f.library, filepath.FromSlash(kinds[kind]), at("目錄名", "案例")+fmt.Sprint(" ", n), at("檔名", "內容")+".md"), text)
+				folder, file := at("目錄名", "案例")+fmt.Sprint(" ", n), at("檔名", "內容")+".md"
+				if runtime.GOOS == "windows" && strings.Contains(folder+file, ":") {
+					continue // 檔名不能含冒號
+				}
+				write(t, filepath.Join(f.library, filepath.FromSlash(kinds[kind]), folder, file), text)
 				cases[mark] = kind + "，憑證在" + secret + "，識別在" + field
 			}
 		}

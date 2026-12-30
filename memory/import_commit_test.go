@@ -62,6 +62,12 @@ func (c *commitCase) write(path, text string) {
 	c.must(os.WriteFile(path, []byte(text), 0o600))
 }
 
+// inJSON 是路徑在 JSON 字串中的寫法。
+func inJSON(path string) string {
+	quoted := strconv.Quote(path)
+	return quoted[1 : len(quoted)-1]
+}
+
 func (c *commitCase) read(path string) string {
 	data, _ := os.ReadFile(path)
 	return string(data)
@@ -552,14 +558,14 @@ func TestListingRechecksAfterWaiting(t *testing.T) {
 	done := make(chan error)
 	go func() { done <- c.try() }()
 	time.Sleep(200 * time.Millisecond)
-	c.write(config, strings.Replace(c.read(config), c.source.Path, c.source.Path+"-other", 1)) // 撤回的命令也須取得這個鎖
+	c.write(config, strings.Replace(c.read(config), inJSON(c.source.Path), inJSON(c.source.Path)+"-other", 1)) // 撤回的命令也須取得這個鎖
 	release()
 	if <-done == nil {
 		t.Error("授權改變後不應提供內容")
 	}
 
 	// 讀取原文也一樣。
-	c.write(config, strings.Replace(c.read(config), c.source.Path+"-other", c.source.Path, 1))
+	c.write(config, strings.Replace(c.read(config), inJSON(c.source.Path)+"-other", inJSON(c.source.Path), 1))
 	read := func() error {
 		_, err := ReadHistory(HistoryRequest{RuntimeRoot: c.runtimeRoot, Context: c.request().Context, Here: "linux", Item: c.item})
 		return err
@@ -569,7 +575,7 @@ func TestListingRechecksAfterWaiting(t *testing.T) {
 	c.must(err)
 	go func() { done <- read() }()
 	time.Sleep(200 * time.Millisecond)
-	c.write(config, strings.Replace(c.read(config), c.source.Path, c.source.Path+"-other", 1))
+	c.write(config, strings.Replace(c.read(config), inJSON(c.source.Path), inJSON(c.source.Path)+"-other", 1))
 	release()
 	if <-done == nil {
 		t.Error("授權改變後不應提供原文")
@@ -586,7 +592,7 @@ func TestHoldRejectsAnotherLibrary(t *testing.T) {
 	c.must(err)
 	release()
 	config := filepath.Join(c.runtimeRoot, configFile)
-	c.write(config, strings.Replace(c.read(config), filepath.ToSlash(c.library), filepath.ToSlash(c.library)+"-other", 1))
+	c.write(config, strings.Replace(c.read(config), inJSON(c.library), inJSON(c.library)+"-other", 1))
 	var restricted *Restricted
 	if release, err = s.hold(); !errors.As(err, &restricted) {
 		t.Errorf("應拒絕：%v", err)

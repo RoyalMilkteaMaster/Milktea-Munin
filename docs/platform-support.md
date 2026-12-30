@@ -42,6 +42,12 @@
 | ChatGPT、Claude、Gemini 的一般聊天（網頁、手機、桌面） | 僅讀，須自己貼上內容 | 不能執行本機的 `munin`。能讀取 GitHub 不代表能操作你的電腦，連接器未測試 |
 | Windows 原生、macOS | 未確認 | 發行工具可以建置，但沒有在這些系統上安裝過。README 的 PowerShell 寫法同樣沒有執行過 |
 
+## 已知限制
+
+所有平台：
+
+- **Git 設定檔引用了其他設定檔。** 記憶庫自己的 Git 設定含 `[include]` 或 `[includeIf]`、實際沒有設定遠端，而且這個環境不能執行 Git 時，匯入與 `memory-history` 會停止並說明。移除這些引用（把需要的設定直接寫進 `.git/config`），或讓這個環境可以執行 Git 即可解除，見[什麼時候讀取排除標記](memory-lifecycle.md#排除標記)。
+
 ## Antigravity
 
 只查閱官方文件，並在本機模擬「沒有平台標識」時的 `munin`，沒有執行 Antigravity。

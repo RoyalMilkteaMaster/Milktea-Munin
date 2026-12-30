@@ -329,6 +329,10 @@ func TestPackageContainsOnlyApprovedFiles(t *testing.T) {
 	}
 	// 執行檔與檔名宣稱的平台不符。
 	other := filepath.Join(filepath.Dir(tampered), "munin_v1.0.0_plan9_386.zip")
+	if exeName != "munin" { // 其他平台的執行檔名稱
+		files["munin"] = files[exeName]
+		delete(files, exeName)
+	}
 	writeZip(t, other, files)
 	wantContains(t, execute(t, muninPath, home, 1, "release-check-package", other), "不是 plan9/386")
 

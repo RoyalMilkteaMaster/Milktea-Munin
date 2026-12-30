@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -101,12 +102,15 @@ func installed(t *testing.T, version, updateSettings string) *user {
 	return u
 }
 
+// leftover 是 Windows 更新時仍在執行而不能刪除的舊執行檔，由下次更新清除。
+var leftover = regexp.MustCompile(`^apps/munin/munin\.exe\.[A-Z2-7]{26}\.munin-old$`)
+
 // privateData 是更新不得改動的部分：安裝目錄中的發行檔案與 .munin/update/ 以外的一切。
 func (u *user) privateData() map[string]string {
 	files := snapshot(u.t, u.home)
 	for name := range files {
 		if strings.HasPrefix(name, ".munin/update/") || strings.HasPrefix(name, "apps/munin/skills/new-skill/") ||
-			name == "apps/munin/"+skillFile || name == "apps/munin/"+exeName {
+			name == "apps/munin/"+skillFile || name == "apps/munin/"+exeName || leftover.MatchString(name) {
 			delete(files, name)
 		}
 	}

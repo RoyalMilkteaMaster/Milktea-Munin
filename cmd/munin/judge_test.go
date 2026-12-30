@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"milktea-munin/memory"
+	"milktea-munin/tests/hosttrap"
 )
 
 const askFirst = "先向使用者說明"
@@ -336,6 +337,9 @@ func TestProjectCommandsReadOnlyWhatMemoryCanRead(t *testing.T) {
 			var asked strings.Builder
 			code := run([]string{"project-show", "--dir", other}, &asked, &asked)
 			wantLacks(t, out+asked.String(), outside, "外部檔名", "甲進度")
+			if strings.HasSuffix(from, ".MD") {
+				hosttrap.SkipOnWindows(t, "檔案系統不分大小寫，視為標準位置的概覽而拒絕")
+			}
 			if strings.HasSuffix(from, ".MD") { // 副檔名不是 .md 的檔案不當成概覽，但同樣不另建一份
 				before := snapshot(t, f.home)
 				wantLacks(t, munin(t, exitNeedsConfirm, "project-update", "--dir", f.a, "--progress", "next"), outside)
@@ -381,6 +385,9 @@ func TestProjectUpdateNeverDuplicatesAnOverviewReadingCanSee(t *testing.T) {
 		"編碼錯誤":     {"private/project-overviews/@.MD", func(text string) string { return text + "\xff\n" }, "無法讀取"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			if name == "可同步的位置" || name == "目錄大小寫" {
+				hosttrap.SkipOnWindows(t, "檔案系統不分大小寫，兩者是同一個檔案")
+			}
 			f := newReadFixture(t)
 			standard := filepath.Join(f.library, "project-overviews", f.idA+".md")
 			data, err := os.ReadFile(standard)
@@ -560,6 +567,7 @@ func TestProjectUpdateExplainsWhatItCannotConfirm(t *testing.T) {
 
 // B19：概覽與每日摘要的檢查全部通過才寫入，失敗時對照、摘要與概覽都不變。
 func TestProjectUpdateWritesNothingWhenAnyCheckFails(t *testing.T) {
+	hosttrap.SkipOnWindows(t, "使用中的目錄不能搬走或換掉")
 	const overview, daily = "project-overviews/@.md", "daily/2026-02-03.md"
 	broken := func(t *testing.T, path string) {
 		data, _ := os.ReadFile(path)

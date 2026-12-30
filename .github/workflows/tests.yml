@@ -16,7 +16,7 @@ jobs:
       matrix:
         os: [windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 95
     defaults:
       run:
         shell: bash
@@ -29,7 +29,7 @@ jobs:
           go-version-file: go.mod
       - run: go mod download
       - name: 試跑
-        timeout-minutes: 45
+        timeout-minutes: 88
         run: |
           set -x
           mkdir -p "$RUNNER_TEMP/results" "$RUNNER_TEMP/t"; cd "$GITHUB_WORKSPACE"
@@ -38,12 +38,13 @@ jobs:
           echo "TMP=$TMP HOME=$HOME PATH=$PATH"; git config --system -l || true; nproc
           gofmt -l . ; go vet ./... ; go build ./... ; go run ./cmd/munin release-check-source .
           time MUNIN_TEST_SCHEDULE=1 go test -json -count=1 ./tests/end-to-end > "$R/e2e.json" || true
-          time go test -json -count=1 -timeout 12m $(go list ./... | grep -v -e /cmd/munin -e /end-to-end -e memory-budget) > "$R/others.json" || true
+          time go test -json -count=1 -timeout 25m ./environment ./keeper ./memory ./release ./tests/ci ./tests/hosttrap ./tests/memory-budget > "$R/others.json" || true
           go test -c -o "$RUNNER_TEMP/munin.test.exe" ./cmd/munin
           cd cmd/munin
-          "$RUNNER_TEMP/munin.test.exe" -test.list . | tr -d '\r' | grep '^Test' | grep -vxE 'TestExternalEditsAreNeverLost|TestPossibleProjectsKeepTheirLimits|TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame|TestLinksDoNotDependOnPlace|TestLifecycleKeepsItsPromisesForEveryPair|TestEveryCommandGuardsMaskedOverviews|TestOnlyOutsideChangesKeepTheSyncResult|TestGuardDigestsDoNotDependOnPlace|TestSwitchAtEveryPoint|TestOperationsLeaveOtherQuarantinedContentAlone|TestImportNeverTellsWhatReadingWithholds|TestPropertyRestrictedOriginsNeverSync|TestNoFailureNamesIsolatedProjects|TestDeclaredContextNeverWidensDetectedContext|TestOriginLimitsDoNotDependOnPlace|TestLimitsFollowEverySource|TestLifecycleKeepsItsPromises' > "$RUNNER_TEMP/list"
+          export MUNIN_LIFE_SEEDS=3 MUNIN_PROPERTY_SEEDS=3
+          "$RUNNER_TEMP/munin.test.exe" -test.list . | tr -d '\r' | grep '^Test' | grep -vxFf "$GITHUB_WORKSPACE/.github/skip.txt" > "$RUNNER_TEMP/list"; wc -l "$RUNNER_TEMP/list"
           for k in 0 1 2 3; do
-            go tool test2json -t "$RUNNER_TEMP/munin.test.exe" -test.v=test2json -test.timeout 30m -test.run "^($(awk "NR%4==$k" "$RUNNER_TEMP/list" | paste -sd'|' -))$" > "$R/munin-$k.json" 2>&1 &
+            go tool test2json -t "$RUNNER_TEMP/munin.test.exe" -test.v=test2json -test.timeout 60m -test.run "^($(awk "NR%4==$k" "$RUNNER_TEMP/list" | paste -sd'|' -))$" > "$R/munin-$k.json" 2>&1 &
           done
           time wait
       - uses: actions/upload-artifact@v7

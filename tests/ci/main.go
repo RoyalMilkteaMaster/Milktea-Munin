@@ -26,6 +26,47 @@ const (
 // large 是大型的列舉、生成與變異測試，各自單獨一批。
 var large = []string{"TestLifecycleKeepsItsPromises", "TestLifecycleKeepsItsPromisesForEveryPair", "TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame"}
 
+// slowOnWindows 在 Windows 各需 5 分鐘以上，合計約 4 小時：每個命令要多次啟動 Git，約為 Linux 的 12 倍。
+// 整份會超過代管工作的時間與額度，因此在 Windows 不執行，並列入沒有執行的清單。
+var slowOnWindows = []string{
+	"TestBackgroundIsBoundedAndComplete",
+	"TestBrokenCommentsStopBeforeGuardsAreLost",
+	"TestBrokenCommentsStopBeforeIdentifiersDouble",
+	"TestBrokenCommentsStopBeforeLimitsAreLost",
+	"TestBrokenCommentsStopBeforeMovesAreSplit",
+	"TestCopiesOfGuardedVersionsElsewhereStayHere",
+	"TestCopiesOfGuardedVersionsInHistoryStayHere",
+	"TestDeclaredContextNeverWidensDetectedContext",
+	"TestEveryCommandGuardsMaskedOverviews",
+	"TestEveryWaitFollowsTheLatestState",
+	"TestExternalEditsAreNeverLost",
+	"TestForgottenContentCanAlwaysComeBack",
+	"TestGuardDigestsDoNotDependOnPlace",
+	"TestImportNeverTellsWhatReadingWithholds",
+	"TestImportRechecksSourcesAfterWaiting",
+	"TestJudgementHoldsForEveryCombination",
+	"TestLifecycleKeepsItsPromisesForEveryPair",
+	"TestLimitsFollowEverySource",
+	"TestLinkHistoryFollowsEachCommit",
+	"TestLinksDoNotDependOnPlace",
+	"TestLinksUnderPrivateStopTheSync",
+	"TestMaskedTailNeverChangesAnything",
+	"TestMaskingNeverWeakensProjectOperations",
+	"TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame",
+	"TestNamesFollowTheAuthorizationLoadedLast",
+	"TestNoFailureNamesIsolatedProjects",
+	"TestNothingEndsAGuard",
+	"TestOnlyAppendedProgressLeavesTheUsersDailySummary",
+	"TestOnlyOutsideChangesKeepTheSyncResult",
+	"TestOperationsLeaveOtherQuarantinedContentAlone",
+	"TestOriginLimitsDoNotDependOnPlace",
+	"TestPossibleProjectsKeepTheirLimits",
+	"TestRestrictedLibraryNamesNothingAndSaysHowToFind",
+	"TestSwitchAtEveryPoint",
+	"TestUnrecognizedScopeIsJudgedOnItsOwn",
+	"TestWrittenLinksReachTheSamePlace",
+}
+
 func main() {
 	out := flag.String("out", "", "保存清單與完整紀錄的`目錄`，須在原始碼目錄以外，省略時使用新的暫存目錄")
 	flag.Parse()
@@ -48,6 +89,14 @@ func run(out string) (err error) {
 	for name, value := range map[string]string{"GOPROXY": "off", "GOTOOLCHAIN": "local"} {
 		if err := os.Setenv(name, value); err != nil {
 			return err
+		}
+	}
+
+	if runtime.GOOS == "windows" { // 生成測試使用較少的種子，理由與 slowOnWindows 相同
+		for _, name := range []string{"MUNIN_LIFE_SEEDS", "MUNIN_PROPERTY_SEEDS"} {
+			if os.Getenv(name) == "" {
+				os.Setenv(name, "3")
+			}
 		}
 	}
 
@@ -88,11 +137,14 @@ func run(out string) (err error) {
 
 	var want []string            // 必須有結果的測試
 	batches := make([]string, 8) // 其餘測試平均分配
-	var single []string
+	var single, left []string
 	for name := range strings.Lines(listed) {
 		name = strings.TrimSpace(name)
 		switch {
 		case strings.HasPrefix(name, "ok "):
+			continue
+		case runtime.GOOS == "windows" && slices.Contains(slowOnWindows, name):
+			left = append(left, cli+" "+name+"：在 Windows 耗時過長")
 			continue
 		case slices.Contains(large, name):
 			single = append(single, name)
@@ -120,6 +172,7 @@ func run(out string) (err error) {
 	wait.Wait()
 
 	l := r.lists(slices.Sorted(maps.Keys(packages)), want)
+	l.notRun = append(l.notRun, left...)
 	for _, key := range slices.Sorted(maps.Keys(r.action)) {
 		if action := r.action[key]; action == "fail" || action == "run" {
 			fmt.Printf("\n===== 失敗的輸出：%s\n%s", key, r.output[key])
@@ -128,7 +181,7 @@ func run(out string) (err error) {
 	for _, list := range []struct {
 		file, title string
 		names       []string
-	}{{"passed.txt", "通過的測試", l.passed}, {"skipped.txt", "略過的測試", l.skipped}, {"not-run.txt", "沒有執行任何測試的套件", l.notRun}, {"failed.txt", "失敗", l.failed}} {
+	}{{"passed.txt", "通過的測試", l.passed}, {"skipped.txt", "略過的測試", l.skipped}, {"not-run.txt", "沒有執行任何測試的套件，以及沒有執行的測試", l.notRun}, {"failed.txt", "失敗", l.failed}} {
 		text := strings.Join(append(list.names, ""), "\n")
 		fmt.Printf("\n===== %s：%d\n%s", list.title, len(list.names), text)
 		if err := os.WriteFile(filepath.Join(out, list.file), []byte(text), 0o600); err != nil {

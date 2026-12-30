@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -75,6 +76,10 @@ func snapshot(t *testing.T, root string) map[string]string {
 			files[rel], err = os.Readlink(path)
 			return err
 		}
+		if runtime.GOOS == "windows" && strings.HasSuffix(rel, ".lock") { // 持有時其他程式不能開啟，內容一律是空的
+			files[rel] = ""
+			return nil
+		}
 		data, err := os.ReadFile(path)
 		files[rel] = string(data)
 		return err
@@ -94,10 +99,18 @@ func names(files map[string]string) []string {
 	return list
 }
 
+// slashed 統一路徑的寫法。Windows 的輸出使用反斜線，在 JSON 中再跳脫一次。
+func slashed(text string) string {
+	if runtime.GOOS != "windows" {
+		return text
+	}
+	return strings.NewReplacer(`\\`, "/", `\`, "/").Replace(text)
+}
+
 func wantContains(t *testing.T, out string, parts ...string) {
 	t.Helper()
 	for _, part := range parts {
-		if !strings.Contains(out, part) {
+		if !strings.Contains(slashed(out), slashed(part)) {
 			t.Errorf("輸出缺少 %q：\n%s", part, out)
 		}
 	}
@@ -331,7 +344,7 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 		t.Skip("需要 git")
 	}
 	// 背景維護在命令返回後仍會增刪 .git 的檔案，測試接著複製儲存庫時會失敗。
-	cmd := exec.Command("git", append([]string{"-c", "maintenance.auto=false", "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "-c", "init.defaultBranch=main"}, args...)...)
+	cmd := exec.Command("git", append([]string{"-c", "maintenance.auto=false", "-c", "core.autocrlf=false", "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "-c", "init.defaultBranch=main"}, args...)...)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	if err != nil {

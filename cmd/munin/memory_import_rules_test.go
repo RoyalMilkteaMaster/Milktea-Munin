@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -19,6 +20,7 @@ import (
 
 	"milktea-munin/keeper"
 	"milktea-munin/memory"
+	"milktea-munin/tests/hosttrap"
 )
 
 // 這裡是歷次審查提出的操作順序，逐一以使用者與 Keeper 兩條路徑執行。規則見 docs/memory-import.md。
@@ -458,6 +460,7 @@ func TestHiddenContentStaysHidden(t *testing.T) {
 		},
 		"資料夾無法讀取": func(c *chats) {
 			c.put("one", open)
+			hosttrap.SkipOnWindows(c, "權限位元不限制讀取")
 			c.put("two", open+secret)
 			c.hidden()
 			if os.Chmod(c.path("two", "x"), 0) != nil || os.Geteuid() == 0 {
@@ -814,7 +817,7 @@ func TestTopicsAreNeverWrittenToTheLibrary(t *testing.T) {
 	for name, content := range snapshot(t, c.library) {
 		wantLacks(t, name+content, echo)
 	}
-	if info, err := os.Stat(c.path(".munin", "import-record.json")); err != nil || info.Mode().Perm() != 0o600 {
+	if info, err := os.Stat(c.path(".munin", "import-record.json")); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Errorf("紀錄含有主題，應只有本人可讀：%v %v", info, err)
 	}
 	// 紀錄損壞時停止提供主題與人工標題，並說明缺口。
@@ -2302,6 +2305,7 @@ func TestOtherInputsAreCheckedAgain(t *testing.T) {
 // 不替換任何函式：排程以編譯後的程式喚醒，時區與寫入都用實際的環境。
 // 登記排程會變更使用者的系統，因此只在啟用時替換，各種排程由 keeper 的測試以替身程式核對。
 func TestTheBuiltProgramImportsWhenWoken(t *testing.T) {
+	hosttrap.SkipOnWindows(t, "不使用 TZ 環境變數")
 	builds, err := buildMunin()
 	if err != nil {
 		t.Fatal(err)
