@@ -184,7 +184,8 @@ func (l *lab) realModel(command, efforts []string, sizes []size, only []string, 
 				continue
 			}
 			expected++
-			if !regexp.MustCompile(n.reply).MatchString(reply) {
+			guessed := t.initial > 0 && slices.Contains(r.missing, n.title) // 記憶中沒讀到，回答卻提到，只是常識或推測。不注入時沒有記憶可讀，只看回答
+			if guessed || !regexp.MustCompile(n.reply).MatchString(reply) {
 				missing = append(missing, n.title)
 			}
 		}

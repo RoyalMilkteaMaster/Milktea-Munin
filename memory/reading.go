@@ -16,8 +16,8 @@ import (
 
 // 每次讀取的日常額度，單位見 EstimateTokens。實驗以 ReadRequest.Budget 逐次指定，不保存。
 const (
-	BackgroundBudget = 900
-	LookupBudget     = 1500
+	BackgroundBudget = 300
+	LookupBudget     = 500
 )
 
 // ReadStage 是讀取時機。核心只在被呼叫時讀取，不輪詢、不推送，也不記錄對話讀過什麼。

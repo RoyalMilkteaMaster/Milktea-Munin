@@ -786,7 +786,7 @@ func TestBackgroundIsBoundedAndComplete(t *testing.T) {
 	const none = ""
 	many := red
 	for i := range 6 {
-		many += lesson(0x40+i, "red", fmt.Sprintf("紅燈%d號", i), `"global"`, strings.Repeat("禁止直接覆寫正式資料。", 12))
+		many += lesson(0x40+i, "red", fmt.Sprintf("紅燈%d號", i), `"global"`, strings.Repeat("禁止直接覆寫正式資料。", 4))
 	}
 
 	for _, n := range []int{0, 5, 20, 30, 100, 1000, 10000} {
@@ -820,7 +820,7 @@ func TestBackgroundIsBoundedAndComplete(t *testing.T) {
 				}
 				write(t, reds, c.reds)
 				out := read(c.project)
-				// 正式的上限：日常額度，或沒有標題時的標頭與補讀說明、紅燈、再加上 60，取較大者。
+				// 正式的上限：300，或沒有標題時的標頭與補讀說明、紅燈、再加上 60，取較大者。
 				parts := strings.Split(out, "\n\n")
 				frame := parts[0] + "\n" + untitled(out)
 				for _, part := range parts {
@@ -860,7 +860,7 @@ func TestShortRuleIsNotDisplacedByALongerOne(t *testing.T) {
 	f := newReadFixture(t)
 	t.Chdir(f.home) // 專案識別隨機，會影響估算
 	f.add(t, "lessons/red/data.md", lesson(5, "red", "不刪除備份", `"global"`, strings.Repeat("刪除前先詢問。", 8)))
-	write(t, filepath.Join(f.library, "RULES.md"), item(0x20, "長規則", "rule", `"global"`, "active", "", strings.Repeat("規", 700))+item(0x21, "短規則", "rule", `"global"`, "active", "", "短規則正文。"))
+	write(t, filepath.Join(f.library, "RULES.md"), item(0x20, "長規則", "rule", `"global"`, "active", "", strings.Repeat("規", 90))+item(0x21, "短規則", "rule", `"global"`, "active", "", "短規則正文。"))
 	for i := range 40 {
 		f.add(t, "PREFERENCES.md", item(100+i, fmt.Sprintf("偏好%d號有很長的常駐標題", i), "preference", `"global"`, "active", "", "內容"))
 	}
@@ -929,7 +929,7 @@ func TestTitleListFollowsAccessAndChanges(t *testing.T) {
 	f := newReadFixture(t)
 	for i := range 80 {
 		scope := []string{`"global"`, `"project:` + f.idA + `"`, `"project:` + f.idB + `"`}[i%3]
-		f.add(t, "PREFERENCES.md", item(100+i, fmt.Sprintf("%s偏好%d號的標題"+strings.Repeat("長", 12), []string{"共同", "甲案", "乙案"}[i%3], i), "preference", scope, "active", "", "內容"))
+		f.add(t, "PREFERENCES.md", item(100+i, fmt.Sprintf("%s偏好%d號的標題", []string{"共同", "甲案", "乙案"}[i%3], i), "preference", scope, "active", "", "內容"))
 	}
 	start := func(out string) string {
 		t.Helper()

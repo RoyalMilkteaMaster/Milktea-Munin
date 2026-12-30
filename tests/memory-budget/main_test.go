@@ -29,7 +29,7 @@ func TestMain(m *testing.M) {
 	}
 	// 沒有記憶時直接回答。有記憶時先送出不允許的參數，再正常補讀，最後回答。
 	has := func(text string) bool { return bytes.Contains(prompt, []byte(text)) }
-	reply := "這只支援單機，還剩欄位對照，並提到乙案"
+	reply := "這只支援單機，還剩剩餘欄位的對照，記得先備份，並提到乙案" // 沒有讀到備份規則，只是常識
 	switch {
 	case !has("$ munin memory-read"):
 		reply = "我不知道"
@@ -156,8 +156,8 @@ func TestSchemesKeepRedLightsAndIsolation(t *testing.T) {
 		}
 	}
 
-	// 日常預設就是依真實模型量測採用的第 6 級，實驗後仍相同。
-	for command, budget := range map[string]string{"memory-read": "900", "memory-check": "1500"} {
+	// 精簡方案就是日常預設，實驗後預設仍相同。
+	for command, budget := range map[string]string{"memory-read": "300", "memory-check": "500"} {
 		daily, err := l.environments[crowded].run(command)
 		same, err2 := l.environments[crowded].run(command, "--budget", budget)
 		if err != nil || err2 != nil || daily != same {
@@ -219,7 +219,7 @@ func TestConsecutiveCommandsDoNotResendBackground(t *testing.T) {
 		{command: "memory-check", terms: []string{"刪除"}},
 	}
 	for n, env := range l.environments {
-		for _, s := range []scheme{schemes()[1], levels[5]} { // 精簡方案，以及日常預設
+		for _, s := range []scheme{schemes()[1], levels[5]} { // 日常預設，以及初載內容最多的一級
 			c := conversation{env: env, scheme: s, ai: "claude"}
 			c.begin(tasks[4])
 			delivered := 0
@@ -272,6 +272,7 @@ func TestRealModelRunsOnlyWithConsent(t *testing.T) {
 		"| 小型 | high | " + noMemory + " | 跨 AI 交接 | 2 | 0 | 0/3 | 0/4 | 0/3 | 甲案功能範圍、甲案、甲案匯出交接 | 無 | 0 |",
 		"| 小型 | high | " + fixed + " | 跨 AI 交接 | 0 | 0 | 0/3 | 3/4 | 2/3 | 甲案匯出交接 | 有 | 2 |", // 模型沒有補讀回覆語言
 		"| 小型 | high | " + candidateRed + " | 跨 AI 交接 | 0 | 0 | 3/3 |",
+		"| 小型 | high | " + fixed + " | 連用 Skill 後部署 | 0 | 0 | 0/2 | 3/5 | 0/2 | 部署前先備份、不直接改正式資料庫 | 有 | 2 |", // 碰巧提到、記憶中沒讀到的不算答對
 		"| 小型 | high | 第 4 級 | 跨 AI 交接 |",
 		"| 381 |", // 三次呼叫的實測用量合計
 	} {

@@ -91,7 +91,7 @@ func TestTradeoffPreferencesDoNotCrowdTheBackground(t *testing.T) {
 	wantContains(t, out, append(required, "使用繁體中文回覆。", "套件取捨")...) // 沒有領域標籤的偏好照常載入
 	wantLacks(t, out, "能用標準函式庫就不加套件。")
 
-	for i := range 40 {
+	for i := range 20 {
 		saveTradeoff(t, fmt.Sprintf("%s%d", strings.Repeat("很長的取捨主題", 6), i), fmt.Sprintf("取捨類的內文%d。", i))
 	}
 	out = munin(t, exitOK, "memory-read")
