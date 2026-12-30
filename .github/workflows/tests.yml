@@ -14,9 +14,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 180
     defaults:
       run:
         shell: bash
@@ -28,15 +28,18 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go mod download
-      - name: 短測
+      - name: 全套檢查
         run: |
-          export "TMP=$RUNNER_TEMP" "TEMP=$RUNNER_TEMP" MUNIN_LIFE_SEEDS=3 MUNIN_PROPERTY_SEEDS=3
-          mkdir -p "$RUNNER_TEMP/results"; go vet ./cmd/munin; go test -c -o "$RUNNER_TEMP/munin.test.exe" ./cmd/munin
-          cd cmd/munin; code=0; pids=
-          go tool test2json -t "$RUNNER_TEMP/munin.test.exe" -test.v=test2json -test.timeout 35m -test.run '^(TestAliasedFilesHaveOneJudgement|TestChoosingASourceStillChecksTheOtherCopies|TestCopiesOfAnIsolatedProjectStayIsolated|TestEveryCommandGoesThroughAccessContext|TestFixedCredentialsAreTheSameEverywhere|TestIncomingChangesNeedTheSameAuthorization|TestLifecycleKeepsLocalLimitsWhenSourcesAreUnusable|TestLinksNeverLookOutsideTheLibrary|TestLocalWritesStopWhenTheRecordBreaksMidway|TestMovesNeverReadOutsideLinks|TestNoticesHideRestrictedContent|TestPrivateLinksInAnySpellingAreFoundByTheAdvice|TestReadingWithholdsExplicitCredentials|TestRecoveryRecordsStopWhenTheImportRecordIsUnreadable|TestStagedWorkOfTheOwnerIsKept|TestSyncContentChoices|TestUnreadableRecordsKeepLocalLimitsWhenChatsAreEscaped)$' > "$RUNNER_TEMP/results/munin-0.json" 2>&1 & pids="$pids $!"
-          go tool test2json -t "$RUNNER_TEMP/munin.test.exe" -test.v=test2json -test.timeout 35m -test.run '^(TestAlreadyTrackedPrivateContentIsDisclosedAndNotPushed|TestCodexConnectAddsOneSectionPerAccount|TestDatesTakenForIdentitiesAreExplained|TestExcludedItemsNeverReturn|TestHiddenPlacesCanBeFoundByTheAdvice|TestIncomingFilesCannotReachLocalState|TestLifecycleRefusesWhenLocalLimitsAreUnknown|TestLocalGitStartsAtTheFirstSyncAndSkipsEmptyCommits|TestLongEntriesAreReadInFullWithoutOpeningTheFile|TestNoWritePathStoresExplicitCredentials|TestOfflineChangesFromTwoDevicesMeet|TestProjectCommandsRespectTheTarget|TestReceivingGuardsMaskedOverviews|TestSettingsRespectAccess|TestStopNoticesHideEveryPlaceWhenAnythingIsProtected|TestTidyAsksOnceAboutEachItem|TestWhereFindsOnlyWhatIsStillListed)$' > "$RUNNER_TEMP/results/munin-1.json" 2>&1 & pids="$pids $!"
-          go tool test2json -t "$RUNNER_TEMP/munin.test.exe" -test.v=test2json -test.timeout 35m -test.run '^(TestAmbiguousDirectoryHasAWorkingNextStep|TestCodexSharedGuidanceDoesNotShareAuthorization|TestDecisionsApplyOnlyToTheListedText|TestExistingCommitsPassTheSameCheck|TestHistoryIsIndexedAndReadOnlyOnDemand|TestIncomingMarkDoesNotDeleteEntries|TestLifecycleUsesTheLocalLimitsOfAnIndex|TestLocalLimitsReachRelatedItemsAndLateChanges|TestMoveNoticesNameTheLinkItself|TestNoticeSurvivesMaskedBackground|TestPendingMemoryIsListed|TestProtectedLibraryNamesNothing|TestReceivingLeavesMaskedFilesAlone|TestSharedLibraryHasOneGitExecutor|TestSyncAppliesImportLimitsRecordedHere|TestUnreadableAccessStopsNoticesAndSettings|TestWhereWorksInARealTerminal)$' > "$RUNNER_TEMP/results/munin-2.json" 2>&1 & pids="$pids $!"
-          for p in $pids; do wait $p || code=1; done; exit $code
+          # 代管的電腦用完即丟，可以使用真實的系統排程。sudo 不保留環境變數，因此逐一指定
+          check=(env "PATH=$PATH" "HOME=$HOME" MUNIN_TEST_SCHEDULE=1 go run ./tests/ci -out "$RUNNER_TEMP/results")
+          if [ "$RUNNER_OS" = Linux ]; then # 只留本機迴路的網路空間
+            sudo ip netns add offline
+            sudo ip netns exec offline ip link set lo up
+            check=(sudo ip netns exec offline sudo -u "$USER" "${check[@]}")
+          elif [ "$RUNNER_OS" = Windows ]; then # 預設的暫存目錄是縮短的名稱（RUNNER~1），與解析後的路徑不同
+            export "TMP=$RUNNER_TEMP" "TEMP=$RUNNER_TEMP"
+          fi
+          "${check[@]}"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
