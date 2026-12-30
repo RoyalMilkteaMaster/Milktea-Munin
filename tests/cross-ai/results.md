@@ -18,7 +18,7 @@
 
 ## 乾淨安裝
 
-`clean_install_test.go` 以本機的公開庫、原始碼 ZIP 與發行包代替下載，依序執行 `README.md` 的所有 Bash 區塊，只替換 `<…>` 占位文字。ZIP 保留原本的資料夾結構。README 出現測試不認得的區塊時會失敗，PowerShell 的寫法沒有執行。每位使用者有自己的家目錄與設定目錄，套件管理器與排程都是替代程式。各介面的支援情況見 [platform-support.md](../../docs/platform-support.md)。
+`clean_install_test.go` 以本機的公開庫、原始碼 ZIP 與發行包代替下載，依序執行 `README.md` 的所有 Bash 區塊，只把公開庫網址換成本機的公開庫，並替換 `<…>` 占位文字。ZIP 保留原本的資料夾結構。README 出現測試不認得的區塊時會失敗，PowerShell 的寫法沒有執行。每位使用者有自己的家目錄與設定目錄，套件管理器與排程都是替代程式。各介面的支援情況見 [platform-support.md](../../docs/platform-support.md)。
 
 | 情況 | 證據 |
 |---|---|

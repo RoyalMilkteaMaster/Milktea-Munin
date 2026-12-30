@@ -222,15 +222,15 @@ func printSyncResult(w io.Writer, r *memory.SyncResult) int {
 			fmt.Fprintf(w, "未納入同步：%s，%s。這台目前的內容不會送出，以前送出過的版本不會收回\n", held.Path, held.Reason)
 		}
 	}
-	if unnamed {
-		fmt.Fprintf(w, "下一步：%s\n", memory.UnnamedAdvice)
+	if restricted > 0 {
+		fmt.Fprintf(w, "未納入同步：另有 %d 個檔案受授權限制\n", restricted)
+	}
+	if unnamed || restricted > 0 {
+		fmt.Fprintf(w, "下一步：%s\n下一步：%s\n", memory.UnnamedAdvice, memory.UnchangedAdvice)
 	}
 	if incoming {
 		// 不通過的原因可能是憑證，因此由使用者本人查看。
 		fmt.Fprintln(w, "下一步：請使用者在記憶庫執行 git show HEAD:<檔案> 查看其他設備的版本，找不到檔案表示對方已刪除。依上列原因修正這台或對方的檔案後，再執行 munin memory-sync")
-	}
-	if restricted > 0 {
-		fmt.Fprintf(w, "未納入同步：另有 %d 個檔案受授權限制\n", restricted)
 	}
 	for _, note := range r.Notes {
 		fmt.Fprintf(w, "注意：%s\n", note)

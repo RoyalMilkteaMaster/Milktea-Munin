@@ -18,6 +18,7 @@ import (
 	"milktea-munin/ai-platforms/codex"
 	"milktea-munin/environment"
 	"milktea-munin/memory"
+	"milktea-munin/templates"
 	"milktea-munin/tests/hosttrap"
 )
 
@@ -286,6 +287,7 @@ func TestClaudeInstallPreservesExistingSetupAndRepeats(t *testing.T) {
 		t.Errorf("原有指令或換行格式改變：%q", guidance)
 	}
 	wantContains(t, guidance, memory.GuidanceMarker, "munin memory-read")
+	wantContains(t, strings.ReplaceAll(guidance, "\r\n", "\n"), strings.TrimSpace(templates.MemoryGuidance))
 	changed := u.read(".claude/settings.json")
 	wantContains(t, changed, `"Bash(a && b)"`, `"my-hook <x>"`, `"Stop": []`, `"claude-session-start"`)
 	if strings.Index(changed, "zeta") > strings.Index(changed, "alpha") {

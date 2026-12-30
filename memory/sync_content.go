@@ -357,6 +357,10 @@ func (e *syncInvalid) Error() string { return e.text }
 func (e *syncInvalid) Unwrap() error { return InvalidInput(e.text) }
 func invalid(text string) error      { return &syncInvalid{text} }
 
+// findPrivateLinks 與 namedPrivate 的判定相同：不分大小寫，結尾可以有句點與空白，其他以 private 開頭的名稱不算。
+// 只比對最上層的名稱：其下的名稱可能含換行或不是 UTF-8，比對整個路徑會漏掉它們。
+const findPrivateLinks = `find . -maxdepth 1 -iregex '\./private[. ]*' -exec find {} -type l \;`
+
 // privateLinks 在 private 本身或它之下有連結時回報錯誤並列出它們。links 是 workLinks 找到的全部連結。
 func privateLinks(links map[string][]byte) error {
 	var list []string
@@ -369,7 +373,7 @@ func privateLinks(links map[string][]byte) error {
 		return nil
 	}
 	return told("private/ 只能放實際的檔案與資料夾，其中有符號連結：" +
-		either(strings.Join(list, "、"), fmt.Sprintf("共 %d 個，不顯示名稱。請使用者在記憶庫執行 find private -type l 列出它們", len(list))) +
+		either(strings.Join(list, "、"), fmt.Sprintf("共 %d 個，不顯示名稱。請使用者在記憶庫執行 %s 列出它們", len(list), findPrivateLinks)) +
 		"。同步不解開它們，不能確認其他檔案是否衍生自本機限定的內容，同步因此停止，尚未完成的步驟不再繼續。" +
 		"請使用者把連結換成實際的檔案，或移出 private/。移出之後，連結指向的檔案會照一般內容同步；要讓它留在這台電腦，請把實際的檔案放進 private/")
 }
@@ -653,6 +657,12 @@ const (
 	UnnamedAdvice = whyUnnamed + "，同步的說明因此不說出任何檔名與位置。" +
 		"請使用者在記憶庫執行 git status --untracked-files=all：沒有納入同步的檔案列為未追蹤或已修改，其他設備送來而沒有套用的列為已修改或已刪除；" +
 		"private/ 不在 Git 裡，請看其中最近修改的檔案，以 . 開頭的檔案、資料夾與不是 .md 的文字檔也算"
+	// UnchangedAdvice：接在 UnnamedAdvice 之後。先前已提交（不一定已送出）、之後沒有再修改的檔案，git status 不會列出。受限的來源與引用它們的檔案
+	// 都在這台的 limitsFile（見 records），因內容本身而沒有納入的不在其中。
+	UnchangedAdvice = "git status 沒有列出時，是先前已提交、之後沒有再修改的檔案（上列原因以「已提交的版本」開頭的，以及受授權限制的）。" +
+		"請使用者執行 grep '\"path\"' ~/.munin/" + limitsFile + " | sort -u 列出這台記下的受限位置，再從中核對：檔名是整理過的寫法（一律小寫與半形，去掉看不見的字元，&、<、> 寫成 \\u0026、\\u003c、\\u003e），也包含 private/ 的檔案與歷史中的舊位置；" +
+		"本機狀態目錄不是預設的 ~/.munin 時，換成實際的位置。名稱對不上，或原因是憑證、路徑或格式而不在其中時，" +
+		"請在記憶庫執行 git -c core.quotepath=false ls-files 列出所有已追蹤的檔案，依原因與實際的名稱核對"
 	// adviceBothChanged：兩台設備都改過、兩邊都已提交的檔案，git status 看不出來。
 	adviceBothChanged = whyUnnamed + "，因此不說出檔名。請使用者在記憶庫執行 git diff --name-only HEAD...FETCH_HEAD 與 " +
 		"git diff --name-only FETCH_HEAD...HEAD：前者是其他設備改過的檔案，後者是這台改過的，兩份都有的就是兩台都改過的檔案"

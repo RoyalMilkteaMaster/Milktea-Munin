@@ -3,6 +3,7 @@ package release_test
 import (
 	"archive/zip"
 	"bytes"
+	"debug/buildinfo"
 	"io"
 	"io/fs"
 	"net/http"
@@ -301,7 +302,7 @@ func TestPackageContainsOnlyApprovedFiles(t *testing.T) {
 		}
 	}
 	slices.Sort(names)
-	if want := []string{"README.md", "ai-platforms/claude/README.md", "ai-platforms/codex/README.md", exeName, "skills/munin-make-a-requirement-backup/SKILL.md", skillFile,
+	if want := []string{"LICENSE", "NOTICE", "README.md", "ai-platforms/claude/README.md", "ai-platforms/codex/README.md", exeName, "skills/munin-make-a-requirement-backup/SKILL.md", skillFile,
 		"skills/munin-newpc-requirement-setup/SKILL.md", "skills/munin-settings/SKILL.md"}; !slices.Equal(names, want) {
 		t.Fatalf("發行包內容 %v，預期 %v", names, want)
 	}
@@ -347,6 +348,31 @@ func TestPackageContainsOnlyApprovedFiles(t *testing.T) {
 		"--version", "v1.0.1", "--source", "https://example.invalid/latest", "--platform", platform)
 	if _, err := os.Stat(filepath.Join(root, "dist", "v1.0.1")); err == nil {
 		t.Error("檢查未通過仍留下發行包")
+	}
+}
+
+// 執行檔所含的每個模組，其授權檔與聲明須原文收錄在 NOTICE。升級或新增模組後未更新時失敗。
+func TestNoticeCarriesLinkedModules(t *testing.T) {
+	info, err := buildinfo.ReadFile(muninPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	notice := read(t, "../NOTICE")
+	for _, module := range info.Deps {
+		dir, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", module.Path).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		license := filepath.Join(strings.TrimSpace(string(dir)), "LICENSE")
+		texts := []string{read(t, license)}
+		if extra, err := os.ReadFile(filepath.Join(filepath.Dir(license), "NOTICE")); err == nil {
+			texts = append(texts, string(extra))
+		}
+		for _, text := range append(texts, module.Path+" "+module.Version) {
+			if !strings.Contains(notice, strings.TrimSpace(text)) {
+				t.Errorf("NOTICE 沒有收錄 %s %s 的原文：\n%s", module.Path, module.Version, text)
+			}
+		}
 	}
 }
 
