@@ -3470,9 +3470,11 @@ func asAdvised(t *testing.T, d device, out, command string) string {
 }
 
 // private 的判定不分大小寫，也不看結尾的句點與空白。照說明做找到的連結與輸出說的數量相同，只是以 private 開頭的名稱與其他位置的 private 不算。
+// 連結自己的名稱沒有限制，含換行或不是 UTF-8 的也要找得到。
 func TestPrivateLinksInAnySpellingAreFoundByTheAdvice(t *testing.T) {
-	for _, names := range [][]string{{"Private"}, {"PRIVATE/筆記/.x.md", "private./b.md"}} {
-		t.Run(names[0], func(t *testing.T) {
+	for _, names := range [][]string{{"Private"}, {"PRIVATE/筆記/.x.md", "private./b.md"}, {"Private/a\nb.md"}, {"Private/\xff.md"}} {
+		t.Run(fmt.Sprintf("%+q", names[0]), func(t *testing.T) {
+			t.Setenv("LC_ALL", "C.UTF-8") // find 在 UTF-8 的環境才會拒絕不是 UTF-8 的名稱
 			device, _, _ := twoDevices(t, nil)
 			device.use(t)
 			if err := os.RemoveAll(filepath.Join(device.library, "private")); err != nil {
@@ -3485,10 +3487,9 @@ func TestPrivateLinksInAnySpellingAreFoundByTheAdvice(t *testing.T) {
 			out := syncNow(t, exitFailed, "--project", "none")
 			wantContains(t, out, fmt.Sprintf("其中有符號連結：共 %d 個，不顯示名稱。", len(names)))
 			wantMissing(t, out, names...)
-			found := strings.Fields(asAdvised(t, device, out, "find "))
-			slices.Sort(found)
-			if want := "./" + strings.Join(names, " ./"); strings.Join(found, " ") != want {
-				t.Errorf("照說明做找到 %q，預期 %q", found, want)
+			found := strings.Split(strings.TrimSuffix("\n"+asAdvised(t, device, out, "find "), "\n"), "\n./")[1:]
+			if slices.Sort(found); !slices.Equal(found, names) {
+				t.Errorf("照說明做找到 %q，預期 %q", found, names)
 			}
 		})
 	}
@@ -3496,8 +3497,9 @@ func TestPrivateLinksInAnySpellingAreFoundByTheAdvice(t *testing.T) {
 
 // 先前已同步、之後沒有再修改的檔案現在才受限時，git status 不會列出它。照說明實際執行找得到，輸出仍不說出名稱。
 func TestUnchangedFilesHeldLaterAreFoundByTheAdvice(t *testing.T) {
-	const name = "decisions/SYNTH_NAME.md"
+	const name = "decisions/SYNTH_NAME＆&.md"
 	const limits, tracked = "grep ", "git -c "
+	const recorded = `"path": "decisions/synth_name\u0026\u0026.md"` // 紀錄中的寫法，與說明寫的相同
 	scoped := func(kind string) string {
 		return strings.NewReplacer(`"decision"`, `"`+kind+`"`).Replace(rawEntry("m-0c00", "甲", `"scope":["project:`+isolatedProject+`"]`, "SYNTHETIC_ORIGIN"))
 	}
@@ -3534,7 +3536,7 @@ func TestUnchangedFilesHeldLaterAreFoundByTheAdvice(t *testing.T) {
 			memoryAccess(t, exitOK, "--limit", "project:p-00000000000000dd=isolated") // 與這些檔案無關的專案，輸出因此不說名稱
 			put(t, device, c.files)
 			wantMissing(t, syncNow(t, exitOK, "--project", "none"), "未納入同步")
-			wantContains(t, remoteFiles(t, remote), name)
+			wantContains(t, gitIn(t, remote, "-c", "core.quotepath=false", "ls-tree", "-r", "--name-only", "main"), name)
 			c.later(t, device)
 			for range 2 {
 				out := syncNow(t, exitOK, "--project", "none")
@@ -3543,13 +3545,13 @@ func TestUnchangedFilesHeldLaterAreFoundByTheAdvice(t *testing.T) {
 				if status := device.git(t, "status", "--porcelain", "--untracked-files=all"); status != "" {
 					t.Errorf("這個檔案沒有改過，git status 應該沒有內容：\n%s", status)
 				}
-				found := asAdvised(t, device, out, c.advice)
-				if c.advice == limits { // 說明已寫明其中的檔名一律是小寫
-					wantContains(t, found, strings.ToLower(name))
+				if c.advice == limits {
+					found := asAdvised(t, device, out, limits)
+					wantContains(t, found, recorded)
 					wantMissing(t, found, "rules.md", "memory.md") // 不受限的不列出
-				} else {
-					wantContains(t, found, name)
+					wantContains(t, out, "小寫與半形", `\u0026`)
 				}
+				wantContains(t, asAdvised(t, device, out, tracked), name) // 實際的名稱
 			}
 		})
 	}
