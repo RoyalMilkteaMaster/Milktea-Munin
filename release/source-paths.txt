@@ -1,5 +1,6 @@
 # 公開原始碼的核准位置，結尾為斜線者包含整個目錄。不在此列的檔案會被 release-check-source 擋下。
 .gitattributes
+.github/
 .gitignore
 CONTEXT.md
 LICENSE

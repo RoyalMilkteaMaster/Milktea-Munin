@@ -16,32 +16,28 @@ go run ./cmd/munin release-check-source --marker "<不得公開的文字>" .
 
 ## 發行前的測試
 
-`cmd/munin` 的測試含大型的列舉、生成與變異測試，單獨執行約 17 分鐘，超過 `go test` 預設的 10 分鐘上限。整套執行時一律加上 `-timeout 30m`：
-
 ```bash
-go vet ./... && go build ./... && go test -count=1 -timeout 30m ./...
+go mod download
+go run ./tests/ci -out <保存結果的目錄>
 ```
 
-需要較快得到結果時，照下列固定的分批執行。八批合起來就是全部測試，沒有任何一批縮小範圍。最多同時執行四批，不要同時執行兩份整套測試，否則會因互相爭用而逾時。每一批都須列出 `結束碼 0`：
+三個平台使用同一個命令，只需要 Go 與 Git。它依序執行格式、`go vet`、建置、公開原始碼檢查與全部套件的測試，任一項失敗就以結束碼 `1` 結束。`go mod download` 之後不再下載任何東西。
 
-```bash
-go test -count=1 -timeout 30m $(go list ./... | grep -v '/cmd/munin$'); echo "其他套件：結束碼 $?"
+`cmd/munin` 的測試含大型的列舉、生成與變異測試，單獨執行約 17 分鐘，因此分成七批，最多同時執行四批。測試清單由編譯後的程式取得，新增的測試會自動納入，清單中沒有結果的測試算失敗。不要同時執行兩份整套測試，否則會因互相爭用而逾時。生成測試預設 80 個種子，`MUNIN_LIFE_SEEDS=2000` 可增加，失敗的訊息會附上重播這一個種子的指令。
 
-out=$(mktemp -d); go test -c -o "$out/munin.test" ./cmd/munin; cd cmd/munin
-big='TestLifecycleKeepsItsPromises|TestLifecycleKeepsItsPromisesForEveryPair|TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame'
-"$out/munin.test" -test.list . | grep '^Test' | grep -vxE "$big" > "$out/list"
-batch() { "$out/munin.test" -test.v -test.timeout 30m -test.run "$2" > "$out/$1.log" 2>&1; echo "$1：結束碼 $?"; }
+| 結果 | 意義 |
+|---|---|
+| `passed.txt` | 通過的測試 |
+| `skipped.txt` | 略過的測試與原因，不算失敗 |
+| `not-run.txt` | 沒有執行任何測試的套件，不算通過。包含沒有測試、全部略過，以及在這個平台被排除的套件 |
+| `failed.txt` | 失敗、沒有跑完或漏掉的測試 |
+| `*.json` | 各批 `go test -json` 的完整紀錄 |
 
-for k in 0 1 2 3; do
-  batch "一般-$k" "^($(awk "NR%4==$k" "$out/list" | paste -sd'|' -))\$" &
-done; wait
-batch 生成 '^TestLifecycleKeepsItsPromises$' &
-batch 相鄰組合 '^TestLifecycleKeepsItsPromisesForEveryPair$' &
-batch 變異 '^TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame$' &
-wait
-```
+套件中只有部分測試檔在這個平台被排除時，這些測試不會出現在任何清單，須與 Linux 的 `passed.txt` 比對。
 
-`一般` 的四批由編譯後的測試清單平均分配，新增的測試會自動納入。生成測試預設 80 個種子，`MUNIN_LIFE_SEEDS=2000` 可增加。失敗的訊息會附上重播這一個種子的指令。
+`tests/end-to-end` 以實際的執行檔在暫存的家目錄走完初始化、寫入、讀取、查找、同步、安裝與排程。排程是整台電腦共用的，該步驟預設略過，只在拋棄式的電腦設定 `MUNIN_TEST_SCHEDULE=1` 執行。
+
+推送到 GitHub 時，`.github/workflows/tests.yml` 會執行同一個命令，包含排程那一步，並保存上述結果 30 天。Linux 的測試在沒有對外網路的環境中執行。
 
 ## 建立與檢查發行包
 

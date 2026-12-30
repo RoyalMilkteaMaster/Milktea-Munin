@@ -23,6 +23,7 @@
 
 - **唯讀與隔離。** 設為唯讀的帳號或隨拋聊天只能讀取，隔離的不可用，見[存取範圍](access-scope.md)。
 - **提到換電腦。** 不會啟動任何入口。手動啟動建置後，仍要確認清單才安裝。
+- **一般 Linux。** GitHub 代管的 Ubuntu 以合成資料執行全套測試與端到端檢查，包含安裝與 crontab 排程的登記與移除，見[發行前的測試](release-update.md#發行前的測試)。沒有執行真實的 AI 對話。
 - **驗證範圍。** 全域安裝只在暫存設定目錄驗證，搭配不需登入的替代模型服務。真實模型只在專案層級的副本驗證。**以真實帳號進行的全域安裝與互動操作尚未驗證**，包含上表的核准與許可流程。
 
 細節與失敗過的行為見 [Codex](../ai-platforms/codex/README.md)、[Claude Code](../ai-platforms/claude/README.md) 與[實測結果](../tests/cross-ai/results.md)。
@@ -39,7 +40,7 @@
 | Codex 雲端工作 | 不可用 | 不在你的電腦上執行，碰不到 `~/.munin/` 與記憶庫。官方文件沒有說明能否使用本機 Skills |
 | Google Antigravity | 入口與自動取得記憶不可用，記憶命令需手動 | 見下節 |
 | ChatGPT、Claude、Gemini 的一般聊天（網頁、手機、桌面） | 僅讀，須自己貼上內容 | 不能執行本機的 `munin`。能讀取 GitHub 不代表能操作你的電腦，連接器未測試 |
-| Windows 原生、macOS、一般 Linux | 未確認 | 發行工具可以建置，但沒有在這些系統上安裝過。README 的 PowerShell 寫法同樣沒有執行過 |
+| Windows 原生、macOS | 未確認 | 發行工具可以建置，但沒有在這些系統上安裝過。README 的 PowerShell 寫法同樣沒有執行過 |
 
 ## Antigravity
 
