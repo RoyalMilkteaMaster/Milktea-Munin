@@ -19,7 +19,11 @@ var (
 	muninPart = regexp.MustCompile(`(?s)` + regexp.QuoteMeta(memory.GuidanceMarker) + `.*?` + regexp.QuoteMeta(end))
 	listItem  = regexp.MustCompile(`^(?:[-*+]|\d{1,9}[.)])(?: +|$)`)
 	fence     = regexp.MustCompile("^(?:(`{3,})[^`]*|(~{3,}).*)$")
-	backticks = regexp.MustCompile("`+")
+	rawTag    = regexp.MustCompile(`(?i)^<(?:pre|script|style|textarea)(?:[ >]|$)`)
+	rawEnd    = regexp.MustCompile(`(?i)</(?:pre|script|style|textarea)>`)
+	htmlTag   = regexp.MustCompile(`^</?[A-Za-z][A-Za-z0-9-]*(?:[ />]|$)`)
+	inlineTag = regexp.MustCompile(`(?s)^<(?:[A-Za-z][A-Za-z0-9-]*(?:\s+[A-Za-z_:][\w.:-]*(?:\s*=\s*(?:[^\s"'=<>\x60]+|'[^']*'|"[^"]*"))?)*\s*/?` +
+		`|/[A-Za-z][A-Za-z0-9-]*\s*|![A-Za-z][^>]*|\?.*?\?|!\[CDATA\[.*?\]\]|[A-Za-z][A-Za-z0-9+.-]+:[^\s<>]*)>`)
 	// 空白依 JavaScript 的定義，包含全形空白與 BOM。
 	reference = regexp.MustCompile(`(?:^|[\s\pZ\x{FEFF}])@((?:[^\s\pZ\x{FEFF}\\]|\\ )+)`)
 )
@@ -59,118 +63,151 @@ func loadsGuidance(home, path string) bool {
 }
 
 // references 列出 text 以 @路徑 引用的檔案，不計程式碼、註解、引言與 HTML 區塊。
-// 判斷不出時不計：多一份指引只是重複，誤計則會讓對話沒有指引。
+// 不重現完整的 Markdown 規則，只計「不論怎麼解讀都不在程式碼內」的引用。
+// 少計只會多寫一份指引，誤計則會讓對話沒有指引。
 func references(text string) (targets []string) {
-	for _, paragraph := range paragraphs(strings.TrimPrefix(text, "\ufeff")) {
-		for _, m := range reference.FindAllStringSubmatch(withoutCode(paragraph), -1) {
+	for _, part := range prose(strings.TrimPrefix(text, "\ufeff")) {
+		for _, m := range reference.FindAllStringSubmatch(withoutCode(part), -1) {
 			targets = append(targets, strings.ReplaceAll(m[1], `\ `, " "))
 		}
 	}
 	return targets
 }
 
-// paragraphs 依 Markdown 的區塊結構取出一般段落。
-func paragraphs(text string) []string {
-	list := []string{""}
-	var items []int         // 所在各層清單項的內容起始欄
-	closer, within := "", 0 // 所在區塊的結尾符號，與該區塊所在清單項的內容起始欄
-	skipping := false       // 在引言或 HTML 區塊內，到空白行為止
-	for line := range strings.Lines(text) {
-		line = strings.TrimRight(strings.ReplaceAll(line, "\t", "    "), " \n")
-		body := strings.TrimLeft(line, " ")
-		indent, base := len(line)-len(body), 0
+// prose 以空白行與確定的區塊分段，不計的行去掉 @ 後保留，讓 withoutCode 仍看得到其中的反引號。
+// 區塊從哪裡開始或結束有不同解讀時，放棄該段與之後的內容。
+func prose(text string) (parts []string) {
+	current := ""
+	paragraph := false      // 上一行是段落文字，因此這一行即使縮排也不是程式碼
+	unclear := false        // 這一段有表格、連結定義或連續的清單符號，之後縮排的行有不同解讀
+	skip := byte(0)         // 在引言（>）或 HTML 區塊（<）內，到空白行為止
+	closer, column := "", 0 // 所在區塊的結尾，與區塊起始符號的欄位
+	for line := range strings.Lines(strings.ReplaceAll(text, "\r", "\n")) {
+		line = strings.TrimRight(line, "\n")
+		for i := strings.IndexByte(line, '\t'); i >= 0; i = strings.IndexByte(line, '\t') {
+			line = line[:i] + strings.Repeat(" ", 4-i%4) + line[i+1:]
+		}
+		body := strings.Trim(line, " ")
+		indent := len(line) - len(strings.TrimLeft(line, " "))
 		if body == "" {
-			list, skipping = append(list, ""), false
+			parts, current, paragraph, unclear = append(parts, current), "", false, false
+			if closer == "" {
+				skip = 0
+			}
 			continue
 		}
-		for len(items) > 0 && indent < items[len(items)-1] {
-			items = items[:len(items)-1]
-		}
-		if len(items) > 0 {
-			base = items[len(items)-1]
-		}
-		if closer != "" && base >= within {
-			if closer == "-->" && strings.Contains(body, closer) ||
-				indent-base < 4 && strings.HasPrefix(body, closer) && strings.Trim(body, closer[:1]) == "" {
+		hidden := strings.ReplaceAll(line, "@", " ") + "\n"
+		if closer != "" {
+			ended := strings.HasPrefix(body, closer) && strings.Trim(body, closer[:1]) == ""
+			if indent < column || ended && indent > column {
+				return parts // 可能已隨清單項結束，或結尾符號只是內容
+			}
+			if closer == "-->" {
+				ended = strings.Contains(body, closer)
+			} else if closer == "<" {
+				ended = rawEnd.MatchString(body)
+			}
+			if current += hidden; ended {
 				closer = ""
 			}
 			continue
 		}
-		closer = "" // 清單項結束時，其中的區塊也結束
-		for indent-base < 4 {
-			marker := listItem.FindString(body)
-			if marker == "" {
-				break
-			}
-			list, skipping = append(list, ""), false
-			body = body[len(marker):]
-			base = indent + len(marker)
-			if spaces := len(marker) - len(strings.TrimRight(marker, " ")); spaces == 0 {
-				base++
-			} else if spaces > 4 {
-				base -= spaces - 1
-			}
-			items, indent = append(items, base), indent+len(marker)
+
+		// 清單項之後的內容可能是另一種區塊。段落中的 2. 之類不一定是清單。
+		certain, code := indent < 4, indent >= 4 && !paragraph
+		column = indent
+		for marker := listItem.FindString(body); marker != ""; marker = listItem.FindString(body) {
+			number := strings.TrimRight(marker, " ")
+			certain = certain && (current == "" || len(number) == 1 || number[:len(number)-1] == "1")
+			code = code || len(marker)-len(number) > 4
+			unclear = unclear || column > indent
+			body, column = body[len(marker):], column+len(marker)
 		}
-		current := &list[len(list)-1]
-		if indent-base >= 4 {
-			if *current != "" { // 段落的續行，不是縮排程式碼
-				*current += body + "\n"
+
+		opens := ""
+		if m := fence.FindStringSubmatch(body); m != nil {
+			opens = m[1] + m[2]
+		} else if strings.HasPrefix(body, "<!--") && !strings.Contains(body, "-->") {
+			opens = "-->"
+		} else if rawTag.MatchString(body) && !rawEnd.MatchString(body) {
+			opens = "<"
+		} else if strings.HasPrefix(body, "<?") || strings.HasPrefix(body, "<!") && !strings.HasPrefix(body, "<!--") {
+			return parts
+		}
+		if opens != "" {
+			// 縮排的 ``` 也可能是程式碼或段落文字，但兩種解讀在區塊之後相同。
+			if skip == '<' || !certain && (indent < 4 || opens[0] != '`' && opens[0] != '~') {
+				return parts
 			}
+			if closer = opens; certain && column == indent {
+				parts, current, skip = append(parts, current), "", 0
+			}
+			current, paragraph = current+hidden, false
 			continue
 		}
-		m := fence.FindStringSubmatch(body)
-		switch {
-		case body == "":
-		case m != nil:
-			closer, within, skipping = m[1]+m[2], base, false
-			list = append(list, "")
-		case strings.HasPrefix(body, "<!--"):
-			if !strings.Contains(body, "-->") {
-				closer, within = "-->", base
-			}
-			list = append(list, "")
-		case skipping || body[0] == '>' || body[0] == '<':
-			skipping = true
-			list = append(list, "")
-		case body[0] == '#' || strings.Trim(body, "-=*_ ") == "": // 標題與分隔線
-			list = append(list, body, "")
-		default:
-			*current += body + "\n"
+		if skip != '<' && (strings.HasPrefix(body, ">") || htmlTag.MatchString(body)) {
+			skip = body[0]
 		}
+		unclear = unclear || strings.Contains(body, "|") || strings.Contains(body, "]:")
+		if skip != 0 || code || strings.HasPrefix(body, "<!--") || rawTag.MatchString(body) {
+			current, paragraph = current+hidden, false
+			continue
+		}
+		current += line + "\n"
+		paragraph = !unclear && strings.Trim(body, "-=*_ ") != "" && body[0] != '#' // 標題與分隔線之後，縮排的行是程式碼
 	}
-	return list
+	return append(parts, current)
 }
 
-// withoutCode 把段落中的行內程式碼與註解換成一個反引號，使兩側文字不相連。
+// withoutCode 把行內程式碼、註解與 HTML 標籤換成反引號。段落可能從任何一行或表格的任何一格開始，
+// 各種起點都配對一次，任一次落在程式碼內就算。
 func withoutCode(text string) string {
-	var out strings.Builder
-	for text != "" {
-		size, code := 1, false
-		switch {
-		case text[0] == '\\' && len(text) > 1:
-			size = 2
-		case strings.HasPrefix(text, "<!--"):
-			if i := strings.Index(text, "-->"); i >= 0 {
-				size, code = i+len("-->"), true
-			}
-		case text[0] == '`':
-			// 開頭與結尾的反引號數量須相同，找不到結尾時就是一般文字。
-			runs := backticks.FindAllStringIndex(text, -1)
-			size = runs[0][1]
-			for _, run := range runs[1:] {
-				if run[1]-run[0] == runs[0][1] {
-					size, code = run[1], true
-					break
+	masked := []byte(text)
+	for _, tags := range []bool{false, true} { // HTML 標籤內的反引號不一定算，兩種都試
+		seen := make([]bool, len(text)) // 之後的結果只由位置決定，走過就不必重來
+		for start := 0; start < len(text); {
+			for i := start; i < len(text) && !seen[i]; {
+				seen[i] = true
+				size, code := 1, false
+				switch rest := text[i:]; {
+				case rest[0] == '\\':
+					size = 2
+				case tags && strings.HasPrefix(rest, "<!--"):
+					if n := strings.Index(rest, "-->"); n >= 0 {
+						size, code = n+len("-->"), true
+					}
+				case tags && rest[0] == '<' && strings.Contains(rest, ">"):
+					if tag := inlineTag.FindString(rest); tag != "" {
+						size, code = len(tag), true
+					}
+				case rest[0] == '`':
+					// 開頭與結尾的反引號數量須相同，找不到結尾時就是一般文字。
+					run := len(rest) - len(strings.TrimLeft(rest, "`"))
+					size = run
+					for at := run; at < len(rest); {
+						n := strings.IndexByte(rest[at:], '`')
+						if n < 0 {
+							break
+						}
+						at += n
+						length := len(rest[at:]) - len(strings.TrimLeft(rest[at:], "`"))
+						if at += length; length == run {
+							size, code = at, true
+							break
+						}
+					}
 				}
+				if code {
+					copy(masked[i:], strings.Repeat("`", size))
+				}
+				i += size
 			}
+			next := strings.IndexAny(text[start:], "\n|")
+			if next < 0 {
+				break
+			}
+			start += next + 1
 		}
-		if code {
-			out.WriteByte('`')
-		} else {
-			out.WriteString(text[:size])
-		}
-		text = text[size:]
 	}
-	return out.String()
+	return string(masked)
 }
