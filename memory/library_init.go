@@ -187,10 +187,10 @@ func chooseDataRoot(o InitOptions) (root string, exists bool, err error) {
 }
 
 func hasContent(dir string) (bool, error) {
-	entries, err := os.ReadDir(dir)
-	if errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) { // Windows 讀取一般檔案的清單也會回報不存在，因此先確認
 		return false, nil
 	}
+	entries, err := os.ReadDir(dir)
 	return len(entries) > 0, err
 }
 

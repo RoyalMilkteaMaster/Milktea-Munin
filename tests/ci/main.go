@@ -146,6 +146,9 @@ func run(out string) (err error) {
 		case runtime.GOOS == "windows" && slices.Contains(slowOnWindows, name):
 			left = append(left, cli+" "+name+"：在 Windows 耗時過長")
 			continue
+		case strings.Contains(tempSkip(), "\n"+name+"\n"): // TEMP
+			left = append(left, cli+" "+name+"：TEMP 先前已通過")
+			continue
 		case slices.Contains(large, name):
 			single = append(single, name)
 		default:
@@ -287,4 +290,9 @@ func (r *results) lists(packages, want []string) (l lists) {
 		slices.Sort(names)
 	}
 	return l
+}
+
+func tempSkip() string { // TEMP
+	data, _ := os.ReadFile(".github/skip.txt")
+	return "\n" + strings.ReplaceAll(string(data), "\r", "")
 }

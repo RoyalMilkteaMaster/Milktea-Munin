@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"milktea-munin/memory"
+	"milktea-munin/tests/hosttrap"
 )
 
 // 使用者輸入的文件、目錄與遠端名稱含隔離對象的識別時，錯誤不說出識別，不論識別或路徑裡有哪些標點。
@@ -60,6 +61,7 @@ func TestEnteredPathsDoNotNameIsolatedProjects(t *testing.T) {
 	gitIn(t, newProject(t, unclear, "甲"), "init", "-q")
 	source := filepath.Join(d.home, "p-00000000（000000bb）.md")
 	write(t, source, "合成\n")
+	hosttrap.SkipOnWindows(t, "使用中的目錄不能移除")
 	t.Chdir(d.home)
 	if err := os.RemoveAll(project); err != nil {
 		t.Fatal(err)

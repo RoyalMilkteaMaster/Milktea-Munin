@@ -16,7 +16,7 @@ jobs:
       matrix:
         os: [windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 95
+    timeout-minutes: 180
     defaults:
       run:
         shell: bash
@@ -28,25 +28,18 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go mod download
-      - name: 試跑
-        timeout-minutes: 88
+      - name: 全套檢查
         run: |
-          set -x
-          mkdir -p "$RUNNER_TEMP/results" "$RUNNER_TEMP/t"; cd "$GITHUB_WORKSPACE"
-          export TMP="$RUNNER_TEMP\\t" TEMP="$RUNNER_TEMP\\t" GOPROXY=off GOTOOLCHAIN=local
-          R="$RUNNER_TEMP/results"
-          echo "TMP=$TMP HOME=$HOME PATH=$PATH"; git config --system -l || true; nproc
-          gofmt -l . ; go vet ./... ; go build ./... ; go run ./cmd/munin release-check-source .
-          time MUNIN_TEST_SCHEDULE=1 go test -json -count=1 ./tests/end-to-end > "$R/e2e.json" || true
-          time go test -json -count=1 -timeout 25m ./environment ./keeper ./memory ./release ./tests/ci ./tests/hosttrap ./tests/memory-budget > "$R/others.json" || true
-          go test -c -o "$RUNNER_TEMP/munin.test.exe" ./cmd/munin
-          cd cmd/munin
-          export MUNIN_LIFE_SEEDS=3 MUNIN_PROPERTY_SEEDS=3
-          "$RUNNER_TEMP/munin.test.exe" -test.list . | tr -d '\r' | grep '^Test' | grep -vxFf "$GITHUB_WORKSPACE/.github/skip.txt" > "$RUNNER_TEMP/list"; wc -l "$RUNNER_TEMP/list"
-          for k in 0 1 2 3; do
-            go tool test2json -t "$RUNNER_TEMP/munin.test.exe" -test.v=test2json -test.timeout 60m -test.run "^($(awk "NR%4==$k" "$RUNNER_TEMP/list" | paste -sd'|' -))$" > "$R/munin-$k.json" 2>&1 &
-          done
-          time wait
+          # 代管的電腦用完即丟，可以使用真實的系統排程。sudo 不保留環境變數，因此逐一指定
+          check=(env "PATH=$PATH" "HOME=$HOME" MUNIN_TEST_SCHEDULE=1 go run ./tests/ci -out "$RUNNER_TEMP/results")
+          if [ "$RUNNER_OS" = Linux ]; then # 只留本機迴路的網路空間
+            sudo ip netns add offline
+            sudo ip netns exec offline ip link set lo up
+            check=(sudo ip netns exec offline sudo -u "$USER" "${check[@]}")
+          elif [ "$RUNNER_OS" = Windows ]; then # 預設的暫存目錄是縮短的名稱（RUNNER~1），與解析後的路徑不同
+            export "TMP=$RUNNER_TEMP" "TEMP=$RUNNER_TEMP"
+          fi
+          "${check[@]}"
       - uses: actions/upload-artifact@v7
         if: always()
         with:

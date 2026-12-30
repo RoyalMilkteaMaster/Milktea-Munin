@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"milktea-munin/memory"
+	"milktea-munin/tests/hosttrap"
 )
 
 // 條目引用的對話、原生記憶與文件，歸屬由匯入紀錄得知；要寫入的每一筆、提供與送出的每一筆都由同一個判定核對。
@@ -140,6 +141,7 @@ func TestUndecidedChatIsRefusedInEveryForm(t *testing.T) {
 		for scene, hide := range map[string]func(t *testing.T, f importFixture){
 			"撤回": func(t *testing.T, _ importFixture) { withdraw(t) },
 			"讀不到": func(t *testing.T, f importFixture) {
+				hosttrap.SkipOnWindows(t, "權限位元不限制存取")
 				path := f.path("chats", "synthetic", conversation(2)+".jsonl")
 				if os.Chmod(path, 0); os.Getuid() == 0 {
 					t.Skip("這個身分不受檔案權限限制")

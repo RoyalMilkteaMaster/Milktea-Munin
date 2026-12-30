@@ -33,9 +33,11 @@ go run ./tests/ci
 |---|---|
 | `passed.txt` | 通過的測試 |
 | `skipped.txt` | 略過的測試與原因，不算失敗 |
-| `not-run.txt` | 沒有執行任何測試的套件，不算通過。包含沒有測試、全部略過，以及在這個平台被排除的套件 |
+| `not-run.txt` | 沒有執行任何測試的套件，不算通過。包含沒有測試、全部略過，以及在這個平台被排除的套件。Windows 另列出因耗時過長而沒有執行的測試 |
 | `failed.txt` | 失敗、沒有跑完或漏掉的測試 |
 | `*.json` | 各批 `go test -json` 的完整紀錄 |
+
+Windows 啟動程序較慢，同一個測試約需 Linux 的 12 倍時間。因此 `tests/ci/main.go` 的 `slowOnWindows` 所列的大型列舉與變異測試在 Windows 不執行，生成測試預設只用 3 個種子。這些行為只在 Linux 完整驗證。
 
 套件中只有部分測試檔在這個平台被排除時，這些測試不會出現在任何清單，須與 Linux 的 `passed.txt` 比對。
 
