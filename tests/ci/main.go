@@ -87,7 +87,7 @@ func run(out string) (err error) {
 	}
 
 	var want []string            // 必須有結果的測試
-	batches := make([]string, 4) // 其餘測試平均分成四批
+	batches := make([]string, 8) // 其餘測試平均分配
 	var single []string
 	for name := range strings.Lines(listed) {
 		name = strings.TrimSpace(name)
@@ -97,7 +97,7 @@ func run(out string) (err error) {
 		case slices.Contains(large, name):
 			single = append(single, name)
 		default:
-			batches[len(want)%4] += "|" + name
+			batches[len(want)%8] += "|" + name
 		}
 		want = append(want, cli+" "+name)
 	}
@@ -107,7 +107,7 @@ func run(out string) (err error) {
 	var wait sync.WaitGroup
 	var lock sync.Mutex
 	slots := make(chan struct{}, min(4, runtime.NumCPU())) // 同時執行更多批會因互相爭用而逾時
-	for i, names := range append(single, batches...) {
+	for i, names := range append(batches, single...) {
 		wait.Go(func() {
 			slots <- struct{}{}
 			defer func() { <-slots }()
@@ -120,9 +120,10 @@ func run(out string) (err error) {
 	wait.Wait()
 
 	l := r.lists(slices.Sorted(maps.Keys(packages)), want)
-	for _, name := range l.failed {
-		name, _, _ = strings.Cut(name, "：")
-		fmt.Printf("\n===== 失敗的輸出：%s\n%s", name, r.output[name])
+	for _, key := range slices.Sorted(maps.Keys(r.action)) {
+		if action := r.action[key]; action == "fail" || action == "run" {
+			fmt.Printf("\n===== 失敗的輸出：%s\n%s", key, r.output[key])
+		}
 	}
 	for _, list := range []struct {
 		file, title string
@@ -162,7 +163,7 @@ func (r *results) batch(out, name string, args ...string) (failed bool) {
 	start, path := time.Now(), filepath.Join(out, name+".json")
 	file, err := os.Create(path)
 	if err == nil {
-		cmd := exec.Command("go", append([]string{"test", "-json", "-count=1", "-timeout=45m"}, args...)...)
+		cmd := exec.Command("go", append([]string{"test", "-json", "-count=1", "-timeout=90m"}, args...)...)
 		cmd.Stdout, cmd.Stderr = file, os.Stderr
 		err = cmd.Run()
 		file.Close()

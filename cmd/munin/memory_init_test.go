@@ -330,7 +330,8 @@ func gitIn(t *testing.T, dir string, args ...string) string {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("需要 git")
 	}
-	cmd := exec.Command("git", append([]string{"-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "-c", "init.defaultBranch=main"}, args...)...)
+	// 背景維護在命令返回後仍會增刪 .git 的檔案，測試接著複製儲存庫時會失敗。
+	cmd := exec.Command("git", append([]string{"-c", "maintenance.auto=false", "-c", "user.name=synthetic", "-c", "user.email=synthetic@example.invalid", "-c", "init.defaultBranch=main"}, args...)...)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	if err != nil {

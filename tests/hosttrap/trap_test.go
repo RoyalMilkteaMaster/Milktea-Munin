@@ -22,6 +22,13 @@ func keepEnv(t *testing.T) {
 	for _, name := range []string{"PATH", "HOME", "USERPROFILE", "ORCA_CLI_COMMAND", "GOCACHE", "GOPATH", "GOMODCACHE", "XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "MUNIN_RUNTIME_ROOT", "TMPDIR", "GOTMPDIR"} {
 		t.Setenv(name, os.Getenv(name))
 	}
+	for _, name := range []string{"GOCACHE", "GOPATH", "GOMODCACHE"} { // 沒有設定時由 HOME 推得，須在換掉 HOME 以前固定
+		value, err := exec.Command("go", "env", name).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(name, strings.TrimSpace(string(value)))
+	}
 }
 
 // oddNames 是合法、但在 shell、GOFLAGS 或 -ldflags 中有特殊意義的資料夾名稱。

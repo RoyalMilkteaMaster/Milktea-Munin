@@ -16,6 +16,7 @@ import (
 	"unicode"
 	"unicode/utf16"
 
+	"milktea-munin/environment"
 	"milktea-munin/memory"
 )
 
@@ -482,13 +483,13 @@ func TestAnyCharacterInsideAnIdentityIsIgnored(t *testing.T) {
 func TestEscapesInScopeNamesNeverMakeAnEntryGlobal(t *testing.T) {
 	f := newReadFixture(t)
 	memoryAccess(t, exitOK, "--limit", "account:codex/x=isolated", "--limit", "project:"+f.idB+"=isolated")
-	context := []string{"--account", "codex/y", "--ai", "claude", "--environment", "wsl", "--domain", "web", "--budget", "9999999"}
+	context := []string{"--account", "codex/y", "--ai", "claude", "--environment", environment.Current(), "--domain", "web", "--budget", "9999999"}
 	n := 0
 	add := func(key, scope, body string) {
 		text := strings.Replace(lesson(0x1000+n, "red", "合成測項", scope, "受限測項 "+body), `"scope":`, `"`+key+`":`, 1)
 		write(t, filepath.Join(f.library, "lessons", "red", fmt.Sprintf("x%d.md", n)), text)
 	}
-	add("scope", `"account:codex/y","ai:claude","environment:wsl","domain:web"`, "對照")
+	add("scope", `"account:codex/y","ai:claude","environment:`+environment.Current()+`","domain:web"`, "對照")
 	for _, scope := range []string{"account:codex/x", "environment:staging", "ai:other", "domain:video", "project:" + f.idB} {
 		for _, key := range []string{"scope", "scop"} {
 			for _, c := range slices.Sorted(maps.Keys(shortEscapes)) {
