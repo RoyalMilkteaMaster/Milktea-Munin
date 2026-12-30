@@ -66,6 +66,7 @@ go build -buildvcs=false -o munin ./cmd/munin    # Windows 改為 -o munin.exe
 - **安裝入口不等於使用共同記憶。** 需要時才另外接入，從新對話開始生效。先執行初始化入口建立記憶庫，它會在完成後詢問是否接入目前的帳號。在新電腦以 `munin-newpc-requirement-setup` 接回 Memory 時也會詢問，不必再執行初始化。也可以之後自己執行各平台的接入命令。
 - **多個帳號分別安裝。** 每個帳號有自己的設定目錄，需要共用記憶的才接入，並各取不同的名稱。
 - **其他 AI 與介面。** 目前只提供 Codex 與 Claude Code 的安裝命令。IDE、桌面版、網頁聊天與 Antigravity 的支援情況與驗證範圍，見原始碼庫的 `docs/platform-support.md`。
+- **macOS。** 安裝、記憶、同步與 `crontab` 排程的登記已在代管環境以合成資料測試，真實的 AI 對話沒有驗證。
 
 ## Codex
 

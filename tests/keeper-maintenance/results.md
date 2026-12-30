@@ -10,7 +10,7 @@
 go test -count=1 ./tests/keeper-maintenance
 ```
 
-需要 Linux 或 WSL、Go 與 Git，約 6 秒。其他系統會略過。
+需要 Linux、WSL 或 macOS，以及 Go 與 Git，在 Linux 約 6 秒，代管的 macOS 約 30 秒。原生 Windows 會略過。
 
 - 每台電腦是一組獨立的暫存目錄，執行編譯後的 `munin`。PATH 只有 Git 與替代的 npm、ORCA、crontab、systemctl、PowerShell 與 `claude`。
 - 到期以改寫狀態檔的上次執行時間模擬。替代的 `claude` 依指示執行 `keeper-status` 與 `keeper-done`，呼叫次數由它記錄。
@@ -38,6 +38,6 @@ go test -count=1 ./tests/keeper-maintenance
 
 ## 限制
 
-- 沒有使用真實的排程、AI、ORCA 與套件來源，也沒有在 Windows 與 macOS 執行。真實模型是否依指示判斷未驗證。
+- 沒有使用真實的排程、AI、ORCA 與套件來源，也沒有在原生 Windows 執行。真實模型是否依指示判斷未驗證。
 - 三台電腦在同一台主機模擬，以本機 bare repo 同步。
 - 筆記匯入還有待決時，每次到期都會留下一筆「待決」紀錄，不啟動 AI，也不重複通知。

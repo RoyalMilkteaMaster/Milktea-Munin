@@ -111,12 +111,21 @@ func usePlainTemp() {
 		}
 		return
 	}
-	if !plainPath.MatchString(os.TempDir()) {
-		must(os.Setenv("TMPDIR", "/tmp"))
+	// macOS 的 /var 與 /tmp 是連結，而程式取得的工作目錄是實際位置。先解開再檢查名稱，測試比對的路徑才會相同。
+	real, err := filepath.EvalSymlinks(os.TempDir())
+	if err != nil || !plainPath.MatchString(real) {
+		real, err = filepath.EvalSymlinks("/tmp")
 	}
-	if !plainPath.MatchString(os.Getenv("GOTMPDIR")) {
+	must(err)
+	must(os.Setenv("TMPDIR", real))
+	if dir := os.Getenv("GOTMPDIR"); !plainPath.MatchString(dir) || !isReal(dir) {
 		must(os.Unsetenv("GOTMPDIR")) // t.TempDir 與 go 指令優先使用它，移除後沿用 TMPDIR
 	}
+}
+
+func isReal(dir string) bool {
+	real, err := filepath.EvalSymlinks(dir)
+	return err == nil && real == dir
 }
 
 // Flags 是建置 munin 的參數，讓執行檔使用替身而不是寫在程式中的主機位置。

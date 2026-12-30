@@ -118,6 +118,9 @@ echo write >> "$D/writes"`})
 }
 
 func TestSystemdTimer(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("systemd 只用於 Linux")
+	}
 	dir := fakePrograms(t, map[string]string{"systemctl": `
 echo "$*" >> "$D/calls"
 case "$*" in *is-enabled*) [ -e "$D/.config/systemd/user/munin-keeper-` + testID + `.timer" ];; esac`})

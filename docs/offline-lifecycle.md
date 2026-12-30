@@ -10,7 +10,7 @@
 go test -count=1 ./tests/offline-lifecycle
 ```
 
-需要 Linux 或 macOS、Go 與 Git，約 1 分鐘。原生 Windows 不編譯這個套件。以 root 執行時略過儲存中斷的測試。
+需要 Linux 或 macOS、Go 與 Git，在 Linux 約 1 分鐘，代管的 macOS 約 10 分鐘。原生 Windows 不編譯這個套件。以 root 執行時略過儲存中斷的測試。
 
 - 每台設備是一組獨立的暫存目錄：家目錄、本機狀態目錄、記憶庫與專案的位置都不同，執行編譯後的 `munin`。
 - 遠端是暫存目錄下的本機 bare repo。離線以移走它模擬。
@@ -121,7 +121,7 @@ go test -count=1 ./tests/offline-lifecycle
 
 ## 尚未驗證
 
-- 真實的兩台電腦、網路遠端與登入方式、Windows 與 macOS 原生環境，以及 Windows 與 WSL 共用一份記憶庫。
+- 真實的兩台電腦、網路遠端與登入方式、Windows 原生環境，以及 Windows 與 WSL 共用一份記憶庫。
 - 真實的對話與匯出檔。來源格式依公開說明合成。
 - 真正的斷電與磁碟已滿。儲存中斷以移除寫入權限模擬，推送中斷以強制結束整組程序模擬。
 - 兩台設備的時鐘不一致。

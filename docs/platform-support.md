@@ -25,6 +25,7 @@
 - **提到換電腦。** 不會啟動任何入口。手動啟動建置後，仍要確認清單才安裝。
 - **一般 Linux。** GitHub 代管的 Ubuntu 以合成資料執行全套測試與端到端檢查，包含安裝與 crontab 排程的登記與移除，見[發行前的測試](release-update.md#發行前的測試)。沒有執行真實的 AI 對話。
 - **Windows 原生。** 同樣在 GitHub 代管環境執行，結果與沒有執行的項目見 [Windows](#windows)。
+- **macOS。** 同樣在 GitHub 代管的環境以合成資料執行，**真實的 AI 對話沒有驗證**，見[下節](#macos)。
 - **驗證範圍。** 全域安裝只在暫存設定目錄驗證，搭配不需登入的替代模型服務。真實模型只在專案層級的副本驗證。**以真實帳號進行的全域安裝與互動操作尚未驗證**，包含上表的核准與許可流程。
 
 細節與失敗過的行為見 [Codex](../ai-platforms/codex/README.md)、[Claude Code](../ai-platforms/claude/README.md) 與[實測結果](../tests/cross-ai/results.md)。
@@ -42,7 +43,6 @@
 | Google Antigravity | 入口與自動取得記憶不可用，記憶命令需手動 | 見下節 |
 | ChatGPT、Claude、Gemini 的一般聊天（網頁、手機、桌面） | 僅讀，須自己貼上內容 | 不能執行本機的 `munin`。能讀取 GitHub 不代表能操作你的電腦，連接器未測試 |
 | Windows 原生的 AI 對話 | 未確認 | 安裝與命令已測試，見 [Windows](#windows)。沒有在 Codex 或 Claude Code 的真實對話中使用過，README 的 PowerShell 寫法也沒有執行過 |
-| macOS | 未確認 | 發行工具可以建置，但沒有在這個系統上安裝過 |
 
 ## 已知限制
 
@@ -79,6 +79,33 @@ Windows：
 - 更新或回復中途失敗時的還原。
 - 沒有讀寫權限時的停止、還原與說明。
 - 遮蔽、授權與同步在大量組合下的結果。一般情況在 Windows 已通過。
+
+## macOS
+
+2026-12-30，GitHub 代管的 macOS 26.7.3（Apple 晶片）、Go 1.27.5、Git 2.56.1，全部為合成資料。
+
+端到端檢查以實際的執行檔完成，每一步都通過：初始化、寫入、讀取、查找、兩個家目錄之間同步、Codex 與 Claude Code 安裝到乾淨的設定目錄，以及排程的登記與移除。
+
+- **排程支援 `crontab`。** 已確認登記與移除，沒有等待它實際喚醒。Munin 沒有 macOS 專屬的排程方式。你的電腦不能使用 `crontab` 時，改用 ORCA，或自行執行維護。
+- **真實的 AI 對話沒有驗證。** Codex 與 Claude Code 在 macOS 上是否依指引讀寫記憶、Hook 是否啟動，都沒有執行過。
+- **下載的發行包沒有驗證。** 測試使用當場建置的執行檔，沒有確認 macOS 是否會阻擋從瀏覽器下載的執行檔。
+- **檔名不分大小寫。** macOS 預設把只差大小寫的名稱視為同一個檔案或目錄。專案概覽的檔名或目錄大小寫與規定不同時，Munin 會停下並列出位置，不會另建一份。改正時要直接更名，只把檔案移到正確寫法的目錄沒有效果。
+
+| 結果 | 項目 |
+|---|---|
+| 通過 | 8,284 項。另有 2 項（連同所屬的測試）因測試假設檔名區分大小寫而失敗，修正測試後單獨重跑通過 |
+| 略過 | 14 項，見下表 |
+| 沒有執行 | 5 項測試、`tests/newpc-reconnect` 套件（9 項），以及沒有測試檔的 `ai-platforms/claude`、`templates`、`tests/syncforms` |
+
+| 沒有在 macOS 執行的測試 | 原因 |
+|---|---|
+| 換機建置（`tests/newpc-reconnect`）、`TestScanMachine` | 模擬 WSL 與它的 Windows 端，macOS 不查詢這些來源 |
+| `TestImportRechecksSourcesAfterWaiting`、`TestDirectoryStateChangesStopAfterWaiting`、`TestImportOpensConfigOnce` | 依賴 Linux 的檔案開啟通知（inotify），macOS 沒有對應的功能 |
+| `TestRestoreWriteFailureKeepsOtherSave`、`TestRestoreKeepsFileAtLinkName` | 須在檔案一出現時得知它的名稱，macOS 只通知目錄有變動 |
+| `TestSystemdTimer`、`TestOrcaCLI`、`TestOrcaInstalledInHome` | systemd 與 ORCA 的這些安裝位置只用於 Linux |
+| 目前目錄已刪除、檔名含無效的 UTF-8（各 1 項） | macOS 仍可取得已刪除的目錄，也不接受這種檔名 |
+| 需要 Codex 或 Claude Code CLI、登入或模型額度（7 項） | 預設不執行，各平台相同 |
+| 匯入來源組合中不適用的 1 項 | 各平台相同 |
 
 ## Antigravity
 

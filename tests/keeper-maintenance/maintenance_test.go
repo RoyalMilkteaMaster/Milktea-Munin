@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -243,7 +244,7 @@ func TestUndecidedItemsSurviveAFailedSource(t *testing.T) {
 	if want == 0 {
 		t.Fatal("應有 ORCA 的待決")
 	}
-	settings, orca := filepath.Join(c.home, ".config", "orca", "orca-data.json"), filepath.Join(c.path, "orca-ide")
+	settings, orca := filepath.Join(c.home, orcaFolder, "orca-data.json"), filepath.Join(c.path, orcaProgram)
 	script := c.read(orca)
 	c.write(settings, "{壞")
 	c.write(orca, "#!/bin/sh\nexit 9\n")
@@ -277,15 +278,19 @@ func TestRemovedOrcaIsSettledByABackup(t *testing.T) {
 			if got := pc.tasks()["orca-config-check"].Decisions; got != 1 {
 				t.Fatalf("待決 %d 項，預期 1", got)
 			}
-			settings, orca := filepath.Join(pc.home, ".config", "orca"), filepath.Join(pc.path, "orca-ide")
+			settings, orca := filepath.Join(pc.home, orcaFolder), filepath.Join(pc.path, orcaProgram)
 			if c.removed {
 				pc.must(os.RemoveAll(settings))
 				pc.must(os.Remove(orca))
 			} else {
 				pc.write(orca, "#!/bin/sh\nexit 9\n")
 			}
+			woke := 0
+			if c.removed && runtime.GOOS == "linux" { // 替代的 Windows 查詢失敗，沒有任何來源可確認。macOS 不查詢 Windows
+				woke = 1
+			}
 			pc.due()
-			pc.munin(map[bool]int{true: 1, false: 0}[c.removed], "keeper-run", "--scheduler", "crontab") // 替代的 Windows 查詢失敗，沒有任何來源可確認
+			pc.munin(woke, "keeper-run", "--scheduler", "crontab")
 			if got := pc.tasks()["orca-config-check"].Decisions; got != 1 {
 				t.Errorf("完成備份以前待決 %d 項，預期 1", got)
 			}
@@ -293,7 +298,7 @@ func TestRemovedOrcaIsSettledByABackup(t *testing.T) {
 			pc.write(decided, "ignore: [\"command:claude\", \"command:git\"]\n")
 			pc.munin(0, "requirement-backup", "--apply", decided)
 			pc.due()
-			pc.munin(map[bool]int{true: 1, false: 0}[c.removed], "keeper-run", "--scheduler", "crontab")
+			pc.munin(woke, "keeper-run", "--scheduler", "crontab")
 			if got := pc.tasks()["orca-config-check"].Decisions; got != c.want {
 				t.Errorf("完成備份後待決 %d 項，預期 %d", got, c.want)
 			}

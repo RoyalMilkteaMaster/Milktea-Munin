@@ -54,8 +54,8 @@ func TestInstallConditionsMatchCheckVersion(t *testing.T) {
 
 // 正式執行接縫只對合成的程式執行，驗證參數、工作目錄與結果分類。
 func TestRunCommand(t *testing.T) {
-	if runtime.GOOS != "linux" {
-		t.Skip("以 Linux 指令模擬 WSL")
+	if runtime.GOOS == "windows" {
+		t.Skip("替代程式使用 sh")
 	}
 	home, bin := t.TempDir(), t.TempDir()
 	t.Setenv("HOME", home)

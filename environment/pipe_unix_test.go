@@ -1,3 +1,5 @@
+//go:build !windows
+
 package environment
 
 import (
@@ -11,11 +13,15 @@ import (
 
 // 盤點讀取的每一個設定檔都可能被換成具名管道。不等待，照無法讀取回報。
 func TestScanDoesNotWaitForPipes(t *testing.T) {
-	const orca = ".config/orca/"
+	here, config := "wsl", ".config/"
+	if Current() == "macos" {
+		here, config = "macos", "Library/Application Support/"
+	}
+	orca := config + "orca/"
 	for _, c := range []struct{ file, source, status string }{
 		{".claude.json", "claude-mcp", Failed},
 		{"account/.claude.json", "claude-mcp", Failed},
-		{".config/Claude/claude_desktop_config.json", "claude-desktop-mcp", Failed},
+		{config + "Claude/claude_desktop_config.json", "claude-desktop-mcp", Failed},
 		{".gemini/settings.json", "gemini-mcp", Failed},
 		{".gemini/antigravity/mcp_config.json", "antigravity-mcp", Failed},
 		{".codex/config.toml", "codex-mcp", Failed},
@@ -48,7 +54,7 @@ func TestScanDoesNotWaitForPipes(t *testing.T) {
 			select {
 			case found := <-done:
 				if !slices.ContainsFunc(found.Sources, func(s SourceStatus) bool {
-					return s.Environment == "wsl" && s.Source == c.source && s.Status == c.status
+					return s.Environment == here && s.Source == c.source && s.Status == c.status
 				}) {
 					t.Errorf("%s 應為 %s：%+v", c.source, c.status, found.Sources)
 				}
