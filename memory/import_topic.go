@@ -112,6 +112,7 @@ type indexTopics struct {
 	record      importRecord
 	sources     map[string]ImportSource // 依 authOf
 	accounts    map[string]string
+	marks       exclusions       // 有標記的對話不加上主題
 	projects    map[string]place // 工作目錄現在的狀態
 }
 
@@ -180,7 +181,7 @@ func (t *indexTopics) title(e Entry, a *Access) string {
 	title, mark := e.Title, "："
 	for _, id := range chats {
 		item := t.record[id]
-		if item.Topic == "" || !t.allowed(id, item, a) {
+		if item.Topic == "" || t.marks.has(id) || !t.allowed(id, item, a) {
 			continue
 		}
 		// 加上主題的標題沒有經過 ParseDocument，因此以相同的規則判斷。須連同先前的主題與正文一起看，各自正常的文字接起來可能是另一個專案的識別。

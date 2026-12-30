@@ -41,6 +41,7 @@ type forgotten struct {
 	At       time.Time  `json:"at"`
 	Items    []setAside `json:"items"`              // 第一筆是遺忘的條目，其餘是一併停用的候選、索引與每日摘要
 	Excluded []string   `json:"excluded,omitempty"` // 因這次遺忘才排除的來源項目，復原時解除
+	Marked   []string   `json:"marked,omitempty"`   // 因這次遺忘才留下排除標記的對話，復原時解除
 	Beside   []string   `json:"beside,omitempty"`   // 遺忘當時就已並存的同主題條目，復原時不算衝突
 	MAC      string     `json:"mac"`                // 以本機金鑰計算的訊息鑑別碼，見 signed
 
@@ -166,6 +167,7 @@ func (f forgotten) sound() bool {
 	}
 	return f.ID == f.Items[0].entry().ID && len(ids) == len(f.Items) && len(missing(itemsOf(f.entries()), f.Excluded)) == 0 &&
 		slices.Equal(f.Excluded, mergeSources(nil, f.Excluded...)) && // 同一項只列一次
+		len(missing(itemsOf(f.entries()), f.Marked)) == 0 && slices.Equal(f.Marked, mergeSources(nil, f.Marked...)) &&
 		!slices.ContainsFunc(f.Items[1:], func(s setAside) bool { return !s.follows() })
 }
 
@@ -373,9 +375,10 @@ func RemoveExpired(runtimeRoot string, now time.Time) (err error) {
 
 // exclude 設定或解除來源項目的排除，回傳實際改變的項目。須持有記憶庫鎖。
 // 排除時會一併清掉對話的主題與情境，因此以 undo 放回原本的紀錄，不能只解除排除。
-func exclude(runtimeRoot string, items []string, on bool) (changed []string, undo func() error, err error) {
+// edit 不是 nil 時，在同一次改寫中調整紀錄的其他部分。
+func exclude(runtimeRoot string, items []string, on bool, edit func(importRecord)) (changed []string, undo func() error, err error) {
 	undo = func() error { return nil }
-	if len(items) == 0 {
+	if len(items) == 0 && edit == nil {
 		return nil, undo, nil
 	}
 	path := filepath.Join(runtimeRoot, importRecordFile)
@@ -384,6 +387,9 @@ func exclude(runtimeRoot string, items []string, on bool) (changed []string, und
 		return nil, undo, err
 	}
 	err = updateImportRecord(runtimeRoot, func(record importRecord) {
+		if edit != nil {
+			edit(record)
+		}
 		for _, id := range items {
 			item := record[id]
 			if item.Excluded == on {
@@ -418,7 +424,8 @@ type ForgetResult struct {
 	Restricted bool          // 有相關內容因授權而沒有處理
 	Dailies    []StoredEntry // 一併停用、由 Munin 寫入且含目前進度的每日摘要
 	Remaining
-	Remote RemoteState
+	Unmarked string // 有內容會從 Git 移除，卻沒有留下排除標記的原因
+	Remote   RemoteState
 }
 
 // Remaining 是沒有變更、仍可能含相同資訊的內容。
@@ -522,11 +529,12 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 	if slices.ContainsFunc(old, damaged) && (!f.alone() || len(sources) > 0 || !slices.ContainsFunc(old, func(f forgotten) bool { return !damaged(f) })) {
 		return nil, errors.New("隔離中有無法確認的復原紀錄，現在遺忘不能保證之後可以復原，未變更任何資料。請先處理那些紀錄再遺忘。" + DamagedHelp)
 	}
-	added, include, err := exclude(r.RuntimeRoot, sources, true)
+	marks := w.marking(r.Device, pieces)
+	added, include, err := exclude(r.RuntimeRoot, sources, true, marks.edit())
 	if err != nil {
 		return nil, err
 	}
-	f.Excluded = mergeSources(f.Excluded, added...)
+	f.Excluded, f.Marked = mergeSources(f.Excluded, added...), mergeSources(f.Marked, marks.added...)
 	if err := saveForgotten(r.RuntimeRoot, append(list, f)); err != nil {
 		return nil, errors.Join(err, include())
 	}
@@ -554,7 +562,7 @@ func (w *writer) forget(r LifecycleRequest) (*ForgetResult, error) {
 	partly := slices.ContainsFunc(f.entries()[1:], func(e StoredEntry) bool { return holder(list, f.ID, e) >= 0 })
 	remaining, _ := w.remaining(pieces, pieces)
 	result := &ForgetResult{Entry: w.access.listed(pieces[0]), Until: f.until(), Waits: waits, Partly: partly, Restricted: restricted, Sources: len(sources),
-		Remaining: remaining, Remote: w.remote(pieces[0].Path, true)}
+		Remaining: remaining, Unmarked: marks.missing, Remote: w.remote(pieces[0].Path, true)}
 	for _, p := range pieces[1:] {
 		switch {
 		case p.Kind == "history":
@@ -598,7 +606,7 @@ func (f *forgotten) absorb(old forgotten) bool {
 			return false
 		}
 	}
-	f.Excluded = old.Excluded
+	f.Excluded, f.Marked = old.Excluded, old.Marked
 	return true
 }
 
@@ -1048,18 +1056,24 @@ func Restore(r LifecycleRequest) (_ *WriteResult, err error) {
 	for j := range rest { // 同一筆較早的版本
 		if rest[j].ID == r.ID {
 			f.Excluded, rest[j].Excluded = mergeSources(f.Excluded, rest[j].Excluded...), nil
+			f.Marked, rest[j].Marked = mergeSources(f.Marked, rest[j].Marked...), nil
 		}
 	}
-	var excluded []string
-	for _, id := range f.Excluded {
-		if j := slices.IndexFunc(rest, func(other forgotten) bool {
-			return other.ID != r.ID && slices.Contains(itemsOf(other.entries()), id)
-		}); j >= 0 {
-			rest[j].Excluded = mergeSources(rest[j].Excluded, id)
-		} else {
-			excluded = append(excluded, id)
+	release := func(ids []string, held func(*forgotten) *[]string) (free []string) {
+		for _, id := range ids {
+			if j := slices.IndexFunc(rest, func(other forgotten) bool {
+				return other.ID != r.ID && slices.Contains(itemsOf(other.entries()), id)
+			}); j >= 0 {
+				list := held(&rest[j])
+				*list = mergeSources(*list, id)
+			} else {
+				free = append(free, id)
+			}
 		}
+		return free
 	}
+	excluded := release(f.Excluded, func(f *forgotten) *[]string { return &f.Excluded })
+	marked := release(f.Marked, func(f *forgotten) *[]string { return &f.Marked })
 	slices.Reverse(changes) // 與移出的順序相反，同一個檔案的位置才相符
 	edits, err := w.prepare(changes...)
 	if err != nil {
@@ -1069,7 +1083,7 @@ func Restore(r LifecycleRequest) (_ *WriteResult, err error) {
 	if err := writeFiles(edits, nil); err != nil {
 		return nil, err
 	}
-	_, include, err := exclude(r.RuntimeRoot, excluded, false)
+	_, include, err := exclude(r.RuntimeRoot, excluded, false, unmark(marked))
 	if err == nil {
 		if err = saveForgotten(r.RuntimeRoot, rest); err != nil {
 			err = errors.Join(err, include())
@@ -1079,6 +1093,9 @@ func Restore(r LifecycleRequest) (_ *WriteResult, err error) {
 		return nil, errors.Join(err, unwrite(edits))
 	}
 	w.reload()
+	if len(marked) > 0 && runsElsewhere(realPath(w.dataRoot), r.Device) {
+		notes = append(notes, markStays)
+	}
 	result := &WriteResult{State: Saved, Current: w.shown(&e), Remote: w.remote(e.Path, true), Notes: notes}
 	if current, err := w.byID(e.ID); err == nil {
 		result.Current = w.shown(current)

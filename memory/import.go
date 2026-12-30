@@ -151,6 +151,7 @@ type importScan struct {
 	dataRoot string
 	sources  []ImportSource
 	record   importRecord
+	marks    exclusions
 	entries  []StoredEntry
 	taken    map[string]string // 由條目來源得知已匯入的版本
 	roots    []string
@@ -383,7 +384,18 @@ func (s *importScan) own(path string) bool {
 	return contains(s.dataRoot, path) || contains(s.RuntimeRoot, path)
 }
 
+// newImportScan 供匯入與歷史查閱使用，讀不到排除標記時停止。
 func newImportScan(r ImportRequest) (*importScan, error) {
+	s, err := openImportScan(r)
+	if err != nil {
+		return nil, err
+	}
+	s.marks, err = loadExclusions(s.RuntimeRoot, s.dataRoot)
+	return s, err
+}
+
+// openImportScan 不讀取排除標記，只供日常寫入核對引用的來源：標記不影響保存，讀不到時也不能擋下它。
+func openImportScan(r ImportRequest) (*importScan, error) {
 	if err := r.validate(); err != nil {
 		return nil, err
 	}
@@ -1302,6 +1314,9 @@ func (s *importScan) consider(src ImportSource, item sourceItem, asked bool) err
 			return nil
 		}
 	}
+	if s.marks.has(item.id) { // 不允許的已照常計入，沒有權限的對話看不出有沒有標記
+		return nil
+	}
 	if chat {
 		s.copies[item.id] = append(s.copies[item.id], chatCopy{src, item, o, asked && !past, past})
 		return nil
@@ -1752,12 +1767,14 @@ var errOutside = InvalidInput("來源中仍有這個項目，但來源授權的�
 
 var errIncomplete = errors.New("這個對話的來源沒有完整讀取，先前遮蔽的內容暫不提供。執行 munin memory-import 可查看原因與處理方式")
 
+var errExcluded = InvalidInput("這個項目已排除，不再讀取")
+
 // find 由已授權的來源取得指定項目，並核對目前的範圍與授權。對話一律以所有副本判斷，copies 是全部副本，latest 是最新的一份。
 func (s *importScan) find(ids []string, op Operation, use func(copies []chatCopy, latest *chatCopy) error) error {
 	wanted := map[string]bool{}
 	for _, id := range ids {
 		if wanted[id] = true; s.record[id].Excluded {
-			return InvalidInput("這個項目已排除，不再讀取")
+			return errExcluded
 		}
 		s.recall(id)
 	}
@@ -1822,6 +1839,9 @@ func (s *importScan) find(ids []string, op Operation, use func(copies []chatCopy
 		}
 		if len(copies) == 0 {
 			return InvalidInput("這台電腦已授權的來源中沒有指定的項目。來源已不存在（例如平台自動清除舊對話）、已改變、已撤回授權，或屬於另一台設備")
+		}
+		if s.marks.has(id) { // 到這裡才說，沒有權限的對話得不到任何線索
+			return errExcluded
 		}
 		latest := &copies[0]
 		if isChat(id) {
@@ -2108,13 +2128,17 @@ func (i *imported) unprocessed(w *writer) error {
 			return err
 		}
 	}
+	marks, err := loadExclusions(w.access.runtimeRoot, w.dataRoot)
+	if err != nil {
+		return err
+	}
 	i.taken = importedFrom(w.entries)
 	for id, version := range i.items {
 		item, recorded := record[id]
 		if !recorded {
 			item.Seen = i.taken[id]
 		}
-		if item.Excluded || !(i.exclude && isChat(id)) && reached(id, item.Seen, version) {
+		if item.Excluded || marks.has(id) || !(i.exclude && isChat(id)) && reached(id, item.Seen, version) {
 			return errProcessed
 		}
 	}

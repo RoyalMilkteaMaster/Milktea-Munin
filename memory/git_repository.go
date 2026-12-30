@@ -27,6 +27,7 @@ type repository struct {
 	deadline  time.Time          // 連線命令的期限，本機命令不受影響
 	contents  map[string][]byte  // 讀過的 blob，內容由雜湊決定，不會改變
 	trees     map[string]gitTree // 見 states
+	warning   string             // 最近一次成功的命令寫在標準錯誤的訊息
 }
 
 // gitTree 是提交中的檔案，以 / 分隔的路徑對應內容。
@@ -111,6 +112,7 @@ func (r *repository) runWith(env []string, input []byte, args ...string) ([]byte
 		detail := urlUser.ReplaceAllString(strings.TrimSpace(problem.String()+"\n"+pushStatus(out.String())), "://")
 		return out.Bytes(), &gitError{args[0], detail, err}
 	}
+	r.warning = problem.String()
 	return out.Bytes(), nil
 }
 
@@ -482,7 +484,7 @@ func (r *repository) updateIndex(from, to gitTree) error {
 			}
 		}
 	}
-	var removed, added bytes.Buffer
+	var removed, added, marks bytes.Buffer // 標記不在工作目錄，標明後 git status 與 git commit -a 才不會當成刪除
 	for path, file := range from {
 		if _, kept := to[path]; !kept && index[path] == file {
 			fmt.Fprintf(&removed, "0 %s\t%s\x00", strings.Repeat("0", len(file.id)), path)
@@ -491,13 +493,19 @@ func (r *repository) updateIndex(from, to gitTree) error {
 	for path, file := range to {
 		if from[path] != file && index[path] == from[path] {
 			fmt.Fprintf(&added, "%s %s\t%s\x00", file.mode, file.id, path)
+			if classify(path) == classExcluded {
+				marks.WriteString(path + "\x00")
+			}
 		}
 	}
 	if removed.Len()+added.Len() == 0 {
 		return nil
 	}
-	_, err = r.run(append(removed.Bytes(), added.Bytes()...), "update-index", "-z", "--index-info")
-	return err
+	if _, err = r.run(append(removed.Bytes(), added.Bytes()...), "update-index", "-z", "--index-info"); err != nil || marks.Len() == 0 {
+		return err
+	}
+	_, _ = r.run(marks.Bytes(), "update-index", "-z", "--skip-worktree", "--stdin") // 只影響使用者看到的狀態，失敗時索引仍然正確
+	return nil
 }
 
 type introducedFile struct {
