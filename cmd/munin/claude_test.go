@@ -738,24 +738,39 @@ func TestClaudeConnectThroughReferenceKeepsOneGuidance(t *testing.T) {
 func TestClaudeConnectWritesGuidanceUnlessReferenceLoadsIt(t *testing.T) {
 	const target = "@~/.claude/CLAUDE.md"
 	for name, instructions := range map[string]string{
-		"沒有引用":       "- 自己的指令\n",
-		"檔案不存在":      "@~/.claude/missing.md\n",
-		"檔案沒有區段":     "@plain.md\n",
-		"檔案只有簡短標記":   "@short.md\n",
-		"引用自己":       "@CLAUDE.md\n",
-		"互相引用":       "@loop.md\n",
-		"引用資料夾":      "@~/.claude\n",
-		"行內程式碼":      "寫成 `" + target + "` 或 `` " + target + " ``\n",
-		"程式碼區塊":      "```text\n" + target + "\n```\n",
-		"較長的程式碼區塊":   "~~~~\n~~~\n```\n" + target + "\n~~~~\n",
-		"區塊內的起始符號":   "```\n```go\n" + target + "\n```\n",
-		"清單內的區塊":     "- ```\n  " + target + "\n  ```\n",
-		"像區塊的行內程式碼":  "```a```\n\n```\n" + target + "\n```\n",
-		"縮排的程式碼":     "範例：\n\n    " + target + "\n",
-		"註解":         "<!--\n" + target + "\n-->\n",
-		"電子郵件":       "someone" + target + "\n",
-		"超過平台的引用層數":  "@hop1.md\n",
-		"只在自己的區段內引用": "<!-- munin:begin -->\n" + target + "\n<!-- munin:end -->\n",
+		"沒有引用":        "- 自己的指令\n",
+		"檔案不存在":       "@~/.claude/missing.md\n",
+		"檔案沒有區段":      "@plain.md\n",
+		"檔案只有簡短標記":    "@short.md\n",
+		"引用自己":        "@CLAUDE.md\n",
+		"互相引用":        "@loop.md\n",
+		"引用資料夾":       "@~/.claude\n",
+		"行內程式碼":       "寫成 `" + target + "` 或 `` " + target + " ``\n",
+		"程式碼區塊":       "```text\n" + target + "\n```\n",
+		"較長的程式碼區塊":    "~~~~\n~~~\n```\n" + target + "\n~~~~\n",
+		"區塊內的起始符號":    "```\n```go\n" + target + "\n```\n",
+		"清單內的區塊":      "- ```\n  " + target + "\n  ```\n",
+		"像區塊的行內程式碼":   "```a```\n\n```\n" + target + "\n```\n",
+		"縮排的程式碼":      "範例：\n\n    " + target + "\n",
+		"清單內縮排的結尾":    "1.  ```\n    x\n    ```\n\n```\n" + target + "\n```\n",
+		"清單項結束時區塊也結束": "- ```\n  x\n\n```\n" + target + "\n```\n",
+		"巢狀清單內的區塊":    "- a\n  - ```\n    " + target + "\n    ```\n",
+		"區塊內縮排的符號":    "```\n    ```\n" + target + "\n```\n",
+		"跨行的行內程式碼":    "見 `foo\n" + target + "\nbar` 後面\n",
+		"續行內的行內程式碼":   "見 `a\n      b` c `\n" + target + " `\n",
+		"雙反引號內的反引號":   "範例：``use ` " + target + " ` here``\n",
+		"跳脫的反引號":      "\\` ` " + target + " `\n",
+		"另一個清單項的反引號":  "- a ` b\n- `c\n  " + target + " `\n",
+		"行內註解":        "見 <!-- ` --> ` " + target + " `，<!-- " + target + " -->\n",
+		"引言":          "> `a\n" + target + " b`\n",
+		"HTML 區塊":     "<pre>\n" + target + "\n</pre>\n",
+		"區段沒有結束標記":    "@truncated.md\n",
+		"區段標記順序相反":    "@reversed.md\n",
+		"Codex 的指示檔":  "@~/.codex/AGENTS.md\n",
+		"註解":          "<!--\n" + target + "\n-->\n",
+		"電子郵件":        "someone" + target + "\n",
+		"超過平台的引用層數":   "@hop1.md\n",
+		"只在自己的區段內引用":  "<!-- munin:begin -->\n" + target + "\n<!-- munin:end -->\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			u, munin := connected(t)
@@ -763,6 +778,11 @@ func TestClaudeConnectWritesGuidanceUnlessReferenceLoadsIt(t *testing.T) {
 			write(t, u.path("work-profile/plain.md"), "沒有區段\n")
 			write(t, u.path("work-profile/short.md"), "<!-- munin:begin -->\n<!-- 已接入 -->\n<!-- munin:end -->\n")
 			write(t, u.path("work-profile/loop.md"), "@CLAUDE.md\n")
+			claude := section(t, u.read(".claude/CLAUDE.md"))
+			write(t, u.path("work-profile/truncated.md"), strings.TrimSuffix(claude, "<!-- munin:end -->"))
+			write(t, u.path("work-profile/reversed.md"), "<!-- munin:end -->\n"+strings.TrimSuffix(claude, "<!-- munin:end -->"))
+			u.mkdir(".codex")
+			u.run(munin, exitOK, "codex-install", "--connect", "default")
 			for i := 1; i <= 3; i++ {
 				write(t, u.path("work-profile/hop"+strconv.Itoa(i)+".md"), "@hop"+strconv.Itoa(i+1)+".md\n")
 			}
@@ -773,6 +793,59 @@ func TestClaudeConnectWritesGuidanceUnlessReferenceLoadsIt(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Claude Code 會載入的引用都要認得，否則對話有兩份指引。
+func TestClaudeConnectRecognizesReferences(t *testing.T) {
+	const target = "@~/.claude/CLAUDE.md"
+	for name, instructions := range map[string]string{
+		"句中":         "共用規則見 " + target + " 與下列項目\n",
+		"全形空白":       "共用規則見\u3000" + target + "\u3000與下列項目\n",
+		"開頭有 BOM":    "\ufeff" + target + "\n",
+		"巢狀清單":       "- a\n  - b\n    - " + target + "\n",
+		"程式碼區塊之後":    "- ```\n  x\n  ```\n\n````md\n```\n````\n" + target + "\n",
+		"行內程式碼之後":    "執行 `a` 與 ``b ` c``，見 " + target + "\n",
+		"落單的反引號之後":   "一個 ` 符號\n\n" + target + "\n",
+		"註解之後":       "<!--\n說明\n-->\n" + target + "\n",
+		"先經過較長的路徑":   "@long1.md\n@shared.md\n",
+		"先經過較短的路徑":   "@shared.md\n@long1.md\n",
+		"同時引用 Codex": "@~/.codex/AGENTS.md\n" + target + "\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			u, munin := connected(t)
+			u.mkdir(".codex")
+			u.run(munin, exitOK, "codex-install", "--connect", "default")
+			for file, next := range map[string]string{"long1": "@long2.md", "long2": "@long3.md", "long3": "@shared.md", "shared": target} {
+				write(t, u.path("work-profile/"+file+".md"), next+"\n")
+			}
+			write(t, u.path("work-profile/CLAUDE.md"), instructions)
+			u.inClaude("work-profile").run(munin, exitOK, "claude-install", "--connect", "work")
+			got := u.read("work-profile/CLAUDE.md")
+			if !strings.HasPrefix(got, instructions) || strings.Contains(section(t, got), "memory-read") {
+				t.Errorf("應只加上簡短標記：%q", got)
+			}
+		})
+	}
+}
+
+// 取得 Codex 版指引會讓對話以 Codex 的身分執行命令，因此不能取代 Claude Code 版。
+func TestClaudeReferenceToCodexKeepsOwnAuthorization(t *testing.T) {
+	u, munin := connected(t)
+	u.remember(syntheticRule)
+	u.mkdir(".codex")
+	u.run(munin, exitOK, "codex-install", "--connect", "default")
+	codexFile := u.read(".codex/AGENTS.md")
+	write(t, u.path("work-profile/CLAUDE.md"), "@~/.codex/AGENTS.md\n")
+	work := u.inClaude("work-profile")
+	work.run(munin, exitOK, "claude-install", "--connect", "work")
+	if got := section(t, u.read("work-profile/CLAUDE.md")); got != section(t, u.read(".claude/CLAUDE.md")) {
+		t.Errorf("應寫入 Claude Code 版的完整指引：%s", got)
+	}
+	if u.read(".codex/AGENTS.md") != codexFile {
+		t.Error("Codex 的指示檔改變")
+	}
+	u.run(munin, exitOK, "memory-access", "--limit", "ai:codex=isolated")
+	wantContains(t, work.run(munin, exitOK, "memory-read"), "不得刪除合成資料")
 }
 
 // 引用關係改變後重新安裝，指引仍恰好一份。

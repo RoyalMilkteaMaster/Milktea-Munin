@@ -29,12 +29,6 @@ var (
 
 	accountName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._@-]*$`)
 	plainPath   = regexp.MustCompile(`^[\pL\pN/:._@+-]+$`)
-
-	muninPart = regexp.MustCompile(`(?s)` + regexp.QuoteMeta(memory.GuidanceMarker) + `.*?(?:` + regexp.QuoteMeta(end) + `|\z)`)
-	comment   = regexp.MustCompile(`(?s)<!--.*?-->`)
-	fence     = regexp.MustCompile("^ {0,3}(?:(?:[-*+>]|\\d+[.)]) *)*(`{3,}|~{3,})([^`]*)$") // 可在清單或引言內，``` 後另有反引號的是行內程式碼
-	codeSpan  = regexp.MustCompile("`+[^`]*`+")
-	reference = regexp.MustCompile(`(?:^|\s)@((?:\\ |\S)+)`)
 )
 
 const (
@@ -45,7 +39,6 @@ const (
 
 	// connectedByReference 只有註解，Claude Code 載入時會移除，不占用對話。
 	connectedByReference = "<!-- 這個帳號已接入。完整指引由這個檔案引用的指示檔提供，該檔移除 Munin 後，須在這個帳號重新執行 munin claude-install -->\n"
-	maxHops              = 4 // Claude Code 載入引用的層數上限
 )
 
 // Entries 是公開的四個管理入口。
@@ -162,7 +155,7 @@ func Install(o Options) (*Report, error) {
 	}
 	if report.Account != "" {
 		text := strings.TrimSpace(lf(templates.MemoryGuidance)) + "\n" + fill(guidance, "")
-		if loadsGuidance(o.Home, filepath.Join(dir, "CLAUDE.md"), 0, map[string]bool{}) {
+		if loadsGuidance(o.Home, filepath.Join(dir, "CLAUDE.md")) {
 			text = connectedByReference
 		}
 		err := add(filepath.Join(dir, "CLAUDE.md"), func(current []byte) ([]byte, error) {
@@ -222,61 +215,6 @@ func frontmatter(flow string) (string, error) {
 	}
 	allowed, err := json.Marshal("Read(/" + rule + ")") // JSON 字串也是有效的 YAML 字串
 	return "---\n" + header + "\ndisable-model-invocation: true\nallowed-tools:\n  - " + string(allowed) + "\n---\n", err
-}
-
-// loadsGuidance 判斷 Claude Code 載入 path 時，是否會經由引用帶入完整的 Munin 指引。
-// path 自己的區段只在它是被引用的檔案（hops > 0）時計入。讀不到的檔案 Claude Code 也不會載入。
-func loadsGuidance(home, path string, hops int, seen map[string]bool) bool {
-	path, err := filepath.EvalSymlinks(path)
-	if err != nil || seen[path] {
-		return false
-	}
-	seen[path] = true
-	data, err := memory.ReadRegular(path)
-	if err != nil {
-		return false
-	}
-	text := lf(string(data))
-	// 只有註解的區段是 connectedByReference，不是完整指引。
-	if hops > 0 && strings.TrimSpace(comment.ReplaceAllString(muninPart.FindString(text), "")) != "" {
-		return true
-	}
-	if hops == maxHops {
-		return false
-	}
-	for _, target := range references(muninPart.ReplaceAllString(text, "")) {
-		if rest, found := strings.CutPrefix(target, "~/"); found {
-			target = filepath.Join(home, rest)
-		} else if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(path), target)
-		}
-		if loadsGuidance(home, target, hops+1, seen) {
-			return true
-		}
-	}
-	return false
-}
-
-// references 列出 text 以 @路徑 引用的檔案，略過註解與程式碼。
-func references(text string) (targets []string) {
-	open := "" // 所在程式碼區塊的起始符號
-	for line := range strings.Lines(comment.ReplaceAllString(text, "")) {
-		if m := fence.FindStringSubmatch(line); m != nil {
-			if open == "" {
-				open = m[1]
-			} else if strings.HasPrefix(m[1], open) && strings.TrimSpace(m[2]) == "" {
-				open = ""
-			}
-			continue
-		}
-		if open != "" || strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t") { // 縮排也可能是程式碼，寧可多寫一份指引
-			continue
-		}
-		for _, m := range reference.FindAllStringSubmatch(codeSpan.ReplaceAllString(line, "`"), -1) {
-			targets = append(targets, strings.ReplaceAll(m[1], `\ `, " "))
-		}
-	}
-	return targets
 }
 
 // updateSection 只更新標記之間的內容，沒有標記時加在最後。標記不成對時不猜測範圍。
