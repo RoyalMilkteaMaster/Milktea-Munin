@@ -23,11 +23,11 @@
 
 ## 取得 Munin
 
-可以請能操作本機的 AI 依本頁完成。公開庫網址尚未公布，以下以 `<公開庫網址>` 代表。`<…>` 都要換成你的實際內容。兩種來源擇一，完成後都會在目前資料夾得到執行檔 `munin`（Windows 為 `munin.exe`）。
+可以請能操作本機的 AI 依本頁完成。公開庫網址為 `https://github.com/RoyalMilkteaMaster/Milktea-Munin`。`<…>` 都要換成你的實際內容。兩種來源擇一，完成後都會在目前資料夾得到執行檔 `munin`（Windows 為 `munin.exe`）。
 
 ### 發行包，不需要開發工具
 
-從 `<公開庫網址>` 的 Releases 下載符合系統的 ZIP，檔名為 `munin_<版本>_<系統>_<架構>.zip`。它沒有外層資料夾，請解壓到一個新的資料夾，再進入該資料夾：
+從 `https://github.com/RoyalMilkteaMaster/Milktea-Munin` 的 Releases 下載符合系統的 ZIP，檔名為 `munin_<版本>_<系統>_<架構>.zip`。它沒有外層資料夾，請解壓到一個新的資料夾，再進入該資料夾：
 
 ```bash
 cd "<解壓發行包的資料夾>"
@@ -38,7 +38,7 @@ cd "<解壓發行包的資料夾>"
 用 Git 複製：
 
 ```bash
-git clone <公開庫網址> munin-source
+git clone https://github.com/RoyalMilkteaMaster/Milktea-Munin munin-source
 cd munin-source
 ```
 

@@ -219,7 +219,7 @@ func packagePathProblem(name, executable string) string {
 	if name == executable {
 		return ""
 	}
-	if name != "README.md" && name != "LICENSE" && !strings.HasPrefix(name, "skills/") && !strings.HasPrefix(name, "ai-platforms/") {
+	if name != "README.md" && name != "LICENSE" && name != "NOTICE" && !strings.HasPrefix(name, "skills/") && !strings.HasPrefix(name, "ai-platforms/") {
 		return "不是發行包允許的位置"
 	}
 	return pathProblem(name)
