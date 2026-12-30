@@ -167,14 +167,22 @@ func (r *repository) branches() (head string, tips []string, err error) {
 	if err != nil {
 		return "", nil, err
 	}
-	for _, kind := range []string{"heads", "remotes"} {
-		if err := readableRefs(filepath.Join(common, "refs", kind)); err != nil {
-			return "", nil, err
-		}
-	}
-	refs, err := r.line("for-each-ref", "--format=%(objectname)", "refs/heads/", "refs/remotes/")
+	refs, err := r.line("for-each-ref", "--format=%(objectname) %(refname)", "refs/heads/", "refs/remotes/")
 	if err != nil {
 		return "", nil, err
+	}
+	var names []string
+	for line := range strings.Lines(refs) {
+		id, name, _ := strings.Cut(strings.TrimSpace(line), " ")
+		tips, names = append(tips, id), append(names, name)
+	}
+	lost := strings.Contains(r.warning, "ignoring broken ref")
+	for _, kind := range []string{"refs/heads", "refs/remotes"} {
+		complete, err := refsListed(common, kind, names)
+		if err != nil {
+			return "", nil, err
+		}
+		lost = lost || !complete
 	}
 	packed, _, err := readState(filepath.Join(common, "packed-refs"), os.Stat)
 	if err != nil {
@@ -184,29 +192,40 @@ func (r *repository) branches() (head string, tips []string, err error) {
 	if err != nil {
 		return "", nil, err
 	}
-	if strings.Contains(r.warning, "ignoring broken ref") || packed != nil && packed.Size() == 0 || head == "" && log != nil && log.Size() > 0 {
+	if lost || packed != nil && packed.Size() == 0 || head == "" && log != nil && log.Size() > 0 {
 		return "", nil, &gitError{"for-each-ref", "分支的紀錄損壞或不見", errors.New("Git 沒有列出全部分支")}
 	}
-	tips = strings.Fields(refs)
 	slices.Sort(tips)
 	return head, slices.Compact(tips), nil
 }
 
-// readableRefs 確認 path 以下的每個分支都讀得到。
-func readableRefs(path string) error {
-	info, found, err := readState(path, os.Stat)
-	if !found || err != nil || strings.HasSuffix(path, ".lock") {
-		return err
-	}
-	if !info.IsDir() {
-		_, _, err = readState(path, readRegular)
-		return err
+// refsListed 核對 dir 中的 name 以下沒有 Git 略過而不回報的分支，names 是 Git 列出的。讀不到的資料夾是錯誤。
+// 只看資料夾的名單，不開啟檔案，Git 讀不到檔案時會自己警告。連結不跟隨，Git 沒有由它列出任何分支時無法確認。
+// 名稱以句點開頭或 .lock 結尾的不是分支，Git 也不看。
+func refsListed(dir, name string, names []string) (bool, error) {
+	path := filepath.Join(dir, filepath.FromSlash(name))
+	info, found, err := readState(path, os.Lstat)
+	switch {
+	case !found || err != nil:
+		return true, err
+	case info.Mode().IsRegular():
+		return true, nil
+	case !info.IsDir():
+		return slices.ContainsFunc(names, func(ref string) bool { return ref == name || strings.HasPrefix(ref, name+"/") }), nil
 	}
 	inside, _, err := readState(path, os.ReadDir)
-	for _, one := range inside {
-		err = errors.Join(err, readableRefs(filepath.Join(path, one.Name())))
+	if err != nil {
+		return false, err
 	}
-	return err
+	for _, one := range inside {
+		if strings.HasPrefix(one.Name(), ".") || strings.HasSuffix(one.Name(), ".lock") || one.Type().IsRegular() {
+			continue
+		}
+		if ok, err := refsListed(dir, name+"/"+one.Name(), names); !ok || err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func (r *repository) tree(commit string) (gitTree, error) {

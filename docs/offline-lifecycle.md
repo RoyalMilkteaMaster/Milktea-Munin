@@ -63,10 +63,13 @@ go test -count=1 ./tests/offline-lifecycle
 | 兩台都只同步正式記憶（`memory-only`） | 標記仍同步，歷史索引不進 Git | `TestExclusionFollowsMemoryOnly` |
 | **沒有 Git、沒有設定遠端** | 匯入、索引與原文照常，不能執行 Git 時也一樣。`.git` 是目錄、檔案或連結的工作樹時都認得 | `TestMarksNeedARemote` |
 | 遠端的段落前有 BOM、與其他段落同一行、大寫，或寫在引用的設定檔、工作樹的設定 | 認得有遠端，標記有效 | 同上 |
-| 設定檔不見或被清空 | 看不出有沒有遠端，標記照樣有效 | 同上 |
-| 沒有遠端，但設定檔有引用、空的遠端段落，或沒有啟用的工作樹設定 | 由 Git 判斷，匯入與原文照常。**不能執行 Git 時停止並說明** | 同上 |
+| 設定檔不見或沒有任何項目 | 看不出有沒有遠端，標記照樣有效 | 同上 |
+| 沒有遠端，而設定檔引用其他檔案、沒有版本欄位，或有空的、註解掉的、沒有啟用的遠端 | 匯入與原文照常，不能執行 Git 時也一樣 | 同上 |
+| 沒有遠端，但條件式引用的檔案有遠端 | 由 Git 判斷，匯入與原文照常。**不能執行 Git 時停止並說明** | 同上 |
+| 各種設定檔的寫法，以及隨機組合 | 與 `git remote` 的結果一致 | `memory` 套件的 `TestRemoteConfiguredAgreesWithGit`、`TestRandomConfigsAgreeWithGit` |
+| 分支的資料夾中有連到記憶庫以外的連結，或 Git 不看的檔案 | 不跟隨也不開啟，不影響匯入。連結占用分支的位置而列不出分支時停止 | `TestRefCheckStaysInsideTheLibrary` |
 | 先在沒有遠端時遺忘，之後才接上遠端 | 標記已在提交中，另一台照樣不匯入 | `TestMarksMadeBeforeTheRemote` |
-| **設有遠端而不能執行 Git，或分支、`HEAD`、設定檔損壞、不見或沒有讀取權限** | 匯入與原文停止並說明，查找不提供索引並列為缺口。日常讀取照常。已取得、還沒合併的分支讀不到時也一樣 | `TestUnreadableGitStopsImport`、`TestFetchedMarksCountBeforeTheyAreMerged` |
+| **設有遠端而不能執行 Git，設定檔讀不到，或分支、`HEAD` 損壞、不見、沒有讀取權限** | 匯入與原文停止並說明，查找不提供索引並列為缺口。日常讀取照常。已取得、還沒合併的分支讀不到時也一樣 | `TestUnreadableGitStopsImport`、`TestFetchedMarksCountBeforeTheyAreMerged` |
 | 同上，記住與更正，包含引用對話而且設有存取限制的條目 | 照常完成 | `TestDailyWritesDoNotNeedMarks` |
 | 設有隔離對象或受保護內容時，Git 的錯誤含有檔名 | 只列出原因的分類，不說出檔名 | `TestGitMessagesDoNotNameFilesWhenRestricted` |
 | 只隔離平台，或只隔離對話所屬的專案 | 讀不到原文的對話，有沒有標記時的輸出完全相同 | `TestMarksSayNothingAboutOtherProjects` |

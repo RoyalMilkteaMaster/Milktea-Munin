@@ -749,8 +749,39 @@ func TestDailyWritesDoNotNeedMarks(t *testing.T) {
 	}
 }
 
+// 核對分支時只看 Git 也看的名稱：連到記憶庫以外的連結不跟隨，也不開啟無關的檔案，它們讀不到時不影響匯入。
+// Git 會採用的位置是連結而列不出分支時，不能確認有沒有標記，因此停止。
+func TestRefCheckStaysInsideTheLibrary(t *testing.T) {
+	t.Parallel()
+	a, b, e := importedPair(t)
+	b.sync()
+	a.on("memory-forget", e)
+	b.sync()
+	b.manual()
+	outside, heads := t.TempDir(), filepath.Join(b.library, ".git", "refs", "heads")
+	file, folder := filepath.Join(outside, "info", "synthetic.txt"), filepath.Join(outside, "closed")
+	b.write(file, "合成\n")
+	b.must(os.Chmod(file, 0))
+	b.must(os.Mkdir(folder, 0))
+	t.Cleanup(func() { os.Chmod(folder, 0o700) })
+	b.must(os.Symlink(outside, filepath.Join(heads, ".synthetic")))
+	b.must(os.Symlink(folder, filepath.Join(heads, "synthetic.lock")))
+	b.must(os.Mkdir(filepath.Join(heads, ".closed"), 0))
+	b.write(filepath.Join(heads, "main~"), "編輯器的備份\n")
+	b.wantGone("乙機")
+	b.must(os.Chmod(filepath.Join(heads, ".closed"), 0o700))
+
+	remotes := filepath.Join(b.library, ".git", "refs", "remotes", "origin")
+	b.must(os.Rename(remotes, filepath.Join(outside, "origin")))
+	b.must(os.Symlink(filepath.Join(outside, "origin"), remotes)) // Git 會跟隨，也列得出來
+	b.wantGone("分支放在別處的乙機")
+	b.must(os.Remove(remotes))
+	b.must(os.Symlink(folder, remotes))
+	has(t, "連結的位置列不出分支", b.munin(1, "memory-import")+b.munin(1, "memory-history", b.chatRef()), "Git 無法讀取")
+}
+
 // 沒有設定遠端時不讀取標記，也不需要 Git：匯入與原文照常。有沒有遠端由記憶庫自己的 Git 設定得知，與 .git 的形式無關。
-// 設定檔不能直接確定沒有遠端時（unsure）由 Git 判斷，不能執行 Git 就停止，不當成沒有。
+// 只有讀檔不能判定時（unsure）才由 Git 判斷，不能執行 Git 就停止，不當成沒有。各種寫法由 memory 套件與 git remote 比對。
 func TestMarksNeedARemote(t *testing.T) {
 	t.Parallel()
 	const no, yes, unsure = 0, 1, 2
@@ -812,11 +843,21 @@ func TestMarksNeedARemote(t *testing.T) {
 			remove(d)
 			d.write(filepath.Join(d.library, ".git", "more"), "[user]\n\tname = synthetic\n")
 			d.git("config", "include.path", "more")
-		}, unsure},
-		"空的遠端段落": {func(d *device) { remove(d); config(func(text string) string { return text + section + "\n" })(d) }, unsure},
+		}, no},
+		"空的遠端段落": {func(d *device) { remove(d); config(func(text string) string { return text + section + "\n" })(d) }, no},
 		"沒有啟用的工作樹設定": {func(d *device) {
 			remove(d)
 			d.write(filepath.Join(d.library, ".git", "config.worktree"), section+"\n\turl = https://git.example.invalid/memory.git\n")
+		}, no},
+		"註解掉的遠端": {func(d *device) {
+			remove(d)
+			config(func(text string) string { return text + "# " + section + "\n" })(d)
+		}, no},
+		"沒有版本欄位": {func(d *device) { remove(d); d.git("config", "--unset", "core.repositoryformatversion") }, no},
+		"條件不成立的引用有遠端": {func(d *device) {
+			remove(d)
+			d.write(filepath.Join(d.library, ".git", "more"), section+"\n\turl = https://git.example.invalid/memory.git\n")
+			d.git("config", "includeIf.gitdir:/synthetic/nowhere/.path", "more")
 		}, unsure},
 	} {
 		t.Run(name, func(t *testing.T) {
