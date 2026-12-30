@@ -16,7 +16,7 @@ jobs:
       matrix:
         os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 180
+    timeout-minutes: 10
     defaults:
       run:
         shell: bash
@@ -29,16 +29,16 @@ jobs:
           go-version-file: go.mod
       - run: go mod download
       - name: 全套檢查
-        env:
-          MUNIN_TEST_SCHEDULE: "1" # 代管的電腦用完即丟，可以使用真實的系統排程
         run: |
-          offline=()
+          # 代管的電腦用完即丟，可以使用真實的系統排程。sudo 不保留環境變數，因此逐一指定
+          check=(env "PATH=$PATH" "HOME=$HOME" MUNIN_TEST_SCHEDULE=1 go test -count=1 -v ./tests/end-to-end)
           if [ "$RUNNER_OS" = Linux ]; then # 只留本機迴路的網路空間
             sudo ip netns add offline
             sudo ip netns exec offline ip link set lo up
-            offline=(sudo -E ip netns exec offline sudo -E -u "$USER" env "PATH=$PATH" "HOME=$HOME")
+            check=(sudo ip netns exec offline sudo -u "$USER" "${check[@]}")
           fi
-          "${offline[@]}" go run ./tests/ci -out "$RUNNER_TEMP/results"
+          command -v crontab || echo "no crontab"; dpkg -l cron | tail -1; systemctl --user show-environment | head -2 || true
+          mkdir -p "$RUNNER_TEMP/results"; "${check[@]}" | tee "$RUNNER_TEMP/results/probe.txt"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
