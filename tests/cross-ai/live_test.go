@@ -17,10 +17,12 @@ import (
 	"time"
 )
 
-// 較省而能遵守指引的模型。更小的 gpt-6-luna 會略過讀取，見 results.md。
-const (
-	codexModel  = "gpt-6.2-sol"
-	claudeModel = "haiku"
+// 預設是較省而能遵守指引的模型。更小的 gpt-6-luna 會略過讀取，見 results.md。
+// 以環境變數指定其他模型與推理強度。沒有指定強度時 Codex 用 low，Claude Code 用模型的預設值。
+var (
+	codexModel  = cmp.Or(os.Getenv("MUNIN_TEST_CODEX_MODEL"), "gpt-6.2-sol")
+	claudeModel = cmp.Or(os.Getenv("MUNIN_TEST_CLAUDE_MODEL"), "haiku")
+	effort      = os.Getenv("MUNIN_TEST_EFFORT")
 )
 
 // 本人的登入位置，只交給真實模型的 CLI。套件變數在 TestMain 之前取得，之後 hosttrap 會換掉整個環境。
@@ -121,10 +123,13 @@ func (u *user) talk(ai, transcript string) conversation {
 func (u *user) talkClaude(transcript string) conversation {
 	u.t.Helper()
 	// 「請記住」不可寫入真實帳號的原生記憶，因此停用。
-	cmd, problems := u.command("claude", []string{"CLAUDE_CONFIG_DIR=" + claudeLogin, "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"},
-		"-p", "--model", claudeModel, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-hook-events",
+	args := []string{"-p", "--model", claudeModel, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-hook-events",
 		"--setting-sources", "project", "--strict-mcp-config", "--no-session-persistence", "--max-budget-usd", "1",
-		"--allowedTools", "Bash("+u.munin()+" *)")
+		"--allowedTools", "Bash(" + u.munin() + " *)"}
+	if effort != "" {
+		args = append(args, "--effort", effort)
+	}
+	cmd, problems := u.command("claude", []string{"CLAUDE_CONFIG_DIR=" + claudeLogin, "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"}, args...)
 	in, err := cmd.StdinPipe()
 	u.must(err)
 	out, err := cmd.StdoutPipe()
@@ -205,7 +210,7 @@ func (u *user) talkCodex(transcript string) conversation {
 			// 記憶庫在 /tmp 之下，workspace-write 可以寫入，等同使用者已核准在沙箱外執行。
 			cmd, problems = u.command("codex", []string{"CODEX_HOME=" + codexLogin},
 				"exec", "--ephemeral", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "-s", "workspace-write", "-m", codexModel,
-				"-c", `model_reasoning_effort="low"`, "-c", "features.plugins=false", "-c", "features.apps=false", "-c", "features.memories=false",
+				"-c", fmt.Sprintf("model_reasoning_effort=%q", cmp.Or(effort, "low")), "-c", "features.plugins=false", "-c", "features.apps=false", "-c", "features.memories=false",
 				"-c", hook, "-c", fmt.Sprintf("hooks.state={%q={trusted_hash=%q}}", key, hash), "--json", message)
 			cmd.Stdout = &out
 			u.must(cmd.Start())
