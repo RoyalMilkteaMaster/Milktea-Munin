@@ -27,7 +27,7 @@ const (
 var large = []string{"TestLifecycleKeepsItsPromises", "TestLifecycleKeepsItsPromisesForEveryPair", "TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame"}
 
 func main() {
-	out := flag.String("out", "", "保存清單與完整紀錄的`目錄`，省略時使用新的暫存目錄")
+	out := flag.String("out", "", "保存清單與完整紀錄的`目錄`，須在原始碼目錄以外，省略時使用新的暫存目錄")
 	flag.Parse()
 	if err := run(*out); err != nil {
 		fmt.Fprintln(os.Stderr, "未通過：", err)
@@ -67,7 +67,7 @@ func run(out string) (err error) {
 	packages := map[string]bool{}
 	for _, goos := range []string{"linux", "windows", "darwin"} {
 		cmd := exec.Command("go", "list", "./...")
-		cmd.Env = append(os.Environ(), "GOOS="+goos)
+		cmd.Env, cmd.Stderr = append(os.Environ(), "GOOS="+goos), os.Stderr
 		text, err := cmd.Output()
 		if err != nil {
 			return fmt.Errorf("go list（%s）：%w", goos, err)

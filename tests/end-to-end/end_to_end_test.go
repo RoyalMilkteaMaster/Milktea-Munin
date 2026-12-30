@@ -197,7 +197,7 @@ func TestEndToEnd(t *testing.T) {
 		first.munin = installed // 之後使用安裝好的程式
 	})
 	t.Run("排程", func(t *testing.T) {
-		if os.Getenv("MUNIN_TEST_SCHEDULE") == "" {
+		if os.Getenv("MUNIN_TEST_SCHEDULE") != "1" {
 			t.Skip("會使用這台電腦的系統排程，只在拋棄式的電腦設定 MUNIN_TEST_SCHEDULE=1 執行")
 		}
 		tool, query := "crontab", []string{"-l"}

@@ -103,14 +103,35 @@ func TestTrapCatchesCalls(t *testing.T) {
 			})
 		}
 	}
-	for _, mode := range []string{"MUNIN_TEST_NONE", "MUNIN_TEST_MODELS", "MUNIN_TEST_PLATFORMS", "MUNIN_TEST_CODEX"} {
+	for mode, value := range map[string]string{"MUNIN_TEST_NONE": "synthetic", "MUNIN_TEST_MODELS": t.TempDir(), "MUNIN_TEST_PLATFORMS": "1", "MUNIN_TEST_CODEX": "1", "MUNIN_TEST_SCHEDULE": "1"} {
 		t.Run(mode, func(t *testing.T) {
-			t.Setenv(mode, "synthetic")
+			t.Setenv(mode, value)
 			catches(t)
 		})
 	}
 	if data, err := os.ReadFile(calls); err == nil {
 		t.Errorf("執行了呼叫端的程式：%s", data)
+	}
+}
+
+// 會離開沙箱的開關只接受寫明的啟用值。以 0 或 false 停用時，不得使用真實的排程、CLI 或模型額度。
+func TestOptInsNeedTheExactValue(t *testing.T) {
+	folder := t.TempDir()
+	for name, on := range map[string]string{"MUNIN_TEST_SCHEDULE": "1", "MUNIN_TEST_PLATFORMS": "1", "MUNIN_TEST_CODEX": "1", "MUNIN_TEST_MODELS": folder} {
+		for _, value := range []string{"", "0", "false", "off", "no", " 1", "true", "relative/folder", on} {
+			t.Run(name+"="+value, func(t *testing.T) {
+				keepEnv(t)
+				t.Setenv(name, value)
+				hosttrap.Set().Check(0)
+				want := ""
+				if value == on {
+					want = on
+				}
+				if got := os.Getenv(name); got != want {
+					t.Errorf("設為 %q 後為 %q，預期 %q", value, got, want)
+				}
+			})
+		}
 	}
 }
 

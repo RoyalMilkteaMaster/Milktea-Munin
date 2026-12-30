@@ -16,10 +16,14 @@ go run ./cmd/munin release-check-source --marker "<不得公開的文字>" .
 
 ## 發行前的測試
 
+**Windows 只在代管或拋棄式的環境執行測試，不在真實的帳號執行。** 測試的替身是沒有副檔名的指令稿，在 Windows 可能改為執行真實的工作排程器。這適用於全套檢查與任何單獨執行的測試，與下述的排程開關無關。
+
 ```bash
 go mod download
-go run ./tests/ci -out <保存結果的目錄>
+go run ./tests/ci
 ```
+
+結果保存在輸出最後列出的暫存目錄。以 `-out <目錄>` 指定其他位置時，須在原始碼目錄以外，否則公開原始碼檢查會因這些結果而失敗。
 
 三個平台使用同一個命令，只需要 Go 與 Git。它依序執行格式、`go vet`、建置、公開原始碼檢查與全部套件的測試，任一項失敗就以結束碼 `1` 結束。`go mod download` 之後不再下載任何東西。
 
@@ -36,6 +40,8 @@ go run ./tests/ci -out <保存結果的目錄>
 套件中只有部分測試檔在這個平台被排除時，這些測試不會出現在任何清單，須與 Linux 的 `passed.txt` 比對。
 
 `tests/end-to-end` 以實際的執行檔在暫存的家目錄走完初始化、寫入、讀取、查找、同步、安裝與排程。排程是整台電腦共用的，該步驟預設略過，只在拋棄式的電腦設定 `MUNIN_TEST_SCHEDULE=1` 執行。
+
+會使用這台電腦的排程、CLI 或本人額度的開關只接受寫明的值，其他值（例如 `0`、`false`）與沒有設定相同：`MUNIN_TEST_SCHEDULE`、`MUNIN_TEST_PLATFORMS` 與 `MUNIN_TEST_CODEX` 為 `1`，`MUNIN_TEST_MODELS` 為保存逐字紀錄的絕對路徑。
 
 推送到 GitHub 時，`.github/workflows/tests.yml` 會執行同一個命令，包含排程那一步，並保存上述結果 30 天。兩核心的代管 Linux 約需 80 分鐘。Linux 的測試在沒有對外網路的環境中執行。
 

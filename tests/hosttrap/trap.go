@@ -73,7 +73,23 @@ exec "$tool" "$@"
 	for _, name := range []string{"XDG_CONFIG_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "MUNIN_RUNTIME_ROOT"} {
 		must(os.Unsetenv(name))
 	}
+	dropOptIns()
 	return t
+}
+
+// dropOptIns 移除不是啟用值的開關，因此 0、false 等停用值與沒有設定相同。
+// 這些開關會使用這台電腦的排程、CLI 或本人的額度，新增時須列在這裡。
+func dropOptIns() {
+	one := func(value string) bool { return value == "1" }
+	for name, on := range map[string]func(string) bool{
+		"MUNIN_TEST_SCHEDULE": one, "MUNIN_TEST_PLATFORMS": one, "MUNIN_TEST_CODEX": one,
+		"MUNIN_TEST_MODELS": filepath.IsAbs, // 保存逐字紀錄的目錄
+	} {
+		if value := os.Getenv(name); value != "" && !on(value) {
+			fmt.Fprintf(os.Stderr, "%s=%s 不是啟用值，視為沒有設定。MUNIN_TEST_MODELS 須為絕對路徑，其他開關須為 1\n", name, value)
+			must(os.Unsetenv(name))
+		}
+	}
 }
 
 var plainPath = regexp.MustCompile(`^/[A-Za-z0-9/._+-]*$`)
