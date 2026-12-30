@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"unicode/utf8"
 )
 
@@ -162,6 +163,8 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) ([]F
 	}
 
 	topics := &indexTopics{runtimeRoot: q.RuntimeRoot}
+	loadMarks := sync.OnceValues(func() (exclusions, error) { return loadExclusions(q.RuntimeRoot, r.dataRoot) }) // 要提供索引時才需要
+	var marksErr error
 	files, unreadable, blocked := markdownFiles(r.dataRoot)
 	for _, name := range blocked {
 		damaged(name, "連結指向記憶庫以外或不供讀取的位置，內容未提供")
@@ -239,6 +242,11 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) ([]F
 			if q.Stage != Lookup && e.deep() && own.deep() && own.unclear != unclearStatus {
 				continue // 只有查找會用到
 			}
+			if e.Kind == "history" {
+				if topics.marks, marksErr = loadMarks(); topics.marks.retires(e) || marksErr != nil && isImportedIndex(e) {
+					continue
+				}
+			}
 			// 以上只判定原始條目，這裡決定最終的形式。之後的比對、缺口與輸出只使用 f。
 			f := serve(e, name, fits, topics, access)
 			f.local, f.stale = file.local(), place.deep()
@@ -306,6 +314,9 @@ func (r *ReadResult) collect(q ReadRequest, access *Access, terms []string) ([]F
 	free := slices.Clone(r.Gaps[before:])
 	for _, name := range unreadable {
 		damaged(name, "無法讀取")
+	}
+	if marksErr != nil && q.Deep {
+		r.addGap(exclusionFolder, "排除標記無法讀取，歷史索引都沒有提供")
 	}
 	if topics.damaged && q.Deep {
 		r.addGap(importRecordFile, "匯入紀錄無法讀取，歷史索引只顯示來源與日期，也無法用主題查找")

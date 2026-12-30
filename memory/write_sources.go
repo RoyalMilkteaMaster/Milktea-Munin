@@ -107,7 +107,7 @@ func (w *writer) readSources(sources []string) (s *importScan, err error) {
 	if len(refs) == 0 || !w.access.limitsChats() {
 		return nil, nil
 	}
-	if s, err = newImportScan(ImportRequest{RuntimeRoot: w.access.runtimeRoot, Context: w.access.context, Here: w.access.context.Environment}); err != nil {
+	if s, err = openImportScan(ImportRequest{RuntimeRoot: w.access.runtimeRoot, Context: w.access.context, Here: w.access.context.Environment}); err != nil {
 		return nil, err
 	}
 	w.checkSources(s, refs)
