@@ -24,6 +24,8 @@ const (
 	fromSource  = "source-zip"
 	fromPackage = "package-zip"
 
+	repository = "https://github.com/RoyalMilkteaMaster/Milktea-Munin" // 測試時換成本機的公開庫，不連線
+
 	authorOnly = "SYNTHETIC-AUTHOR-" + "ONLY" // 拆開，避免這份公開的原始碼本身含有標記
 )
 
@@ -137,6 +139,9 @@ func TestReadmeIsFullyCovered(t *testing.T) {
 		t.Fatal(err)
 	}
 	readme := string(data)
+	if n := strings.Count(readme, repository); n != 3 || strings.Contains(readme, "公開庫網址>") {
+		t.Errorf("README 有 %d 處公開庫網址，應為 3 處，且不得留下占位文字", n)
+	}
 	known := []string{openPackage, cloneSource, openSource, buildSource, syncLibrary}
 	for _, ai := range platforms {
 		known = append(known, installBlock(ai), connectBlock(ai))
@@ -168,7 +173,7 @@ func TestReadmeIsFullyCovered(t *testing.T) {
 }
 
 // follow 從 dir 開始，在同一個 sh 依序執行 README 中含有各 part 的指令區塊，回傳結束時所在的資料夾。
-// 只替換占位文字，opened 是使用者解壓後找到的資料夾，或自己建立的私人儲存庫。
+// 只替換公開庫網址與占位文字，opened 是使用者解壓後找到的資料夾，或自己建立的私人儲存庫。
 func (u *user) follow(dir, opened string, parts ...string) string {
 	u.t.Helper()
 	script := ""
@@ -181,10 +186,10 @@ func (u *user) follow(dir, opened string, parts ...string) string {
 		if len(blocks) == 0 {
 			u.t.Fatalf("README 沒有含 %q 的指令區塊", part)
 		}
-		script += strings.NewReplacer("<公開庫網址>", "'"+filepath.Join(buildDir, "public", "munin.git")+"'", "<你的私人儲存庫位址>", "'"+opened+"'",
+		script += strings.NewReplacer(repository, "'"+filepath.Join(buildDir, "public", "munin.git")+"'", "<你的私人儲存庫位址>", "'"+opened+"'",
 			openPackage, opened, openSource, opened, "<另一個設定目錄>", "'"+filepath.Join(u.home, "other-"+ai)+"'").Replace(blocks[0][1])
 	}
-	env := append(goEnv(), "PATH="+u.programs+":"+filepath.Join(goValue("GOROOT"), "bin"))
+	env := append(goEnv(), "PATH="+u.programs+":"+filepath.Join(goValue("GOROOT"), "bin"), "GIT_ALLOW_PROTOCOL=file") // 網址沒有換掉時也不連線
 	ended := filepath.Join(u.t.TempDir(), "ended")
 	u.run(env, dir, "/bin/sh", 0, "-e", "-c", script+"\npwd > '"+ended+"'")
 	return strings.TrimSpace(u.read(ended))
