@@ -37,7 +37,7 @@ func (s ImportSource) Chats() bool { return importFormats[s.Format].chats }
 // Name 是來源種類的顯示名稱。
 func (s ImportSource) Name() string { return cmp.Or(importFormats[s.Format].name, s.Format) }
 
-// importFormat 是一種可讀取的來源。各格式只依公開說明推定，見 docs/memory-import.md 的驗證狀態。
+// importFormat 是一種可讀取的來源。各格式依公開說明推定，有沒有以真實資料驗證見 docs/memory-import.md。
 type importFormat struct {
 	name, ai string
 	chats    bool     // 歷史對話，依歷史設定處理。其他是原生記憶或文件

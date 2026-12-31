@@ -21,7 +21,7 @@ import (
 	"milktea-munin/tests/hosttrap"
 )
 
-// 來源格式依公開說明合成，未以真實資料驗證，見 docs/memory-import.md。
+// 來源格式依公開說明合成，有沒有以真實資料驗證見 docs/memory-import.md。
 
 type importFixture struct{ home, library, a, b, idA, idB string }
 
@@ -2169,4 +2169,106 @@ func TestSourcePlacesAreCheckedAsEntered(t *testing.T) {
 		wantLacks(t, out, "U1lO", "VElD")
 	}
 	wantSame(t, before, snapshot(t, f.home))
+}
+
+// 真實匯出檔把語音對話的逐字稿放在 multimodal_text 的物件中，分成多個 conversations-NNN.json。
+func TestChatGPTSpeechIsText(t *testing.T) {
+	f := newImport(t)
+	prefer(t, "history_import=full")
+	speech := func(role, direction, text, parent string) string {
+		return fmt.Sprintf(`{"parent":%q,"message":{"author":{"role":%q},"create_time":1767355200,"content":{"content_type":"multimodal_text","parts":[`+
+			`{"content_type":"audio_transcription","text":%q,"direction":%q},{"content_type":"audio_asset_pointer","asset_pointer":"synthetic-audio"},`+
+			`{"content_type":"image_asset_pointer","asset_pointer":"synthetic-image"}]}}}`, parent, role, text, direction)
+	}
+	for n, text := range []string{"口述的第一段", "口述的第二段"} {
+		write(t, f.path("chatgpt", fmt.Sprintf("conversations-%03d.json", n)), fmt.Sprintf(
+			`[{"title":"合成","conversation_id":"c-%d","current_node":"2","mapping":{"0":{"parent":null},"1":%s,"2":%s}}]`,
+			n, speech("user", "in", text, "0"), speech("assistant", "out", "回答"+text, "1")))
+	}
+	write(t, f.path("chatgpt", "export_manifest.json"), `{"version":1}`)
+	allow(t, "chatgpt-export", f.path("chatgpt"))
+	out, _ := wantWaiting(t, 2)
+	wantContains(t, out, "使用者：口述的第一段", "回答口述的第一段", "使用者：口述的第二段")
+	wantLacks(t, out, "synthetic-", "格式可能已改變")
+
+	// 逐字稿的形式改變時不能無提示地略過。
+	write(t, f.path("chatgpt", "conversations-001.json"), fmt.Sprintf(
+		`[{"title":"合成","conversation_id":"c-9","current_node":"1","mapping":{"0":{"parent":null},"1":%s}}]`,
+		strings.Replace(speech("user", "in", "新的形式", "0"), `"text":"新的形式"`, `"text":{"v":"新的形式"}`, 1)))
+	wantContains(t, munin(t, exitOK, "memory-import"), "未完成安全核對：1 項", "有格式不符的內容")
+}
+
+// 平台中斷時會在檔案中間或結尾留下沒寫完的附件或費用紀錄。兩者完整時也不讀取，因此不影響其他訊息。
+// 可能是訊息或標題、看不出種類，或工作目錄只寫到一半時，仍不能確定沒有漏掉標示詞或專案。
+func TestTornPlatformRecordsDoNotStopTheConversation(t *testing.T) {
+	first, second := claudeLines("", said{"user", "2026-02-01", "斷行之前"}), claudeLines("", said{"user", "2026-02-02", "斷行之後"})
+	attachment := `{"parentUuid":"p","isSidechain":false,"attachment":{"type":"hook_success","content":"","stdout":"沒寫完`
+	for name, x := range map[string]struct {
+		torn string
+		read bool
+	}{
+		"附件":         {attachment, true},
+		"附件提到 cwd":   {attachment + ` {\"cwd\":\"/x`, true},
+		"費用":         {`{"type":"cost-state","sessionId":"s","totalCostUSD":1.2`, true},
+		"訊息":         {`{"parentUuid":"p","type":"user","message":{"role":"user","content":"沒寫完`, false},
+		"標題":         {`{"type":"ai-title","aiTitle":"沒寫完`, false},
+		"看不出種類":      {`{"parentUuid":"p","isSidechain":false`, false},
+		"附件之後是訊息":    {`{"attachment":{},"type":"user","message":{"content":"沒寫完`, false},
+		"工作目錄只寫到一半":  {`{"attachment":{"type":"x"},"type":"attachment","cwd":"/synth`, false},
+		"不是截斷":       {`{"type":"cost-state",毀損}`, false},
+		"同一行接著另一筆紀錄": {`{"type":"cost-state","totalCostUSD":1{"type":"user","message":{"content":"接著"}}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newImport(t)
+			prefer(t, "history_import=full")
+			path := f.path("chats", "synthetic", conversation(1)+".jsonl")
+			write(t, path, first+x.torn+"\n"+second)
+			allow(t, "claude-sessions", f.path("chats"))
+			out, _ := waiting(t)
+			if x.read {
+				wantContains(t, out, "使用者：斷行之前", "使用者：斷行之後")
+				wantLacks(t, out, "未完成安全核對", "沒寫完")
+			} else {
+				wantContains(t, out, "未完成安全核對：1 項", "第 2 行無法解析或格式不符")
+				wantLacks(t, out, "斷行之前", "沒寫完")
+			}
+			if name == "訊息" { // 檔尾的訊息另有規則，見 TestCutLinesStillLimitTheConversation
+				return
+			}
+			write(t, path, first+x.torn)
+			if out, _ = waiting(t); x.read {
+				wantContains(t, out, "使用者：斷行之前")
+				wantLacks(t, out, "未完成安全核對", "沒寫完")
+			} else {
+				wantContains(t, out, "未完成安全核對：1 項", "檔尾有沒寫完的紀錄")
+				wantLacks(t, out, "斷行之前")
+			}
+		})
+	}
+}
+
+// 子代理的檔案本來就不匯入，沒有訊息時不能說成格式改變。略過的數量依來源列出，重跑時相同。
+func TestSubagentsAreCountedAsSkipped(t *testing.T) {
+	f := newImport(t)
+	put := func(folder string, n int, source any, text string) {
+		content := jsonLine(map[string]any{"type": "session_meta", "timestamp": "2026-01-01T00:00:00Z", "payload": map[string]any{"cwd": f.a, "source": source}})
+		if text != "" {
+			content += jsonLine(map[string]any{"type": "event_msg", "timestamp": "2026-01-01T00:00:01Z", "payload": map[string]any{"type": "user_message", "message": text}})
+		}
+		write(t, f.path(folder, "2026", "01", "01", "rollout-2026-01-01T00-00-00-"+conversation(n)+".jsonl"), content)
+	}
+	side := map[string]any{"subagent": "review"}
+	put("codex", 1, side, "")
+	put("codex", 2, side, "子代理的提示")
+	put("codex", 3, "cli", "一般的提示")
+	put("orca", 4, side, "另一個子代理")
+	put("plain", 5, "cli", "沒有子代理")
+	allow(t, "codex-sessions", f.path("codex"))
+	allow(t, "orca-codex", f.path("orca"))
+	allow(t, "codex-sessions", f.path("plain"))
+	for _, indexed := range []string{"新增或更新 2 個對話", "新增或更新 0 個對話"} {
+		out := munin(t, exitOK, "memory-import")
+		wantContains(t, out, indexed, f.path("codex")+"）：略過 2 個子代理的對話檔", f.path("orca")+"）：略過 1 個子代理的對話檔")
+		wantLacks(t, out, "沒有可辨識的內容", f.path("plain")+"）：略過")
+	}
 }

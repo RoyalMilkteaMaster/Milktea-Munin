@@ -131,6 +131,7 @@ func TestUndatedContentOfALimitedTargetIsNotImported(t *testing.T) {
 	snapshot := `{"type":"file-history-snapshot","snapshot":{"timestamp":"2026-02-25T00:00:00Z"}}` + "\n"                                           // 平台寫在開頭，時間在快照內
 	started, unknown := chat(6, snapshot, c.line("user", "2026-02-26", "CHATSTARTED")), chat(7, c.line("user", "2026-02-25", "CHATKNOWN"), undated) // 時間不明的在後面
 	reversed := chat(8, c.line("user", "2026-02-25", "CHATREVERSED"), `{"type":"progress","timestamp":"2026-02-15T00:00:00Z"}`+"\n")                // 較早的寫在後面
+	torn := chat(9, `{"attachment":{"stdout":"x`+"\n", c.line("user", "2026-02-25", "CHATTORN"))                                                    // 最前面有沒寫完的附件
 	note := func(name, conversation, day string) {
 		head := ""
 		if conversation != "" {
@@ -142,7 +143,7 @@ func TestUndatedContentOfALimitedTargetIsNotImported(t *testing.T) {
 		c.must(err)
 		c.must(os.Chtimes(path, at, at))
 	}
-	want := map[string]bool{"CHATBEFORE": true, "CHATDURING": false, "CHATAFTER": true, "CHATMIXED": true, "UNDATED": false, "CHATSTARTED": true, "CHATKNOWN": true, "CHATREVERSED": true}
+	want := map[string]bool{"CHATBEFORE": true, "CHATDURING": false, "CHATAFTER": true, "CHATMIXED": true, "UNDATED": false, "CHATSTARTED": true, "CHATKNOWN": true, "CHATREVERSED": true, "CHATTORN": true}
 	for name, n := range map[string]struct {
 		conversation, day string
 		want              bool
@@ -152,8 +153,9 @@ func TestUndatedContentOfALimitedTargetIsNotImported(t *testing.T) {
 		"FROMDURING": {during, "2026-02-15", false}, "FROMDURINGEDITED": {during, "2026-02-25", false},
 		"FROMAFTER": {after, "2026-02-25", true}, "FROMMIXED": {mixed, "2026-02-26", false},
 		"FROMSTARTED": {started, "2026-02-26", true}, "FROMKNOWN": {unknown, "2026-02-26", false}, "FROMREVERSED": {reversed, "2026-02-26", false},
+		"FROMTORN":    {torn, "2026-02-26", false},
 		"FROMBROKEN":  {cut, "2026-02-25", false},
-		"FROMMISSING": {"00000000-0000-4000-8000-000000000009", "2026-02-25", false},
+		"FROMMISSING": {"00000000-0000-4000-8000-000000000000", "2026-02-25", false},
 	} {
 		note(name, n.conversation, n.day)
 		want["NOTE"+name+"。"] = n.want
