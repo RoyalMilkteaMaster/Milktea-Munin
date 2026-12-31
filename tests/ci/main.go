@@ -26,7 +26,7 @@ const (
 // large 是大型的列舉、生成與變異測試，各自單獨一批。
 var large = []string{"TestLifecycleKeepsItsPromises", "TestLifecycleKeepsItsPromisesForEveryPair", "TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame"}
 
-// slowOnWindows 是在 Windows 耗時過長的測試，由長到短。整份會超過一次推送合理的時間與額度，因此平常不執行，
+// slowOnWindows 是在 Windows 耗時過長的測試，依 Linux 的時間由長到短。整份會超過一次推送合理的時間與額度，因此平常不執行，
 // 並列入沒有執行的清單，另以 -slow 分成 slowParts 份執行。
 var slowOnWindows = []string{
 	"TestExternalEditsAreNeverLost",
@@ -158,7 +158,7 @@ func run(out string, slow int) (err error) {
 		case strings.HasPrefix(name, "ok "):
 			continue
 		case runtime.GOOS == "windows" && slices.Contains(slowOnWindows, name):
-			left = append(left, cli+" "+name+"：在 Windows 耗時過長")
+			left = append(left, cli+" "+name+"：在 Windows 耗時過長，另以 -slow 執行")
 			continue
 		case slices.Contains(large, name):
 			single = append(single, name)

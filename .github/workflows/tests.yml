@@ -15,7 +15,7 @@ jobs:
   tests:
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON('{"os":["windows-latest"],"slow":[9]}') }}
+      matrix: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '{"os":["windows-latest"],"slow":[1,2,3]}' || '{"os":["ubuntu-latest","windows-latest","macos-latest"],"slow":[0]}') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.slow > 0 && 350 || 180 }}
     defaults:
@@ -29,18 +29,18 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go mod download
-      - name: 補跑
+      - name: 全套檢查
         run: |
-          export "TMP=$RUNNER_TEMP" "TEMP=$RUNNER_TEMP" GOPROXY=off MUNIN_LIFE_SEEDS=3 MUNIN_PROPERTY_SEEDS=3
-          mkdir -p "$RUNNER_TEMP/results"
-          one() { go test -json -count=1 -timeout=300m -run "^($2)\$" ./cmd/munin > "$RUNNER_TEMP/results/$1.json" || echo "$1" >> "$RUNNER_TEMP/results/broken"; echo "$1 $SECONDS"; }
-          one quick 'TestCopiesOfAnIsolatedProjectStayIsolated|TestRenamedCopyWithoutGitIsNoWiderThanUnregistered|TestProjectCommandsHideHandEditedCredentials|TestProjectUpdateWritesNothingWhenAnyCheckFails|TestLinkedChatsFollowTheStrictestImportSetting|TestAnotherRegistrationOfTheSameProjectDoesNotCarryTheIndex|TestEnteredPathsDoNotNameIsolatedProjects'
-          one external TestExternalEditsAreNeverLost &
-          one operations TestOperationsLeaveOtherQuarantinedContentAlone
-          one mutated TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame
-          one possible TestPossibleProjectsKeepTheirLimits
-          wait
-          test ! -e "$RUNNER_TEMP/results/broken"
+          # 代管的電腦用完即丟，可以使用真實的系統排程。sudo 不保留環境變數，因此逐一指定
+          check=(env "PATH=$PATH" "HOME=$HOME" MUNIN_TEST_SCHEDULE=1 go run ./tests/ci -out "$RUNNER_TEMP/results" -slow ${{ matrix.slow }})
+          if [ "$RUNNER_OS" = Linux ]; then # 只留本機迴路的網路空間
+            sudo ip netns add offline
+            sudo ip netns exec offline ip link set lo up
+            check=(sudo ip netns exec offline sudo -u "$USER" "${check[@]}")
+          elif [ "$RUNNER_OS" = Windows ]; then # 預設的暫存目錄是縮短的名稱（RUNNER~1），與解析後的路徑不同
+            export "TMP=$RUNNER_TEMP" "TEMP=$RUNNER_TEMP"
+          fi
+          "${check[@]}"
       - uses: actions/upload-artifact@v7
         if: always()
         with:
