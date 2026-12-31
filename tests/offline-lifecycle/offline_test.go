@@ -539,7 +539,6 @@ func TestForgettingAnOverviewListsTheMergedDaily(t *testing.T) {
 
 var newMessage = chat(chatEditor, "合成編輯器對話", "我偏好合成編輯器。", "合成編輯器改用新版。")
 
-// 遺忘的對話不經另一台復活：不再匯入的識別跟著記憶庫走。標記只有對話識別的雜湊，而且識別原本就在 Git。
 // 兩台離線時各自更新同一個對話的索引，索引由來源重建，不需要使用者決定。
 func TestIndexesOfTheSameChatNeedNoDecision(t *testing.T) {
 	t.Parallel()
@@ -564,6 +563,7 @@ func TestIndexesOfTheSameChatNeedNoDecision(t *testing.T) {
 	has(t, "兩份索引", b.texts(), "2 則訊息", "3 則訊息")
 }
 
+// 遺忘的對話不經另一台復活：不再匯入的識別跟著記憶庫走。標記只有對話識別的雜湊，而且識別原本就在 Git。
 func TestForgottenChatStaysGoneOnTheOtherDevice(t *testing.T) {
 	t.Parallel()
 	for _, c := range []struct {
