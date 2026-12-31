@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 
 	"milktea-munin/memory"
@@ -107,8 +108,13 @@ func Install(o Options) (*Report, error) {
 
 	app := filepath.Dir(o.Executable)
 	fill := func(text, flow string) string {
+		text = lf(text)
+		if runtime.GOOS == "windows" && quote(o.Executable) == filepath.ToSlash(o.Executable) {
+			// 以 & 開頭的 PowerShell 命令不符合任何含萬用字元的許可規則。
+			text = strings.Replace(text, "`{{munin}}`。", "`{{munin}}`。在 PowerShell 也直接以這個路徑開頭，不加 `&` 與引號，否則許可規則不會生效。", 1)
+		}
 		return strings.NewReplacer("{{munin}}", quote(o.Executable), "{{flow}}", flow,
-			"{{settings}}", filepath.Join(app, "skills", "munin-settings", "SKILL.md")).Replace(lf(text))
+			"{{settings}}", filepath.Join(app, "skills", "munin-settings", "SKILL.md")).Replace(text)
 	}
 	type file struct {
 		path string

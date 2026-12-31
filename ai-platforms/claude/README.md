@@ -72,7 +72,7 @@
 
 與 Codex 並用及搭配其他 Skill 的結果，見原始碼庫的 `tests/cross-ai/results.md`。
 
-以真實帳號進行的全域安裝只在 WSL 驗證，見原始碼庫的 `docs/platform-support.md`。尚未驗證：互動式選單、IDE 擴充功能、桌面應用程式、網頁版，以及在 Windows 原生環境的對話。
+以真實帳號進行的全域安裝在 WSL 與 Windows Sandbox 驗證，見原始碼庫的 `docs/platform-support.md`。尚未驗證：互動式選單、IDE 擴充功能、桌面應用程式與網頁版。
 
 ## 選用：命令許可
 
@@ -83,5 +83,14 @@
 "Bash(/home/<使用者>/.munin/app/munin memory-check *)",
 "Bash(/home/<使用者>/.munin/app/munin memory-search *)"
 ```
+
+Windows 沒有 Git Bash 時使用 PowerShell 工具，有 Git Bash 時兩種工具都可能使用，因此兩種都要加入。路徑用正斜線：
+
+```json
+"PowerShell(C:/Users/<使用者>/.munin/app/munin.exe memory-read *)",
+"Bash(C:/Users/<使用者>/.munin/app/munin.exe memory-read *)"
+```
+
+其他命令照此類推。以 `&` 開頭的 PowerShell 命令不符合這些規則，路徑含空格時因此仍會詢問。
 
 不要加入改變授權、設定或安裝軟體的命令。

@@ -524,6 +524,18 @@ func TestClaudeEntriesFitEveryAccount(t *testing.T) {
 	}
 }
 
+// PowerShell 的許可規則不比對以 & 開頭的命令，因此 Windows 的指引與入口要求直接以路徑開頭。
+func TestClaudeCommandsMatchPowerShellRules(t *testing.T) {
+	u, _ := connected(t)
+	for _, file := range []string{".claude/CLAUDE.md", ".claude/skills/munin-settings/SKILL.md"} {
+		text := u.read(file)
+		plain := strings.Contains(text, "`"+filepath.ToSlash(u.installed())+"`") // 特殊路徑須加引號
+		if got, want := strings.Contains(text, "不加 `&`"), runtime.GOOS == "windows" && plain; got != want {
+			t.Errorf("%s 的 PowerShell 說明為 %v，預期 %v", file, got, want)
+		}
+	}
+}
+
 func TestClaudeAccountNamesAreNotShared(t *testing.T) {
 	u, munin := connected(t)
 	u.mkdir("work-profile")

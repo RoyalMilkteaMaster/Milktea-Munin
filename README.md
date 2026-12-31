@@ -60,7 +60,7 @@ go build -buildvcs=false -o munin ./cmd/munin    # Windows 改為 -o munin.exe
 
 接著依使用的 AI 安裝，只用一種就裝一種。該 AI 須先啟動過一次，否則會因為找不到設定目錄而停止。安裝命令在 `munin` 所在的資料夾執行，它會把程式複製到家目錄的 `.munin/app/`，完成後可以刪除下載的資料夾。
 
-本頁的指令以 Bash 為準。Windows PowerShell 改用 `.\munin.exe` 代替 `./munin`，`& "$HOME\.munin\app\munin.exe"` 代替 `~/.munin/app/munin`。**PowerShell 的寫法尚未在 Windows 實測。** Windows 與 WSL 是兩個環境，在哪裡使用 AI 就在哪裡安裝。
+本頁的指令以 Bash 為準。Windows PowerShell 改用 `.\munin.exe` 代替 `./munin`，`& "$HOME\.munin\app\munin.exe"` 代替 `~/.munin/app/munin`。這些寫法已在乾淨的 Windows 11 以 Windows PowerShell 5.1 執行過。Windows 與 WSL 是兩個環境，在哪裡使用 AI 就在哪裡安裝。
 
 - **可重複執行。** 只更新 Munin 自己的部分，原有指令、Skills 與工具設定不變。
 - **安裝入口不等於使用共同記憶。** 需要時才另外接入，從新對話開始生效。先執行初始化入口建立記憶庫，它會在完成後詢問是否接入目前的帳號。在新電腦以 `munin-newpc-requirement-setup` 接回 Memory 時也會詢問，不必再執行初始化。也可以之後自己執行各平台的接入命令。
@@ -118,7 +118,7 @@ Codex 使用 `$`，輸入 `/munin-settings` 不會啟動入口。
 CLAUDE_CONFIG_DIR=<另一個設定目錄> ~/.munin/app/munin claude-install --connect home   # 另一個帳號
 ```
 
-PowerShell 先執行 `$env:CLAUDE_CONFIG_DIR = "<另一個設定目錄>"`，再執行接入命令。它在同一個視窗會持續生效，完成後請關閉視窗，否則之後的命令仍會指向另一個帳號。這個寫法同樣尚未實測。
+PowerShell 先執行 `$env:CLAUDE_CONFIG_DIR = "<另一個設定目錄>"`，再執行接入命令。它在同一個視窗會持續生效，完成後請關閉視窗，否則之後的命令仍會指向另一個帳號。
 
 命令許可、限制、移除方式與實測範圍見 [ai-platforms/claude/README.md](ai-platforms/claude/README.md)。
 

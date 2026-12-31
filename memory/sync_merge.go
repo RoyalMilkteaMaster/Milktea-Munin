@@ -801,12 +801,12 @@ func itemOf(list *yaml.Node, id string) *yaml.Node {
 	return nil
 }
 
-// countConflicts 計算檔案中尚待使用者決定的同步衝突。
+// countConflicts 計算檔案中尚待使用者決定的同步衝突，與 memory-pending 相同，不含封存與歷史目錄中的條目。
 func countConflicts(name string, data []byte) (count int) {
 	switch class := classify(name); {
 	case class.markdown():
 		for _, e := range ParseDocument(data).Entries() {
-			if foldTag(e.Status) == "pending" && slices.Contains(e.Sources, syncConflictSource) {
+			if e = judge(markdown{name: name, real: name}, e); e.Status == "pending" && !e.past && slices.Contains(e.Sources, syncConflictSource) {
 				count++
 			}
 		}
