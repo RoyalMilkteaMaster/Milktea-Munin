@@ -116,6 +116,7 @@ type sourceReader struct {
 	strange func(raw json.RawMessage)            // 匯出檔中沒有對話識別的物件
 
 	unreadable, unknown, outside int // 無法讀取、沒有可辨識的內容，以及不在授權位置內的檔案
+	subagents                    int // 略過的子代理對話檔
 }
 
 func shortHash(parts ...string) string {
@@ -413,7 +414,9 @@ func (r *sourceReader) sessions(name *regexp.Regexp, sample string, kinds []stri
 				break
 			}
 			if last && !json.Valid(data) {
-				item.fragment(data, kinds)
+				if !item.spare(data) {
+					item.fragment(data, kinds)
+				}
 			} else {
 				if pos += int64(len(data)); last {
 					pos++ // 平台之後補上換行時，位置不變
@@ -433,13 +436,15 @@ func (r *sourceReader) sessions(name *regexp.Regexp, sample string, kinds []stri
 			item.broken = fmt.Sprintf("第 %s 行無法解析或格式不符", strings.Join(bad, "、"))
 		}
 		item.stamp = hex.EncodeToString(sum.Sum(nil))
-		if !item.side {
-			if len(item.messages) == 0 {
-				r.unknown++
-			}
-			item.settle()
-			r.yield(item)
+		if item.side {
+			r.subagents++
+			return
 		}
+		if len(item.messages) == 0 {
+			r.unknown++
+		}
+		item.settle()
+		r.yield(item)
 	}, func(path, rel string) {
 		r.lost(open(path, rel), "對話檔是連結或不是一般檔案，沒有讀取")
 	})
@@ -506,7 +511,7 @@ func readTorn(data []byte) (t torn) {
 	return t
 }
 
-// spare 處理檔案中間沒有寫完、而且確定是平台附件或費用的一行。平台中斷後會接著寫下一行，不會補完它。
+// spare 處理沒有寫完、而且確定是平台附件或費用的一行。平台中斷後會接著寫下一行，不會補完它。在檔尾而之後補完時，檔案改變會重新讀取。
 // 這兩種紀錄完整時也只取時間與工作目錄，因此其他內容仍可判斷。工作目錄只寫到一半時不算。
 func (i *sourceItem) spare(data []byte) bool {
 	if json.Valid(data) {
@@ -1100,12 +1105,14 @@ func readChatGPTExport(r *sourceReader) error {
 					var text string
 					var speech struct { // 語音對話的逐字稿
 						Type string `json:"content_type"`
-						Text string
+						Text json.RawMessage
 					}
 					if json.Unmarshal(part, &text) == nil {
 						parts = append(parts, text)
 					} else if json.Unmarshal(part, &speech) == nil && speech.Type == "audio_transcription" {
-						parts = append(parts, speech.Text)
+						said, isText := textOf(speech.Text)
+						ok = ok && isText && speech.Text != nil
+						parts = append(parts, said)
 					}
 				}
 				item.add(message{user: role == "user", text: strings.Join(parts, "\n"), time: created(m.Created)})

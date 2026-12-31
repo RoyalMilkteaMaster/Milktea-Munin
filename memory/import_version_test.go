@@ -18,6 +18,7 @@ var rulesOutput = map[string]string{
 	"2": "8cf1cb1e5308ef9d",
 	"3": "dee81cd9bb98e54f",
 	"4": "a8179837c9b6e40c",
+	"5": "4681f361708d86e6",
 }
 
 // 解析、去敏、主題與選擇副本的規則改變結果時，ruleVersion 也要改變，先前的紀錄才會失效。
@@ -114,6 +115,10 @@ func TestRuleVersionMatchesTheRules(t *testing.T) {
 	// 版本 4 起讀取語音的逐字稿，檔案中間沒寫完的平台附件也不影響其他訊息。
 	id = "00000000-0000-4000-9001-000000000004"
 	c.write(filepath.Join(root, "claude-sessions", "a", id+".jsonl"), first+`{"isSidechain":false,"attachment":{"stdout":"沒寫完`+"\n"+second)
+	items = append(items, "claude"+chatTag+":"+chatHash(id)[:16])
+	// 版本 5 起，檔尾沒寫完的平台附件也相同，另外不再無提示地略過形式不符的逐字稿。
+	id = "00000000-0000-4000-9001-000000000006"
+	c.write(filepath.Join(root, "claude-sessions", "a", id+".jsonl"), first+second+`{"isSidechain":false,"attachment":{"stdout":"沒寫完`)
 	items = append(items, "claude"+chatTag+":"+chatHash(id)[:16])
 	id = "00000000-0000-4000-9001-000000000005"
 	c.write(filepath.Join(root, "chatgpt-export", "conversations-005.json"), "["+strings.TrimSpace(line(map[string]any{"conversation_id": id, "current_node": "1", "mapping": map[string]any{

@@ -38,10 +38,13 @@ munin memory-history <項目識別> [關鍵詞…]              依索引讀取�
 | `chatgpt-export`、`claude-export` | 使用者匯出並解壓後的 `conversations.json`，或含它的目錄。分成多個 `conversations-000.json` 等檔案時指定目錄 | 第三方整理：[ChatGPT](https://difegam.github.io/chatgpt-to-markdown/explanation/export-format)、[Claude](https://tomzxcode.github.io/llm-conversations-viewer/docs/formats) | ChatGPT 已驗證，Claude **未驗證** |
 | `document` | 一個 `.md` 或 `.txt` 檔案 | 一般 Markdown | **未驗證** |
 
-- 對話只取使用者與 AI 的文字，不取工具輸出、思考、附件與子代理的對話。ChatGPT 語音對話取它的逐字稿。
+- 對話只取使用者與 AI 的文字，不取工具輸出、思考、附件與子代理的對話。Codex 的子代理是獨立的對話檔，匯入結果的「未取得」依來源列出略過的數量。ChatGPT 語音對話取它的逐字稿。
 - Markdown 依標題、段落與最上層清單分項。有 frontmatter 的 Claude Code 記憶檔為一項。
 - 網頁與桌面應用程式的對話無法直接讀取，須先匯出。
-- **多個帳號共用對話資料夾時，授權前要先分開。** 例如 ORCA 的各個帳號目錄中，`sessions` 或 `projects` 可能都連結到同一個資料夾。授權它會讀到其中每一個帳號的對話與原生記憶，而且都視為同一個帳號。日期與專案範圍無法分開帳號，目前也沒有依帳號篩選的設定。不能讀取其他帳號時，把自己的檔案保留原本的子資料夾，複製到另一個資料夾，以 `--path` 授權，並以 `--source-account` 指明帳號。帳號可由檔案內的紀錄分辨：Codex 是第一行的 `creator_account_id`，Claude Code 是 `session-owner` 的 `accountUuid`。複本不會更新，之後的新對話須再複製。
+- **多個帳號共用對話資料夾時，授權前要先分開。** 例如 ORCA 的各個帳號目錄中，`sessions` 或 `projects` 可能都連結到同一個資料夾。授權它會讀到其中每一個帳號的對話與原生記憶，而且都視為同一個帳號。日期與專案範圍無法分開帳號，目前也沒有依帳號篩選的設定。不能讀取其他帳號時，把自己的檔案保留原本的子資料夾，複製到另一個資料夾，以 `--path` 授權，並以 `--source-account` 指明帳號。複本不會更新，之後的新對話須再複製。帳號由檔案內的紀錄分辨：
+  - Claude Code 看每一筆 `session-owner` 的 `accountUuid`，全部都是自己的才複製。
+  - Codex 的 `creator_account_id`（`session_meta`）**只代表建立對話的帳號**。其他帳號接續同一個對話時，這個欄位不變，檔案也沒有逐則記錄帳號。`token_count` 的 `rate_limits.plan_type` 出現自己沒有用過的方案時，可以確定有其他帳號接續過，但方案相同時看不出來。
+  - 曾由其他帳號接續，或無法確認屬於誰的檔案，都不要複製，也不要授權。原生記憶沒有帳號紀錄，只能由 `originSessionId` 對應的對話，或寫入時只有自己的帳號在使用來推定。
 - 只讀取授權位置以內的檔案。來源內的連結不跟隨，列為未取得。
 - 新增格式時在 `memory/import_sources.go` 的 `importFormats` 加一列與一個讀取函式。
 
@@ -143,13 +146,13 @@ munin memory-history <項目識別> [關鍵詞…]              依索引讀取�
 
 | 未完成的項目 | 影響 | 結束的方法 |
 |---|---|---|
-| 一個對話檔毀損、是連結，或檔尾有沒寫完的紀錄 | 這個對話 | 毀損時列出行號，最多 5 行與總行數。修復後自動結束。或 `memory-import-apply --item <對話識別> --exclude` |
+| 一個對話檔毀損、是連結，或檔尾有沒寫完的紀錄（例外見下方） | 這個對話 | 毀損時列出行號，最多 5 行與總行數。修復後自動結束。或 `memory-import-apply --item <對話識別> --exclude` |
 | 來源找不到、資料夾是連結或無法讀取、整份匯出檔不完整 | 曾由這個來源提供的對話 | 恢復或重新匯出。或 `memory-import-source --remove <識別>` |
 | 匯出檔中有物件沒有對話識別 | 物件中提到的對話，以及這個來源中有遮蔽或少了一份副本的對話 | 重新匯出、撤回來源，或排除列出的對話 |
 
 - `--exclude` 不讀取也不顯示內容，既有索引保留。**目前沒有恢復匯入的命令。**
 - `--remove` 停用整個來源，已匯入的記憶與索引保留。
-- 檔案中間沒寫完的一行確定是 Claude Code 的附件或費用紀錄（`attachment`、`cost-state`），而且工作目錄不是只寫到一半時，略過這一行，其他內容照常處理。這兩種紀錄完整時也不讀取內容。
+- 沒寫完的一行不論在檔案中間或結尾，確定是 Claude Code 的附件或費用紀錄（`attachment`、`cost-state`），而且工作目錄不是只寫到一半時，略過這一行，其他內容照常處理。這兩種紀錄完整時也不讀取內容。
 - 檔尾沒寫完的一行確定是訊息、沒有標示詞，而且工作目錄完整或沒有出現時，只要對話原本沒有遮蔽，就照常處理其他內容。
 
 ## 歷史索引

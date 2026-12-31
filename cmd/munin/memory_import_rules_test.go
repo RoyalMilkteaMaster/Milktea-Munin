@@ -1862,11 +1862,14 @@ func TestUnexpectedFormsStopTheConversation(t *testing.T) {
 // B-2：檔尾片段中已完整出現的工作目錄參與限制，只出現一部分時不提供。
 func TestCutLinesStillLimitTheConversation(t *testing.T) {
 	for name, x := range map[string]struct {
-		tail  string
-		known bool // 工作目錄已完整
+		kind, tail, next string // next 是之後的內容，沒有時在檔尾
+		known            bool   // 工作目錄已完整
 	}{
-		"完整":    {`,"message":`, true},
-		"只有一部分": {"", false},
+		"完整":       {"user", `,"message":`, "", true},
+		"只有一部分":    {"user", "", "", false},
+		"檔尾的附件":    {"attachment", `,"attachment":{"stdout":"x`, "", true},
+		"中間的附件":    {"attachment", `,"attachment":{"stdout":"x`, "\n" + claudeLines("", said{"assistant", "2026-02-02", "接著回答"}), true},
+		"中間的附件一部分": {"attachment", "", "\n" + claudeLines("", said{"assistant", "2026-02-02", "接著回答"}), false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := newChats(t, false)
@@ -1874,11 +1877,11 @@ func TestCutLinesStillLimitTheConversation(t *testing.T) {
 			c.put("one", open)
 			c.visible()
 			cwd := jsonLine(c.b)
-			cut := `{"type":"user","cwd":` + strings.TrimSuffix(cwd, "\n") + x.tail
+			cut := `{"type":"` + x.kind + `","cwd":` + strings.TrimSuffix(cwd, "\n") + x.tail
 			if !x.known {
 				cut = strings.TrimSuffix(cut, `b"`)
 			}
-			c.put("one", open+cut)
+			c.put("one", open+cut+x.next)
 			munin(t, exitOK, "memory-import")
 			if x.known {
 				wantContains(t, readFile(t, c.indexFile()), "project:"+c.idB)

@@ -936,7 +936,7 @@ func (s *importScan) copyStamp(src ImportSource, item *sourceItem, content strin
 
 // ruleVersion 是解析、去敏、主題與選擇副本的規則版本。改動其中任何一項的結果時必須同時更新，
 // 否則依舊規則處理過的對話不會重新核對，先前提供的內容會留下。TestRuleVersionMatchesTheRules 會檢查。
-const ruleVersion = "4"
+const ruleVersion = "5"
 
 // version 是來源的內容、規則與所有判斷依據的摘要，與副本的順序無關。
 // 內容可能含有容易猜中的值，因此以金鑰計算。
@@ -1063,6 +1063,9 @@ func (s *importScan) read(src ImportSource, skip func(item *sourceItem, stamp fu
 	}
 	if r.unknown > 0 {
 		gap(fmt.Sprintf("%s：%d 個對話沒有可辨識的內容，格式可能已改變", name, r.unknown))
+	}
+	if r.subagents > 0 {
+		gap(fmt.Sprintf("%s：略過 %d 個子代理的對話檔", name, r.subagents))
 	}
 	return failed
 }
