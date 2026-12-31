@@ -21,7 +21,7 @@ import (
 	"milktea-munin/tests/hosttrap"
 )
 
-// 來源格式依公開說明合成，未以真實資料驗證，見 docs/memory-import.md。
+// 來源格式依公開說明合成，有沒有以真實資料驗證見 docs/memory-import.md。
 
 type importFixture struct{ home, library, a, b, idA, idB string }
 
@@ -2169,4 +2169,72 @@ func TestSourcePlacesAreCheckedAsEntered(t *testing.T) {
 		wantLacks(t, out, "U1lO", "VElD")
 	}
 	wantSame(t, before, snapshot(t, f.home))
+}
+
+// 真實匯出檔把語音對話的逐字稿放在 multimodal_text 的物件中，分成多個 conversations-NNN.json。
+func TestChatGPTSpeechIsText(t *testing.T) {
+	f := newImport(t)
+	prefer(t, "history_import=full")
+	speech := func(role, direction, text, parent string) string {
+		return fmt.Sprintf(`{"parent":%q,"message":{"author":{"role":%q},"create_time":1767355200,"content":{"content_type":"multimodal_text","parts":[`+
+			`{"content_type":"audio_transcription","text":%q,"direction":%q},{"content_type":"audio_asset_pointer","asset_pointer":"synthetic-audio"},`+
+			`{"content_type":"image_asset_pointer","asset_pointer":"synthetic-image"}]}}}`, parent, role, text, direction)
+	}
+	for n, text := range []string{"口述的第一段", "口述的第二段"} {
+		write(t, f.path("chatgpt", fmt.Sprintf("conversations-%03d.json", n)), fmt.Sprintf(
+			`[{"title":"合成","conversation_id":"c-%d","current_node":"2","mapping":{"0":{"parent":null},"1":%s,"2":%s}}]`,
+			n, speech("user", "in", text, "0"), speech("assistant", "out", "回答"+text, "1")))
+	}
+	write(t, f.path("chatgpt", "export_manifest.json"), `{"version":1}`)
+	allow(t, "chatgpt-export", f.path("chatgpt"))
+	out, _ := wantWaiting(t, 2)
+	wantContains(t, out, "使用者：口述的第一段", "回答口述的第一段", "使用者：口述的第二段")
+	wantLacks(t, out, "synthetic-", "格式可能已改變")
+}
+
+// 平台中斷時會在檔案中間留下沒寫完的附件或費用紀錄。兩者完整時也不讀取，因此不影響其他訊息。
+// 可能是訊息或標題、看不出種類，或工作目錄只寫到一半時，仍不能確定沒有漏掉標示詞或專案。
+func TestTornPlatformRecordsDoNotStopTheConversation(t *testing.T) {
+	first, second := claudeLines("", said{"user", "2026-02-01", "斷行之前"}), claudeLines("", said{"user", "2026-02-02", "斷行之後"})
+	attachment := `{"parentUuid":"p","isSidechain":false,"attachment":{"type":"hook_success","content":"","stdout":"沒寫完`
+	for name, x := range map[string]struct {
+		torn string
+		read bool
+	}{
+		"附件":         {attachment, true},
+		"附件提到 cwd":   {attachment + ` {\"cwd\":\"/x`, true},
+		"費用":         {`{"type":"cost-state","sessionId":"s","totalCostUSD":1.2`, true},
+		"訊息":         {`{"parentUuid":"p","type":"user","message":{"role":"user","content":"沒寫完`, false},
+		"標題":         {`{"type":"ai-title","aiTitle":"沒寫完`, false},
+		"看不出種類":      {`{"parentUuid":"p","isSidechain":false`, false},
+		"附件之後是訊息":    {`{"attachment":{},"type":"user","message":{"content":"沒寫完`, false},
+		"工作目錄只寫到一半":  {`{"attachment":{"type":"x"},"type":"attachment","cwd":"/synth`, false},
+		"不是截斷":       {`{"type":"cost-state",毀損}`, false},
+		"同一行接著另一筆紀錄": {`{"type":"cost-state","totalCostUSD":1{"type":"user","message":{"content":"接著"}}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newImport(t)
+			prefer(t, "history_import=full")
+			path := f.path("chats", "synthetic", conversation(1)+".jsonl")
+			write(t, path, first+x.torn+"\n"+second)
+			allow(t, "claude-sessions", f.path("chats"))
+			out, _ := waiting(t)
+			if x.read {
+				wantContains(t, out, "使用者：斷行之前", "使用者：斷行之後")
+				wantLacks(t, out, "未完成安全核對", "沒寫完")
+			} else {
+				wantContains(t, out, "未完成安全核對：1 項", "第 2 行無法解析或格式不符")
+				wantLacks(t, out, "斷行之前", "沒寫完")
+			}
+		})
+	}
+}
+
+// 子代理的檔案本來就不匯入，沒有訊息時不能說成格式改變。
+func TestSubagentsAreNotReportedAsUnknown(t *testing.T) {
+	f := newImport(t)
+	write(t, f.path("codex", "2026", "01", "01", "rollout-2026-01-01T00-00-00-"+conversation(1)+".jsonl"),
+		jsonLine(map[string]any{"type": "session_meta", "timestamp": "2026-01-01T00:00:00Z", "payload": map[string]any{"cwd": f.a, "source": map[string]any{"subagent": "review"}}}))
+	allow(t, "codex-sessions", f.path("codex"))
+	wantLacks(t, munin(t, exitOK, "memory-import"), "沒有可辨識的內容")
 }

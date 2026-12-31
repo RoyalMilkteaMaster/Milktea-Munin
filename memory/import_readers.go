@@ -421,7 +421,7 @@ func (r *sourceReader) sessions(name *regexp.Regexp, sample string, kinds []stri
 				if !line(&item, data, func(m message) {
 					m.pos, m.at = pos, at
 					item.add(m)
-				}) {
+				}) && !item.spare(data) {
 					bad = append(bad, strconv.Itoa(at))
 				}
 			}
@@ -433,10 +433,10 @@ func (r *sourceReader) sessions(name *regexp.Regexp, sample string, kinds []stri
 			item.broken = fmt.Sprintf("第 %s 行無法解析或格式不符", strings.Join(bad, "、"))
 		}
 		item.stamp = hex.EncodeToString(sum.Sum(nil))
-		if len(item.messages) == 0 {
-			r.unknown++
-		}
 		if !item.side {
+			if len(item.messages) == 0 {
+				r.unknown++
+			}
 			item.settle()
 			r.yield(item)
 		}
@@ -451,57 +451,94 @@ func (r *sourceReader) chatID(conversation string) string {
 
 var unicodeEscape = regexp.MustCompile(`\\u[0-9a-fA-F]{4}`)
 
-// fragment 處理檔尾沒有寫完的一行。訊息只會遮蔽它自己與之後的內容，因此確定是訊息、沒有標示詞，
-// 工作目錄也沒有只寫到一半時，先前的內容仍可判斷，以 cut 表示。其他情況都不算完整讀取。
-func (i *sourceItem) fragment(data []byte, kinds []string) {
-	in, kind, dirs := json.NewDecoder(bytes.NewReader(data)), "", []string{}
-	var walk func(path string, depth int) error
-	walk = func(path string, depth int) error {
+// torn 是沒有寫完的一行中已經寫出的部分。
+type torn struct {
+	kind     string
+	dirs     []string
+	attached bool   // 有平台附件的欄位，訊息沒有這個欄位
+	cut      bool   // 只是沒寫完，寫出的部分沒有其他錯誤
+	at       string // 中斷的欄位
+}
+
+func readTorn(data []byte) (t torn) {
+	in := json.NewDecoder(bytes.NewReader(data))
+	// 不使用 More：讀到結尾時，它會讓接下來的 Token 回傳語法錯誤，與真正的毀損無法分辨。
+	var walk func(path string, depth int) (end bool, err error)
+	walk = func(path string, depth int) (end bool, err error) {
+		t.at = path
+		t.attached = t.attached || path == "/attachment"
 		token, err := in.Token()
 		if err != nil {
-			return err
+			return false, err
 		}
 		if depth > 100 {
-			return errors.New("層數過多")
+			return false, errors.New("層數過多")
 		}
 		switch token := token.(type) {
 		case json.Delim:
-			for in.More() {
+			if token == '}' || token == ']' {
+				return true, nil
+			}
+			for {
 				key := any("")
 				if token == '{' {
-					if key, err = in.Token(); err != nil {
-						return err
+					if key, err = in.Token(); err != nil || key == json.Delim('}') {
+						return false, err
 					}
 				}
-				if err := walk(path+"/"+strings.ToLower(key.(string)), depth+1); err != nil {
-					return err
+				if end, err := walk(path+"/"+strings.ToLower(key.(string)), depth+1); end || err != nil {
+					return false, err
 				}
+				t.at = path
 			}
-			_, err = in.Token()
-			return err
 		case string:
 			switch path {
 			case "/type":
-				kind = token
+				t.kind = token
 			case "/cwd", "/payload/cwd":
-				dirs = append(dirs, token)
+				t.dirs = append(t.dirs, token)
 			}
 		}
-		return nil
+		return false, nil
 	}
-	err := walk("", 0)
+	_, err := walk("", 0)
+	t.cut = errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+	return t
+}
+
+// spare 處理檔案中間沒有寫完、而且確定是平台附件或費用的一行。平台中斷後會接著寫下一行，不會補完它。
+// 這兩種紀錄完整時也只取時間與工作目錄，因此其他內容仍可判斷。工作目錄只寫到一半時不算。
+func (i *sourceItem) spare(data []byte) bool {
+	if json.Valid(data) {
+		return false
+	}
+	t := readTorn(bytes.TrimRight(data, "\r\n"))
+	if !t.cut || t.at == "/cwd" || t.kind != "attachment" && t.kind != "cost-state" && (t.kind != "" || !t.attached) {
+		return false
+	}
+	i.dated(time.Time{}, false)
+	for _, dir := range t.dirs {
+		i.addDir(dir)
+	}
+	return true
+}
+
+// fragment 處理檔尾沒有寫完的一行。訊息只會遮蔽它自己與之後的內容，因此確定是訊息、沒有標示詞，
+// 工作目錄也沒有只寫到一半時，先前的內容仍可判斷，以 cut 表示。其他情況都不算完整讀取。
+func (i *sourceItem) fragment(data []byte, kinds []string) {
+	t := readTorn(data)
 	text := unicodeEscape.ReplaceAllStringFunc(string(data), func(code string) string {
 		c, _ := strconv.ParseUint(code[2:], 16, 32)
 		return string(rune(c))
 	})
-	if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) || !slices.Contains(kinds, kind) ||
+	if !t.cut || !slices.Contains(kinds, t.kind) ||
 		SecretWords(text) != "" || SecretWords(printableText(text)) != "" || hasPEM(text) ||
-		strings.Count(strings.ToLower(text), "cwd") != len(dirs) {
+		strings.Count(strings.ToLower(text), "cwd") != len(t.dirs) {
 		i.broken = "檔尾有沒寫完的紀錄"
 		return
 	}
 	i.cut = true
-	for _, dir := range dirs {
+	for _, dir := range t.dirs {
 		i.addDir(dir)
 	}
 }
@@ -1061,8 +1098,14 @@ func readChatGPTExport(r *sourceReader) error {
 				var parts []string
 				for _, part := range m.Content.Parts {
 					var text string
+					var speech struct { // 語音對話的逐字稿
+						Type string `json:"content_type"`
+						Text string
+					}
 					if json.Unmarshal(part, &text) == nil {
 						parts = append(parts, text)
+					} else if json.Unmarshal(part, &speech) == nil && speech.Type == "audio_transcription" {
+						parts = append(parts, speech.Text)
 					}
 				}
 				item.add(message{user: role == "user", text: strings.Join(parts, "\n"), time: created(m.Created)})

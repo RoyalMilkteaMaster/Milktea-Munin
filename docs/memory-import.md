@@ -26,21 +26,22 @@ munin memory-history <項目識別> [關鍵詞…]              依索引讀取�
 
 ## 來源
 
-各格式依公開說明實作，以合成資料測試，**都未以真實資料驗證**。無法辨識時列為缺口，不猜測內容。
+各格式依公開說明實作，並以合成資料測試。下表另外標示有沒有以真實資料驗證，已驗證的是 2026 年 12 月 Linux（WSL）上的格式，平台之後可能改變。無法辨識時列為缺口，不猜測內容。
 
-| 種類 | 讀取內容 | 依據 |
-|---|---|---|
-| `claude-memory` | `projects/<專案>/memory/*.md` | [官方說明](https://code.claude.com/docs/en/memory) |
-| `codex-memory` | `memories/MEMORY.md`。`memories_v2/` 的版面未確認，沒有 `MEMORY.md` 時列為缺口 | [官方說明](https://developers.openai.com/codex/memories) |
-| `claude-sessions` | `projects/<專案>/<對話識別>.jsonl` | 內部格式，可能隨版本改變 |
-| `codex-sessions` | `sessions/`、`archived_sessions/` 的 `rollout-*.jsonl` | [第三方整理](https://docs.rs/toolpath-codex/0.1.0/src/toolpath_codex/types.rs.html) |
-| `orca-claude`、`orca-codex` | ORCA 管理的 CLI 對話檔，格式與上兩列相同，須以 `--path` 指定 | [ORCA 說明](https://www.onorca.dev/docs/agents/session-history) |
-| `chatgpt-export`、`claude-export` | 使用者匯出並解壓後的 `conversations.json`，或含它的目錄 | 第三方整理：[ChatGPT](https://difegam.github.io/chatgpt-to-markdown/explanation/export-format)、[Claude](https://tomzxcode.github.io/llm-conversations-viewer/docs/formats) |
-| `document` | 一個 `.md` 或 `.txt` 檔案 | 一般 Markdown |
+| 種類 | 讀取內容 | 依據 | 真實資料 |
+|---|---|---|---|
+| `claude-memory` | `projects/<專案>/memory/*.md` | [官方說明](https://code.claude.com/docs/en/memory) | 已驗證 |
+| `codex-memory` | `memories/MEMORY.md`。`memories_v2/` 的版面未確認，沒有 `MEMORY.md` 時列為缺口 | [官方說明](https://developers.openai.com/codex/memories) | **未驗證**，沒有真實資料 |
+| `claude-sessions` | `projects/<專案>/<對話識別>.jsonl` | 內部格式，可能隨版本改變 | 已驗證 |
+| `codex-sessions` | `sessions/`、`archived_sessions/` 的 `rollout-*.jsonl` | [第三方整理](https://docs.rs/toolpath-codex/0.1.0/src/toolpath_codex/types.rs.html) | `sessions/` 已驗證，`archived_sessions/` **未驗證** |
+| `orca-claude`、`orca-codex` | ORCA 管理的 CLI 對話檔，格式與上兩列相同，須以 `--path` 指定 | [ORCA 說明](https://www.onorca.dev/docs/agents/session-history) | 已驗證 |
+| `chatgpt-export`、`claude-export` | 使用者匯出並解壓後的 `conversations.json`，或含它的目錄。分成多個 `conversations-000.json` 等檔案時指定目錄 | 第三方整理：[ChatGPT](https://difegam.github.io/chatgpt-to-markdown/explanation/export-format)、[Claude](https://tomzxcode.github.io/llm-conversations-viewer/docs/formats) | ChatGPT 已驗證，Claude **未驗證** |
+| `document` | 一個 `.md` 或 `.txt` 檔案 | 一般 Markdown | **未驗證** |
 
-- 對話只取使用者與 AI 的文字，不取工具輸出、思考、附件與子代理的對話。
+- 對話只取使用者與 AI 的文字，不取工具輸出、思考、附件與子代理的對話。ChatGPT 語音對話取它的逐字稿。
 - Markdown 依標題、段落與最上層清單分項。有 frontmatter 的 Claude Code 記憶檔為一項。
 - 網頁與桌面應用程式的對話無法直接讀取，須先匯出。
+- **多個帳號共用對話資料夾時，授權前要先分開。** 例如 ORCA 的各個帳號目錄中，`sessions` 或 `projects` 可能都連結到同一個資料夾。授權它會讀到其中每一個帳號的對話與原生記憶，而且都視為同一個帳號。日期與專案範圍無法分開帳號，目前也沒有依帳號篩選的設定。不能讀取其他帳號時，把自己的檔案保留原本的子資料夾，複製到另一個資料夾，以 `--path` 授權，並以 `--source-account` 指明帳號。帳號可由檔案內的紀錄分辨：Codex 是第一行的 `creator_account_id`，Claude Code 是 `session-owner` 的 `accountUuid`。複本不會更新，之後的新對話須再複製。
 - 只讀取授權位置以內的檔案。來源內的連結不跟隨，列為未取得。
 - 新增格式時在 `memory/import_sources.go` 的 `importFormats` 加一列與一個讀取函式。
 
@@ -148,6 +149,7 @@ munin memory-history <項目識別> [關鍵詞…]              依索引讀取�
 
 - `--exclude` 不讀取也不顯示內容，既有索引保留。**目前沒有恢復匯入的命令。**
 - `--remove` 停用整個來源，已匯入的記憶與索引保留。
+- 檔案中間沒寫完的一行確定是 Claude Code 的附件或費用紀錄（`attachment`、`cost-state`），而且工作目錄不是只寫到一半時，略過這一行，其他內容照常處理。這兩種紀錄完整時也不讀取內容。
 - 檔尾沒寫完的一行確定是訊息、沒有標示詞，而且工作目錄完整或沒有出現時，只要對話原本沒有遮蔽，就照常處理其他內容。
 
 ## 歷史索引
