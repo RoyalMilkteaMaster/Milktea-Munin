@@ -515,6 +515,18 @@ func TestClaudeConnectionStatusMatchesAccess(t *testing.T) {
 	wantContains(t, other.run(munin, exitOK, "memory-init"), "已接入 AI：無")
 }
 
+// 多個設定目錄可能以連結共用同一個 skills，後安裝的不能讓其他帳號讀到別人的設定目錄。
+func TestClaudeEntriesFitEveryAccount(t *testing.T) {
+	u, munin := connected(t)
+	u.mkdir("work-profile")
+	u.inClaude("work-profile").run(munin, exitOK, "claude-install", "--connect", "work")
+	for _, name := range claudeEntries {
+		if file := "/skills/" + name + "/SKILL.md"; u.read(".claude"+file) != u.read("work-profile"+file) {
+			t.Errorf("%s 的內容因設定目錄而不同", name)
+		}
+	}
+}
+
 func TestClaudeAccountNamesAreNotShared(t *testing.T) {
 	u, munin := connected(t)
 	u.mkdir("work-profile")

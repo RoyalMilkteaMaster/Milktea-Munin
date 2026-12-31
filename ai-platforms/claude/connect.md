@@ -1,1 +1,1 @@
-3. 流程完成後，若 Memory 已啟用，而這個帳號（設定目錄 `{{folder}}`）未列為已接入，說明接入會在 `CLAUDE.md` 加入一段 Munin 指引、在 `settings.json` 加入新對話啟動時的 Hook，原有內容不變，之後這個帳號的新對話會讀取共同記憶。使用者同意並決定帳號名稱（例如 `work`）後，執行 `{{munin}} claude-install --connect <名稱>`，再重跑一次流程的第 1 步核對。使用者不同意時保持未接入。
+3. 流程完成後，若 Memory 已啟用，而這個帳號（設定目錄為環境變數 `CLAUDE_CONFIG_DIR`，未設定時為 `~/.claude`）未列為已接入，說明接入會在 `CLAUDE.md` 加入一段 Munin 指引、在 `settings.json` 加入新對話啟動時的 Hook，原有內容不變，之後這個帳號的新對話會讀取共同記憶。使用者同意並決定帳號名稱（例如 `work`）後，執行 `{{munin}} claude-install --connect <名稱>`，再重跑一次流程的第 1 步核對。使用者不同意時保持未接入。

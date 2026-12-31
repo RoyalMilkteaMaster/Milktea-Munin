@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"os/exec"
 	"path"
@@ -95,12 +96,19 @@ func ConnectAccount(runtimeRoot, guidance, id string) error {
 	})
 }
 
-// checkPlatforms 只讀取平台指引，不修改平台檔案。不同帳號的設定目錄分別列出。
+// checkPlatforms 只讀取平台指引，不修改平台檔案。不同帳號的設定目錄分別列出，包含這次環境變數沒有指到的已登記目錄。
 func checkPlatforms(home, runtimeRoot string, report *InitReport) {
+	var accounts map[string]string
+	_ = ReadConfigKey(runtimeRoot, keyConnectedAccounts, &accounts) // 讀不到時視為沒有登記，與 ConnectedAccount 一致
 	for _, p := range platforms {
 		folders := []string{filepath.Join(home, p.folder)}
 		if custom := os.Getenv(p.homeVar); custom != "" && !samePath(custom, folders[0]) {
 			folders = append(folders, custom)
+		}
+		for _, folder := range slices.Sorted(maps.Keys(accounts)) {
+			if "."+path.Dir(accounts[folder]) == p.folder && !slices.ContainsFunc(folders, func(f string) bool { return samePath(f, folder) }) {
+				folders = append(folders, folder)
+			}
 		}
 		found := false
 		for _, folder := range folders {
@@ -118,6 +126,8 @@ func checkPlatforms(home, runtimeRoot string, report *InitReport) {
 				report.Gaps = append(report.Gaps, account+"：有 Munin 指引，但尚未在這台電腦接入")
 			case strings.Contains(string(guidance), GuidanceMarker):
 				report.Connected = append(report.Connected, account)
+			case accounts[realPath(folder)] != "":
+				report.Gaps = append(report.Gaps, account+"：曾接入，但全域指引已沒有 Munin 區段，目前視為未接入")
 			default:
 				report.Gaps = append(report.Gaps, account+"：已偵測到，尚未接入")
 			}

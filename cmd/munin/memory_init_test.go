@@ -267,6 +267,27 @@ func TestReportsDetectedPlatformsPerAccount(t *testing.T) {
 		"Claude Code（"+filepath.Join(home, ".claude")+"）：已偵測到，尚未接入", "Codex：未偵測到")
 }
 
+// 從終端機查看時沒有平台的環境變數，已登記的其他設定目錄仍要列出，指引區段被其他工具移除時也要看得出來。
+func TestReportsEveryRegisteredAccount(t *testing.T) {
+	home := newUser(t)
+	mark := "<!-- munin:begin -->\n<!-- munin:end -->\n"
+	used, reset, gone := filepath.Join(home, "used"), filepath.Join(home, "reset"), filepath.Join(home, "gone")
+	write(t, filepath.Join(home, ".claude", "CLAUDE.md"), mark)
+	write(t, filepath.Join(used, "CLAUDE.md"), mark)
+	write(t, filepath.Join(reset, "CLAUDE.md"), "@~/.claude/CLAUDE.md\n")
+	write(t, filepath.Join(home, ".munin", "config.json"), fmt.Sprintf(`{"connected_accounts":{%q:"claude/a",%q:"claude/b",%q:"claude/c",%q:"claude/d"}}`,
+		filepath.Join(home, ".claude"), used, reset, gone))
+	for _, custom := range []string{"", used} {
+		t.Setenv("CLAUDE_CONFIG_DIR", custom)
+		out := memoryInit(t, exitOK)
+		wantContains(t, out, "已接入 AI：Claude Code（"+filepath.Join(home, ".claude")+"）、Claude Code（"+used+"）\n",
+			"Claude Code（"+reset+"）：曾接入，但全域指引已沒有 Munin 區段，目前視為未接入", "Codex：未偵測到")
+		if strings.Contains(out, gone) {
+			t.Errorf("列出了不存在的目錄：\n%s", out)
+		}
+	}
+}
+
 func TestReportsActualSyncState(t *testing.T) {
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("需要 git")

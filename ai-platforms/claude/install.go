@@ -107,7 +107,7 @@ func Install(o Options) (*Report, error) {
 
 	app := filepath.Dir(o.Executable)
 	fill := func(text, flow string) string {
-		return strings.NewReplacer("{{munin}}", quote(o.Executable), "{{folder}}", dir, "{{flow}}", flow,
+		return strings.NewReplacer("{{munin}}", quote(o.Executable), "{{flow}}", flow,
 			"{{settings}}", filepath.Join(app, "skills", "munin-settings", "SKILL.md")).Replace(lf(text))
 	}
 	type file struct {
