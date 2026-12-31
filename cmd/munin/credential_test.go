@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"milktea-munin/memory"
+	"milktea-munin/tests/hosttrap"
 )
 
 // fixedCredentials 是兩個模組都須認得的固定格式。拆開字面值，發行檢查才不會把這份測試判為含憑證。
@@ -687,6 +688,9 @@ func TestPathsAreCheckedAsEntered(t *testing.T) {
 		t.Run(kind, func(t *testing.T) {
 			home := newUser(t)
 			t.Setenv("MUNIN_EPHEMERAL", "0")
+			if strings.Contains(secret, ":") {
+				hosttrap.SkipOnWindows(t, "檔名不能含冒號")
+			}
 			work := newProject(t, t.TempDir(), "甲")
 			// 整理後的位置都存在，檢查失效時命令會成功並保存。
 			write(t, filepath.Join(work, "docs", secret), "文件\n")
@@ -1229,7 +1233,7 @@ func TestMaskedFilesAreReportedByLocation(t *testing.T) {
 			if slices.Contains(files, file) {
 				want = 1
 			}
-			if got := strings.Count(out, file); got != want {
+			if got := strings.Count(slashed(out), file); got != want {
 				t.Errorf("%s 列出 %d 次，預期 %d 次：\n%s", file, got, want, out)
 			}
 		}
@@ -1478,7 +1482,7 @@ func outcome(t *testing.T, home, masked string, code int, args []string) string 
 	normalize := regexp.MustCompile(`\b([mp]-)[0-9a-f]{16}\b|\b[0-9a-f]{64}\b|版本 [0-9a-f]{8}`)
 	codes := regexp.MustCompile(`(範圍代碼：|--confirm )[0-9a-f]{16}`) // 只出現在命令的輸出
 	for i := range lines {
-		lines[i] = normalize.ReplaceAllString(strings.ReplaceAll(lines[i], home, "<家目錄>"), "$1*")
+		lines[i] = normalize.ReplaceAllString(strings.ReplaceAll(slashed(lines[i]), slashed(home), "<家目錄>"), "$1*")
 	}
 	slices.Sort(lines)
 	return normalize.ReplaceAllString(codes.ReplaceAllString(strings.ReplaceAll(out, home, "<家目錄>"), "$1*"), "$1*") + "\n" + strings.Join(lines, "\n")
@@ -1512,6 +1516,7 @@ func TestProjectCommandsHideHandEditedCredentials(t *testing.T) {
 			copyOf := newProject(t, filepath.Join(t.TempDir(), "丙"), "丙")
 			out += munin(t, exitNeedsConfirm, "project-update", "--dir", f.a, "--new")
 			if name == "標題" {
+				chdir(t, f.home) // 使用中的目錄在 Windows 不能搬移
 				if err := os.Rename(f.a, f.a+"-moved"); err != nil {
 					t.Fatal(err)
 				}
@@ -1519,6 +1524,7 @@ func TestProjectCommandsHideHandEditedCredentials(t *testing.T) {
 				if err := os.Rename(f.a+"-moved", f.a); err != nil {
 					t.Fatal(err)
 				}
+				chdir(t, f.a)
 				wantContains(t, question, f.idA)
 				_, candidates, _ := strings.Cut(question, "可能是：") // 前面是使用者自己的目錄
 				out += candidates
@@ -1538,9 +1544,11 @@ func TestProjectCommandsHideHandEditedCredentials(t *testing.T) {
 	}
 	write(t, daily, strings.Replace(string(data), "- 甲進度", "- 密碼：hunter", 1))
 	other := filepath.Join(f.home, "搬移後")
+	chdir(t, f.home)
 	if err := os.Rename(f.a, other); err != nil {
 		t.Fatal(err)
 	}
+	chdir(t, other)
 	version := versionID.FindString(munin(t, exitOK, "project-show", "--project", f.idA))
 	before := snapshot(t, f.home)
 	wantLacks(t, munin(t, exitUsage, "project-update", "--dir", other, "--project", f.idA, "--seen", version, "--progress", "新進度"), "hunter")

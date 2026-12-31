@@ -150,6 +150,9 @@ func TestOperationsLeaveOtherQuarantinedContentAlone(t *testing.T) {
 		if err := json.Unmarshal([]byte(record), &contents[i]); err != nil {
 			t.Fatal(err)
 		}
+		for j := range contents[i].Items { // 紀錄使用這台電腦的分隔符號
+			contents[i].Items[j].Path = filepath.ToSlash(contents[i].Items[j].Path)
+		}
 	}
 	if a, b := contents[0].Items, contents[1].Items; len(a) != 1 || !strings.Contains(a[0].Text, "\r\n") || len(b) != 2 || b[1].Path != daily || !strings.Contains(b[1].Text, "- 已完成") {
 		t.Fatalf("隔離的內容應有 CRLF 檔案中的一筆、整個檔案與每日摘要：%+v", contents)

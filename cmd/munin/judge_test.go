@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"milktea-munin/memory"
+	"milktea-munin/tests/hosttrap"
 )
 
 const askFirst = "先向使用者說明"
@@ -336,6 +337,9 @@ func TestProjectCommandsReadOnlyWhatMemoryCanRead(t *testing.T) {
 			var asked strings.Builder
 			code := run([]string{"project-show", "--dir", other}, &asked, &asked)
 			wantLacks(t, out+asked.String(), outside, "外部檔名", "甲進度")
+			if strings.HasSuffix(from, ".MD") {
+				hosttrap.SkipOnWindows(t, "檔案系統不分大小寫，視為標準位置的概覽而拒絕")
+			}
 			if strings.HasSuffix(from, ".MD") { // 副檔名不是 .md 的檔案不當成概覽，但同樣不另建一份
 				before, want := snapshot(t, f.home), exitNeedsConfirm
 				if _, err := os.Lstat(overview); err == nil { // 不分大小寫的檔案系統中就是概覽的位置，與「庫外檔案」相同
@@ -384,6 +388,9 @@ func TestProjectUpdateNeverDuplicatesAnOverviewReadingCanSee(t *testing.T) {
 		"編碼錯誤":     {"private/project-overviews/@.MD", func(text string) string { return text + "\xff\n" }, "無法讀取"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			if name == "可同步的位置" || name == "目錄大小寫" {
+				hosttrap.SkipOnWindows(t, "檔案系統不分大小寫，兩者是同一個檔案")
+			}
 			f := newReadFixture(t)
 			standard := filepath.Join(f.library, "project-overviews", f.idA+".md")
 			data, err := os.ReadFile(standard)
@@ -597,9 +604,11 @@ func TestProjectUpdateWritesNothingWhenAnyCheckFails(t *testing.T) {
 			f := newReadFixture(t)
 			version := seen(t, f.a)
 			moved := f.a + "-搬移" // 原位置改名，成功時會更新本機對照
+			chdir(t, f.home)     // 使用中的目錄在 Windows 不能搬移
 			if err := os.Rename(f.a, moved); err != nil {
 				t.Fatal(err)
 			}
+			chdir(t, moved)
 			c.edit(t, filepath.Join(f.library, filepath.FromSlash(strings.ReplaceAll(c.file, "@", f.idA))))
 			before := snapshot(t, f.home)
 			for _, id := range [][]string{{"--project", f.idA}, {"--new"}} {
@@ -623,10 +632,11 @@ func TestProjectUpdateWritesNothingWhenAnyCheckFails(t *testing.T) {
 				wantLacks(t, unknown, f.idA) // 專案不明時不採用宣告，也不提其他專案的檔案
 				wantContains(t, unknown, "未提供")
 				wantLacks(t, munin(t, exitUsage, "project-show", "--project", f.idA), "甲簡介", "甲進度")
+				chdir(t, f.home)
 				if err := os.Rename(moved, f.a); err != nil { // 移回登記的位置
 					t.Fatal(err)
 				}
-				t.Chdir(f.a)
+				chdir(t, f.a)
 				wantContains(t, munin(t, exitOK, "memory-read", "--project", f.idA), f.idA+".md：無法讀取")
 			}
 		})

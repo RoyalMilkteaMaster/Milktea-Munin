@@ -76,8 +76,8 @@ func (w *tierWorld) clone(from, to, remote string) string {
 // call 在 dir 執行命令，回傳結束碼與輸出。
 func (w *tierWorld) call(dir string, args ...string) (int, string) {
 	w.Helper()
-	w.Chdir(dir)
-	defer w.Chdir(w.home)
+	chdir(w.T, dir)
+	defer chdir(w.T, w.home)
 	var out bytes.Buffer
 	code := run(args, &out, &out)
 	return code, out.String()

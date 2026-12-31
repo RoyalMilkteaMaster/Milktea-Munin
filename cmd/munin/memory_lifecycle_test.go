@@ -22,6 +22,7 @@ import (
 
 	"milktea-munin/keeper"
 	"milktea-munin/memory"
+	"milktea-munin/tests/hosttrap"
 )
 
 // saved 保存一筆偏好，回傳識別與版本的參數。
@@ -471,6 +472,7 @@ func TestLimitedChatsCannotForgetOrSeeQuarantinedContent(t *testing.T) {
 }
 
 func TestFailedForgetOrRestoreChangesNothing(t *testing.T) {
+	hosttrap.SkipOnWindows(t, "權限位元不限制存取")
 	if os.Getuid() == 0 {
 		t.Skip("root 不受目錄權限限制")
 	}
@@ -1911,6 +1913,7 @@ func TestChangedSummariesAreNotHeldBack(t *testing.T) {
 
 // 概覽與每日摘要在不同檔案。其中一個檔案或復原紀錄寫入失敗時，先寫好的也要還原。
 func TestFailedWritesAcrossFilesChangeNothing(t *testing.T) {
+	hosttrap.SkipOnWindows(t, "權限位元不限制存取")
 	if os.Getuid() == 0 {
 		t.Skip("root 不受目錄權限限制")
 	}
@@ -2052,8 +2055,8 @@ func TestDamagedRecoveryRecordsChangeNothing(t *testing.T) {
 	if again := batch.signed(t, key); again != string(batches[2]) {
 		t.Fatalf("測試的格式與實際不同：\n%s\n%s", again, batches[2])
 	}
-	line := slices.IndexFunc(batch.Items, func(i recoveryItem) bool { return i.Path == "daily/2026-01-05.md" })
-	whole := slices.IndexFunc(batch.Items, func(i recoveryItem) bool { return i.Path == "daily/2026-01-04.md" })
+	line := slices.IndexFunc(batch.Items, func(i recoveryItem) bool { return i.Path == filepath.FromSlash("daily/2026-01-05.md") })
+	whole := slices.IndexFunc(batch.Items, func(i recoveryItem) bool { return i.Path == filepath.FromSlash("daily/2026-01-04.md") })
 	if len(batch.Items) != 3 || line < 0 || whole < 0 {
 		t.Fatalf("預期三筆：%+v", batch.Items)
 	}
@@ -2243,6 +2246,7 @@ func TestStoredRecordsStayReadable(t *testing.T) {
 				wantText(t, content+"\n", readFile(t, forgottenFile(library)))
 				return
 			}
+			hosttrap.SkipOnWindows(t, "紀錄的位置以這台電腦的分隔符號保存，鑑別碼不同")
 			munin(t, exitOK, "memory-restore", "--id", "m-00000000000000a1")
 			wantText(t, "手寫\n\n"+daily, readFile(t, path))
 			wantText(t, overview, readFile(t, filepath.Join(library, "project-overviews", "p-00000000000000aa.md")))
@@ -3542,6 +3546,9 @@ func TestUnreadableRecordsKeepTheirLimits(t *testing.T) {
 		{"AI", "ai:codex", "MEMORY.md"},
 		{"環境", "environment:windows", "MEMORY.md"},
 		{"本機限定", "project:" + id, "private/project-overviews/" + id + ".md"},
+	}
+	if runtime.GOOS == "windows" { // 要用不是目前環境的名稱
+		scopes[3].tag = "environment:linux"
 	}
 	quote := func(v any) string {
 		data, err := json.Marshal(v)

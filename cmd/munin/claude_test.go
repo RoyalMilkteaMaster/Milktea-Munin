@@ -340,15 +340,12 @@ func TestClaudeInstallRefusesBeforeChangingAnything(t *testing.T) {
 }
 
 func TestClaudeInstallFollowsLinkedFiles(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("建立符號連結需要額外權限")
-	}
 	u := newClaudeUser(t)
 	write(t, u.path("dotfiles/CLAUDE.md"), "共用指令\n")
 	write(t, u.path("dotfiles/settings.json"), "{}")
 	for _, name := range []string{"CLAUDE.md", "settings.json"} {
 		if err := os.Symlink(u.path("dotfiles/"+name), u.path(".claude/"+name)); err != nil {
-			t.Fatal(err)
+			t.Skip("無法建立符號連結：", err)
 		}
 	}
 	munin := u.download("v1.0.0")

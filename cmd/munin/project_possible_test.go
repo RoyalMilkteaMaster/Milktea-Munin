@@ -161,7 +161,7 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 	}) {
 		for _, link := range links {
 			home = filepath.Dir(newMemory(t))
-			t.Chdir(home)
+			chdir(t, home)
 			s := newProject(t, at("work", "s"), "旁觀")
 			reg(s, "旁觀")
 			idU := reg(newProject(t, at("work", "u"), "無關"), "無關")
@@ -178,7 +178,7 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 			claudeChat(t, chats, 3, a, said{"user", "2026-02-02", early})
 			allow(t, "claude-sessions", chats)
 			prefer(t, "history_import=full")
-			t.Chdir(s)
+			chdir(t, s)
 			munin(t, exitOK, "memory-import", "--ai", "none", "--account", "none")
 			record := map[string]json.RawMessage{}
 			must(json.Unmarshal([]byte(readFile(t, at(".munin", "import-record.json"))), &record))
@@ -191,12 +191,12 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 			// 甲、乙各有一筆專案限定的內容；ask 是未登記、沒有任何候選的儲存庫，在那裡宣告專案就是以那個專案的身分搜尋。
 			marks := []string{"藍綠切換", "單數命名"}
 			for i, dir := range []string{a, w.b} {
-				t.Chdir(dir)
+				chdir(t, dir)
 				id := []string{idA, w.idB}[i]
 				munin(t, exitOK, "memory-write", "--basis", "requested", "--kind", "preference", "--scope", "project:"+id, "--title", marks[i]+"的合成慣例", "--body", "合成的內容："+marks[i])
 			}
 			ask := newRepo(t, at("ask"), "詢問", "")
-			t.Chdir(s)
+			chdir(t, s)
 			topics := []string{"根目錄的合成主題", "子目錄的合成主題"}
 			claudeChat(t, chats, 1, w.x, said{"user", "2026-02-02", topics[0]})
 			claudeChat(t, chats, 2, sub, said{"user", "2026-02-02", topics[1]})
@@ -227,7 +227,7 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 				write(t, at(".munin", "config.json"), jsonLine(config))
 				var out bytes.Buffer
 				call := func(dir string, args ...string) int {
-					t.Chdir(dir)
+					chdir(t, dir)
 					out.Reset()
 					return run(args, &out, &out)
 				}
@@ -285,7 +285,7 @@ func TestPossibleProjectsKeepTheirLimits(t *testing.T) {
 						flag(strings.Contains(out.String(), "合成的內容："+mark))
 					}
 				}
-				t.Chdir(home)
+				chdir(t, home)
 				return cell
 			}
 			limits := [][2]string{{"乙", w.idB}, {"甲", idA}, {"無關", idU}, {"沒有任何限制", ""}}

@@ -72,7 +72,7 @@
 
 與 Codex 並用及搭配其他 Skill 的結果，見原始碼庫的 `tests/cross-ai/results.md`。
 
-以真實帳號進行的全域安裝見原始碼庫的 `docs/platform-support.md`。尚未驗證：互動式選單、IDE 擴充功能、桌面應用程式、網頁版與 Windows 原生環境。
+以真實帳號進行的全域安裝只在 WSL 驗證，見原始碼庫的 `docs/platform-support.md`。尚未驗證：互動式選單、IDE 擴充功能、桌面應用程式、網頁版，以及在 Windows 原生環境的對話。
 
 ## 選用：命令許可
 

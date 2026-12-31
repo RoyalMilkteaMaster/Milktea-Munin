@@ -34,8 +34,8 @@ func newKeeperFixture(t *testing.T, tasks ...string) *keeperFixture {
 	memoryInit(t, exitOK)
 	settings(t, exitOK, append(set("keeper.manager=this"), "--confirm")...)
 	bin := t.TempDir()
-	write(t, filepath.Join(bin, "codex"), "#!/bin/sh\nexit 9\n") // 只需找得到，ORCA 排程不由 Keeper 啟動 AI
-	if err := os.Chmod(filepath.Join(bin, "codex"), 0o700); err != nil {
+	write(t, filepath.Join(bin, "codex"+filepath.Ext(exeFile())), "#!/bin/sh\nexit 9\n") // 只需找得到，ORCA 排程不由 Keeper 啟動 AI
+	if err := os.Chmod(filepath.Join(bin, "codex"+filepath.Ext(exeFile())), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))

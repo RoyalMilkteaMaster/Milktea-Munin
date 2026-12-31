@@ -74,7 +74,7 @@ func TestMarksSyncedWhileWaitingAreRespected(t *testing.T) {
 			after := c.files()
 			for _, files := range []map[string]string{before, after} { // 匯入可記下自己的進度與金鑰
 				maps.DeleteFunc(files, func(path, _ string) bool {
-					return filepath.Dir(path) == c.runtimeRoot || strings.Contains(path, "/.git/")
+					return filepath.Dir(path) == c.runtimeRoot || strings.Contains(filepath.ToSlash(path), "/.git/")
 				})
 			}
 			if !maps.Equal(before, after) {

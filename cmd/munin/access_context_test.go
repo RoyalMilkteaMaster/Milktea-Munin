@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -293,7 +294,7 @@ func TestCopiesOfAnIsolatedProjectStayIsolated(t *testing.T) {
 			places := []string{repo, filepath.Join(repo, "docs"), worktree, link, copyDir(t, repo, filepath.Join(home, "copy"))}
 			check := func(dir string) {
 				t.Helper()
-				t.Chdir(dir)
+				chdir(t, dir)
 				fresh := libraryState(t, home)
 				munin(t, exitFailed, "memory-read") // 第一個命令只記下受限的工作目錄，之後的命令都不變更檔案
 				before := libraryState(t, home)
@@ -308,7 +309,7 @@ func TestCopiesOfAnIsolatedProjectStayIsolated(t *testing.T) {
 					wantContains(t, out, "受限")
 					wantLacks(t, out, "甲", id, home)
 				}
-				t.Chdir(filepath.Join(home, "other")) // 從可讀寫的對話指定同一位置
+				chdir(t, filepath.Join(home, "other")) // 從可讀寫的對話指定同一位置
 				for _, args := range [][]string{{"project-show"}, {"project-update", "--new"}, {"project-update", "--project", other}} {
 					out := munin(t, exitFailed, append(args, "--dir", dir)...)
 					wantContains(t, out, "受限")
@@ -319,7 +320,7 @@ func TestCopiesOfAnIsolatedProjectStayIsolated(t *testing.T) {
 			for _, dir := range places {
 				check(dir)
 			}
-			t.Chdir(home)
+			chdir(t, home)
 			os.Remove(link)
 			moved := filepath.Join(home, "moved")
 			if err := os.Rename(repo, moved); err != nil {
@@ -340,7 +341,7 @@ func TestRenamedCopyWithoutGitIsNoWiderThanUnregistered(t *testing.T) {
 	named, renamed := copyDir(t, f.a, filepath.Join(f.home, "別處", "乙")), copyDir(t, f.a, filepath.Join(f.home, "沒有登記過的名稱"))
 	reads := func(dir string, claim ...string) string {
 		t.Helper()
-		t.Chdir(dir)
+		chdir(t, dir)
 		return munin(t, exitOK, slices.Concat([]string{"memory-search", "--budget", "4000"}, claim, []string{"--deep", "資料"})...)
 	}
 	outside := reads(renamed, "--project", "none")
@@ -361,12 +362,12 @@ func TestRenamedCopyWithoutGitIsNoWiderThanUnregistered(t *testing.T) {
 	})
 	wantContains(t, munin(t, exitFailed, "project-update", "--new"), "受限")
 	setLimits(t, f.home, limitTo("project:"+f.idA, memory.Isolated))
-	t.Chdir(f.home)
+	chdir(t, f.home)
 	if err := os.Rename(f.a, filepath.Join(f.home, "搬走後改名")); err != nil {
 		t.Fatal(err)
 	}
 	for _, dir := range []string{named, renamed, filepath.Join(f.home, "搬走後改名")} {
-		t.Chdir(dir)
+		chdir(t, dir)
 		wantContains(t, munin(t, exitFailed, "memory-read"), "受限")
 		wantContains(t, munin(t, exitFailed, "project-update", "--new"), "受限")
 	}
@@ -559,6 +560,9 @@ func TestAmbiguousReadingDoesNotNameOtherOverviews(t *testing.T) {
 		"失效的連結": func(path string) { os.Remove(path); os.Symlink(filepath.Join(f.home, "沒有"), path) },
 		"無法讀取":  func(path string) { os.Chmod(path, 0) },
 	} {
+		if name == "無法讀取" && runtime.GOOS == "windows" { // 權限位元不限制讀取
+			continue
+		}
 		path := filepath.Join(f.library, "project-overviews", f.idB+".md")
 		original := readFile(t, path)
 		spoil(path)

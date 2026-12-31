@@ -21,6 +21,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"milktea-munin/memory"
+	"milktea-munin/tests/hosttrap"
 )
 
 // eachSeed 以固定的種子執行，失敗時子測試的名稱就是重現方式。MUNIN_PROPERTY_SEEDS 可加大範圍。
@@ -966,6 +967,7 @@ func hide(t *testing.T, d device, name, mode string) (restore func()) {
 	full := filepath.Join(d.library, filepath.FromSlash(name))
 	text, exists := d.text(name)
 	if mode == "權限" {
+		hosttrap.SkipOnWindows(t, "權限位元不限制存取")
 		if !exists {
 			return func() {}
 		}

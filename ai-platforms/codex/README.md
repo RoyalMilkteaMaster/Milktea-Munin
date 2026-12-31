@@ -47,7 +47,7 @@
 
 與 Claude Code 並用及搭配其他 Skill 的結果，含失敗的情況與受影響的驗收條件，見原始碼庫的 `tests/cross-ai/results.md`。
 
-以真實帳號進行的全域安裝見原始碼庫的 `docs/platform-support.md`。尚未驗證：IDE 擴充功能、桌面應用程式與 Windows 原生環境。
+以真實帳號進行的全域安裝只在 WSL 驗證，見原始碼庫的 `docs/platform-support.md`。尚未驗證：IDE 擴充功能、桌面應用程式，以及在 Windows 原生環境的對話。
 
 `$CODEX_HOME/skills` 目前未列在官方文件，但 0.179.0 會載入，內建的 `skill-installer` 也安裝到這裡。採用它是為了讓不同帳號分開安裝。
 

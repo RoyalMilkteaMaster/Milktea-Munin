@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"milktea-munin/tests/hosttrap"
 )
 
 // 分支的列舉不是完整就是拒絕：branches 沒有回報錯誤時，Git 列出的必須就是原有的全部分支。
@@ -71,6 +73,9 @@ func TestBranchListingIsCompleteOrRefused(t *testing.T) {
 		}, refuse: true},
 	} {
 		t.Run(name, func(t *testing.T) {
+			if c.rooted {
+				hosttrap.SkipOnWindows(t, "權限位元不限制讀取")
+			}
 			if c.rooted && os.Getuid() == 0 {
 				t.Skip("root 不受權限限制")
 			}

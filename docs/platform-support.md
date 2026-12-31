@@ -24,6 +24,7 @@
 - **唯讀與隔離。** 設為唯讀的帳號或隨拋聊天只能讀取，隔離的不可用，見[存取範圍](access-scope.md)。
 - **提到換電腦。** 不會啟動任何入口。手動啟動建置後，仍要確認清單才安裝。
 - **一般 Linux。** GitHub 代管的 Ubuntu 以合成資料執行全套測試與端到端檢查，包含安裝與 crontab 排程的登記與移除，見[發行前的測試](release-update.md#發行前的測試)。沒有執行真實的 AI 對話。
+- **Windows 原生。** 在 GitHub 代管環境與 Windows Sandbox 執行，結果與沒有執行的項目見 [Windows](#windows)。
 - **macOS。** 同樣在 GitHub 代管的環境以合成資料執行，**真實的 AI 對話沒有驗證**，見[下節](#macos)。
 - **驗證範圍。** 上表的全域安裝在暫存設定目錄驗證，搭配不需登入的替代模型服務，真實模型使用專案層級的副本。真實帳號的全域安裝見下節。**互動介面的選單、核准與許可流程尚未以真實帳號驗證**。
 
@@ -42,7 +43,7 @@
 | 私人遠端 | 寫入後同步成功，遠端的完整歷史沒有以 `--private` 保存的內容 |
 | 排程 | `crontab` 到期時實際喚醒一次。沒有待辦時沒有啟動 AI，也沒有通知。另在相同的精簡環境，以合成的矛盾項目確認會啟動 Codex 並回報待決 |
 
-### 已知限制
+### ORCA 與沙箱的限制
 
 - **ORCA 會移除 Claude Code 設定檔的接入標記。** ORCA 每次以它管理的設定檔開啟 Claude Code 時，會把該設定檔的 `CLAUDE.md` 換回只有一行 `@~/.claude/CLAUDE.md`。指引仍經由引用載入，但這個設定檔變成未接入，啟動訊息不出現，記憶命令被拒絕。`settings.json` 的 Hook 不受影響。已在真實設定檔發生一次，並以 ORCA 1.4.310 的原始碼與合成設定檔重現。
   - 查看：`munin settings` 列出「曾接入，但全域指引已沒有 Munin 區段」。
@@ -64,7 +65,55 @@
 | Codex 雲端工作 | 不可用 | 不在你的電腦上執行，碰不到 `~/.munin/` 與記憶庫。官方文件沒有說明能否使用本機 Skills |
 | Google Antigravity | 入口與自動取得記憶不可用，記憶命令需手動 | 見下節 |
 | ChatGPT、Claude、Gemini 的一般聊天（網頁、手機、桌面） | 僅讀，須自己貼上內容 | 不能執行本機的 `munin`。能讀取 GitHub 不代表能操作你的電腦，連接器未測試 |
-| Windows 原生 | 未確認 | 發行工具可以建置，但沒有在這個系統上安裝過。README 的 PowerShell 寫法同樣沒有執行過 |
+| Windows 原生的 AI 對話 | 未確認 | 安裝與命令已測試，見 [Windows](#windows)。沒有在 Codex 或 Claude Code 的真實對話中使用過，README 的 PowerShell 寫法也沒有執行過 |
+
+## 已知限制
+
+所有平台：
+
+- **Git 設定檔引用了其他設定檔。** 記憶庫自己的 Git 設定含 `[include]` 或 `[includeIf]`、實際沒有設定遠端，而且這個環境不能執行 Git 時，匯入與 `memory-history` 會停止並說明。移除這些引用（把需要的設定直接寫進 `.git/config`），或讓這個環境可以執行 Git 即可解除，見[什麼時候讀取排除標記](memory-lifecycle.md#排除標記)。
+
+WSL 搭配 ORCA，以及 Codex 沙箱：見 [ORCA 與沙箱的限制](#orca-與沙箱的限制)。
+
+Windows：
+
+- **權限位元沒有作用。** Munin 在其他系統把本機狀態與備份設為只有本人能讀寫。Windows 不採用這種設定，沿用所在資料夾的權限。
+- **使用中的資料夾不能搬移或移除。** 有終端機、編輯器或 AI 停在專案或記憶庫的資料夾時，請先離開再搬移。
+- **開啟中的檔案不能以更名取代。** 編輯器、同步工具或另一個 Munin 命令正開著同一個檔案時，保存可能失敗並回報錯誤，該檔案原本的內容不變。請關閉該檔案後重新執行。
+- **命令較慢。** 每個命令要多次啟動 Git，代管環境中多為 Linux 的 3 到 17 倍時間，中位數約 10 倍。很多個命令同時寫入時，等鎖超過 10 秒的會回報「另一個 Munin 程序正在使用」而沒有保存，請重新執行。
+- **更新後暫時多一個檔案。** 執行中的程式不能刪除，因此安裝位置會留下 `munin.exe.<代號>.munin-old`，由下一次更新清除。
+
+## Windows
+
+全部以合成資料在用完即丟的環境執行，沒有在真實的 Windows 帳號執行：
+
+- **代管。** 2026-12-30，GitHub 代管的 Windows Server 2025，一台執行全套，三台分別執行耗時的 34 項。
+- **Windows Sandbox。** 2026-12-31，Windows 11 企業版（組建 26100）、Go 1.27.5、Git 2.56.1，執行代管那次沒有取得通過結果、修正測試後的 11 項，並完整執行一次全套（不含耗時的 34 項）：918 項通過、77 項略過，沒有失敗。
+
+**端到端檢查七步在兩個環境都全部通過**：初始化、寫入、讀取、查找、兩個家目錄經由本機遠端同步、Codex 與 Claude Code 的安裝與接入，以及排程。排程使用真實的工作排程器，確認啟用後有登記、停用後已移除。沒有等到排程的時間，因此**由工作排程器實際啟動 Keeper 沒有驗證**。
+
+下表以最上層的測試計算，共 1,175 項。生成測試只用 3 個種子。
+
+| 結果 | 數量 | 內容 |
+|---|---|---|
+| 通過 | 952 | 2026-12-30 代管 941 項，另外 11 項採用 2026-12-31 Windows Sandbox 的結果。其中 31 項有部分情況略過 |
+| 略過 | 77 | 替身是 shell 腳本或只模擬 Linux 與 WSL、以權限位元製造失敗、搬移使用中的資料夾、具名管道、Windows 不接受的檔名。含子案例全部略過的 7 項 |
+| 套件沒有執行 | 78 | `tests/privacy-boundaries` 36 項、`tests/cross-ai` 22 項、`tests/keeper-maintenance` 11 項、`tests/newpc-reconnect` 9 項，都以 sh 替代程式模擬 AI、排程或主機 |
+| 不編譯 | 68 | 只供 Linux 或類 Unix 系統的測試檔，其中 56 項屬於 `tests/offline-lifecycle` |
+
+採用 Windows Sandbox 結果的 11 項，失敗或略過的原因都是測試本身的寫法不適用 Windows，修正後通過，產品沒有因此修改：
+
+| 測試 | 在 2026-12-30 代管執行的結果 |
+|---|---|
+| `TestExternalEditsAreNeverLost`、`TestPossibleProjectsKeepTheirLimits`、`TestMutatedRecoveryRecordsAreRefusedOrMeanTheSame`、`TestOperationsLeaveOtherQuarantinedContentAlone` | 失敗 |
+| `TestCopiesOfAnIsolatedProjectStayIsolated`、`TestRenamedCopyWithoutGitIsNoWiderThanUnregistered`、`TestProjectCommandsHideHandEditedCredentials`、`TestProjectUpdateWritesNothingWhenAnyCheckFails`、`TestLinkedChatsFollowTheStrictestImportSetting`、`TestAnotherRegistrationOfTheSameProjectDoesNotCarryTheIndex`、`TestEnteredPathsDoNotNameIsolatedProjects` | 略過 |
+
+略過與沒有執行的不算通過。因此以下行為沒有在 Windows 驗證：
+
+- Keeper 呼叫 AI 處理工作，以及 ORCA 排程。
+- 更新或回復中途失敗時的還原。
+- 沒有讀寫權限時的停止、還原與說明。
+- 換機建置與接回、跨 AI 共用記憶、跨功能的隱私與隔離，以及離線時的完整流程。
 
 ## macOS
 

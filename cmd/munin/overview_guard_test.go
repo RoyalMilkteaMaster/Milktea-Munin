@@ -414,7 +414,7 @@ func TestLockedOverviewCandidatesOfferNoCommand(t *testing.T) {
 		wantLacks(t, out, "--accept", "--discard")
 		for _, how := range []string{"--accept", "--discard"} {
 			refused := munin(t, exitFailed, slices.Concat(decide, more, []string{how})...)
-			if strings.Contains(refused, place) != listed || strings.Contains(refused, "這次對話無權得知") == listed {
+			if strings.Contains(slashed(refused), place) != listed || strings.Contains(refused, "這次對話無權得知") == listed {
 				t.Errorf("%s：是否指出位置應為 %v\n%s", place, listed, refused)
 			}
 		}
@@ -485,7 +485,7 @@ func TestSharedWriterGuardsOverviews(t *testing.T) {
 			}
 			if c.refused {
 				wantSame(t, before, snapshot(t, g.home))
-				if strings.Contains(err.Error(), c.mark) != (c.mark == c.file) { // 不知道對話的授權，其他檔案的位置不列出
+				if strings.Contains(slashed(err.Error()), c.mark) != (c.mark == c.file) { // 不知道對話的授權，其他檔案的位置不列出
 					t.Errorf("列出的位置不正確：%v", err)
 				}
 			}

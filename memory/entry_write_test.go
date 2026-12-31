@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"slices"
 	"testing"
+
+	"milktea-munin/tests/hosttrap"
 )
 
 // 確認能改寫之後才發生的失敗（例如更名失敗）同樣要還原，也不留下暫存檔與新目錄。還原不了時要說明。
@@ -79,6 +81,7 @@ func TestWriteFilesRestoresEverything(t *testing.T) {
 	}
 
 	list := append([]*fileEdit{edit("dir.md/x", "原內容")}, edits()...)
+	defer closeFolders(list)
 	want := slices.Clone(list)
 	if err := writeFiles(list, nil); err != nil || !slices.Equal(list, want) {
 		t.Fatalf("清單被改動：%v，%v", list, err)
@@ -92,6 +95,7 @@ func TestWriteFilesRestoresEverything(t *testing.T) {
 // 同一批的兩個檔案經由不同的名稱（其中一個經過目錄連結）寫進同一個新建的目錄，之後目錄被換成內容相同的另一個（Reviewer B 第 20 輪）。
 // 目錄的歸屬依實際位置判斷，兩個檔案都不是這次寫的，還原時不能移除。
 func TestSharedNewFolderIsKnownByEveryName(t *testing.T) {
+	hosttrap.SkipOnWindows(t, "使用中的目錄不能搬走或換掉")
 	for _, name := range []string{"相同的名稱", "經過連結的名稱"} {
 		t.Run(name, func(t *testing.T) {
 			root := t.TempDir()

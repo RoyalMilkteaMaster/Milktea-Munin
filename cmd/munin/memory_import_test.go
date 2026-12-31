@@ -18,6 +18,7 @@ import (
 
 	"milktea-munin/keeper"
 	"milktea-munin/memory"
+	"milktea-munin/tests/hosttrap"
 )
 
 // 來源格式依公開說明合成，未以真實資料驗證，見 docs/memory-import.md。
@@ -1269,7 +1270,7 @@ func TestIdentifiersOfHiddenContentCannotBeRecomputed(t *testing.T) {
 		t.Error("同一台電腦的識別應維持相同")
 	}
 	key := f.path(".munin", "import-key")
-	if info, err := os.Stat(key); err != nil || info.Mode().Perm() != 0o600 {
+	if info, err := os.Stat(key); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("金鑰應只有本人可讀：%v %v", info, err)
 	}
 	if os.Remove(key) != nil {
@@ -1818,6 +1819,9 @@ func TestUnreadableCopiesLeaveTheUpdateUnfinished(t *testing.T) {
 			wantLacks(t, index(), value)
 			item := regexp.MustCompile(`claude-chat:[0-9a-f]{16}`).FindString(index())
 
+			if c.damaged == "" {
+				hosttrap.SkipOnWindows(t, "權限位元不限制讀取")
+			}
 			if c.damaged != "" {
 				write(t, bad, c.damaged)
 			} else if os.Chmod(bad, 0) != nil || os.Geteuid() == 0 {

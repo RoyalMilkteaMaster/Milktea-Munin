@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -97,6 +98,9 @@ func TestNoFailureNamesIsolatedProjects(t *testing.T) {
 	names := []string{"%s.md", "%s/內容.md", "一層/%s/二層/內容.md", "代號 %s：副本、一.md"}
 	reached := map[string]bool{"無法讀取": false, "permission denied": false, "是連結或特殊檔案": false, "份概覽": false, "同時有可同步與本機限定的概覽": false,
 		"這個專案已有概覽，但不是": false, "PEM 的起始標記": false, "條目註解無法解析": false, "已保存": false, "UTF-8": false}
+	if runtime.GOOS == "windows" { // 權限位元不限制存取
+		delete(reached, "permission denied")
+	}
 	runs := 0
 	for _, fault := range slices.Sorted(maps.Keys(placeFaults)) {
 		t.Run(fault, func(t *testing.T) {

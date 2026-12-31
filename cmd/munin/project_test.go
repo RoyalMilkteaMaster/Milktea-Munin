@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +40,18 @@ func newRepo(t *testing.T, dir, label, remote string) string {
 		gitIn(t, dir, "remote", "add", "origin", remote)
 	}
 	return dir
+}
+
+var packageDir, _ = os.Getwd()
+
+// chdir 與 t.Chdir 相同，但不占用離開的目錄。t.Chdir 直到測試結束都開著它，在 Windows 因此不能再搬移或移除。
+func chdir(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PWD", dir)
+	t.Cleanup(func() { os.Chdir(packageDir) })
 }
 
 func onDay(t *testing.T, day string) {
@@ -521,8 +534,11 @@ func TestConcurrentProjectUpdatesAreAllKept(t *testing.T) {
 	home := newUser(t)
 	memoryInit(t, exitOK)
 	onDay(t, "2026-01-05")
-	const count = 12
-	var commands [count][]string
+	count := 12
+	if runtime.GOOS == "windows" { // 每個命令較慢，太多個同時執行會超過等鎖的十秒
+		count = 4
+	}
+	commands := make([][]string, count)
 	for i := range commands {
 		label := fmt.Sprintf("repo%02d", i)
 		repo := newRepo(t, filepath.Join(home, label), label, "")

@@ -7,11 +7,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"milktea-munin/memory"
+	"milktea-munin/tests/hosttrap"
 )
 
 // 寫完第一份清單、第二份失敗以前，使用者或其他程式可以不經過鎖改寫檔案。還原只處理仍是這次寫入的內容。
@@ -47,7 +49,7 @@ func TestRestoreKeepsOtherChanges(t *testing.T) {
 			if test.common != "" {
 				replace(t, common, test.common)
 			}
-			replace(t, config, `{"data_root": "`+filepath.Join(home, "甲")+`", "environment": {"mode": "single"}}`)
+			replace(t, config, `{"data_root": `+strconv.Quote(filepath.Join(home, "甲"))+`, "environment": {"mode": "single"}}`)
 			l, err := loadLists(dataRoot, settings.Profile)
 			if err != nil {
 				t.Fatal(err)
@@ -120,6 +122,7 @@ func TestRestoreKeepsOtherChanges(t *testing.T) {
 
 // 其他程式的保存可能落在還原的任何一步，不論先後都不能遺失。
 func TestRestoreNeverOverwritesConcurrentSave(t *testing.T) {
+	hosttrap.SkipOnWindows(t, "其他程式開啟中的檔案不能以更名取代，另一個程式的保存會自行失敗")
 	path := filepath.Join(t.TempDir(), "common", "requirements.yaml")
 	for i := range 2000 {
 		d := &document{path: path, written: []byte("這次寫入")}

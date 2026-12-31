@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"milktea-munin/memory"
+	"milktea-munin/tests/hosttrap"
 )
 
 // 記憶庫的鎖擋不住使用者的編輯器。命令執行期間檔案被改過時，不能蓋掉使用者的內容，回報也要如實。
@@ -408,6 +410,10 @@ func look(t *testing.T, root string) map[string]string {
 			files[name+"@"] = pipeEntry
 			return nil
 		}
+		if runtime.GOOS == "windows" && strings.HasSuffix(name, ".lock") { // 與 snapshot 相同
+			files[name] = ""
+			return nil
+		}
 		data, err := os.ReadFile(path)
 		if errors.Is(err, fs.ErrNotExist) { // 失效的連結
 			return nil
@@ -466,6 +472,9 @@ func (r sceneRun) symlink(dest, name string) bool {
 
 // stopPipe 是目前的具名管道，由 TestExternalEditsAreNeverLost 結束。
 var stopPipe func() bool
+
+// heldFolders 表示命令新建的目錄在它結束以前都開著，其他程式不能搬走。
+const heldFolders = runtime.GOOS == "windows"
 
 // copied 是外部動作放進新目錄的檔案。
 var copied map[string]string
@@ -549,7 +558,7 @@ var outsideActions = []outsideAction{
 		files[target+"@"], files[spareName] = r.path(spareName), files[target]
 	}, false},
 	{"新建的目錄換成另一個空目錄", func(r sceneRun, target string) bool {
-		if _, old := r.base[target]; old || !strings.HasSuffix(target, "/") || !r.kind(target).IsDir() {
+		if _, old := r.base[target]; heldFolders || old || !strings.HasSuffix(target, "/") || !r.kind(target).IsDir() {
 			return false
 		}
 		return r.must(os.Rename(r.path(target), r.path("away")), os.Mkdir(r.path(target), 0o700))
@@ -558,7 +567,7 @@ var outsideActions = []outsideAction{
 		files[target] = ""
 	}, true},
 	{"寫入後，新建的目錄換成內含相同檔案的另一個目錄", func(r sceneRun, target string) bool {
-		if _, old := r.base[target]; old || !strings.HasSuffix(target, "/") || !r.kind(target).IsDir() {
+		if _, old := r.base[target]; heldFolders || old || !strings.HasSuffix(target, "/") || !r.kind(target).IsDir() {
 			return false
 		}
 		entries, err := os.ReadDir(r.path(target))
@@ -656,7 +665,7 @@ func TestExternalEditsAreNeverLost(t *testing.T) {
 		t.Error("每種結果都要測到")
 	}
 	for _, a := range outsideActions {
-		if kinds[a.name] == 0 && (hasPipes || a.name != "一般檔案換成具名管道") {
+		if kinds[a.name] == 0 && (hasPipes || a.name != "一般檔案換成具名管道") && !(heldFolders && strings.Contains(a.name, "新建的目錄")) {
 			t.Error("沒有測到", a.name)
 		}
 	}
@@ -752,7 +761,11 @@ func (r sceneRun) injectEverywhere(seen, kinds, wrong map[string]int, only ...st
 					}
 					stopPipe = nil
 				}
-				if took := time.Since(began); took > 5*time.Second {
+				limit := 5 * time.Second
+				if runtime.GOOS == "windows" { // 每個命令較慢
+					limit = time.Minute
+				}
+				if took := time.Since(began); took > limit {
 					problem = fmt.Sprintf("花了 %v\n%s", took, problem)
 				}
 				if problem != "" {
@@ -1166,6 +1179,9 @@ func TestForgettingStopsWhenTheEntryIsReplaced(t *testing.T) {
 func TestSavingStopsWhenTheEntryIsReplaced(t *testing.T) {
 	for _, name := range []string{"一般檔案", "空檔", "失效的連結", "目錄內有其他檔案", "目錄被換掉", "寫入第二個檔案以前", "還原期間"} {
 		t.Run(name, func(t *testing.T) {
+			if name == "目錄被換掉" {
+				hosttrap.SkipOnWindows(t, "使用中的目錄不能搬走或換掉")
+			}
 			scene := map[string]string{"寫入第二個檔案以前": "更新概覽與每日摘要", "還原期間": "復原一筆"}[name]
 			i := slices.IndexFunc(writeScenes, func(s writeScene) bool { return s.name == cmp.Or(scene, "新增到新目錄") })
 			library, args := writeScenes[i].prepare(t)
@@ -1329,6 +1345,7 @@ func TestStopsWhenAnotherNameOfTheFileIsReplaced(t *testing.T) {
 // 復原把檔案寫進新建的目錄之後，目錄被換成另一個同名目錄，裡面是內容相同的檔案（Reviewer B 第 19 輪的反例 B）。
 // 那個檔案不是這次寫的，還原時不能移除，也不能回報成功。
 func TestRestoringLeavesAReplacedFolderAlone(t *testing.T) {
+	hosttrap.SkipOnWindows(t, "使用中的目錄不能搬走或換掉")
 	scene := writeScenes[slices.IndexFunc(writeScenes, func(s writeScene) bool { return s.name == "復原到已移除的目錄" })]
 	for _, when := range []string{"寫入第二個檔案以前", "寫入第二個檔案以前，之後寫入失敗", "保存復原紀錄以前，之後寫入失敗"} {
 		t.Run(when, func(t *testing.T) {
@@ -1540,6 +1557,7 @@ func TestStopsWhenTheLibraryIsReplaced(t *testing.T) {
 
 // 兩個檔案經由不同的名稱寫進同一個新建的目錄，之後目錄被換成事先備妥、內容相同的另一個目錄（Reviewer B 第 20 輪的反例 B）。
 func TestRestoringThroughALinkedFolderLeavesAReplacedFolderAlone(t *testing.T) {
+	hosttrap.SkipOnWindows(t, "使用中的目錄不能搬走或換掉")
 	library, args := sharedFolderScene(t)
 	left := startLinks["agents-memory/right"]
 	startLinks = nil
@@ -1582,6 +1600,7 @@ func TestRestoringThroughALinkedFolderLeavesAReplacedFolderAlone(t *testing.T) {
 // 多個檔案寫到一半時記憶庫被換成另一個內容相同的記憶庫（Reviewer B 第 22 輪的 A-3）。
 // 換上來的檔案恰好是原本的內容，還原時不能當成已經改回：原本的記憶庫已經改寫，復原紀錄必須留著，也不能寫入換上來的記憶庫。
 func TestRollbackLeavesAReplacedLibraryAlone(t *testing.T) {
+	hosttrap.SkipOnWindows(t, "使用中的目錄不能搬走或換掉")
 	for _, when := range []string{"遺忘決策與索引／寫入第二個檔案以前", "復原一筆／保存復原紀錄以前，之後寫入失敗"} {
 		for _, form := range []string{"換成另一個目錄", "換成指向另一個目錄的連結"} {
 			t.Run(when+"／"+form, func(t *testing.T) {
@@ -1649,6 +1668,7 @@ func TestRollbackLeavesAReplacedLibraryAlone(t *testing.T) {
 // 還原已經開始、即將移除寫回的檔案時，記憶庫才被換成另一個內容相同的記憶庫（Reviewer B 第 22 輪補修複驗的 A-3）。
 // 只在還原開始時核對不夠：換上來的檔案與這次寫回的內容相同，還原會把它當成自己寫的而移除。
 func TestRollbackStopsWhenTheLibraryIsReplacedMidway(t *testing.T) {
+	hosttrap.SkipOnWindows(t, "使用中的目錄不能搬走或換掉")
 	for _, form := range []string{"換成另一個目錄", "換成指向另一個目錄的連結"} {
 		t.Run(form, func(t *testing.T) {
 			f, target := chatDecision(t)
@@ -1708,6 +1728,7 @@ func TestRollbackStopsWhenTheLibraryIsReplacedMidway(t *testing.T) {
 
 // 測試不得吞掉 panic（Reviewer B 第 22 輪的 B30）。safely 把 panic 轉成 -1，下列兩處原本會把它當成一般的結果。
 func TestPanicsAreNeverSwallowed(t *testing.T) {
+	hosttrap.SkipOnWindows(t, "panic 之後仍持有鎖，不能再開啟或移除")
 	r := newSceneRun(t, writeScenes[slices.IndexFunc(writeScenes, func(s writeScene) bool { return s.name == "遺忘一筆" })])
 	code, out, clean, _ := r.play(func(int) error { return nil })
 	if code != exitOK {

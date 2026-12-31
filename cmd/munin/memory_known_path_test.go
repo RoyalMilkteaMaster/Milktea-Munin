@@ -17,7 +17,7 @@ func TestEnteredPathsDoNotNameIsolatedProjects(t *testing.T) {
 	project := newProject(t, filepath.Join(d.home, "甲"), "甲")
 	munin(t, exitOK, "project-update", "--dir", project, "--summary", "合成")
 	memoryAccess(t, exitOK, "--limit", "project:"+id+"=isolated", "--limit", "project:alpha，beta=isolated", "--limit", "project:alpha（team）=isolated", "--limit", "project:my team=isolated")
-	t.Chdir(project)
+	chdir(t, project)
 	secret := []string{id, "00000000", "000000bb", "alpha", "beta", "team"}
 
 	for _, document := range []string{
@@ -60,7 +60,7 @@ func TestEnteredPathsDoNotNameIsolatedProjects(t *testing.T) {
 	gitIn(t, newProject(t, unclear, "甲"), "init", "-q")
 	source := filepath.Join(d.home, "p-00000000（000000bb）.md")
 	write(t, source, "合成\n")
-	t.Chdir(d.home)
+	chdir(t, d.home)
 	if err := os.RemoveAll(project); err != nil {
 		t.Fatal(err)
 	}

@@ -978,6 +978,11 @@ func (w *life) quarantined() (stored []lifeStored) {
 		if err := json.Unmarshal([]byte(data), &stored); err != nil {
 			w.fail("P6", "復原內容無法讀取：%v", err)
 		}
+		for _, one := range stored { // Windows 以 \ 保存位置
+			for i := range one.Items {
+				one.Items[i].Path = filepath.ToSlash(one.Items[i].Path)
+			}
+		}
 	}
 	return stored
 }

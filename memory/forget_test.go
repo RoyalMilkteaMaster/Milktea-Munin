@@ -68,7 +68,7 @@ func TestEveryRemovedEntryIsReadable(t *testing.T) {
 
 		doc := ParseDocument([]byte(before + raw + after))
 		name := pick("daily/2026-01-05.md", "private/daily/2026-01-05.md", "archive/daily/2026-01-05.md")
-		x := StoredEntry{judge(markdown{name: name, real: name}, doc.Entries()[0]), name}
+		x := StoredEntry{judge(markdown{name: name, real: name}, doc.Entries()[0]), filepath.FromSlash(name)}
 		if _, err := x.markdown(); err != nil { // 遺忘以前就拒絕
 			continue
 		}

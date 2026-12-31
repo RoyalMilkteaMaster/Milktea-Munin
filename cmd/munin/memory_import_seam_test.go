@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -243,6 +244,10 @@ func TestImportNeverTellsWhatReadingWithholds(t *testing.T) {
 		"欄位重複":      {extra: `,"index":2,"備註":1,"備註":2`},
 		"有起始標記":     {extra: `,"index":2`, change: func(text string) string { return text + "\n-----BEGIN " + "PRIVATE KEY-----\n" + theirs + "\n" }},
 	}
+	if runtime.GOOS == "windows" { // 權限位元不限制寫入
+		delete(states, "目錄不可寫")
+		delete(states, "舊版而且目錄不可寫")
+	}
 	s := newSeam(t)
 	for _, place := range sortedKeys(places) {
 		t.Run(place, func(t *testing.T) {
@@ -269,7 +274,7 @@ func TestImportNeverTellsWhatReadingWithholds(t *testing.T) {
 						continue
 					}
 					p := places[place](form, states[state].extra)
-					if strings.ContainsAny(strings.TrimSuffix(p.path, "/內容.md"), "/\x00") || len(filepath.Base(filepath.Dir("x/"+p.path))) > 255 || len(filepath.Base(p.path)) > 255 {
+					if strings.ContainsAny(strings.TrimSuffix(p.path, "/內容.md"), "/\x00") || len(filepath.Base(filepath.Dir("x/"+p.path))) > 255 || len(filepath.Base(p.path)) > 255 || runtime.GOOS == "windows" && strings.ContainsAny(p.path, `\:*?"<>|`) {
 						continue // 檔案系統不接受
 					}
 					if states[state].change != nil {
@@ -372,7 +377,7 @@ func TestRelatedEntriesFollowReading(t *testing.T) {
 				continue // 標題與正文裡沒有 project: 的文字不當成識別，讀取照常提供
 			}
 			p := places[place](form)
-			if strings.ContainsAny(strings.TrimSuffix(p.path, "/內容.md"), "/\x00") || len(filepath.Base(filepath.Dir("x/"+p.path))) > 255 || len(filepath.Base(p.path)) > 255 {
+			if strings.ContainsAny(strings.TrimSuffix(p.path, "/內容.md"), "/\x00") || len(filepath.Base(filepath.Dir("x/"+p.path))) > 255 || len(filepath.Base(p.path)) > 255 || runtime.GOOS == "windows" && strings.ContainsAny(p.path, `\:*?"<>|`) {
 				continue
 			}
 			if err := os.RemoveAll(filepath.Join(f.library, "decisions")); err != nil {

@@ -932,7 +932,7 @@ func TestMaskedLocationFollowsAuthorization(t *testing.T) {
 			if args[0] == "memory-search" {
 				args = append(args, "沒有這個詞")
 			}
-			listed = append(listed, strings.Contains(munin(t, exitOK, args...), file))
+			listed = append(listed, strings.Contains(slashed(munin(t, exitOK, args...)), file))
 		}
 		return listed
 	}
@@ -966,7 +966,7 @@ func TestMaskedLocationFollowsAuthorization(t *testing.T) {
 				if got := list(t, f.idA); !slices.Equal(got, c.want(true)) {
 					t.Errorf("甲的對話：%v，預期 %v", got, c.want(true))
 				}
-				if got := munin(t, exitOK, "memory-read", "--domain", "y", "--ai", "codex", "--environment", "wsl"); strings.Contains(got, file) != c.want(true)[0] {
+				if got := munin(t, exitOK, "memory-read", "--domain", "y", "--ai", "codex", "--environment", "wsl"); strings.Contains(slashed(got), file) != c.want(true)[0] {
 					t.Errorf("指定其他領域、AI 或環境時結果不同：\n%s", got)
 				}
 				if c.limit == "" {

@@ -595,8 +595,11 @@ func (s *scene) use(home string) {
 // rebuild 讓目錄回到先前的內容，包含空資料夾。
 func rebuild(t *testing.T, root string, files map[string]string) {
 	t.Helper()
-	if err := os.RemoveAll(root); err != nil {
-		t.Fatal(err)
+	entries, _ := os.ReadDir(root)
+	for _, e := range entries { // 保留 root，Windows 不能移除目前的工作目錄
+		if err := os.RemoveAll(filepath.Join(root, e.Name())); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for name, content := range files {
 		if strings.HasSuffix(name, "/") {

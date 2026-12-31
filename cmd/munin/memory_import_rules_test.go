@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -19,6 +20,7 @@ import (
 
 	"milktea-munin/keeper"
 	"milktea-munin/memory"
+	"milktea-munin/tests/hosttrap"
 )
 
 // 這裡是歷次審查提出的操作順序，逐一以使用者與 Keeper 兩條路徑執行。規則見 docs/memory-import.md。
@@ -458,6 +460,7 @@ func TestHiddenContentStaysHidden(t *testing.T) {
 		},
 		"資料夾無法讀取": func(c *chats) {
 			c.put("one", open)
+			hosttrap.SkipOnWindows(c, "權限位元不限制讀取")
 			c.put("two", open+secret)
 			c.hidden()
 			if os.Chmod(c.path("two", "x"), 0) != nil || os.Geteuid() == 0 {
@@ -814,7 +817,7 @@ func TestTopicsAreNeverWrittenToTheLibrary(t *testing.T) {
 	for name, content := range snapshot(t, c.library) {
 		wantLacks(t, name+content, echo)
 	}
-	if info, err := os.Stat(c.path(".munin", "import-record.json")); err != nil || info.Mode().Perm() != 0o600 {
+	if info, err := os.Stat(c.path(".munin", "import-record.json")); err != nil || runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Errorf("紀錄含有主題，應只有本人可讀：%v %v", info, err)
 	}
 	// 紀錄損壞時停止提供主題與人工標題，並說明缺口。
@@ -2324,7 +2327,7 @@ func TestTheBuiltProgramImportsWhenWoken(t *testing.T) {
 	built := func(want int, args ...string) string {
 		t.Helper()
 		cmd := exec.Command(filepath.Join(builds, "v1.0.0"), args...)
-		cmd.Dir, cmd.Env = c.home, []string{"HOME=" + c.home, "PATH=" + os.Getenv("PATH"), "TZ=Asia/Taipei"}
+		cmd.Dir, cmd.Env = c.home, []string{"HOME=" + c.home, "USERPROFILE=" + c.home, "PATH=" + os.Getenv("PATH"), "TZ=Asia/Taipei"}
 		out, _ := cmd.CombinedOutput()
 		if code := cmd.ProcessState.ExitCode(); code != want {
 			t.Fatalf("%v 結束碼 %d，預期 %d：%s", args, code, want, out)
@@ -2332,10 +2335,14 @@ func TestTheBuiltProgramImportsWhenWoken(t *testing.T) {
 		return string(out)
 	}
 	built(exitFailed, "keeper-run", "--scheduler", "orca", "--runtime-root", c.path(".munin")) // 沒有工作需要 AI
-	if title := c.title(); title != "Claude Code 對話 2026-02-02" {
+	want := "Claude Code 對話 2026-02-02"
+	if runtime.GOOS == "windows" { // Go 在 Windows 不採用 TZ，日期依這台電腦的時區
+		want = "Claude Code 對話 " + time.Date(2026, 2, 1, 20, 0, 0, 0, time.UTC).Local().Format(time.DateOnly)
+	}
+	if title := c.title(); title != want {
 		t.Errorf("喚醒後的索引標題是 %q", title)
 	}
-	wantContains(t, built(exitOK, "memory-search", "--project", "none", "--deep", echo), "Claude Code 對話 2026-02-02："+echo)
+	wantContains(t, built(exitOK, "memory-search", "--project", "none", "--deep", echo), want+"："+echo)
 }
 
 // 記憶庫的檔案有私鑰標記時，匯入不讀出、不沿用也不改寫標記之後的內容，移除標記後照常完成。

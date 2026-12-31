@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -288,7 +289,7 @@ func TestRememberingASourceWaitsOnce(t *testing.T) {
 	}{"提供原文": {ReadOnly, false}, "因授權而拒絕": {Isolated, false}, "在唯讀的目錄中": {ReadOnly, true}, "在隔離的目錄中": {Isolated, true}} {
 		c := newCommitCase(t)
 		dir := t.TempDir()
-		c.put(strings.Replace(c.line("user", "2026-02-15", "合成"), `"cwd":""`, `"cwd":"`+dir+`"`, 1))
+		c.put(strings.Replace(c.line("user", "2026-02-15", "合成"), `"cwd":""`, `"cwd":`+strconv.Quote(dir), 1))
 		c.must(UpdateAccessSettings(c.runtimeRoot, true, func(s *AccessSettings) { s.Ephemeral, s.EphemeralDirs = x.level, []string{dir} }))
 		r, config, refusing := c.request(), filepath.Join(c.runtimeRoot, configFile), x.level == Isolated
 		from := r.Context
@@ -324,7 +325,7 @@ func TestRememberingASourceWaitsOnce(t *testing.T) {
 func TestPreviewRemembersNoPlace(t *testing.T) {
 	c := newCommitCase(t)
 	dir := t.TempDir()
-	c.put(strings.Replace(c.line("user", "2026-02-15", "合成"), `"cwd":""`, `"cwd":"`+dir+`"`, 1))
+	c.put(strings.Replace(c.line("user", "2026-02-15", "合成"), `"cwd":""`, `"cwd":`+strconv.Quote(dir), 1))
 	c.must(UpdateAccessSettings(c.runtimeRoot, true, func(s *AccessSettings) { s.EphemeralDirs = []string{dir} }))
 	for _, preview := range []bool{true, false} {
 		r := c.request()
@@ -341,9 +342,9 @@ func TestPreviewRemembersNoPlace(t *testing.T) {
 func TestStoppedImportRemembersItsPlaces(t *testing.T) {
 	c := newCommitCase(t)
 	dir := t.TempDir()
-	c.put(strings.Replace(c.line("user", "2026-02-15", "合成"), `"cwd":""`, `"cwd":"`+dir+`"`, 1))
+	c.put(strings.Replace(c.line("user", "2026-02-15", "合成"), `"cwd":""`, `"cwd":`+strconv.Quote(dir), 1))
 	c.must(UpdateAccessSettings(c.runtimeRoot, true, func(s *AccessSettings) { s.EphemeralDirs = []string{dir} }))
-	c.write(filepath.Join(c.source.Path, "x", "00000000-0000-4000-8000-000000000002.jsonl"), strings.Replace(c.line("user", "2026-02-16", "一般"), `"cwd":""`, `"cwd":"`+t.TempDir()+`"`, 1)) // 有內容要寫入
+	c.write(filepath.Join(c.source.Path, "x", "00000000-0000-4000-8000-000000000002.jsonl"), strings.Replace(c.line("user", "2026-02-16", "一般"), `"cwd":""`, `"cwd":`+strconv.Quote(t.TempDir()), 1)) // 有內容要寫入
 	lock := filepath.Join(c.runtimeRoot, "library.lock")
 	if err := os.Remove(lock); err != nil && !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)

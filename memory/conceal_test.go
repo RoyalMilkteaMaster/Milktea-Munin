@@ -33,7 +33,7 @@ func TestConcealKeepsTheCause(t *testing.T) {
 		"多個原因":     {errors.Join(denied, ErrNotRestored, &fileError{full, full + " 是連結"}), "open decisions: permission denied\n" + ErrNotRestored.Error() + "\ndecisions 是連結"},
 		"加上說明":     {fmt.Errorf("寫入失敗：%w", denied), "寫入失敗：open decisions: permission denied"},
 		"庫內的名稱":    {&fileError{"history/" + id + ".md", "請檢查：history/" + id + ".md"}, "請檢查：history"},
-		"記憶庫以外":    {&fs.PathError{Op: "open", Path: "/other/" + id + "/a.md", Err: fs.ErrPermission}, "open 記憶庫以外的位置: permission denied"},
+		"記憶庫以外":    {&fs.PathError{Op: "open", Path: filepath.Join(t.TempDir(), id, "a.md"), Err: fs.ErrPermission}, "open 記憶庫以外的位置: permission denied"},
 		"其他種類":     {InvalidInput("位置：" + full), "位置：記憶庫內的檔案"},
 		"沒有標明的路徑":  {errors.New("壞了：" + full + "\n下一行"), "壞了：記憶庫內的檔案\n下一行"},
 		"沒有標明的名稱":  {errors.New("壞了：decisions/" + strings.ToUpper(id) + "/a.md、b.md"), "壞了：記憶庫內的檔案、b.md"},

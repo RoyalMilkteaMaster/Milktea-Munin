@@ -25,6 +25,7 @@ import (
 
 	"milktea-munin/environment"
 	"milktea-munin/memory"
+	"milktea-munin/tests/hosttrap"
 	"milktea-munin/tests/syncforms"
 )
 
@@ -495,6 +496,7 @@ func TestCommittedDerivativesAreNotPushed(t *testing.T) {
 
 func pipe(t *testing.T, d device, name string) {
 	t.Helper()
+	hosttrap.SkipOnWindows(t, "資料夾中不能有具名管道，mkfifo 只建立模擬的檔案")
 	full := filepath.Join(d.library, filepath.FromSlash(name))
 	if err := errors.Join(os.MkdirAll(filepath.Dir(full), 0o700), exec.Command("mkfifo", full).Run()); err != nil {
 		t.Skip("無法建立具名管道：", err)
@@ -1254,7 +1256,7 @@ func whileWaiting(t *testing.T, lock string, waiting func() bool, change func(),
 		defer close(done)
 		code, out = runMunin(args...)
 	}()
-	for deadline := time.Now().Add(5 * time.Second); !waiting(); time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(time.Minute); !waiting() || !strings.Contains(allStacks(), "memory.Lock("); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			unlock()
 			t.Fatal("命令沒有開始等待")
@@ -1462,7 +1464,7 @@ func TestEveryWaitFollowsTheLatestState(t *testing.T) {
 						defer close(done)
 						_, out = runMunin(command, "--project", "none", "--ai", "claude", "--account", "claude/self")
 					}()
-					for deadline := time.Now().Add(8 * time.Second); !waiting(); time.Sleep(10 * time.Millisecond) {
+					for deadline := time.Now().Add(time.Minute); !waiting(); time.Sleep(10 * time.Millisecond) {
 						if time.Now().After(deadline) {
 							t.Fatal("沒有取得遠端的內容")
 						}
@@ -2518,6 +2520,7 @@ func TestLinksNeverLookOutsideTheLibrary(t *testing.T) {
 		"別名改指，原本指向隔離專案的條目":   {files: map[string]string{"other/real.md": held, "topics/real.md": free}, to: "other"},
 		"別名改指，原本指向本機限定的整份副本": {files: map[string]string{"other/real.md": copied, "private/whole.txt": copied, "topics/real.md": free}, to: "other"},
 		"指向庫外的具名管道": {files: map[string]string{"topics/real.md": free}, link: func(t *testing.T, outside string) string {
+			hosttrap.SkipOnWindows(t, "資料夾中不能有具名管道，mkfifo 只建立模擬的檔案")
 			pipe := filepath.Join(outside, "pipe")
 			if err := exec.Command("mkfifo", pipe).Run(); err != nil {
 				t.Skip("這個環境不能建立具名管道：", err)
@@ -3474,6 +3477,9 @@ func asAdvised(t *testing.T, d device, out, command string) string {
 func TestPrivateLinksInAnySpellingAreFoundByTheAdvice(t *testing.T) {
 	for _, names := range [][]string{{"Private"}, {"PRIVATE/筆記/.x.md", "private./b.md"}, {"Private/a\nb.md"}, {"Private/\xff.md"}} {
 		t.Run(fmt.Sprintf("%+q", names[0]), func(t *testing.T) {
+			if len(names[0]) > len("Private") {
+				hosttrap.SkipOnWindows(t, "檔名不能這樣寫，或與 private 是同一個資料夾")
+			}
 			t.Setenv("LC_ALL", "C.UTF-8") // find 在 UTF-8 的環境才會拒絕不是 UTF-8 的名稱
 			device, _, _ := twoDevices(t, nil)
 			device.use(t)
@@ -4659,7 +4665,7 @@ func TestStopsMidSyncDoNotClaimNothingWasCommitted(t *testing.T) {
 				defer close(done)
 				code, out = runMunin("memory-sync")
 			}()
-			for deadline := time.Now().Add(8 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			for deadline := time.Now().Add(time.Minute); ; time.Sleep(10 * time.Millisecond) {
 				if _, err := os.Stat(ready); err == nil {
 					break
 				}
@@ -4702,6 +4708,9 @@ func TestContentIsReadAgainAfterWaitingForTheLock(t *testing.T) {
 		"工作檔的來源改為隔離的專案":        {"topics/origin.md", entry("02", global, "SYNTH_ORIGIN"+strings.Repeat("_", len(isolated)-len(global))), entry("02", isolated, "SYNTH_ORIGIN"), true, false},
 	} {
 		t.Run(name, func(t *testing.T) {
+			if c.unreadable {
+				hosttrap.SkipOnWindows(t, "權限位元不限制存取")
+			}
 			a, b, remote := twoDevices(t, nil)
 			a.use(t)
 			memoryAccess(t, exitOK, "--limit", "project:"+isolatedProject+"=isolated")
@@ -5081,9 +5090,7 @@ func TestRestrictedLibraryNamesNothingAndSaysHowToFind(t *testing.T) {
 			names := []string{"topics/" + mark + "-binary.md", "topics/" + mark + "-locked.md", "topics/" + mark + "-link.md", "topics/" + mark + "-secret.md", "topics/" + mark + "-path.md", "keeper.json"}
 			put(t, b, map[string]string{names[0]: "## 題\n\xff\xfe\n", names[1]: "## 鎖\n合成\n", names[3]: plain("01", "password"+": synthetic-value-1234"),
 				names[4]: plain("02", `位於 C:\Users\someone\work`), "keeper.json": "{"})
-			if err := os.Chmod(filepath.Join(b.library, filepath.FromSlash(names[1])), 0); err != nil {
-				t.Fatal(err)
-			}
+			lock(t, b, names[1])
 			linkTo(t, b, "plain.md", names[2])
 			return result{exitOK, names, []string{unnamedHeld(1, "不是 UTF-8 文字，無法檢查"), unnamedHeld(1, "無法讀取"), unnamedHeld(1, "是連結，只同步實際的檔案"),
 				unnamedHeld(1, "疑似含憑證"), unnamedHeld(1, "含這台電腦或使用者目錄的路徑"), unnamedHeld(1, "格式無法解析"), "下一步：" + memory.UnnamedAdvice}, status}
@@ -5098,9 +5105,7 @@ func TestRestrictedLibraryNamesNothingAndSaysHowToFind(t *testing.T) {
 		"private 讀不到的檔案": func(t *testing.T, a, b device) result {
 			name := "private/" + mark + "-locked.md"
 			put(t, b, map[string]string{name: "## 私\n合成\n"})
-			if err := os.Chmod(filepath.Join(b.library, filepath.FromSlash(name)), 0); err != nil {
-				t.Fatal(err)
-			}
+			lock(t, b, name)
 			return result{exitFailed, []string{name}, []string{"請使用者檢查 private/ 之下每一個檔案與資料夾的讀取權限", "原因：權限不足"},
 				func(t *testing.T, d device) string {
 					return under(d, func(info os.FileInfo) bool { return info.Mode().IsRegular() && info.Mode().Perm()&0o400 == 0 })
@@ -5161,6 +5166,7 @@ func TestRestrictedLibraryNamesNothingAndSaysHowToFind(t *testing.T) {
 			return result{exitFailed, []string{"index.lock': File exists", "Another git process"}, []string{"失敗（Git 的索引或參照被鎖住：可能有另一個 Git 正在執行，或上次中斷留下 .git 裡的 .lock 檔）"}, nil}
 		},
 		"本機 Git 失敗：.git 不能寫入": func(t *testing.T, a, b device) result {
+			hosttrap.SkipOnWindows(t, "權限位元不限制存取")
 			objects := filepath.Join(b.library, ".git", "objects")
 			if err := os.Chmod(objects, 0o500); err != nil {
 				t.Fatal(err)
@@ -5338,6 +5344,7 @@ func TestNamesFollowTheAuthorizationLoadedLast(t *testing.T) {
 	}
 	// 第一次核對授權以前就失敗（這裡是記憶庫的資料夾讀不到）：同樣是授權不明，沒有任何隔離的記憶庫也只有固定的分類。
 	t.Run("核對授權以前就失敗", func(t *testing.T) {
+		hosttrap.SkipOnWindows(t, "權限位元不限制存取")
 		_, b, _ := twoDevices(t, nil)
 		b.use(t)
 		if err := os.Chmod(b.library, 0); err != nil {
@@ -5376,6 +5383,7 @@ func TestProtectedLibraryNamesNothing(t *testing.T) {
 	if status := held.git(t, "status", "--porcelain", "--untracked-files=all"); !strings.Contains(status, "keeper.json") {
 		t.Errorf("照說明做找不到 keeper.json：\n%s", status)
 	}
+	hosttrap.SkipOnWindows(t, "權限位元不限制存取")
 	locked := filepath.Join(held.library, "private", "SYNTH_NAME-locked.md")
 	write(t, locked, "## 私\n合成\n")
 	if err := os.Chmod(locked, 0); err != nil {
@@ -5426,6 +5434,7 @@ func TestReplacedUnparsedVersionsKeepTheFileUnnamed(t *testing.T) {
 // 同步的請求還沒有建立就失敗（這裡是讀不到這台設備的識別）時，同步模組的出口還管不到：每一個入口都只輸出固定的說明
 // 與原因的分類，沒有作業系統的訊息與路徑。這時問不到記憶庫有沒有受限的內容，所以有沒有隔離的對象都一樣。
 func TestSetupFailuresSayOnlyFixedCauses(t *testing.T) {
+	hosttrap.SkipOnWindows(t, "權限位元不限制存取")
 	const fixed = "無法準備同步：讀不到這台電腦的本機狀態"
 	for _, restricted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("有隔離的專案=%t", restricted), func(t *testing.T) {
@@ -5556,7 +5565,7 @@ func atWaitPoint(t *testing.T, d device, point string, change func(), args ...st
 		defer close(done)
 		code, out = runMunin(args...)
 	}()
-	for deadline := time.Now().Add(8 * time.Second); at.fetched && unlock == nil; time.Sleep(10 * time.Millisecond) {
+	for deadline := time.Now().Add(time.Minute); at.fetched && unlock == nil; time.Sleep(10 * time.Millisecond) {
 		if _, missing := os.Stat(ready); missing == nil {
 			if unlock, err = memory.TryLock(at.lock(d)); err != nil {
 				t.Fatal(err)

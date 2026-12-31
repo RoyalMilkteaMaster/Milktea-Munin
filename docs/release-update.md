@@ -32,10 +32,18 @@ go run ./tests/ci
 | 結果 | 意義 |
 |---|---|
 | `passed.txt` | 通過的測試 |
-| `skipped.txt` | 略過的測試與原因，不算失敗 |
-| `not-run.txt` | 沒有執行任何測試的套件，不算通過。包含沒有測試、全部略過，以及在這個平台被排除的套件 |
+| `skipped.txt` | 略過的測試與原因，不算失敗。子案例全部略過的測試也列在這裡，`go test` 會把它們算為通過 |
+| `not-run.txt` | 沒有執行任何測試的套件，不算通過。包含沒有測試、全部略過，以及在這個平台被排除的套件。Windows 另列出因耗時過長而這次沒有執行的測試 |
 | `failed.txt` | 失敗、沒有跑完或漏掉的測試 |
 | `*.json` | 各批 `go test -json` 的完整紀錄 |
+
+Windows 啟動程序較慢，同一個測試多為 Linux 的 3 到 17 倍時間，中位數約 10 倍。因此 Windows 的生成測試預設只用 3 個種子，`tests/ci/main.go` 的 `slowOnWindows` 所列的 34 項大型列舉與變異測試平常也不執行。這 34 項分成三份，以 `go run ./tests/ci -slow 1`、`-slow 2` 與 `-slow 3` 執行。改動同步、遺忘或授權之後，請在代管環境手動執行：
+
+```bash
+gh workflow run tests.yml --ref <分支>
+```
+
+這會同時使用三台 Windows。其中 30 項在代管環境合計約用 220 分鐘，其餘 4 項在 Windows Sandbox 各需 6 到 72 分鐘。私人儲存庫以 2 倍計入額度。推送不會執行它們。
 
 套件中只有部分測試檔在這個平台被排除時，這些測試不會出現在任何清單，須與 Linux 的 `passed.txt` 比對。
 
@@ -43,7 +51,7 @@ go run ./tests/ci
 
 會使用這台電腦的排程、CLI 或本人額度的開關只接受寫明的值，其他值（例如 `0`、`false`）與沒有設定相同：`MUNIN_TEST_SCHEDULE`、`MUNIN_TEST_PLATFORMS` 與 `MUNIN_TEST_CODEX` 為 `1`，`MUNIN_TEST_MODELS` 為保存逐字紀錄的絕對路徑。
 
-推送到 GitHub 時，`.github/workflows/tests.yml` 會執行同一個命令，包含排程那一步，並保存上述結果 30 天。兩核心的代管 Linux 約需 80 分鐘，代管 macOS 約需 85 分鐘。私人儲存庫的 macOS 時間以 10 倍計入額度。Linux 的測試在沒有對外網路的環境中執行。
+推送到 GitHub 時，`.github/workflows/tests.yml` 會執行同一個命令，包含排程那一步，並保存上述結果 30 天。兩核心的代管 Linux 約需 80 分鐘，Windows 約需 140 分鐘，macOS 約需 85 分鐘。私人儲存庫的 Windows 與 macOS 時間分別以 2 倍與 10 倍計入額度。Linux 的測試在沒有對外網路的環境中執行。
 
 ## 建立與檢查發行包
 

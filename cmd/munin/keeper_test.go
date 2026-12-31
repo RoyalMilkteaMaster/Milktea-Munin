@@ -33,8 +33,8 @@ func keeperCommand(t *testing.T, wantCode int, args ...string) string {
 func TestKeeperCommands(t *testing.T) {
 	home := newUser(t)
 	bin := t.TempDir()
-	write(t, filepath.Join(bin, "codex"), "#!/bin/sh\n")
-	if err := os.Chmod(filepath.Join(bin, "codex"), 0o700); err != nil {
+	write(t, filepath.Join(bin, "codex"+filepath.Ext(exeFile())), "#!/bin/sh\n")
+	if err := os.Chmod(filepath.Join(bin, "codex"+filepath.Ext(exeFile())), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
